@@ -242,41 +242,74 @@ where
 
     /// Build the prover's combined weight table `w_0[0..2^{m_0}]` and scalar claim
     /// for Construction 5.5 batching with challenge `gamma`.
+    ///
+    /// Uses flat ping-pong buffers and `rayon` parallelism (zero per-cell heap allocations).
     fn build_batched_weights(
         &self,
         queries: &[Vec<MatrixPair<F>>],
         values: &[Vec<F>],
         gamma: E,
     ) -> (Vec<E>, E) {
+        use rayon::prelude::*;
         let total_len = 1usize << self.inner.num_vars;
         let padded_lanes = 1usize << self.lane_vars;
         let num_cells = 1usize << self.logical_vars;
+        let w = self.width;
         let mut weight_table = vec![E::zero(); total_len];
         let mut total_claim = E::zero();
         let mut gamma_pow = E::one();
 
+        let mut buf_a = vec![E::zero(); num_cells * w];
+        let mut buf_b = vec![E::zero(); num_cells * w];
+
         for (query, value) in queries.iter().zip(values) {
-            let mut u = Vec::with_capacity(self.width);
-            for &v in value {
-                u.push(gamma_pow);
+            for (l, &v) in value.iter().enumerate() {
+                buf_a[l] = gamma_pow;
                 total_claim += gamma_pow * E::from_base(v);
                 gamma_pow *= gamma;
             }
-            // Expand u^T * M_{n-1, b_{n-1}} * ... * M_{0, b_0} from MSB to LSB.
-            let mut rows: Vec<Vec<E>> = vec![u];
+            let mut cur_cells = 1usize;
             for pair in query.iter().rev() {
-                let mut next = Vec::with_capacity(rows.len() * 2);
-                for row in &rows {
-                    next.push(row_mul_base_matrix(row, &pair.zero));
-                    next.push(row_mul_base_matrix(row, &pair.one));
+                let m0 = pair.zero.values();
+                let m1 = pair.one.values();
+                let src = &buf_a[..cur_cells * w];
+                let dst = &mut buf_b[..cur_cells * 2 * w];
+                if cur_cells >= 1024 {
+                    dst.par_chunks_exact_mut(2 * w)
+                        .zip(src.par_chunks_exact(w))
+                        .for_each(|(out_pair, row)| {
+                            let (out0, out1) = out_pair.split_at_mut(w);
+                            row_mul_base_matrix_into(row, m0, w, out0);
+                            row_mul_base_matrix_into(row, m1, w, out1);
+                        });
+                } else {
+                    for (out_pair, row) in dst.chunks_exact_mut(2 * w).zip(src.chunks_exact(w)) {
+                        let (out0, out1) = out_pair.split_at_mut(w);
+                        row_mul_base_matrix_into(row, m0, w, out0);
+                        row_mul_base_matrix_into(row, m1, w, out1);
+                    }
                 }
-                rows = next;
+                std::mem::swap(&mut buf_a, &mut buf_b);
+                cur_cells *= 2;
             }
-            debug_assert_eq!(rows.len(), num_cells);
-            for (cell, row) in rows.iter().enumerate() {
-                let dst = &mut weight_table[cell * padded_lanes..cell * padded_lanes + self.width];
-                for (d, &val) in dst.iter_mut().zip(row) {
-                    *d += val;
+            debug_assert_eq!(cur_cells, num_cells);
+            if num_cells >= 4096 {
+                weight_table
+                    .par_chunks_exact_mut(padded_lanes)
+                    .zip(buf_a.par_chunks_exact(w))
+                    .for_each(|(dst, row)| {
+                        for l in 0..w {
+                            dst[l] += row[l];
+                        }
+                    });
+            } else {
+                for (dst, row) in weight_table
+                    .chunks_exact_mut(padded_lanes)
+                    .zip(buf_a.chunks_exact(w))
+                {
+                    for l in 0..w {
+                        dst[l] += row[l];
+                    }
                 }
             }
         }
@@ -418,6 +451,25 @@ where
             proof,
             |all_alphas| self.eval_batched_weights_on_final_cube(&queries, gamma, all_alphas),
         )
+    }
+}
+
+/// Compute `row^T * M` into pre-allocated `out` slice (zero heap allocations).
+#[inline]
+fn row_mul_base_matrix_into<F, E>(row: &[E], vals: &[F], w: usize, out: &mut [E])
+where
+    F: Field,
+    E: AbstractExtensionField<F>,
+{
+    for o in out.iter_mut() {
+        *o = E::zero();
+    }
+    for i in 0..w {
+        let r = row[i];
+        let row_slice = &vals[i * w..(i + 1) * w];
+        for j in 0..w {
+            out[j] += r * E::from_base(row_slice[j]);
+        }
     }
 }
 

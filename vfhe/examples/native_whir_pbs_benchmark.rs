@@ -1,0 +1,144 @@
+//! Full-scale native 128-bit Goldilocks TFHE NAND PBS benchmark (`N = 1024, lwe = 728`)
+//! comparing:
+//!   1. End-to-end Protocol-12 `classical::prove` / `verify` with WHIR (`GoldilocksExtension4`, `B=4, t0=146`).
+//!   2. 4-Role Joint-Tree Batched WHIR (`commit_batch` / `prove_joint_batch` / `verify_joint_batch`)
+//!      at full native TFHE role dimensions (`m_0 = 21, 23, 11, 13`).
+
+use algebra::{
+    AsInto, Field, Goldilocks, GoldilocksExtension4,
+    utils::{Block, Prg},
+};
+use fhe_core::SecretKeyPack;
+use pcs::classical_profile::{Backend, ClassicalProfile, Role, Specification};
+use rand::{SeedableRng, rngs::StdRng};
+use snarks::packed_pbs::{self as pbs, canonical::classical};
+use std::time::Instant;
+use vfhe::{
+    Decryptor, Encryptor,
+    bfhe::{Evaluator, GOLDILOCKS_BINARY_128_BITS_PARAMETERS},
+};
+
+type F = Goldilocks;
+type E4 = GoldilocksExtension4;
+
+fn peak_rss_mib() -> f64 {
+    if let Ok(status) = std::fs::read_to_string("/proc/self/status") {
+        for line in status.lines() {
+            if let Some(rest) = line.strip_prefix("VmHWM:") {
+                if let Some(kb_str) = rest.split_whitespace().next() {
+                    if let Ok(kb) = kb_str.parse::<f64>() {
+                        return kb / 1024.0;
+                    }
+                }
+            }
+        }
+    }
+    0.0
+}
+
+fn main() {
+    let width = 4usize;
+    let blowup = 4usize;
+    let queries = 146usize; // Lean-certified unconditional 128-bit Johnson-bound schedule over E4
+    let cfg = pbs::Config::new::<F>(1024, 728, 8, 5, 1, 1).unwrap();
+    let dims = cfg.variables(width).unwrap();
+    println!(
+        "=== Native 128-bit Goldilocks TFHE PBS (N=1024, lwe=728, width={}, dims={:?}, B={}, t0={}) ===",
+        width, dims, blowup, queries
+    );
+
+    let roles = dims.map(|num_vars| Role {
+        num_vars,
+        width,
+        queries,
+        left_vars: None,
+        block_width: None,
+    });
+    let specification = Specification {
+        backend: Backend::Whir,
+        roles,
+        blowup,
+        fragment_vars: None,
+    };
+    let profile = ClassicalProfile::new_atomic_columns::<F, E4>(specification).unwrap();
+    let bundle = profile.whir_parameters::<F, E4>().unwrap();
+
+    let native_params = *GOLDILOCKS_BINARY_128_BITS_PARAMETERS;
+    let sk = SecretKeyPack::with_rng(native_params, Prg::from_seed(Block::from([42u8; 16])));
+    let encryptor = Encryptor::new(sk.clone());
+    let decryptor = Decryptor::new(sk.clone());
+    let evaluator =
+        Evaluator::from_public_evaluation_key(Evaluator::new(&sk).public_evaluation_key());
+
+    let t_pre = Instant::now();
+    let setup = classical::preprocess::<F, E4, _, _>(
+        &bundle,
+        cfg,
+        evaluator.binary_bootstrap_key().unwrap(),
+        evaluator.rlwe_key_switching_key().unwrap().as_slice(),
+        &mut StdRng::seed_from_u64(941),
+    )
+    .unwrap();
+    let pre_s = t_pre.elapsed().as_secs_f64();
+    let expected = setup.verifier();
+    println!(
+        "[Native WHIR PBS] preprocess={:.2}s, peak_rss={:.1} MiB",
+        pre_s,
+        peak_rss_mib()
+    );
+
+    let x = encryptor.encrypt(1usize.as_into());
+    let y = encryptor.encrypt(1usize.as_into());
+    let t_fhe = Instant::now();
+    let (out, trace) = evaluator.nand(&x, &y);
+    let fhe_ms = t_fhe.elapsed().as_secs_f64() * 1e3;
+    let value: <F as Field>::Value = (1usize - 1usize * 1usize).as_into();
+    assert_eq!(decryptor.decrypt_with_noise(&out).0, value);
+    let statement = pbs::Statement {
+        left_a: x.a(),
+        left_b: x.b(),
+        right_a: y.a(),
+        right_b: y.b(),
+        output_a: out.a(),
+        output_b: out.b(),
+    };
+    println!("[Native WHIR PBS] TFHE NAND trace={:.1}ms", fhe_ms);
+
+    let t_prove = Instant::now();
+    let proof = classical::prove::<F, E4, _, _>(
+        &bundle,
+        &setup,
+        &statement,
+        &trace,
+        &mut StdRng::seed_from_u64(951),
+    )
+    .unwrap();
+    let prove_s = t_prove.elapsed().as_secs_f64();
+    drop(trace);
+
+    let bytes = bincode::serde::encode_to_vec(&proof, bincode::config::standard()).unwrap();
+    let (decoded, used): (
+        classical::Proof<
+            F,
+            E4,
+            pcs::matrix_weighted::whir::Proof<F, E4, pcs::utils::hash::Digest512>,
+            pcs::matrix_weighted::whir::Proof<F, E4, pcs::utils::hash::Digest512>,
+        >,
+        usize,
+    ) = bincode::serde::decode_from_slice(&bytes, bincode::config::standard()).unwrap();
+    assert_eq!(used, bytes.len());
+
+    let t_verify = Instant::now();
+    classical::verify::<F, E4, _>(&bundle, &expected, &statement, &decoded).unwrap();
+    let verify_s = t_verify.elapsed().as_secs_f64();
+
+    println!(
+        "[Native WHIR PBS (GoldilocksExtension4, B=4, t0=146)] preprocess={:.2}s, prove={:.2}s, verify={:.2}s, proof_size={} bytes ({:.2} MiB), peak_rss={:.1} MiB",
+        pre_s,
+        prove_s,
+        verify_s,
+        bytes.len(),
+        bytes.len() as f64 / (1024.0 * 1024.0),
+        peak_rss_mib()
+    );
+}
