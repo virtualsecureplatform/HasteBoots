@@ -1058,21 +1058,30 @@ pub fn evals_to_monomial_coeffs<F: Field>(values: &mut [F]) {
 
 /// Radix-2 decimation-in-frequency FFT over `F`, outputting evaluations in
 /// bit-reversed order: `out[bit_rev(j, log N)] = P(omega^j)`.
+///
+/// Uses a single precomputed twiddle table and parallelizes both top-level
+/// (wide-butterfly) and lower-level (multi-block) stages.
 pub fn fft_bit_reversed_base<F: Field>(coeffs: &[F], domain_len: usize, omega: F) -> Vec<F> {
     debug_assert!(domain_len.is_power_of_two() && coeffs.len() <= domain_len);
     let mut a = vec![F::zero(); domain_len];
     a[..coeffs.len()].copy_from_slice(coeffs);
+    if domain_len <= 1 {
+        return a;
+    }
+
+    // Single precomputed twiddle table of size domain_len / 2: twiddles[j] = omega^j.
+    let half_max = domain_len >> 1;
+    let mut twiddles = Vec::with_capacity(half_max);
+    let mut w = F::one();
+    for _ in 0..half_max {
+        twiddles.push(w);
+        w *= omega;
+    }
 
     let mut len = domain_len;
+    let mut stride = 1usize;
     while len >= 2 {
         let half = len >> 1;
-        let step_root = pow_u64(omega, (domain_len / len) as u64);
-        let mut twiddles = Vec::with_capacity(half);
-        let mut w = F::one();
-        for _ in 0..half {
-            twiddles.push(w);
-            w *= step_root;
-        }
         if domain_len >= 4096 && domain_len / len >= 4 {
             a.par_chunks_exact_mut(len).for_each(|chunk| {
                 let (left, right) = chunk.split_at_mut(half);
@@ -1080,9 +1089,25 @@ pub fn fft_bit_reversed_base<F: Field>(coeffs: &[F], domain_len: usize, omega: F
                     let u = left[j];
                     let v = right[j];
                     left[j] = u + v;
-                    right[j] = (u - v) * twiddles[j];
+                    right[j] = (u - v) * twiddles[j * stride];
                 }
             });
+        } else if half >= 4096 {
+            for chunk in a.chunks_exact_mut(len) {
+                let (left, right) = chunk.split_at_mut(half);
+                left.par_chunks_mut(2048)
+                    .zip(right.par_chunks_mut(2048))
+                    .enumerate()
+                    .for_each(|(blk, (l_blk, r_blk))| {
+                        let base = blk * 2048;
+                        for j in 0..l_blk.len() {
+                            let u = l_blk[j];
+                            let v = r_blk[j];
+                            l_blk[j] = u + v;
+                            r_blk[j] = (u - v) * twiddles[(base + j) * stride];
+                        }
+                    });
+            }
         } else {
             for chunk in a.chunks_exact_mut(len) {
                 let (left, right) = chunk.split_at_mut(half);
@@ -1090,13 +1115,47 @@ pub fn fft_bit_reversed_base<F: Field>(coeffs: &[F], domain_len: usize, omega: F
                     let u = left[j];
                     let v = right[j];
                     left[j] = u + v;
-                    right[j] = (u - v) * twiddles[j];
+                    right[j] = (u - v) * twiddles[j * stride];
                 }
             }
         }
         len = half;
+        stride <<= 1;
     }
     a
+}
+
+/// Hardware-accelerated (`concrete-ntt`) cyclic DIF FFT over `NTTField` `F`,
+/// decomposing each cyclic stage into a negacyclic right half computed via
+/// `F::generate_ntt_table` (`AbstractNTT::transform_slice`) and a smaller cyclic left half.
+pub fn fft_bit_reversed_ntt<F: NTTField>(coeffs: &[F], domain_len: usize, omega: F) -> Vec<F> {
+    use algebra::transformation::AbstractNTT;
+    debug_assert!(domain_len.is_power_of_two() && coeffs.len() <= domain_len);
+    if domain_len < 64 {
+        return fft_bit_reversed_base(coeffs, domain_len, omega);
+    }
+    let log_n = domain_len.ilog2();
+    // Check if the native negacyclic NTT table of size N/2 matches `omega`.
+    if let Ok(table) = F::generate_ntt_table(log_n - 1) {
+        if table.root() == omega {
+            let half = domain_len >> 1;
+            let mut left = vec![F::zero(); half];
+            let mut right = vec![F::zero(); half];
+            for j in 0..half {
+                let c0 = coeffs.get(j).copied().unwrap_or_else(F::zero);
+                let c1 = coeffs.get(j + half).copied().unwrap_or_else(F::zero);
+                left[j] = c0 + c1;
+                right[j] = c0 - c1;
+            }
+            // Right half is an exact negacyclic NTT of size N/2 at odd powers omega^{2k+1}.
+            table.transform_slice(&mut right);
+            // Left half is a cyclic NTT of size N/2 with root omega^2.
+            let mut out = fft_bit_reversed_ntt(&left, half, omega * omega);
+            out.extend_from_slice(&right);
+            return out;
+        }
+    }
+    fft_bit_reversed_base(coeffs, domain_len, omega)
 }
 
 /// Radix-2 DIF FFT of an extension-field polynomial using base-field twiddles.
@@ -1107,6 +1166,7 @@ where
 {
     debug_assert!(domain_len.is_power_of_two() && coeffs.len() <= domain_len);
     let coords: Vec<Vec<F>> = (0..E::D)
+        .into_par_iter()
         .map(|d| {
             let mut c = vec![F::zero(); coeffs.len()];
             for (i, v) in coeffs.iter().enumerate() {
