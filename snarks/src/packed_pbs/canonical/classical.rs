@@ -123,6 +123,32 @@ where
     P: CanonicalPcs<F, Sha512>,
     R: Rng + CryptoRng,
 {
+    prove_with_statistics(
+        bundle,
+        setup,
+        s,
+        trace,
+        rng,
+        &mut ProverStatistics::default(),
+    )
+}
+
+/// Prove every native PBS stage with an explicit profile and version-12 framing,
+/// recording per-phase prover timings.
+pub fn prove_with_statistics<F, EF, P, R>(
+    bundle: &ProfileParameters<P>,
+    setup: &ProverSetup<F, P>,
+    s: &Statement<'_, F>,
+    trace: &PBSTrace<F>,
+    rng: &mut R,
+    stats: &mut ProverStatistics,
+) -> Result<Proof<F, EF, P::SingleProof, P::BatchProof>, Error>
+where
+    F: NTTField + Serialize,
+    EF: AbstractExtensionField<F> + Serialize,
+    P: CanonicalPcs<F, Sha512>,
+    R: Rng + CryptoRng,
+{
     bundle
         .profile()
         .validate_field::<F, EF>()
@@ -138,7 +164,7 @@ where
         s,
         trace,
         rng,
-        &mut ProverStatistics::default(),
+        stats,
         Some(transcript),
     )?;
     Ok(Proof {

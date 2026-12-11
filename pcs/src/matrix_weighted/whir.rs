@@ -255,7 +255,12 @@ where
         let padded_lanes = 1usize << self.lane_vars;
         let num_cells = 1usize << self.logical_vars;
         let w = self.width;
-        let mut weight_table = vec![E::zero(); total_len];
+        let single_unpadded = queries.len() == 1 && w == padded_lanes && total_len == num_cells * w;
+        let mut weight_table = if single_unpadded {
+            Vec::new()
+        } else {
+            vec![E::zero(); total_len]
+        };
         let mut total_claim = E::zero();
         let mut gamma_pow = E::one();
 
@@ -272,9 +277,35 @@ where
             for pair in query.iter().rev() {
                 let m0 = pair.zero.values();
                 let m1 = pair.one.values();
+                let s0 = scalar_multiple(m0, w);
+                let s1 = scalar_multiple(m1, w);
                 let src = &buf_a[..cur_cells * w];
                 let dst = &mut buf_b[..cur_cells * 2 * w];
-                if cur_cells >= 1024 {
+                if let (Some(c0), Some(c1)) = (s0, s1) {
+                    // Fast path for scalar-multiple identity matrices (4x fewer muls).
+                    if cur_cells >= 2048 {
+                        dst.par_chunks_exact_mut(2 * w)
+                            .zip(src.par_chunks_exact(w))
+                            .for_each(|(out_pair, row)| {
+                                let (out0, out1) = out_pair.split_at_mut(w);
+                                for j in 0..w {
+                                    let r = row[j];
+                                    out0[j] = r * c0;
+                                    out1[j] = r * c1;
+                                }
+                            });
+                    } else {
+                        for (out_pair, row) in dst.chunks_exact_mut(2 * w).zip(src.chunks_exact(w))
+                        {
+                            let (out0, out1) = out_pair.split_at_mut(w);
+                            for j in 0..w {
+                                let r = row[j];
+                                out0[j] = r * c0;
+                                out1[j] = r * c1;
+                            }
+                        }
+                    }
+                } else if cur_cells >= 1024 {
                     dst.par_chunks_exact_mut(2 * w)
                         .zip(src.par_chunks_exact(w))
                         .for_each(|(out_pair, row)| {
@@ -293,6 +324,9 @@ where
                 cur_cells *= 2;
             }
             debug_assert_eq!(cur_cells, num_cells);
+            if single_unpadded {
+                return (buf_a, total_claim);
+            }
             if num_cells >= 4096 {
                 weight_table
                     .par_chunks_exact_mut(padded_lanes)
@@ -403,19 +437,24 @@ where
         if state.context != context || state.inner.tree.root != root.root {
             return Err(Error("source context or root mismatch"));
         }
-        for (q, v) in queries.iter().zip(&values) {
-            if state
-                .table
-                .evaluate(q)
-                .map_err(|_| Error("source evaluation"))?
-                != *v
-            {
-                return Err(Error("false ordered source claim"));
-            }
-        }
         let mut child = self.begin_transcript::<H>(parent, &root.root, &queries, &values, context);
         let gamma: E = child.get_challenge(b"WHIR batch gamma v1");
         let (weight_table, claim) = self.build_batched_weights(&queries, &values, gamma);
+        // Fast parallel inner-product check `<f_0, w_0> == claim` using `E * F`
+        // (avoids repeating O(2^n) single-threaded `PackedTable::evaluate` per query).
+        {
+            use rayon::prelude::*;
+            let actual: E = state
+                .inner
+                .evals
+                .par_iter()
+                .zip(weight_table.par_iter())
+                .map(|(&f, &w)| w * f)
+                .reduce(E::zero, |a, b| a + b);
+            if actual != claim {
+                return Err(Error("false ordered source claim"));
+            }
+        }
         whir::prove::<F, E, H>(&self.inner, &mut child, &state.inner, weight_table, claim)
     }
 
@@ -454,6 +493,22 @@ where
     }
 }
 
+/// Return `Some(c)` if the `w x w` row-major matrix `vals` is `c * I_w`.
+#[inline]
+fn scalar_multiple<F: Field>(vals: &[F], w: usize) -> Option<F> {
+    let diag = vals[0];
+    for i in 0..w {
+        let row = &vals[i * w..(i + 1) * w];
+        for j in 0..w {
+            let expected = if i == j { diag } else { F::zero() };
+            if row[j] != expected {
+                return None;
+            }
+        }
+    }
+    Some(diag)
+}
+
 /// Compute `row^T * M` into pre-allocated `out` slice (zero heap allocations).
 #[inline]
 fn row_mul_base_matrix_into<F, E>(row: &[E], vals: &[F], w: usize, out: &mut [E])
@@ -468,7 +523,7 @@ where
         let r = row[i];
         let row_slice = &vals[i * w..(i + 1) * w];
         for j in 0..w {
-            out[j] += r * E::from_base(row_slice[j]);
+            out[j] += r * row_slice[j];
         }
     }
 }
@@ -486,7 +541,7 @@ where
         let r = row[i];
         let row_slice = &vals[i * w..(i + 1) * w];
         for j in 0..w {
-            out[j] += r * E::from_base(row_slice[j]);
+            out[j] += r * row_slice[j];
         }
     }
     out
@@ -509,8 +564,8 @@ where
         let base = i * w;
         for j in 0..w {
             let c = col[j];
-            acc0 += E::from_base(m0[base + j]) * c;
-            acc1 += E::from_base(m1[base + j]) * c;
+            acc0 += c * m0[base + j];
+            acc1 += c * m1[base + j];
         }
         out[i] = one_minus_r * acc0 + r * acc1;
     }

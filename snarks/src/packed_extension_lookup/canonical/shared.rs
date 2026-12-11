@@ -228,52 +228,62 @@ where
         }
     }
     let size = 1usize << n;
-    let mut multiplicities = Vec::new();
-    let mut indices = Vec::new();
-    for request in requests {
-        let index: HashMap<_, _> = request
-            .config
-            .table()
-            .iter()
-            .cloned()
-            .enumerate()
-            .map(|(i, t)| (t, i))
-            .collect();
-        let mut counts = vec![F::zero(); request.config.table().len()];
-        let mut rows = Vec::with_capacity(request.config.logical_len());
-        // Reuse one tuple buffer: Vec and its borrowed slice use the same hash
-        // and equality, preserving the public table's exact index and order.
-        let mut tuple = vec![F::zero(); request.source_slots.len()];
-        for row in 0..request.config.logical_len() {
-            for (value, &slot) in tuple.iter_mut().zip(&request.source_slots) {
-                *value = witness[slot].values()[row];
+    let helper_width = helper.width();
+    use rayon::prelude::*;
+    let mult_and_indices: Vec<(Vec<F>, Vec<usize>)> = requests
+        .par_iter()
+        .map(|request| {
+            let index: HashMap<_, _> = request
+                .config
+                .table()
+                .iter()
+                .cloned()
+                .enumerate()
+                .map(|(i, t)| (t, i))
+                .collect();
+            let mut counts = vec![F::zero(); request.config.table().len()];
+            let mut rows = Vec::with_capacity(request.config.logical_len());
+            let mut tuple = vec![F::zero(); request.source_slots.len()];
+            for row in 0..request.config.logical_len() {
+                for (value, &slot) in tuple.iter_mut().zip(&request.source_slots) {
+                    *value = witness[slot].values()[row];
+                }
+                let at = *index
+                    .get(tuple.as_slice())
+                    .ok_or_else(|| error("shared lookup tuple outside public table"))?;
+                counts[at] += F::one();
+                rows.push(at);
             }
-            let at = *index
-                .get(tuple.as_slice())
-                .ok_or_else(|| error("shared lookup tuple outside public table"))?;
-            counts[at] += F::one();
-            rows.push(at);
-        }
-        multiplicities.push(sources[0].parameters.normalize_values(counts));
-        indices.push(rows);
-    }
+            Ok((counts, rows))
+        })
+        .collect::<Result<Vec<_>, Error>>()?;
+    let (raw_multiplicities, indices): (Vec<Vec<F>>, Vec<Vec<usize>>) =
+        mult_and_indices.into_iter().unzip();
+    let multiplicities: Vec<Vec<F>> = raw_multiplicities
+        .into_iter()
+        .map(|counts| sources[0].parameters.normalize_values(counts))
+        .collect();
     let mut child = child_shared::<F, EF>(parent, &multiplicities);
     let challenges = all_challenges(&mut child, requests);
-    let helpers: Vec<_> = challenges
-        .iter()
+    let helper_vecs: Vec<Vec<EF>> = challenges
+        .par_iter()
         .map(|(i, c)| {
             let mut values = vec![EF::zero(); size];
             for (out, &at) in values.iter_mut().zip(&indices[*i]) {
                 *out = c.inverses[at];
             }
-            Rc::new(DenseMultilinearExtension::from_evaluations_vec(n, values))
+            values
         })
         .collect();
     drop(indices);
-    let helper_tables: Vec<_> = helpers
-        .iter()
-        .map(|h| bridge::table::<F, EF>(n, helper.width(), &h.evaluations).map_err(convert))
-        .collect::<Result<_, _>>()?;
+    let helper_tables: Vec<_> = helper_vecs
+        .par_iter()
+        .map(|vals| bridge::table::<F, EF>(n, helper_width, vals).map_err(convert))
+        .collect::<Result<Vec<_>, _>>()?;
+    let helpers: Vec<_> = helper_vecs
+        .into_iter()
+        .map(|values| Rc::new(DenseMultilinearExtension::from_evaluations_vec(n, values)))
+        .collect();
     statistics.preparation += timer.elapsed();
     let timer = std::time::Instant::now();
     let committed: Vec<_> = helper_tables
@@ -285,26 +295,23 @@ where
     child.append_message(b"shared lookup helper roots", &helper_roots);
     statistics.commitment += timer.elapsed();
     let timer = std::time::Instant::now();
-    let mut polys = Vec::with_capacity(2 * count);
-    let mut sums = Vec::new();
-    let mut eq_points = Vec::new();
-    for ((i, c), h) in challenges.iter().zip(&helpers) {
-        let config = &requests[*i].config;
-        let eq_point = child.get_vec_challenge(b"shared lookup equality point", n);
-        let eq = Rc::new(DenseMultilinearExtension::from_evaluations_vec(
-            n,
-            equality_table(&eq_point),
-        ));
-        let mut g = vec![EF::zero(); size];
-        for (&slot, &power) in requests[*i].source_slots.iter().zip(&c.powers) {
-            for (out, &v) in g.iter_mut().zip(witness[slot].values()) {
-                *out += power * v;
+    let mut eq_points = Vec::with_capacity(count);
+    for _ in 0..challenges.len() {
+        eq_points.push(child.get_vec_challenge(b"shared lookup equality point", n));
+    }
+    let eq_and_g: Vec<(Vec<EF>, Vec<EF>, Option<Vec<EF>>)> = challenges
+        .par_iter()
+        .zip(eq_points.par_iter())
+        .map(|((i, c), eq_point)| {
+            let config = &requests[*i].config;
+            let eq = equality_table(eq_point);
+            let mut g = vec![EF::zero(); size];
+            for (&slot, &power) in requests[*i].source_slots.iter().zip(&c.powers) {
+                for (out, &v) in g.iter_mut().zip(witness[slot].values()) {
+                    *out += power * v;
+                }
             }
-        }
-        let g = Rc::new(DenseMultilinearExtension::from_evaluations_vec(n, g));
-        let mask = (config.logical_len() != size).then(|| {
-            Rc::new(DenseMultilinearExtension::from_evaluations_vec(
-                n,
+            let mask = (config.logical_len() != size).then(|| {
                 (0..size)
                     .map(|j| {
                         if j < config.logical_len() {
@@ -313,16 +320,28 @@ where
                             EF::zero()
                         }
                     })
-                    .collect(),
-            ))
-        });
+                    .collect()
+            });
+            (eq, g, mask)
+        })
+        .collect();
+    let mut polys = Vec::with_capacity(2 * count);
+    let mut sums = Vec::with_capacity(2 * count);
+    for (((i, c), h), (eq_vals, g_vals, mask_vals)) in challenges
+        .iter()
+        .zip(&helpers)
+        .zip(eq_and_g)
+    {
+        let eq = Rc::new(DenseMultilinearExtension::from_evaluations_vec(n, eq_vals));
+        let g = Rc::new(DenseMultilinearExtension::from_evaluations_vec(n, g_vals));
+        let mask = mask_vals
+            .map(|vals| Rc::new(DenseMultilinearExtension::from_evaluations_vec(n, vals)));
         let mut sum = ListOfProductsOfPolynomials::new(n);
         sum.add_product([h.clone()], EF::one());
         polys.push(sum);
         polys.push(identity_polynomial(&eq, h, &g, mask.as_ref(), c.r));
         sums.push(table_sum::<F, EF>(c, &multiplicities[*i]));
         sums.push(EF::zero());
-        eq_points.push(eq_point);
     }
     let refs: Vec<_> = polys.iter().collect();
     statistics.preparation += timer.elapsed();
@@ -337,20 +356,28 @@ where
     let point = &states[0].randomness;
     let pulled = bridge::scalar_query::<F, EF>(sources[0].parameters.num_vars(), k, point)
         .map_err(convert)?;
-    let source_values: Vec<_> = sources
-        .iter()
-        .enumerate()
-        .map(|(i, s)| {
+    let raw_source_values: Vec<Vec<F>> = (0..sources.len())
+        .into_par_iter()
+        .map(|i| {
             if used[i] {
-                s.table()
-                    .evaluate(&pulled.query)
-                    .map(|v| s.parameters.normalize_values(v))
-                    .map_err(convert)
+                witness[i].evaluate(&pulled.query).map_err(convert)
             } else {
                 Ok(vec![F::zero(); k])
             }
         })
         .collect::<Result<_, _>>()?;
+    let source_values: Vec<Vec<F>> = raw_source_values
+        .into_iter()
+        .zip(sources)
+        .enumerate()
+        .map(|(i, (v, s))| {
+            if used[i] {
+                s.parameters.normalize_values(v)
+            } else {
+                v
+            }
+        })
+        .collect();
     let helper_values: Vec<_> = (0..count)
         .map(|i| states[2 * i].fast_evaluate()[0].canonicalized())
         .collect();

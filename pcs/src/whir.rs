@@ -17,8 +17,8 @@ use std::marker::PhantomData;
 #[error("WHIR PCS: {0}")]
 pub struct Error(pub &'static str);
 
-/// Default per-round folding factor `k` (2^4 = 16-element coset blocks).
-pub const DEFAULT_FOLDING_FACTOR: usize = 4;
+/// Default per-round folding factor `k` (2^5 = 32-element coset blocks).
+pub const DEFAULT_FOLDING_FACTOR: usize = 5;
 /// Maximum number of remaining variables sent in the clear as `f_M`.
 pub const DEFAULT_FINAL_VARS: usize = 4;
 
@@ -31,6 +31,8 @@ pub struct Parameters<F, E> {
     pub blowup: usize,
     /// Per-round folding factors `[k_0, ..., k_{M-1}]`.
     pub folding_factors: Vec<usize>,
+    /// Per-round log2 domain shrink `[s_0, ..., s_{M-1}]` (`|L_{i+1}| = |L_i| / 2^{s_i}`).
+    pub domain_shifts: Vec<usize>,
     /// Per-round coset query counts `[t_0, ..., t_{M-1}]`.
     pub queries: Vec<usize>,
     /// Remaining variables `m_M = m_0 - sum(k_i)` sent in the clear.
@@ -101,6 +103,7 @@ where
 
         let beta0 = blowup.ilog2() as usize;
         let mut folding_factors = Vec::new();
+        let mut domain_shifts = Vec::new();
         let mut queries = Vec::new();
         let mut remaining = num_vars;
         let mut beta = beta0;
@@ -118,13 +121,16 @@ where
             // Scale query count proportionally to inverse log-rate:
             // (1 - delta_i)^t_i <= 2^(-beta_i * t_i / 2) matches round 0.
             let t_i = (initial_queries * beta0).div_ceil(beta).max(1);
+            // Fast WHIR domain shrink: keep inverse rate growing by 2 bits per round
+            // (s_i = k - 2 when k >= 3, e.g. k = 5 -> s = 3 shrinks domain by 8x/round
+            // while maintaining even exact-square rates rho_i = 2^{-beta_i}).
+            let s_i = k.saturating_sub(2).max(1).min(k);
             folding_factors.push(k);
+            domain_shifts.push(s_i);
             queries.push(t_i);
             remaining -= k;
-            // Domain halves each round while degree drops by 2^k, so inverse rate
-            // grows by 2^(k - 1).
-            beta += k.saturating_sub(1);
-            cur_domain_bits -= 1;
+            beta += k.saturating_sub(s_i);
+            cur_domain_bits = cur_domain_bits.saturating_sub(s_i);
             if remaining == 0 {
                 break;
             }
@@ -134,6 +140,7 @@ where
             num_vars,
             blowup,
             folding_factors,
+            domain_shifts,
             queries,
             final_vars: remaining,
             domain_root: root,
@@ -157,9 +164,14 @@ where
         self.folding_factors.len()
     }
 
-    /// Domain size `|L_i| = N_0 / 2^i` at round `i`.
+    /// Total log2 domain shrink before `round`: `sum_{j < round} s_j`.
+    pub fn total_domain_shift(&self, round: usize) -> usize {
+        self.domain_shifts[..round].iter().sum()
+    }
+
+    /// Domain size `|L_i| = N_0 / 2^{sum_{j < i} s_j}` at round `i`.
     pub fn domain_len(&self, round: usize) -> usize {
-        (1usize << self.num_vars) * self.blowup >> round
+        ((1usize << self.num_vars) * self.blowup) >> self.total_domain_shift(round)
     }
 
     /// Log2 of domain size at round `i`.
@@ -167,10 +179,10 @@ where
         self.domain_len(round).ilog2() as usize
     }
 
-    /// Generator `omega_i = omega_0^(2^i)` of domain `L_i`.
+    /// Generator `omega_i = omega_0^(2^{sum_{j < i} s_j})` of domain `L_i`.
     pub fn domain_generator(&self, round: usize) -> F {
         let mut w = self.domain_root;
-        for _ in 0..round {
+        for _ in 0..self.total_domain_shift(round) {
             w *= w;
         }
         w
@@ -360,14 +372,19 @@ where
 
     transcript.append_message(b"WHIR instance v1", &(context, state.tree.root, claim));
 
-    // Lift f_0 evaluations into E for interactive folding in parallel.
-    let mut f_evals: Vec<E> = state.evals.par_iter().copied().map(E::from_base).collect();
     let mut sigma = claim;
 
-    // Initial k_0-round sumcheck.
+    // Initial k_0-round sumcheck: step 0 operates directly on base-field `state.evals`,
+    // halving `f_evals` memory and cutting step-0 multiplications by E::D (4x for E4).
     let k0 = params.folding_factors[0];
-    let (initial_sumcheck, mut prev_alphas) =
-        prove_sumcheck_rounds(transcript, &mut f_evals, &mut weight_table, &mut sigma, k0, 0);
+    let (initial_sumcheck, mut prev_alphas, mut f_evals) = prove_sumcheck_rounds_from_base::<F, E>(
+        transcript,
+        &state.evals,
+        &mut weight_table,
+        &mut sigma,
+        k0,
+        0,
+    );
 
     // Optional Fiat-Shamir PoW grinding before coset queries.
     let pow_nonce = grind_pow::<H, E>(transcript, params.pow_bits);
@@ -460,23 +477,25 @@ where
         }
 
         // Update sigma and weight_table with OOD + STIR query constraints in parallel.
+        // The single OOD point lives in `E`, while all `t_prev` STIR points live in `F`
+        // so their `eq` tables use 4x faster `E * F` scalar multiplications.
         let mut gamma_pow = gamma_i;
         sigma += gamma_pow * y_ood;
-        let mut pts_and_scales = Vec::with_capacity(1 + t_prev);
-        pts_and_scales.push((z_ood, gamma_pow));
+        add_pow_eq_table(&mut weight_table, z_ood, m_i, gamma_pow);
 
+        let mut base_pts_and_scales = Vec::with_capacity(t_prev);
         let prev_folded_omega = pow_u64(prev_omega, 1u64 << prev_k);
         let prev_folded_bits = prev_domain_bits - prev_k;
         for (&block_idx, &folded_val) in query_indices.iter().zip(&folded_vals) {
             gamma_pow *= gamma_i;
             sigma += gamma_pow * folded_val;
-            let z_j = E::from_base(pow_u64(
+            let z_j = pow_u64(
                 prev_folded_omega,
                 bit_reverse_index(block_idx, prev_folded_bits) as u64,
-            ));
-            pts_and_scales.push((z_j, gamma_pow));
+            );
+            base_pts_and_scales.push((z_j, gamma_pow));
         }
-        add_many_pow_eq_tables(&mut weight_table, &pts_and_scales, m_i);
+        add_many_pow_eq_tables_base::<F, E>(&mut weight_table, &base_pts_and_scales, m_i);
 
         // k_i-round sumcheck for round i.
         let (sumcheck_i, alphas_i) = prove_sumcheck_rounds(
@@ -814,6 +833,111 @@ where
     Ok(())
 }
 
+fn prove_sumcheck_rounds_from_base<F: Field, E: AbstractExtensionField<F> + Serialize>(
+    transcript: &mut Transcript<E>,
+    base_evals: &[F],
+    w_evals: &mut Vec<E>,
+    sigma: &mut E,
+    rounds: usize,
+    whir_round: usize,
+) -> (Vec<SumcheckPoly<E>>, Vec<E>, Vec<E>) {
+    if rounds == 0 {
+        let f_evals = base_evals.par_iter().copied().map(E::from_base).collect();
+        return (Vec::new(), Vec::new(), f_evals);
+    }
+    let inv_two = E::one() / (E::one() + E::one());
+    let half = base_evals.len() / 2;
+    let (h0, h1, h2) = if half >= 4096 {
+        (0..half)
+            .into_par_iter()
+            .map(|i| {
+                let f0 = base_evals[2 * i];
+                let f1 = base_evals[2 * i + 1];
+                let f2 = f1 + f1 - f0;
+                let w0 = w_evals[2 * i];
+                let w1 = w_evals[2 * i + 1];
+                let w2 = w1 + w1 - w0;
+                (w0 * f0, w1 * f1, w2 * f2)
+            })
+            .reduce(
+                || (E::zero(), E::zero(), E::zero()),
+                |a, b| (a.0 + b.0, a.1 + b.1, a.2 + b.2),
+            )
+    } else {
+        let mut s0 = E::zero();
+        let mut s1 = E::zero();
+        let mut s2 = E::zero();
+        for i in 0..half {
+            let f0 = base_evals[2 * i];
+            let f1 = base_evals[2 * i + 1];
+            let f2 = f1 + f1 - f0;
+            let w0 = w_evals[2 * i];
+            let w1 = w_evals[2 * i + 1];
+            s0 += w0 * f0;
+            s1 += w1 * f1;
+            s2 += (w1 + w1 - w0) * f2;
+        }
+        (s0, s1, s2)
+    };
+
+    let c0 = h0;
+    let c2 = (h2 - h1 - h1 + h0) * inv_two;
+    let c1 = h1 - c0 - c2;
+    let poly0 = SumcheckPoly { c0, c1, c2 };
+    debug_assert_eq!(poly0.boolean_sum(), *sigma);
+
+    transcript.append_message(b"WHIR sumcheck poly v1", &(whir_round as u64, 0u64, &poly0));
+    let alpha0: E = transcript.get_challenge(b"WHIR sumcheck alpha v1");
+    *sigma = poly0.eval(alpha0);
+
+    let mut f_evals: Vec<E> = if half >= 4096 {
+        let next_f = (0..half)
+            .into_par_iter()
+            .map(|i| {
+                let f0 = base_evals[2 * i];
+                let diff = base_evals[2 * i + 1] - f0;
+                alpha0 * diff + f0
+            })
+            .collect();
+        let next_w = (0..half)
+            .into_par_iter()
+            .map(|i| w_evals[2 * i] + alpha0 * (w_evals[2 * i + 1] - w_evals[2 * i]))
+            .collect();
+        *w_evals = next_w;
+        next_f
+    } else {
+        let mut next_f = Vec::with_capacity(half);
+        for i in 0..half {
+            let f0 = base_evals[2 * i];
+            next_f.push(alpha0 * (base_evals[2 * i + 1] - f0) + f0);
+            w_evals[i] = w_evals[2 * i] + alpha0 * (w_evals[2 * i + 1] - w_evals[2 * i]);
+        }
+        w_evals.truncate(half);
+        next_f
+    };
+
+    let mut polys = Vec::with_capacity(rounds);
+    let mut alphas = Vec::with_capacity(rounds);
+    polys.push(poly0);
+    alphas.push(alpha0);
+
+    if rounds > 1 {
+        let (rest_polys, rest_alphas) = prove_sumcheck_rounds_with_offset(
+            transcript,
+            &mut f_evals,
+            w_evals,
+            sigma,
+            rounds - 1,
+            whir_round,
+            1,
+        );
+        polys.extend(rest_polys);
+        alphas.extend(rest_alphas);
+    }
+
+    (polys, alphas, f_evals)
+}
+
 fn prove_sumcheck_rounds<E: Field + Serialize>(
     transcript: &mut Transcript<E>,
     f_evals: &mut Vec<E>,
@@ -822,11 +946,24 @@ fn prove_sumcheck_rounds<E: Field + Serialize>(
     rounds: usize,
     whir_round: usize,
 ) -> (Vec<SumcheckPoly<E>>, Vec<E>) {
+    prove_sumcheck_rounds_with_offset(transcript, f_evals, w_evals, sigma, rounds, whir_round, 0)
+}
+
+fn prove_sumcheck_rounds_with_offset<E: Field + Serialize>(
+    transcript: &mut Transcript<E>,
+    f_evals: &mut Vec<E>,
+    w_evals: &mut Vec<E>,
+    sigma: &mut E,
+    rounds: usize,
+    whir_round: usize,
+    step_offset: usize,
+) -> (Vec<SumcheckPoly<E>>, Vec<E>) {
     let mut polys = Vec::with_capacity(rounds);
     let mut alphas = Vec::with_capacity(rounds);
     let inv_two = E::one() / (E::one() + E::one());
 
-    for step in 0..rounds {
+    for local_step in 0..rounds {
+        let step = step_offset + local_step;
         let half = f_evals.len() / 2;
         let (h0, h1, h2) = if half >= 4096 {
             (0..half)
@@ -1020,6 +1157,78 @@ pub fn add_many_pow_eq_tables<E: Field>(dst: &mut [E], pts_and_scales: &[(E, E)]
         });
 }
 
+/// Add `sum_{(z, scale)} scale * eq(pow(z, m), b)` for base-field points `z in F`
+/// and extension scales `scale in E`, using `E * F` scalar multiplications (4x faster
+/// than extension-by-extension multiplication for `GoldilocksExtension4`).
+pub fn add_many_pow_eq_tables_base<F, E>(dst: &mut [E], pts_and_scales: &[(F, E)], m: usize)
+where
+    F: Field,
+    E: AbstractExtensionField<F>,
+{
+    debug_assert_eq!(dst.len(), 1usize << m);
+    if pts_and_scales.is_empty() {
+        return;
+    }
+    if m == 0 {
+        for &(_, scale) in pts_and_scales {
+            dst[0] += scale;
+        }
+        return;
+    }
+    if m <= 10 || pts_and_scales.len() <= 2 {
+        for &(z, scale) in pts_and_scales {
+            add_pow_eq_table(dst, E::from_base(z), m, scale);
+        }
+        return;
+    }
+    let m_hi = 8usize.min(m);
+    let m_lo = m - m_hi;
+    let chunk_len = 1usize << m_lo;
+    let all_pows: Vec<(Vec<F>, E)> = pts_and_scales
+        .iter()
+        .map(|&(z, scale)| {
+            let mut pows = Vec::with_capacity(m);
+            let mut cur = z;
+            for _ in 0..m {
+                pows.push(cur);
+                cur *= cur;
+            }
+            (pows, scale)
+        })
+        .collect();
+
+    dst.par_chunks_exact_mut(chunk_len)
+        .enumerate()
+        .for_each(|(hi_idx, chunk)| {
+            let mut local = vec![E::zero(); chunk_len];
+            for (pows, scale) in &all_pows {
+                let mut hi_factor = F::one();
+                for bit in 0..m_hi {
+                    let p = pows[m_lo + bit];
+                    if (hi_idx >> bit) & 1 == 1 {
+                        hi_factor *= p;
+                    } else {
+                        hi_factor *= F::one() - p;
+                    }
+                }
+                local[0] = *scale * hi_factor;
+                let mut size = 1usize;
+                for &p in pows[..m_lo].iter().rev() {
+                    let one_minus_p = F::one() - p;
+                    for i in (0..size).rev() {
+                        let v = local[i];
+                        local[2 * i] = v * one_minus_p;
+                        local[2 * i + 1] = v * p;
+                    }
+                    size *= 2;
+                }
+                for (d, &v) in chunk.iter_mut().zip(&local) {
+                    *d += v;
+                }
+            }
+        });
+}
+
 /// Add `scale * eq(pow(z, m), b)` for all `b in {0,1}^m` into `dst`.
 pub fn add_pow_eq_table<E: Field>(dst: &mut [E], z: E, m: usize, scale: E) {
     debug_assert_eq!(dst.len(), 1usize << m);
@@ -1123,6 +1332,17 @@ pub fn evals_to_monomial_coeffs<F: Field>(values: &mut [F]) {
                     hi[j] -= lo[j];
                 }
             });
+        } else if stride >= 4096 {
+            for chunk in values.chunks_exact_mut(step) {
+                let (lo, hi) = chunk.split_at_mut(stride);
+                lo.par_chunks_mut(2048)
+                    .zip(hi.par_chunks_mut(2048))
+                    .for_each(|(l, h)| {
+                        for j in 0..l.len() {
+                            h[j] -= l[j];
+                        }
+                    });
+            }
         } else {
             for chunk in values.chunks_exact_mut(step) {
                 let (lo, hi) = chunk.split_at_mut(stride);
@@ -1204,37 +1424,157 @@ pub fn fft_bit_reversed_base<F: Field>(coeffs: &[F], domain_len: usize, omega: F
     a
 }
 
-/// Hardware-accelerated (`concrete-ntt`) cyclic DIF FFT over `NTTField` `F`,
-/// decomposing each cyclic stage into a negacyclic right half computed via
-/// `F::generate_ntt_table` (`AbstractNTT::transform_slice`) and a smaller cyclic left half.
+/// Hardware-accelerated (`concrete-ntt`) cyclic DIF FFT over `NTTField` `F`.
+///
+/// Runs `top_stages` parallel radix-2 DIF stages (skipping zero-padded upper
+/// coefficients and computing twiddles in registers without allocating a giant
+/// twiddle table), then dispatches all `2^{top_stages}` independent sub-FFTs
+/// in parallel using in-place globally cached `F::get_ntt_table` (`concrete-ntt`).
 pub fn fft_bit_reversed_ntt<F: NTTField>(coeffs: &[F], domain_len: usize, omega: F) -> Vec<F> {
-    use algebra::transformation::AbstractNTT;
+    let top_stages = if domain_len >= 1 << 16 {
+        4
+    } else if domain_len >= 1 << 12 {
+        3
+    } else if domain_len >= 1 << 8 {
+        2
+    } else {
+        0
+    };
+    fft_bit_reversed_ntt_staged(coeffs, domain_len, omega, top_stages)
+}
+
+fn fft_bit_reversed_ntt_staged<F: NTTField>(
+    coeffs: &[F],
+    domain_len: usize,
+    omega: F,
+    top_stages: usize,
+) -> Vec<F> {
     debug_assert!(domain_len.is_power_of_two() && coeffs.len() <= domain_len);
     if domain_len < 64 {
         return fft_bit_reversed_base(coeffs, domain_len, omega);
     }
-    let log_n = domain_len.ilog2();
-    // Check if the native negacyclic NTT table of size N/2 matches `omega`.
-    if let Ok(table) = F::generate_ntt_table(log_n - 1) {
-        if table.root() == omega {
-            let half = domain_len >> 1;
-            let mut left = vec![F::zero(); half];
-            let mut right = vec![F::zero(); half];
-            for j in 0..half {
-                let c0 = coeffs.get(j).copied().unwrap_or_else(F::zero);
-                let c1 = coeffs.get(j + half).copied().unwrap_or_else(F::zero);
-                left[j] = c0 + c1;
-                right[j] = c0 - c1;
-            }
-            // Right half is an exact negacyclic NTT of size N/2 at odd powers omega^{2k+1}.
-            table.transform_slice(&mut right);
-            // Left half is a cyclic NTT of size N/2 with root omega^2.
-            let mut out = fft_bit_reversed_ntt(&left, half, omega * omega);
-            out.extend_from_slice(&right);
-            return out;
+    let mut a = vec![F::zero(); domain_len];
+    a[..coeffs.len()].copy_from_slice(coeffs);
+
+    // Execute `top_stages` parallel DIF stages so all CPU cores run cache-sized
+    // `concrete-ntt` sub-transforms simultaneously.
+    let mut len = domain_len;
+    let mut cur_omega = omega;
+    let mut nonzero_prefix = coeffs.len();
+    for _ in 0..top_stages {
+        if len < 128 {
+            break;
         }
+        let half = len >> 1;
+        if nonzero_prefix <= half {
+            // Right half of every chunk is identically zero before this stage.
+            let active = nonzero_prefix;
+            let num_chunks = domain_len / len;
+            if num_chunks >= 4 {
+                a.par_chunks_exact_mut(len).for_each(|chunk| {
+                    let (left, right) = chunk.split_at_mut(half);
+                    let mut w = F::one();
+                    for j in 0..active {
+                        right[j] = left[j] * w;
+                        w *= cur_omega;
+                    }
+                });
+            } else {
+                for chunk in a.chunks_exact_mut(len) {
+                    let (left, right) = chunk.split_at_mut(half);
+                    left[..active]
+                        .par_chunks(2048)
+                        .zip(right[..active].par_chunks_mut(2048))
+                        .enumerate()
+                        .for_each(|(blk, (l_blk, r_blk))| {
+                            let mut w = pow_u64(cur_omega, (blk * 2048) as u64);
+                            for j in 0..l_blk.len() {
+                                r_blk[j] = l_blk[j] * w;
+                                w *= cur_omega;
+                            }
+                        });
+                }
+            }
+        } else {
+            let num_chunks = domain_len / len;
+            if num_chunks >= 4 {
+                a.par_chunks_exact_mut(len).for_each(|chunk| {
+                    let (left, right) = chunk.split_at_mut(half);
+                    let mut w = F::one();
+                    for j in 0..half {
+                        let u = left[j];
+                        let v = right[j];
+                        left[j] = u + v;
+                        right[j] = (u - v) * w;
+                        w *= cur_omega;
+                    }
+                });
+            } else {
+                for chunk in a.chunks_exact_mut(len) {
+                    let (left, right) = chunk.split_at_mut(half);
+                    left.par_chunks_mut(2048)
+                        .zip(right.par_chunks_mut(2048))
+                        .enumerate()
+                        .for_each(|(blk, (l_blk, r_blk))| {
+                            let mut w = pow_u64(cur_omega, (blk * 2048) as u64);
+                            for j in 0..l_blk.len() {
+                                let u = l_blk[j];
+                                let v = r_blk[j];
+                                l_blk[j] = u + v;
+                                r_blk[j] = (u - v) * w;
+                                w *= cur_omega;
+                            }
+                        });
+                }
+            }
+            nonzero_prefix = half;
+        }
+        len = half;
+        cur_omega *= cur_omega;
     }
-    fft_bit_reversed_base(coeffs, domain_len, omega)
+
+    if len < domain_len {
+        a.par_chunks_exact_mut(len).for_each(|chunk| {
+            fft_bit_reversed_ntt_serial_inplace(chunk, cur_omega);
+        });
+    } else {
+        fft_bit_reversed_ntt_serial_inplace(&mut a, cur_omega);
+    }
+    a
+}
+
+/// Zero-allocation in-place cyclic DIF FFT using cached `concrete-ntt` negacyclic plans.
+fn fft_bit_reversed_ntt_serial_inplace<F: NTTField>(buf: &mut [F], mut omega: F) {
+    use algebra::transformation::AbstractNTT;
+    let mut cur = buf;
+    while cur.len() >= 64 {
+        let len = cur.len();
+        let log_n = len.ilog2();
+        if log_n > 28 {
+            break;
+        }
+        let Ok(table) = F::get_ntt_table(log_n - 1) else {
+            break;
+        };
+        if table.root() != omega {
+            break;
+        }
+        let half = len >> 1;
+        let (left, right) = cur.split_at_mut(half);
+        for j in 0..half {
+            let c0 = left[j];
+            let c1 = right[j];
+            left[j] = c0 + c1;
+            right[j] = c0 - c1;
+        }
+        table.transform_slice(right);
+        cur = left;
+        omega *= omega;
+    }
+    if cur.len() > 1 {
+        let done = fft_bit_reversed_base(cur, cur.len(), omega);
+        cur.copy_from_slice(&done);
+    }
 }
 
 /// Radix-2 DIF FFT of an extension-field polynomial using base-field twiddles.
@@ -1244,6 +1584,9 @@ where
     E: AbstractExtensionField<F>,
 {
     debug_assert!(domain_len.is_power_of_two() && coeffs.len() <= domain_len);
+    // All E::D coordinates run in parallel, so 2 top stages per coordinate yields
+    // 4 * E::D concurrent L3-resident `concrete-ntt` workers.
+    let top_stages = if domain_len >= 1 << 14 { 2 } else { 0 };
     let coords: Vec<Vec<F>> = (0..E::D)
         .into_par_iter()
         .map(|d| {
@@ -1251,7 +1594,7 @@ where
             for (i, v) in coeffs.iter().enumerate() {
                 c[i] = v.as_base_slice().get(d).copied().unwrap_or_else(F::zero);
             }
-            fft_bit_reversed_ntt(&c, domain_len, omega)
+            fft_bit_reversed_ntt_staged(&c, domain_len, omega, top_stages)
         })
         .collect();
     (0..domain_len)
@@ -1312,7 +1655,7 @@ fn sample_indices<E: Field>(
 }
 
 fn hash_value<H: Hash, T: Serialize>(value: &T) -> H::Output {
-    let mut stack_buf = [0u8; 1024];
+    let mut stack_buf = [0u8; 2048];
     let mut hasher = H::new();
     if let Ok(used) =
         bincode::serde::encode_into_slice(value, &mut stack_buf, bincode::config::standard())
@@ -1326,19 +1669,26 @@ fn hash_value<H: Hash, T: Serialize>(value: &T) -> H::Output {
     hasher.output_reset()
 }
 
+fn hash_value_fixed<H: Hash, T: Serialize>(value: &T) -> H::Output {
+    let mut stack_buf = [0u8; 2048];
+    let mut hasher = H::new();
+    let cfg = bincode::config::standard().with_fixed_int_encoding();
+    if let Ok(used) = bincode::serde::encode_into_slice(value, &mut stack_buf, cfg) {
+        hasher.update_hash_value(&stack_buf[..used]);
+    } else {
+        let bytes = bincode::serde::encode_to_vec(value, cfg).expect("WHIR hash serialization");
+        hasher.update_hash_value(&bytes);
+    }
+    hasher.output_reset()
+}
+
 fn hash_base_block<F: Serialize, H: Hash>(
     context: &H::Output,
     round: usize,
     block_idx: usize,
     values: &[F],
 ) -> H::Output {
-    hash_value::<H, _>(&(
-        b"HasteBoots WHIR base block v1".as_slice(),
-        context,
-        round as u64,
-        block_idx as u64,
-        values,
-    ))
+    hash_value_fixed::<H, _>(&(b"WHB1", context, round as u32, block_idx as u64, values))
 }
 
 fn hash_ext_block<E: Serialize, H: Hash>(
@@ -1347,13 +1697,7 @@ fn hash_ext_block<E: Serialize, H: Hash>(
     block_idx: usize,
     values: &[E],
 ) -> H::Output {
-    hash_value::<H, _>(&(
-        b"HasteBoots WHIR ext block v1".as_slice(),
-        context,
-        round as u64,
-        block_idx as u64,
-        values,
-    ))
+    hash_value_fixed::<H, _>(&(b"WHE1", context, round as u32, block_idx as u64, values))
 }
 
 /// Multi-root batched WHIR proof (Construction 5.5 + joint sumcheck reduction).
@@ -3348,7 +3692,7 @@ mod tests {
 
     #[test]
     fn whir_concrete_ntt_matches_reference_dif_fft() {
-        for &(m0, blowup) in &[(6usize, 4usize), (8usize, 8usize)] {
+        for &(m0, blowup) in &[(6usize, 4usize), (8usize, 8usize), (15usize, 4usize)] {
             let params = Parameters::<F, E4>::new(m0, blowup, 16).unwrap();
             let n = 1usize << m0;
             let domain_len = params.domain_len(0);

@@ -715,15 +715,30 @@ fn table_reciprocals<F: PrimeField, EF: AbstractExtensionField<F>>(values: &[EF]
     }
 }
 fn equality_table<EF: Field>(point: &[EF]) -> Vec<EF> {
-    let mut out = vec![EF::one()];
+    use rayon::prelude::*;
+    let total = 1usize << point.len();
+    let mut out = vec![EF::zero(); total];
+    out[0] = EF::one();
+    let mut len = 1usize;
     for &x in point {
-        let len = out.len();
-        out.resize(2 * len, EF::zero());
-        for i in 0..len {
-            let a = out[i];
-            out[i] = a * (EF::one() - x);
-            out[i + len] = a * x;
+        let one_minus_x = EF::one() - x;
+        let (lo, hi) = out[..2 * len].split_at_mut(len);
+        if len >= 4096 {
+            lo.par_iter_mut()
+                .zip(hi.par_iter_mut())
+                .for_each(|(l, h)| {
+                    let a = *l;
+                    *l = a * one_minus_x;
+                    *h = a * x;
+                });
+        } else {
+            for (l, h) in lo.iter_mut().zip(hi.iter_mut()) {
+                let a = *l;
+                *l = a * one_minus_x;
+                *h = a * x;
+            }
         }
+        len *= 2;
     }
     out
 }

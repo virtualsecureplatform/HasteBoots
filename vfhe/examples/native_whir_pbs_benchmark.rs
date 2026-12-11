@@ -105,15 +105,32 @@ fn main() {
     println!("[Native WHIR PBS] TFHE NAND trace={:.1}ms", fhe_ms);
 
     let t_prove = Instant::now();
-    let proof = classical::prove::<F, E4, _, _>(
+    let mut stats = pbs::ProverStatistics::default();
+    let proof = classical::prove_with_statistics::<F, E4, _, _>(
         &bundle,
         &setup,
         &statement,
         &trace,
         &mut StdRng::seed_from_u64(951),
+        &mut stats,
     )
     .unwrap();
     let prove_s = t_prove.elapsed().as_secs_f64();
+    println!(
+        "[Native WHIR PBS breakdown] prep={:.2}s, hadamard={:.2}s, ntt={:.2}s, decomp={:.2}s (lookup: prep={:.2}s, commit={:.2}s, sumcheck={:.2}s, term={:.2}s, open={:.2}s), acc={:.2}s, mono={:.2}s, ks={:.2}s",
+        stats.preparation.as_secs_f64(),
+        stats.hadamard.as_secs_f64(),
+        stats.ntt.as_secs_f64(),
+        stats.decomposition.as_secs_f64(),
+        stats.canonical_lookup.preparation.as_secs_f64(),
+        stats.canonical_lookup.commitment.as_secs_f64(),
+        stats.canonical_lookup.sumcheck.as_secs_f64(),
+        stats.canonical_lookup.terminal_evaluation.as_secs_f64(),
+        stats.canonical_lookup.openings.as_secs_f64(),
+        stats.accumulator.as_secs_f64(),
+        stats.monomial.as_secs_f64(),
+        stats.key_switch.as_secs_f64(),
+    );
     drop(trace);
 
     let bytes = bincode::serde::encode_to_vec(&proof, bincode::config::standard()).unwrap();
