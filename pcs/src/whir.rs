@@ -1190,15 +1190,1529 @@ fn hash_ext_block<E: Serialize, H: Hash>(
     ))
 }
 
+/// Multi-root batched WHIR proof (Construction 5.5 + joint sumcheck reduction).
+///
+/// Reduces `R` committed base-field oracles with distinct weight polynomials to a
+/// single shared WHIR folding chain, eliminating `(R - 1)` copies of all
+/// intermediate rounds, OOD samples, sumchecks, and final polynomial openings.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct MultiRootProof<F, E, O> {
+    /// Joint `m_0`-round sumcheck polynomials reducing distinct weights to one point `z*`.
+    pub joint_sumcheck: Vec<SumcheckPoly<E>>,
+    /// Claimed evaluations `[f^{(0)}(z*), ..., f^{(R-1)}(z*)]` at the shared point `z*`.
+    pub evals_at_point: Vec<E>,
+    /// Initial `k_0`-round sumcheck for the combined polynomial `sum_r eta^r f^{(r)}`.
+    pub initial_sumcheck: Vec<SumcheckPoly<E>>,
+    /// Per-root base-field coset openings for round 0: `multi_base_openings[r][j]`
+    /// opens coset `query_indices[j]` in root `r`.
+    pub multi_base_openings: Vec<Vec<BaseBlockOpening<F, O>>>,
+    /// Shared intermediate WHIR rounds `i = 1..M-1` (executed once across all `R` roots).
+    pub rounds: Vec<RoundProof<E, O>>,
+    /// Shared final multilinear polynomial `f_M` (length `2^{m_M}`).
+    pub final_poly: Vec<E>,
+    /// Shared final extension coset openings from `f_{M-1}` (empty when `M == 1`).
+    pub final_ext_openings: Vec<ExtBlockOpening<E, O>>,
+}
+
+/// Prove `R` weighted linear constraints `<f^{(r)}, weight_tables[r]> = claims[r]`
+/// across `R` base-field WHIR commitments in a single shared WHIR proof.
+pub fn prove_multi_root<F, E, H>(
+    params: &Parameters<F, E>,
+    transcript: &mut Transcript<E>,
+    states: &[&State<F, H>],
+    mut weight_tables: Vec<Vec<E>>,
+    claims: &[E],
+) -> Result<MultiRootProof<F, E, H::Output>, Error>
+where
+    F: NTTField + Serialize,
+    E: AbstractExtensionField<F> + Serialize,
+    H: Hash + Send + Sync,
+{
+    let num_roots = states.len();
+    if num_roots == 0 || weight_tables.len() != num_roots || claims.len() != num_roots {
+        return Err(Error("multi-root count mismatch"));
+    }
+    let expected_len = 1usize << params.num_vars;
+    let context = params.context::<H>();
+    let mut roots = Vec::with_capacity(num_roots);
+    for (st, wt) in states.iter().zip(&weight_tables) {
+        if st.evals.len() != expected_len || wt.len() != expected_len {
+            return Err(Error("multi-root table length mismatch"));
+        }
+        if st.context != context {
+            return Err(Error("multi-root state context mismatch"));
+        }
+        roots.push(st.tree.root);
+    }
+
+    transcript.append_message(b"WHIR multi-root instance v1", &(context, &roots, claims));
+
+    // Stage A: Joint m_0-round sumcheck reducing distinct weights to a single point z*.
+    let gamma: E = transcript.get_challenge(b"WHIR multi-root gamma v1");
+    let mut sigma_joint = E::zero();
+    let mut gamma_pow = E::one();
+    for (r, &c) in claims.iter().enumerate() {
+        sigma_joint += gamma_pow * c;
+        if gamma_pow != E::one() {
+            for w in &mut weight_tables[r] {
+                *w *= gamma_pow;
+            }
+        }
+        gamma_pow *= gamma;
+    }
+
+    let mut f_tables: Vec<Vec<E>> = states
+        .iter()
+        .map(|st| st.evals.iter().copied().map(E::from_base).collect())
+        .collect();
+    let inv_two = E::one() / (E::one() + E::one());
+    let mut joint_sumcheck = Vec::with_capacity(params.num_vars);
+    let mut z_star = Vec::with_capacity(params.num_vars);
+
+    for step in 0..params.num_vars {
+        let half = f_tables[0].len() / 2;
+        let mut h0 = E::zero();
+        let mut h1 = E::zero();
+        let mut h2 = E::zero();
+        for (ft, wt) in f_tables.iter().zip(&weight_tables) {
+            for i in 0..half {
+                let f0 = ft[2 * i];
+                let f1 = ft[2 * i + 1];
+                let w0 = wt[2 * i];
+                let w1 = wt[2 * i + 1];
+                h0 += f0 * w0;
+                h1 += f1 * w1;
+                h2 += (f1 + f1 - f0) * (w1 + w1 - w0);
+            }
+        }
+        let c0 = h0;
+        let c2 = (h2 - h1 - h1 + h0) * inv_two;
+        let c1 = h1 - c0 - c2;
+        let poly = SumcheckPoly { c0, c1, c2 };
+        debug_assert_eq!(poly.boolean_sum(), sigma_joint);
+
+        transcript.append_message(b"WHIR joint sumcheck poly v1", &(step as u64, &poly));
+        let alpha: E = transcript.get_challenge(b"WHIR joint sumcheck alpha v1");
+        sigma_joint = poly.eval(alpha);
+
+        for (ft, wt) in f_tables.iter_mut().zip(weight_tables.iter_mut()) {
+            for i in 0..half {
+                ft[i] = ft[2 * i] + alpha * (ft[2 * i + 1] - ft[2 * i]);
+                wt[i] = wt[2 * i] + alpha * (wt[2 * i + 1] - wt[2 * i]);
+            }
+            ft.truncate(half);
+            wt.truncate(half);
+        }
+        joint_sumcheck.push(poly);
+        z_star.push(alpha);
+    }
+
+    let evals_at_point: Vec<E> = f_tables.iter().map(|ft| ft[0]).collect();
+    transcript.append_message(b"WHIR multi-root evals v1", &evals_at_point);
+
+    // Stage B: Combine all R polynomials with fresh challenge eta and run ONE WHIR proof.
+    let eta: E = transcript.get_challenge(b"WHIR multi-root eta v1");
+    let mut eta_pows = Vec::with_capacity(num_roots);
+    let mut cur_eta = E::one();
+    let mut sigma = E::zero();
+    for &v in &evals_at_point {
+        eta_pows.push(cur_eta);
+        sigma += cur_eta * v;
+        cur_eta *= eta;
+    }
+
+    let mut f_evals = vec![E::zero(); expected_len];
+    for (st, &ep) in states.iter().zip(&eta_pows) {
+        for (dst, &src) in f_evals.iter_mut().zip(&st.evals) {
+            *dst += ep * E::from_base(src);
+        }
+    }
+    let mut weight_table = build_eq_table(&z_star);
+
+    let k0 = params.folding_factors[0];
+    let (initial_sumcheck, mut prev_alphas) =
+        prove_sumcheck_rounds(transcript, &mut f_evals, &mut weight_table, &mut sigma, k0, 0);
+
+    let num_rounds = params.num_rounds();
+    let mut multi_base_openings = Vec::new();
+    let mut rounds = Vec::with_capacity(num_rounds.saturating_sub(1));
+    let mut prev_ext_codeword: Option<Vec<E>> = None;
+    let mut prev_ext_tree: Option<MerkleTree<H>> = None;
+
+    for round in 1..num_rounds {
+        let m_i = params.round_vars(round);
+        let domain_len_i = params.domain_len(round);
+        let omega_i = params.domain_generator(round);
+        let k_i = params.folding_factors[round];
+        let block_size_i = 1usize << k_i;
+
+        let mut coeffs_i = f_evals.clone();
+        evals_to_monomial_coeffs(&mut coeffs_i);
+        let codeword_i = fft_bit_reversed_ext::<F, E>(&coeffs_i, domain_len_i, omega_i);
+        let leaves_i: Vec<H::Output> = codeword_i
+            .par_chunks_exact(block_size_i)
+            .enumerate()
+            .map(|(block_idx, block)| hash_ext_block::<E, H>(&context, round, block_idx, block))
+            .collect();
+        let mut tree_i = MerkleTree::<H>::new();
+        tree_i.generate(&leaves_i);
+        let root_i = tree_i.root;
+
+        transcript.append_message(b"WHIR round root v1", &(round as u64, root_i));
+        let z_ood = sample_ext_challenge::<F, E>(transcript, b"WHIR ood point v1");
+        let y_ood = eval_multilinear_at_pow(&f_evals, z_ood, m_i);
+        transcript.append_message(b"WHIR ood eval v1", &(round as u64, y_ood));
+
+        let prev_k = params.folding_factors[round - 1];
+        let prev_domain_bits = params.domain_bits(round - 1);
+        let prev_num_blocks = 1usize << (prev_domain_bits - prev_k);
+        let t_prev = params.queries[round - 1];
+        let query_indices = sample_indices(transcript, prev_num_blocks, t_prev);
+        let gamma_i = sample_ext_challenge::<F, E>(transcript, b"WHIR shift gamma v1");
+
+        let prev_omega = params.domain_generator(round - 1);
+        let prev_block_size = 1usize << prev_k;
+        let mut folded_vals = Vec::with_capacity(t_prev);
+        let mut ext_openings = Vec::new();
+
+        if round == 1 {
+            multi_base_openings = vec![Vec::with_capacity(t_prev); num_roots];
+            for &block_idx in &query_indices {
+                let start = block_idx * prev_block_size;
+                let mut combined_folded = E::zero();
+                for (r, st) in states.iter().enumerate() {
+                    let block = st.codeword[start..start + prev_block_size].to_vec();
+                    let folded = fold_block_base(
+                        &block,
+                        block_idx,
+                        prev_domain_bits,
+                        prev_omega,
+                        &prev_alphas,
+                    );
+                    combined_folded += eta_pows[r] * folded;
+                    multi_base_openings[r].push(BaseBlockOpening {
+                        values: block,
+                        path: st.tree.query(block_idx),
+                    });
+                }
+                folded_vals.push(combined_folded);
+            }
+        } else {
+            let prev_cw = prev_ext_codeword.as_ref().expect("prev codeword");
+            let prev_t = prev_ext_tree.as_ref().expect("prev tree");
+            ext_openings.reserve(t_prev);
+            for &block_idx in &query_indices {
+                let start = block_idx * prev_block_size;
+                let block = prev_cw[start..start + prev_block_size].to_vec();
+                let folded = fold_block_ext(
+                    &block,
+                    block_idx,
+                    prev_domain_bits,
+                    prev_omega,
+                    &prev_alphas,
+                );
+                folded_vals.push(folded);
+                ext_openings.push(ExtBlockOpening {
+                    values: block,
+                    path: prev_t.query(block_idx),
+                });
+            }
+        }
+
+        let mut gamma_pow = gamma_i;
+        sigma += gamma_pow * y_ood;
+        add_pow_eq_table(&mut weight_table, z_ood, m_i, gamma_pow);
+
+        let prev_folded_omega = pow_u64(prev_omega, 1u64 << prev_k);
+        let prev_folded_bits = prev_domain_bits - prev_k;
+        for (&block_idx, &folded_val) in query_indices.iter().zip(&folded_vals) {
+            gamma_pow *= gamma_i;
+            sigma += gamma_pow * folded_val;
+            let z_j = E::from_base(pow_u64(
+                prev_folded_omega,
+                bit_reverse_index(block_idx, prev_folded_bits) as u64,
+            ));
+            add_pow_eq_table(&mut weight_table, z_j, m_i, gamma_pow);
+        }
+
+        let (sumcheck_i, alphas_i) = prove_sumcheck_rounds(
+            transcript,
+            &mut f_evals,
+            &mut weight_table,
+            &mut sigma,
+            k_i,
+            round,
+        );
+
+        rounds.push(RoundProof {
+            root: root_i,
+            ood_eval: y_ood,
+            ext_openings,
+            sumcheck: sumcheck_i,
+        });
+
+        prev_alphas = alphas_i;
+        prev_ext_codeword = Some(codeword_i);
+        prev_ext_tree = Some(tree_i);
+    }
+
+    let final_poly = f_evals;
+    transcript.append_message(b"WHIR final poly v1", &final_poly);
+
+    let last_round = num_rounds - 1;
+    let last_k = params.folding_factors[last_round];
+    let last_domain_bits = params.domain_bits(last_round);
+    let last_num_blocks = 1usize << (last_domain_bits - last_k);
+    let last_block_size = 1usize << last_k;
+    let t_last = params.queries[last_round];
+    let final_indices = sample_indices(transcript, last_num_blocks, t_last);
+
+    let mut final_ext_openings = Vec::new();
+    if num_rounds == 1 {
+        multi_base_openings = vec![Vec::with_capacity(t_last); num_roots];
+        for &block_idx in &final_indices {
+            let start = block_idx * last_block_size;
+            for (r, st) in states.iter().enumerate() {
+                let block = st.codeword[start..start + last_block_size].to_vec();
+                multi_base_openings[r].push(BaseBlockOpening {
+                    values: block,
+                    path: st.tree.query(block_idx),
+                });
+            }
+        }
+    } else {
+        let prev_cw = prev_ext_codeword.as_ref().expect("last codeword");
+        let prev_t = prev_ext_tree.as_ref().expect("last tree");
+        final_ext_openings.reserve(t_last);
+        for &block_idx in &final_indices {
+            let start = block_idx * last_block_size;
+            let block = prev_cw[start..start + last_block_size].to_vec();
+            final_ext_openings.push(ExtBlockOpening {
+                values: block,
+                path: prev_t.query(block_idx),
+            });
+        }
+    }
+
+    Ok(MultiRootProof {
+        joint_sumcheck,
+        evals_at_point,
+        initial_sumcheck,
+        multi_base_openings,
+        rounds,
+        final_poly,
+        final_ext_openings,
+    })
+}
+
+/// Verify a multi-root batched WHIR proof given a callback `eval_weights_at_point(z_star)`
+/// returning `[w^{(0)}(z*), ..., w^{(R-1)}(z*)]`.
+pub fn verify_multi_root<F, E, H, W>(
+    params: &Parameters<F, E>,
+    transcript: &mut Transcript<E>,
+    commitments: &[Commitment<H::Output>],
+    claims: &[E],
+    proof: &MultiRootProof<F, E, H::Output>,
+    eval_weights_at_point: W,
+) -> Result<(), Error>
+where
+    F: NTTField + Serialize,
+    E: AbstractExtensionField<F> + Serialize,
+    H: Hash + Send + Sync,
+    W: FnOnce(&[E]) -> Result<Vec<E>, Error>,
+{
+    let num_roots = commitments.len();
+    if num_roots == 0 || claims.len() != num_roots || proof.evals_at_point.len() != num_roots {
+        return Err(Error("multi-root count mismatch"));
+    }
+    let num_rounds = params.num_rounds();
+    if proof.rounds.len() + 1 != num_rounds {
+        return Err(Error("unexpected WHIR round count"));
+    }
+    if proof.final_poly.len() != (1usize << params.final_vars) {
+        return Err(Error("unexpected final polynomial length"));
+    }
+    if proof.joint_sumcheck.len() != params.num_vars {
+        return Err(Error("unexpected joint sumcheck round count"));
+    }
+
+    let context = params.context::<H>();
+    let roots: Vec<H::Output> = commitments.iter().map(|c| c.root).collect();
+    transcript.append_message(b"WHIR multi-root instance v1", &(context, &roots, claims));
+
+    // Stage A: Verify joint m_0-round sumcheck.
+    let gamma: E = transcript.get_challenge(b"WHIR multi-root gamma v1");
+    let mut sigma_joint = E::zero();
+    let mut gamma_pows = Vec::with_capacity(num_roots);
+    let mut cur_gamma = E::one();
+    for &c in claims {
+        gamma_pows.push(cur_gamma);
+        sigma_joint += cur_gamma * c;
+        cur_gamma *= gamma;
+    }
+
+    let mut z_star = Vec::with_capacity(params.num_vars);
+    for (step, poly) in proof.joint_sumcheck.iter().enumerate() {
+        if poly.boolean_sum() != sigma_joint {
+            return Err(Error("joint sumcheck round check failed"));
+        }
+        transcript.append_message(b"WHIR joint sumcheck poly v1", &(step as u64, poly));
+        let alpha: E = transcript.get_challenge(b"WHIR joint sumcheck alpha v1");
+        sigma_joint = poly.eval(alpha);
+        z_star.push(alpha);
+    }
+
+    transcript.append_message(b"WHIR multi-root evals v1", &proof.evals_at_point);
+    let weight_vals = eval_weights_at_point(&z_star)?;
+    if weight_vals.len() != num_roots {
+        return Err(Error("weight evaluation count mismatch"));
+    }
+    let mut expected_joint = E::zero();
+    for r in 0..num_roots {
+        expected_joint += gamma_pows[r] * proof.evals_at_point[r] * weight_vals[r];
+    }
+    if expected_joint != sigma_joint {
+        return Err(Error("joint sumcheck terminal evaluation failed"));
+    }
+
+    // Stage B: Verify the single shared WHIR proof at z*.
+    let eta: E = transcript.get_challenge(b"WHIR multi-root eta v1");
+    let mut eta_pows = Vec::with_capacity(num_roots);
+    let mut cur_eta = E::one();
+    let mut sigma = E::zero();
+    for &v in &proof.evals_at_point {
+        eta_pows.push(cur_eta);
+        sigma += cur_eta * v;
+        cur_eta *= eta;
+    }
+
+    let k0 = params.folding_factors[0];
+    let mut prev_alphas =
+        verify_sumcheck_rounds(transcript, &proof.initial_sumcheck, &mut sigma, k0, 0)?;
+    let mut all_alphas = prev_alphas.clone();
+
+    let mut prev_root = roots[0];
+    let mut constraints: Vec<ShiftConstraint<E>> = Vec::with_capacity(num_rounds.saturating_sub(1));
+
+    for round in 1..num_rounds {
+        let rp = &proof.rounds[round - 1];
+        let m_i = params.round_vars(round);
+        let k_i = params.folding_factors[round];
+
+        transcript.append_message(b"WHIR round root v1", &(round as u64, rp.root));
+        let z_ood = sample_ext_challenge::<F, E>(transcript, b"WHIR ood point v1");
+        transcript.append_message(b"WHIR ood eval v1", &(round as u64, rp.ood_eval));
+
+        let prev_k = params.folding_factors[round - 1];
+        let prev_domain_bits = params.domain_bits(round - 1);
+        let prev_num_blocks = 1usize << (prev_domain_bits - prev_k);
+        let prev_block_size = 1usize << prev_k;
+        let prev_omega = params.domain_generator(round - 1);
+        let t_prev = params.queries[round - 1];
+        let query_indices = sample_indices(transcript, prev_num_blocks, t_prev);
+        let gamma_i = sample_ext_challenge::<F, E>(transcript, b"WHIR shift gamma v1");
+
+        let mut folded_vals = Vec::with_capacity(t_prev);
+        if round == 1 {
+            if !rp.ext_openings.is_empty() || proof.multi_base_openings.len() != num_roots {
+                return Err(Error("unexpected multi-root base opening count"));
+            }
+            for openings in &proof.multi_base_openings {
+                if openings.len() != t_prev {
+                    return Err(Error("unexpected per-root base opening count"));
+                }
+            }
+            for (j, &block_idx) in query_indices.iter().enumerate() {
+                let mut combined_folded = E::zero();
+                for r in 0..num_roots {
+                    let opening = &proof.multi_base_openings[r][j];
+                    if opening.values.len() != prev_block_size {
+                        return Err(Error("unexpected base block size"));
+                    }
+                    let leaf = hash_base_block::<F, H>(&context, 0, block_idx, &opening.values);
+                    if opening.path.is_empty()
+                        || opening.path[0] != leaf
+                        || opening.path.len() != (prev_domain_bits - prev_k) + 1
+                        || !MerkleTree::<H>::check(&roots[r], block_idx, &opening.path)
+                    {
+                        return Err(Error("invalid multi-root round-0 Merkle opening"));
+                    }
+                    let folded = fold_block_base(
+                        &opening.values,
+                        block_idx,
+                        prev_domain_bits,
+                        prev_omega,
+                        &prev_alphas,
+                    );
+                    combined_folded += eta_pows[r] * folded;
+                }
+                folded_vals.push(combined_folded);
+            }
+        } else {
+            if rp.ext_openings.len() != t_prev {
+                return Err(Error("unexpected extension opening count"));
+            }
+            for (&block_idx, opening) in query_indices.iter().zip(&rp.ext_openings) {
+                if opening.values.len() != prev_block_size {
+                    return Err(Error("unexpected extension block size"));
+                }
+                let leaf = hash_ext_block::<E, H>(&context, round - 1, block_idx, &opening.values);
+                if opening.path.is_empty()
+                    || opening.path[0] != leaf
+                    || opening.path.len() != (prev_domain_bits - prev_k) + 1
+                    || !MerkleTree::<H>::check(&prev_root, block_idx, &opening.path)
+                {
+                    return Err(Error("invalid intermediate Merkle opening"));
+                }
+                folded_vals.push(fold_block_ext(
+                    &opening.values,
+                    block_idx,
+                    prev_domain_bits,
+                    prev_omega,
+                    &prev_alphas,
+                ));
+            }
+        }
+
+        let mut points = Vec::with_capacity(1 + t_prev);
+        points.push(z_ood);
+        let mut gamma_pow = gamma_i;
+        sigma += gamma_pow * rp.ood_eval;
+
+        let prev_folded_omega = pow_u64(prev_omega, 1u64 << prev_k);
+        let prev_folded_bits = prev_domain_bits - prev_k;
+        for (&block_idx, &folded_val) in query_indices.iter().zip(&folded_vals) {
+            gamma_pow *= gamma_i;
+            sigma += gamma_pow * folded_val;
+            let z_j = E::from_base(pow_u64(
+                prev_folded_omega,
+                bit_reverse_index(block_idx, prev_folded_bits) as u64,
+            ));
+            points.push(z_j);
+        }
+
+        constraints.push(ShiftConstraint {
+            var_offset: params.num_vars - m_i,
+            m_i,
+            points,
+            gamma: gamma_i,
+        });
+
+        let alphas_i = verify_sumcheck_rounds(transcript, &rp.sumcheck, &mut sigma, k_i, round)?;
+        all_alphas.extend_from_slice(&alphas_i);
+        prev_alphas = alphas_i;
+        prev_root = rp.root;
+    }
+
+    transcript.append_message(b"WHIR final poly v1", &proof.final_poly);
+
+    let last_round = num_rounds - 1;
+    let last_k = params.folding_factors[last_round];
+    let last_domain_bits = params.domain_bits(last_round);
+    let last_num_blocks = 1usize << (last_domain_bits - last_k);
+    let last_block_size = 1usize << last_k;
+    let last_omega = params.domain_generator(last_round);
+    let last_folded_omega = pow_u64(last_omega, 1u64 << last_k);
+    let last_folded_bits = last_domain_bits - last_k;
+    let t_last = params.queries[last_round];
+    let final_indices = sample_indices(transcript, last_num_blocks, t_last);
+
+    if num_rounds == 1 {
+        if !proof.final_ext_openings.is_empty() || proof.multi_base_openings.len() != num_roots {
+            return Err(Error("unexpected final multi-root base opening count"));
+        }
+        for openings in &proof.multi_base_openings {
+            if openings.len() != t_last {
+                return Err(Error("unexpected per-root final base opening count"));
+            }
+        }
+        for (j, &block_idx) in final_indices.iter().enumerate() {
+            let mut combined_folded = E::zero();
+            for r in 0..num_roots {
+                let opening = &proof.multi_base_openings[r][j];
+                if opening.values.len() != last_block_size {
+                    return Err(Error("unexpected final base block size"));
+                }
+                let leaf = hash_base_block::<F, H>(&context, 0, block_idx, &opening.values);
+                if opening.path.is_empty()
+                    || opening.path[0] != leaf
+                    || opening.path.len() != last_folded_bits + 1
+                    || !MerkleTree::<H>::check(&roots[r], block_idx, &opening.path)
+                {
+                    return Err(Error("invalid final multi-root base Merkle opening"));
+                }
+                let folded = fold_block_base(
+                    &opening.values,
+                    block_idx,
+                    last_domain_bits,
+                    last_omega,
+                    &prev_alphas,
+                );
+                combined_folded += eta_pows[r] * folded;
+            }
+            let z_j = E::from_base(pow_u64(
+                last_folded_omega,
+                bit_reverse_index(block_idx, last_folded_bits) as u64,
+            ));
+            let expected = eval_multilinear_at_pow(&proof.final_poly, z_j, params.final_vars);
+            if combined_folded != expected {
+                return Err(Error("final polynomial coset consistency check failed"));
+            }
+        }
+    } else {
+        if proof.final_ext_openings.len() != t_last {
+            return Err(Error("unexpected final extension opening count"));
+        }
+        for (&block_idx, opening) in final_indices.iter().zip(&proof.final_ext_openings) {
+            if opening.values.len() != last_block_size {
+                return Err(Error("unexpected final extension block size"));
+            }
+            let leaf = hash_ext_block::<E, H>(&context, last_round, block_idx, &opening.values);
+            if opening.path.is_empty()
+                || opening.path[0] != leaf
+                || opening.path.len() != last_folded_bits + 1
+                || !MerkleTree::<H>::check(&prev_root, block_idx, &opening.path)
+            {
+                return Err(Error("invalid final extension Merkle opening"));
+            }
+            let folded = fold_block_ext(
+                &opening.values,
+                block_idx,
+                last_domain_bits,
+                last_omega,
+                &prev_alphas,
+            );
+            let z_j = E::from_base(pow_u64(
+                last_folded_omega,
+                bit_reverse_index(block_idx, last_folded_bits) as u64,
+            ));
+            let expected = eval_multilinear_at_pow(&proof.final_poly, z_j, params.final_vars);
+            if folded != expected {
+                return Err(Error("final polynomial coset consistency check failed"));
+            }
+        }
+    }
+
+    // Final sumcheck constraint: eq(z*, (all_alphas, b)) + shift constraints.
+    let m_final = params.final_vars;
+    let prefix_len = params.num_vars - m_final;
+    let mut eq_prefix = E::one();
+    for (&z_coord, &a_coord) in z_star[..prefix_len].iter().zip(&all_alphas) {
+        eq_prefix *= eq_term(z_coord, a_coord);
+    }
+    let mut w_final = build_eq_table(&z_star[prefix_len..]);
+    for v in &mut w_final {
+        *v *= eq_prefix;
+    }
+
+    for c in &constraints {
+        let prefix_alphas = &all_alphas[c.var_offset..];
+        let mut gamma_pow = c.gamma;
+        for &z in &c.points {
+            let mut z_pow = z;
+            let mut prefix_factor = gamma_pow;
+            for &a in prefix_alphas {
+                prefix_factor *= eq_term(z_pow, a);
+                z_pow *= z_pow;
+            }
+            add_pow_eq_table(&mut w_final, z_pow, m_final, prefix_factor);
+            gamma_pow *= c.gamma;
+        }
+    }
+
+    let mut lhs = E::zero();
+    for (&f_val, &w_val) in proof.final_poly.iter().zip(&w_final) {
+        lhs += f_val * w_val;
+    }
+    if lhs != sigma {
+        return Err(Error("final multi-root WHIR sumcheck evaluation failed"));
+    }
+
+    Ok(())
+}
+
+/// Build the full `2^m` table `[eq(point, b) for b in {0,1}^m]` (bit 0 = `point[0]`).
+pub fn build_eq_table<E: Field>(point: &[E]) -> Vec<E> {
+    let mut buf = vec![E::zero(); 1usize << point.len()];
+    buf[0] = E::one();
+    let mut size = 1usize;
+    for &p in point.iter().rev() {
+        let one_minus_p = E::one() - p;
+        for i in (0..size).rev() {
+            let v = buf[i];
+            buf[2 * i] = v * one_minus_p;
+            buf[2 * i + 1] = v * p;
+        }
+        size *= 2;
+    }
+    buf
+}
+
+/// Joint Merkle commitment state for `R` base-field polynomials committed together
+/// in one shared Merkle tree (each leaf hashes all `R` coset blocks at `block_idx`).
+pub struct BatchState<F, H: Hash + Send + Sync> {
+    /// Per-polynomial Boolean hypercube evaluations (`R` vectors of length `2^{m_0}`).
+    pub evals: Vec<Vec<F>>,
+    /// Per-polynomial bit-reversed RS codewords over `L_0` (`R` vectors of length `N_0`).
+    pub codewords: Vec<Vec<F>>,
+    /// Single shared Merkle tree over `N_0 / 2^{k_0}` joint leaves.
+    pub tree: MerkleTree<H>,
+    /// Parameter digest bound at commit time.
+    pub context: H::Output,
+}
+
+impl<F, H: Hash + Send + Sync> BatchState<F, H> {
+    /// Public shared Merkle root commitment.
+    pub fn commitment(&self) -> Commitment<H::Output> {
+        Commitment {
+            root: self.tree.root,
+        }
+    }
+}
+
+/// One authenticated joint base-field coset opening across `R` polynomials
+/// sharing a single Merkle path.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct JointBaseBlockOpening<F, O> {
+    /// Coset block values for each of the `R` polynomials (`R` chunks of length `2^{k_0}`).
+    pub blocks: Vec<Vec<F>>,
+    /// Single shared Merkle authentication path.
+    pub path: Vec<O>,
+}
+
+/// Jointly committed multi-polynomial WHIR proof: `R` polynomials share ONE
+/// base Merkle tree and ONE WHIR folding chain.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct JointBatchProof<F, E, O> {
+    /// Joint `m_0`-round sumcheck polynomials reducing distinct weights to one point `z*`.
+    pub joint_sumcheck: Vec<SumcheckPoly<E>>,
+    /// Claimed evaluations `[f^{(0)}(z*), ..., f^{(R-1)}(z*)]` at `z*`.
+    pub evals_at_point: Vec<E>,
+    /// Initial `k_0`-round sumcheck for `sum_r eta^r f^{(r)}`.
+    pub initial_sumcheck: Vec<SumcheckPoly<E>>,
+    /// Shared-path base-field coset openings for round 0 (length `t_0`).
+    pub joint_base_openings: Vec<JointBaseBlockOpening<F, O>>,
+    /// Shared intermediate WHIR rounds `i = 1..M-1`.
+    pub rounds: Vec<RoundProof<E, O>>,
+    /// Shared final multilinear polynomial `f_M` (length `2^{m_M}`).
+    pub final_poly: Vec<E>,
+    /// Shared final extension coset openings from `f_{M-1}` (empty when `M == 1`).
+    pub final_ext_openings: Vec<ExtBlockOpening<E, O>>,
+}
+
+fn hash_joint_base_block<F: Serialize, H: Hash>(
+    context: &H::Output,
+    block_idx: usize,
+    blocks: &[Vec<F>],
+) -> H::Output {
+    hash_value::<H, _>(&(
+        b"HasteBoots WHIR joint base block v1".as_slice(),
+        context,
+        block_idx as u64,
+        blocks,
+    ))
+}
+
+/// Commit `R` base-field multilinear polynomials together into a single joint Merkle tree.
+pub fn commit_batch<F, E, H>(
+    params: &Parameters<F, E>,
+    evals_list: Vec<Vec<F>>,
+) -> Result<(Commitment<H::Output>, BatchState<F, H>), Error>
+where
+    F: NTTField + Serialize,
+    E: AbstractExtensionField<F> + Serialize,
+    H: Hash + Send + Sync,
+{
+    if evals_list.is_empty() {
+        return Err(Error("empty batch commit"));
+    }
+    let expected_len = 1usize << params.num_vars;
+    for evals in &evals_list {
+        if evals.len() != expected_len {
+            return Err(Error("batch evaluation length mismatch"));
+        }
+    }
+    let context = params.context::<H>();
+    let domain_len = params.domain_len(0);
+    let codewords: Vec<Vec<F>> = evals_list
+        .iter()
+        .map(|evals| {
+            let mut coeffs = evals.clone();
+            evals_to_monomial_coeffs(&mut coeffs);
+            fft_bit_reversed_base(&coeffs, domain_len, params.domain_root)
+        })
+        .collect();
+    let k0 = params.folding_factors[0];
+    let block_size = 1usize << k0;
+    let num_blocks = domain_len / block_size;
+    let leaves: Vec<H::Output> = (0..num_blocks)
+        .into_par_iter()
+        .map(|block_idx| {
+            let start = block_idx * block_size;
+            let blocks: Vec<Vec<F>> = codewords
+                .iter()
+                .map(|cw| cw[start..start + block_size].to_vec())
+                .collect();
+            hash_joint_base_block::<F, H>(&context, block_idx, &blocks)
+        })
+        .collect();
+    let mut tree = MerkleTree::<H>::new();
+    tree.generate(&leaves);
+    let root = tree.root;
+    Ok((
+        Commitment { root },
+        BatchState {
+            evals: evals_list,
+            codewords,
+            tree,
+            context,
+        },
+    ))
+}
+
+/// Prove `R` weighted linear constraints across a jointly committed `BatchState`
+/// using one shared Merkle tree and one shared WHIR folding chain.
+pub fn prove_joint_batch<F, E, H>(
+    params: &Parameters<F, E>,
+    transcript: &mut Transcript<E>,
+    state: &BatchState<F, H>,
+    mut weight_tables: Vec<Vec<E>>,
+    claims: &[E],
+) -> Result<JointBatchProof<F, E, H::Output>, Error>
+where
+    F: NTTField + Serialize,
+    E: AbstractExtensionField<F> + Serialize,
+    H: Hash + Send + Sync,
+{
+    let num_polys = state.evals.len();
+    if num_polys == 0 || weight_tables.len() != num_polys || claims.len() != num_polys {
+        return Err(Error("joint batch count mismatch"));
+    }
+    let expected_len = 1usize << params.num_vars;
+    let context = params.context::<H>();
+    if state.context != context {
+        return Err(Error("joint batch context mismatch"));
+    }
+    for wt in &weight_tables {
+        if wt.len() != expected_len {
+            return Err(Error("joint batch weight length mismatch"));
+        }
+    }
+
+    transcript.append_message(
+        b"WHIR joint batch instance v1",
+        &(context, state.tree.root, num_polys as u64, claims),
+    );
+
+    let gamma: E = transcript.get_challenge(b"WHIR joint batch gamma v1");
+    let mut sigma_joint = E::zero();
+    let mut gamma_pow = E::one();
+    for (r, &c) in claims.iter().enumerate() {
+        sigma_joint += gamma_pow * c;
+        if gamma_pow != E::one() {
+            for w in &mut weight_tables[r] {
+                *w *= gamma_pow;
+            }
+        }
+        gamma_pow *= gamma;
+    }
+
+    let mut f_tables: Vec<Vec<E>> = state
+        .evals
+        .iter()
+        .map(|ev| ev.iter().copied().map(E::from_base).collect())
+        .collect();
+    let inv_two = E::one() / (E::one() + E::one());
+    let mut joint_sumcheck = Vec::with_capacity(params.num_vars);
+    let mut z_star = Vec::with_capacity(params.num_vars);
+
+    for step in 0..params.num_vars {
+        let half = f_tables[0].len() / 2;
+        let mut h0 = E::zero();
+        let mut h1 = E::zero();
+        let mut h2 = E::zero();
+        for (ft, wt) in f_tables.iter().zip(&weight_tables) {
+            for i in 0..half {
+                let f0 = ft[2 * i];
+                let f1 = ft[2 * i + 1];
+                let w0 = wt[2 * i];
+                let w1 = wt[2 * i + 1];
+                h0 += f0 * w0;
+                h1 += f1 * w1;
+                h2 += (f1 + f1 - f0) * (w1 + w1 - w0);
+            }
+        }
+        let c0 = h0;
+        let c2 = (h2 - h1 - h1 + h0) * inv_two;
+        let c1 = h1 - c0 - c2;
+        let poly = SumcheckPoly { c0, c1, c2 };
+        debug_assert_eq!(poly.boolean_sum(), sigma_joint);
+        transcript.append_message(b"WHIR joint sumcheck poly v1", &(step as u64, &poly));
+        let alpha: E = transcript.get_challenge(b"WHIR joint sumcheck alpha v1");
+        sigma_joint = poly.eval(alpha);
+        for (ft, wt) in f_tables.iter_mut().zip(weight_tables.iter_mut()) {
+            for i in 0..half {
+                ft[i] = ft[2 * i] + alpha * (ft[2 * i + 1] - ft[2 * i]);
+                wt[i] = wt[2 * i] + alpha * (wt[2 * i + 1] - wt[2 * i]);
+            }
+            ft.truncate(half);
+            wt.truncate(half);
+        }
+        joint_sumcheck.push(poly);
+        z_star.push(alpha);
+    }
+
+    let evals_at_point: Vec<E> = f_tables.iter().map(|ft| ft[0]).collect();
+    transcript.append_message(b"WHIR joint batch evals v1", &evals_at_point);
+
+    let eta: E = transcript.get_challenge(b"WHIR joint batch eta v1");
+    let mut eta_pows = Vec::with_capacity(num_polys);
+    let mut cur_eta = E::one();
+    let mut sigma = E::zero();
+    for &v in &evals_at_point {
+        eta_pows.push(cur_eta);
+        sigma += cur_eta * v;
+        cur_eta *= eta;
+    }
+
+    let mut f_evals = vec![E::zero(); expected_len];
+    for (ev, &ep) in state.evals.iter().zip(&eta_pows) {
+        for (dst, &src) in f_evals.iter_mut().zip(ev) {
+            *dst += ep * E::from_base(src);
+        }
+    }
+    let mut weight_table = build_eq_table(&z_star);
+
+    let k0 = params.folding_factors[0];
+    let (initial_sumcheck, mut prev_alphas) =
+        prove_sumcheck_rounds(transcript, &mut f_evals, &mut weight_table, &mut sigma, k0, 0);
+
+    let num_rounds = params.num_rounds();
+    let mut joint_base_openings = Vec::new();
+    let mut rounds = Vec::with_capacity(num_rounds.saturating_sub(1));
+    let mut prev_ext_codeword: Option<Vec<E>> = None;
+    let mut prev_ext_tree: Option<MerkleTree<H>> = None;
+
+    for round in 1..num_rounds {
+        let m_i = params.round_vars(round);
+        let domain_len_i = params.domain_len(round);
+        let omega_i = params.domain_generator(round);
+        let k_i = params.folding_factors[round];
+        let block_size_i = 1usize << k_i;
+
+        let mut coeffs_i = f_evals.clone();
+        evals_to_monomial_coeffs(&mut coeffs_i);
+        let codeword_i = fft_bit_reversed_ext::<F, E>(&coeffs_i, domain_len_i, omega_i);
+        let leaves_i: Vec<H::Output> = codeword_i
+            .par_chunks_exact(block_size_i)
+            .enumerate()
+            .map(|(block_idx, block)| hash_ext_block::<E, H>(&context, round, block_idx, block))
+            .collect();
+        let mut tree_i = MerkleTree::<H>::new();
+        tree_i.generate(&leaves_i);
+        let root_i = tree_i.root;
+
+        transcript.append_message(b"WHIR round root v1", &(round as u64, root_i));
+        let z_ood = sample_ext_challenge::<F, E>(transcript, b"WHIR ood point v1");
+        let y_ood = eval_multilinear_at_pow(&f_evals, z_ood, m_i);
+        transcript.append_message(b"WHIR ood eval v1", &(round as u64, y_ood));
+
+        let prev_k = params.folding_factors[round - 1];
+        let prev_domain_bits = params.domain_bits(round - 1);
+        let prev_num_blocks = 1usize << (prev_domain_bits - prev_k);
+        let t_prev = params.queries[round - 1];
+        let query_indices = sample_indices(transcript, prev_num_blocks, t_prev);
+        let gamma_i = sample_ext_challenge::<F, E>(transcript, b"WHIR shift gamma v1");
+
+        let prev_omega = params.domain_generator(round - 1);
+        let prev_block_size = 1usize << prev_k;
+        let mut folded_vals = Vec::with_capacity(t_prev);
+        let mut ext_openings = Vec::new();
+
+        if round == 1 {
+            joint_base_openings.reserve(t_prev);
+            for &block_idx in &query_indices {
+                let start = block_idx * prev_block_size;
+                let mut blocks = Vec::with_capacity(num_polys);
+                let mut combined_folded = E::zero();
+                for (r, cw) in state.codewords.iter().enumerate() {
+                    let block = cw[start..start + prev_block_size].to_vec();
+                    let folded = fold_block_base(
+                        &block,
+                        block_idx,
+                        prev_domain_bits,
+                        prev_omega,
+                        &prev_alphas,
+                    );
+                    combined_folded += eta_pows[r] * folded;
+                    blocks.push(block);
+                }
+                folded_vals.push(combined_folded);
+                joint_base_openings.push(JointBaseBlockOpening {
+                    blocks,
+                    path: state.tree.query(block_idx),
+                });
+            }
+        } else {
+            let prev_cw = prev_ext_codeword.as_ref().expect("prev codeword");
+            let prev_t = prev_ext_tree.as_ref().expect("prev tree");
+            ext_openings.reserve(t_prev);
+            for &block_idx in &query_indices {
+                let start = block_idx * prev_block_size;
+                let block = prev_cw[start..start + prev_block_size].to_vec();
+                let folded = fold_block_ext(
+                    &block,
+                    block_idx,
+                    prev_domain_bits,
+                    prev_omega,
+                    &prev_alphas,
+                );
+                folded_vals.push(folded);
+                ext_openings.push(ExtBlockOpening {
+                    values: block,
+                    path: prev_t.query(block_idx),
+                });
+            }
+        }
+
+        let mut gamma_pow = gamma_i;
+        sigma += gamma_pow * y_ood;
+        add_pow_eq_table(&mut weight_table, z_ood, m_i, gamma_pow);
+
+        let prev_folded_omega = pow_u64(prev_omega, 1u64 << prev_k);
+        let prev_folded_bits = prev_domain_bits - prev_k;
+        for (&block_idx, &folded_val) in query_indices.iter().zip(&folded_vals) {
+            gamma_pow *= gamma_i;
+            sigma += gamma_pow * folded_val;
+            let z_j = E::from_base(pow_u64(
+                prev_folded_omega,
+                bit_reverse_index(block_idx, prev_folded_bits) as u64,
+            ));
+            add_pow_eq_table(&mut weight_table, z_j, m_i, gamma_pow);
+        }
+
+        let (sumcheck_i, alphas_i) = prove_sumcheck_rounds(
+            transcript,
+            &mut f_evals,
+            &mut weight_table,
+            &mut sigma,
+            k_i,
+            round,
+        );
+
+        rounds.push(RoundProof {
+            root: root_i,
+            ood_eval: y_ood,
+            ext_openings,
+            sumcheck: sumcheck_i,
+        });
+
+        prev_alphas = alphas_i;
+        prev_ext_codeword = Some(codeword_i);
+        prev_ext_tree = Some(tree_i);
+    }
+
+    let final_poly = f_evals;
+    transcript.append_message(b"WHIR final poly v1", &final_poly);
+
+    let last_round = num_rounds - 1;
+    let last_k = params.folding_factors[last_round];
+    let last_domain_bits = params.domain_bits(last_round);
+    let last_num_blocks = 1usize << (last_domain_bits - last_k);
+    let last_block_size = 1usize << last_k;
+    let t_last = params.queries[last_round];
+    let final_indices = sample_indices(transcript, last_num_blocks, t_last);
+
+    let mut final_ext_openings = Vec::new();
+    if num_rounds == 1 {
+        joint_base_openings.reserve(t_last);
+        for &block_idx in &final_indices {
+            let start = block_idx * last_block_size;
+            let blocks: Vec<Vec<F>> = state
+                .codewords
+                .iter()
+                .map(|cw| cw[start..start + last_block_size].to_vec())
+                .collect();
+            joint_base_openings.push(JointBaseBlockOpening {
+                blocks,
+                path: state.tree.query(block_idx),
+            });
+        }
+    } else {
+        let prev_cw = prev_ext_codeword.as_ref().expect("last codeword");
+        let prev_t = prev_ext_tree.as_ref().expect("last tree");
+        final_ext_openings.reserve(t_last);
+        for &block_idx in &final_indices {
+            let start = block_idx * last_block_size;
+            let block = prev_cw[start..start + last_block_size].to_vec();
+            final_ext_openings.push(ExtBlockOpening {
+                values: block,
+                path: prev_t.query(block_idx),
+            });
+        }
+    }
+
+    Ok(JointBatchProof {
+        joint_sumcheck,
+        evals_at_point,
+        initial_sumcheck,
+        joint_base_openings,
+        rounds,
+        final_poly,
+        final_ext_openings,
+    })
+}
+
+/// Verify a `JointBatchProof` against a single joint Merkle commitment root.
+pub fn verify_joint_batch<F, E, H, W>(
+    params: &Parameters<F, E>,
+    transcript: &mut Transcript<E>,
+    commitment: &Commitment<H::Output>,
+    claims: &[E],
+    proof: &JointBatchProof<F, E, H::Output>,
+    eval_weights_at_point: W,
+) -> Result<(), Error>
+where
+    F: NTTField + Serialize,
+    E: AbstractExtensionField<F> + Serialize,
+    H: Hash + Send + Sync,
+    W: FnOnce(&[E]) -> Result<Vec<E>, Error>,
+{
+    let num_polys = claims.len();
+    if num_polys == 0 || proof.evals_at_point.len() != num_polys {
+        return Err(Error("joint batch count mismatch"));
+    }
+    let num_rounds = params.num_rounds();
+    if proof.rounds.len() + 1 != num_rounds {
+        return Err(Error("unexpected WHIR round count"));
+    }
+    if proof.final_poly.len() != (1usize << params.final_vars) {
+        return Err(Error("unexpected final polynomial length"));
+    }
+    if proof.joint_sumcheck.len() != params.num_vars {
+        return Err(Error("unexpected joint sumcheck round count"));
+    }
+
+    let context = params.context::<H>();
+    transcript.append_message(
+        b"WHIR joint batch instance v1",
+        &(context, commitment.root, num_polys as u64, claims),
+    );
+
+    let gamma: E = transcript.get_challenge(b"WHIR joint batch gamma v1");
+    let mut sigma_joint = E::zero();
+    let mut gamma_pows = Vec::with_capacity(num_polys);
+    let mut cur_gamma = E::one();
+    for &c in claims {
+        gamma_pows.push(cur_gamma);
+        sigma_joint += cur_gamma * c;
+        cur_gamma *= gamma;
+    }
+
+    let mut z_star = Vec::with_capacity(params.num_vars);
+    for (step, poly) in proof.joint_sumcheck.iter().enumerate() {
+        if poly.boolean_sum() != sigma_joint {
+            return Err(Error("joint sumcheck round check failed"));
+        }
+        transcript.append_message(b"WHIR joint sumcheck poly v1", &(step as u64, poly));
+        let alpha: E = transcript.get_challenge(b"WHIR joint sumcheck alpha v1");
+        sigma_joint = poly.eval(alpha);
+        z_star.push(alpha);
+    }
+
+    transcript.append_message(b"WHIR joint batch evals v1", &proof.evals_at_point);
+    let weight_vals = eval_weights_at_point(&z_star)?;
+    if weight_vals.len() != num_polys {
+        return Err(Error("weight evaluation count mismatch"));
+    }
+    let mut expected_joint = E::zero();
+    for r in 0..num_polys {
+        expected_joint += gamma_pows[r] * proof.evals_at_point[r] * weight_vals[r];
+    }
+    if expected_joint != sigma_joint {
+        return Err(Error("joint sumcheck terminal evaluation failed"));
+    }
+
+    let eta: E = transcript.get_challenge(b"WHIR joint batch eta v1");
+    let mut eta_pows = Vec::with_capacity(num_polys);
+    let mut cur_eta = E::one();
+    let mut sigma = E::zero();
+    for &v in &proof.evals_at_point {
+        eta_pows.push(cur_eta);
+        sigma += cur_eta * v;
+        cur_eta *= eta;
+    }
+
+    let k0 = params.folding_factors[0];
+    let mut prev_alphas =
+        verify_sumcheck_rounds(transcript, &proof.initial_sumcheck, &mut sigma, k0, 0)?;
+    let mut all_alphas = prev_alphas.clone();
+
+    let mut prev_root = commitment.root;
+    let mut constraints: Vec<ShiftConstraint<E>> = Vec::with_capacity(num_rounds.saturating_sub(1));
+
+    for round in 1..num_rounds {
+        let rp = &proof.rounds[round - 1];
+        let m_i = params.round_vars(round);
+        let k_i = params.folding_factors[round];
+
+        transcript.append_message(b"WHIR round root v1", &(round as u64, rp.root));
+        let z_ood = sample_ext_challenge::<F, E>(transcript, b"WHIR ood point v1");
+        transcript.append_message(b"WHIR ood eval v1", &(round as u64, rp.ood_eval));
+
+        let prev_k = params.folding_factors[round - 1];
+        let prev_domain_bits = params.domain_bits(round - 1);
+        let prev_num_blocks = 1usize << (prev_domain_bits - prev_k);
+        let prev_block_size = 1usize << prev_k;
+        let prev_omega = params.domain_generator(round - 1);
+        let t_prev = params.queries[round - 1];
+        let query_indices = sample_indices(transcript, prev_num_blocks, t_prev);
+        let gamma_i = sample_ext_challenge::<F, E>(transcript, b"WHIR shift gamma v1");
+
+        let mut folded_vals = Vec::with_capacity(t_prev);
+        if round == 1 {
+            if !rp.ext_openings.is_empty() || proof.joint_base_openings.len() != t_prev {
+                return Err(Error("unexpected joint base opening count"));
+            }
+            for (&block_idx, opening) in query_indices.iter().zip(&proof.joint_base_openings) {
+                if opening.blocks.len() != num_polys
+                    || opening.blocks.iter().any(|b| b.len() != prev_block_size)
+                {
+                    return Err(Error("unexpected joint base block shape"));
+                }
+                let leaf = hash_joint_base_block::<F, H>(&context, block_idx, &opening.blocks);
+                if opening.path.is_empty()
+                    || opening.path[0] != leaf
+                    || opening.path.len() != (prev_domain_bits - prev_k) + 1
+                    || !MerkleTree::<H>::check(&prev_root, block_idx, &opening.path)
+                {
+                    return Err(Error("invalid joint base Merkle opening"));
+                }
+                let mut combined_folded = E::zero();
+                for (r, block) in opening.blocks.iter().enumerate() {
+                    combined_folded += eta_pows[r]
+                        * fold_block_base(
+                            block,
+                            block_idx,
+                            prev_domain_bits,
+                            prev_omega,
+                            &prev_alphas,
+                        );
+                }
+                folded_vals.push(combined_folded);
+            }
+        } else {
+            if rp.ext_openings.len() != t_prev {
+                return Err(Error("unexpected extension opening count"));
+            }
+            for (&block_idx, opening) in query_indices.iter().zip(&rp.ext_openings) {
+                if opening.values.len() != prev_block_size {
+                    return Err(Error("unexpected extension block size"));
+                }
+                let leaf = hash_ext_block::<E, H>(&context, round - 1, block_idx, &opening.values);
+                if opening.path.is_empty()
+                    || opening.path[0] != leaf
+                    || opening.path.len() != (prev_domain_bits - prev_k) + 1
+                    || !MerkleTree::<H>::check(&prev_root, block_idx, &opening.path)
+                {
+                    return Err(Error("invalid intermediate Merkle opening"));
+                }
+                folded_vals.push(fold_block_ext(
+                    &opening.values,
+                    block_idx,
+                    prev_domain_bits,
+                    prev_omega,
+                    &prev_alphas,
+                ));
+            }
+        }
+
+        let mut points = Vec::with_capacity(1 + t_prev);
+        points.push(z_ood);
+        let mut gamma_pow = gamma_i;
+        sigma += gamma_pow * rp.ood_eval;
+
+        let prev_folded_omega = pow_u64(prev_omega, 1u64 << prev_k);
+        let prev_folded_bits = prev_domain_bits - prev_k;
+        for (&block_idx, &folded_val) in query_indices.iter().zip(&folded_vals) {
+            gamma_pow *= gamma_i;
+            sigma += gamma_pow * folded_val;
+            let z_j = E::from_base(pow_u64(
+                prev_folded_omega,
+                bit_reverse_index(block_idx, prev_folded_bits) as u64,
+            ));
+            points.push(z_j);
+        }
+
+        constraints.push(ShiftConstraint {
+            var_offset: params.num_vars - m_i,
+            m_i,
+            points,
+            gamma: gamma_i,
+        });
+
+        let alphas_i = verify_sumcheck_rounds(transcript, &rp.sumcheck, &mut sigma, k_i, round)?;
+        all_alphas.extend_from_slice(&alphas_i);
+        prev_alphas = alphas_i;
+        prev_root = rp.root;
+    }
+
+    transcript.append_message(b"WHIR final poly v1", &proof.final_poly);
+
+    let last_round = num_rounds - 1;
+    let last_k = params.folding_factors[last_round];
+    let last_domain_bits = params.domain_bits(last_round);
+    let last_num_blocks = 1usize << (last_domain_bits - last_k);
+    let last_block_size = 1usize << last_k;
+    let last_omega = params.domain_generator(last_round);
+    let last_folded_omega = pow_u64(last_omega, 1u64 << last_k);
+    let last_folded_bits = last_domain_bits - last_k;
+    let t_last = params.queries[last_round];
+    let final_indices = sample_indices(transcript, last_num_blocks, t_last);
+
+    if num_rounds == 1 {
+        if !proof.final_ext_openings.is_empty() || proof.joint_base_openings.len() != t_last {
+            return Err(Error("unexpected final joint base opening count"));
+        }
+        for (&block_idx, opening) in final_indices.iter().zip(&proof.joint_base_openings) {
+            if opening.blocks.len() != num_polys
+                || opening.blocks.iter().any(|b| b.len() != last_block_size)
+            {
+                return Err(Error("unexpected final joint base block shape"));
+            }
+            let leaf = hash_joint_base_block::<F, H>(&context, block_idx, &opening.blocks);
+            if opening.path.is_empty()
+                || opening.path[0] != leaf
+                || opening.path.len() != last_folded_bits + 1
+                || !MerkleTree::<H>::check(&prev_root, block_idx, &opening.path)
+            {
+                return Err(Error("invalid final joint base Merkle opening"));
+            }
+            let mut combined_folded = E::zero();
+            for (r, block) in opening.blocks.iter().enumerate() {
+                combined_folded += eta_pows[r]
+                    * fold_block_base(block, block_idx, last_domain_bits, last_omega, &prev_alphas);
+            }
+            let z_j = E::from_base(pow_u64(
+                last_folded_omega,
+                bit_reverse_index(block_idx, last_folded_bits) as u64,
+            ));
+            let expected = eval_multilinear_at_pow(&proof.final_poly, z_j, params.final_vars);
+            if combined_folded != expected {
+                return Err(Error("final polynomial coset consistency check failed"));
+            }
+        }
+    } else {
+        if proof.final_ext_openings.len() != t_last {
+            return Err(Error("unexpected final extension opening count"));
+        }
+        for (&block_idx, opening) in final_indices.iter().zip(&proof.final_ext_openings) {
+            if opening.values.len() != last_block_size {
+                return Err(Error("unexpected final extension block size"));
+            }
+            let leaf = hash_ext_block::<E, H>(&context, last_round, block_idx, &opening.values);
+            if opening.path.is_empty()
+                || opening.path[0] != leaf
+                || opening.path.len() != last_folded_bits + 1
+                || !MerkleTree::<H>::check(&prev_root, block_idx, &opening.path)
+            {
+                return Err(Error("invalid final extension Merkle opening"));
+            }
+            let folded = fold_block_ext(
+                &opening.values,
+                block_idx,
+                last_domain_bits,
+                last_omega,
+                &prev_alphas,
+            );
+            let z_j = E::from_base(pow_u64(
+                last_folded_omega,
+                bit_reverse_index(block_idx, last_folded_bits) as u64,
+            ));
+            let expected = eval_multilinear_at_pow(&proof.final_poly, z_j, params.final_vars);
+            if folded != expected {
+                return Err(Error("final polynomial coset consistency check failed"));
+            }
+        }
+    }
+
+    let m_final = params.final_vars;
+    let prefix_len = params.num_vars - m_final;
+    let mut eq_prefix = E::one();
+    for (&z_coord, &a_coord) in z_star[..prefix_len].iter().zip(&all_alphas) {
+        eq_prefix *= eq_term(z_coord, a_coord);
+    }
+    let mut w_final = build_eq_table(&z_star[prefix_len..]);
+    for v in &mut w_final {
+        *v *= eq_prefix;
+    }
+
+    for c in &constraints {
+        let prefix_alphas = &all_alphas[c.var_offset..];
+        let mut gamma_pow = c.gamma;
+        for &z in &c.points {
+            let mut z_pow = z;
+            let mut prefix_factor = gamma_pow;
+            for &a in prefix_alphas {
+                prefix_factor *= eq_term(z_pow, a);
+                z_pow *= z_pow;
+            }
+            add_pow_eq_table(&mut w_final, z_pow, m_final, prefix_factor);
+            gamma_pow *= c.gamma;
+        }
+    }
+
+    let mut lhs = E::zero();
+    for (&f_val, &w_val) in proof.final_poly.iter().zip(&w_final) {
+        lhs += f_val * w_val;
+    }
+    if lhs != sigma {
+        return Err(Error("final joint batch WHIR sumcheck evaluation failed"));
+    }
+
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use algebra::{Goldilocks, GoldilocksExtension3};
+    use algebra::{Goldilocks, GoldilocksExtension3, GoldilocksExtension4};
     use num_traits::{One, Zero};
     use sha2::Sha512;
 
     type F = Goldilocks;
     type E = GoldilocksExtension3;
+    type E4 = GoldilocksExtension4;
+
+    #[test]
+    fn whir_multi_root_batching_and_size_reduction() {
+        let m0 = 10;
+        let num_roots = 8usize;
+        // Blowup = 4, t_0 = 135 (unconditional 128-bit Johnson-bound schedule over E4).
+        let params = Parameters::<F, E4>::new(m0, 4, 135).expect("params");
+        let n = 1usize << m0;
+
+        let mut comms = Vec::with_capacity(num_roots);
+        let mut states = Vec::with_capacity(num_roots);
+        let mut weights = Vec::with_capacity(num_roots);
+        let mut claims = Vec::with_capacity(num_roots);
+
+        for r in 0..num_roots {
+            let evals: Vec<F> = (0..n)
+                .map(|i| F::new(((i as u64 * (17 + r as u64 * 4) + 3 + r as u64) % 997) + 1))
+                .collect();
+            let (comm, state) = commit::<F, E4, Sha512>(&params, evals.clone()).expect("commit");
+            let w: Vec<E4> = (0..n)
+                .map(|i| E4::from_base(F::new((i as u64 * (31 + r as u64 * 6) + 7) % 1009)))
+                .collect();
+            let c: E4 = evals
+                .iter()
+                .zip(&w)
+                .fold(E4::zero(), |acc, (&f, &wv)| acc + E4::from_base(f) * wv);
+            comms.push(comm);
+            states.push(state);
+            weights.push(w);
+            claims.push(c);
+        }
+
+        let state_refs: Vec<&State<F, Sha512>> = states.iter().collect();
+        let mut pt = Transcript::<E4>::new_direct_extension::<F>();
+        let multi_proof =
+            prove_multi_root::<F, E4, Sha512>(&params, &mut pt, &state_refs, weights.clone(), &claims)
+                .expect("prove_multi_root");
+
+        let eval_weights = |z_star: &[E4]| -> Result<Vec<E4>, Error> {
+            let mut out = Vec::with_capacity(num_roots);
+            for w in &weights {
+                let mut cur = w.clone();
+                for &z in z_star {
+                    let half = cur.len() / 2;
+                    for i in 0..half {
+                        cur[i] = cur[2 * i] + z * (cur[2 * i + 1] - cur[2 * i]);
+                    }
+                    cur.truncate(half);
+                }
+                out.push(cur[0]);
+            }
+            Ok(out)
+        };
+
+        let mut vt = Transcript::<E4>::new_direct_extension::<F>();
+        verify_multi_root::<F, E4, Sha512, _>(
+            &params,
+            &mut vt,
+            &comms,
+            &claims,
+            &multi_proof,
+            eval_weights,
+        )
+        .expect("verify multi-root valid proof");
+
+        // Compare proof size against 8 independent WHIR proofs.
+        let multi_bytes =
+            bincode::serde::encode_to_vec(&multi_proof, bincode::config::standard()).unwrap();
+        let mut single_pt = Transcript::<E4>::new_direct_extension::<F>();
+        let single_proof =
+            prove::<F, E4, Sha512>(&params, &mut single_pt, &states[0], weights[0].clone(), claims[0])
+                .expect("prove single");
+        let single_bytes =
+            bincode::serde::encode_to_vec(&single_proof, bincode::config::standard()).unwrap();
+        println!(
+            "[WHIR multi-root (R={}, blowup=4, t0=135)] batched={} bytes vs {}x single={} bytes ({:.2}x smaller)",
+            num_roots,
+            multi_bytes.len(),
+            num_roots,
+            single_bytes.len() * num_roots,
+            (single_bytes.len() * num_roots) as f64 / multi_bytes.len() as f64
+        );
+        assert!(multi_bytes.len() < single_bytes.len() * num_roots);
+
+        // Also test joint-tree batch commitment (1 shared Merkle tree for all R=8 polynomials).
+        let evals_list: Vec<Vec<F>> = states.iter().map(|s| s.evals.clone()).collect();
+        let (joint_comm, joint_state) =
+            commit_batch::<F, E4, Sha512>(&params, evals_list).expect("commit_batch");
+        let mut jpt = Transcript::<E4>::new_direct_extension::<F>();
+        let joint_proof =
+            prove_joint_batch::<F, E4, Sha512>(&params, &mut jpt, &joint_state, weights.clone(), &claims)
+                .expect("prove_joint_batch");
+        let mut jvt = Transcript::<E4>::new_direct_extension::<F>();
+        verify_joint_batch::<F, E4, Sha512, _>(
+            &params,
+            &mut jvt,
+            &joint_comm,
+            &claims,
+            &joint_proof,
+            eval_weights,
+        )
+        .expect("verify joint_batch");
+        let joint_bytes =
+            bincode::serde::encode_to_vec(&joint_proof, bincode::config::standard()).unwrap();
+        println!(
+            "[WHIR joint-tree batch (R={}, blowup=4, t0=135)] joint_batch={} bytes vs {}x single={} bytes ({:.2}x smaller)",
+            num_roots,
+            joint_bytes.len(),
+            num_roots,
+            single_bytes.len() * num_roots,
+            (single_bytes.len() * num_roots) as f64 / joint_bytes.len() as f64
+        );
+        assert!(joint_bytes.len() < multi_bytes.len());
+
+        // Tamper with evals_at_point -> must reject.
+        let mut bad_proof = multi_proof.clone();
+        bad_proof.evals_at_point[0] += E4::one();
+        let mut vt_bad = Transcript::<E4>::new_direct_extension::<F>();
+        assert!(
+            verify_multi_root::<F, E4, Sha512, _>(
+                &params,
+                &mut vt_bad,
+                &comms,
+                &claims,
+                &bad_proof,
+                eval_weights
+            )
+            .is_err()
+        );
+    }
 
     #[test]
     fn whir_prove_verify_and_tamper_rejection() {

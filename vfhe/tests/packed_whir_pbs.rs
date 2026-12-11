@@ -12,7 +12,7 @@ type F = Goldilocks;
 type E = GoldilocksExtension3;
 type E4 = GoldilocksExtension4;
 
-fn run_whir_nand_pbs<Ext>(label: &str)
+fn run_whir_nand_pbs<Ext>(label: &str, blowup: usize, queries: usize)
 where
     Ext: algebra::AbstractExtensionField<F> + serde::Serialize + serde::de::DeserializeOwned,
 {
@@ -21,16 +21,14 @@ where
     let roles = cfg.variables(width).unwrap().map(|num_vars| Role {
         num_vars,
         width,
-        // 128-bit Johnson-bound WHIR schedule at blowup = 8 (rho_0 = 1/8):
-        // t_0 = 90, t_1 = 45, t_2 = 30, ...
-        queries: 90,
+        queries,
         left_vars: None,
         block_width: None,
     });
     let specification = Specification {
         backend: Backend::Whir,
         roles,
-        blowup: 8,
+        blowup,
         fragment_vars: None,
     };
     let profile = ClassicalProfile::new_atomic_columns::<F, Ext>(specification).unwrap();
@@ -129,10 +127,15 @@ where
 
 #[test]
 fn goldilocks_whir_128bit_nand_pbs_end_to_end() {
-    run_whir_nand_pbs::<E>("GoldilocksExtension3");
+    run_whir_nand_pbs::<E>("GoldilocksExtension3, B=8, t0=92", 8, 92);
 }
 
 #[test]
 fn goldilocks_ext4_whir_128bit_nand_pbs_end_to_end() {
-    run_whir_nand_pbs::<E4>("GoldilocksExtension4");
+    run_whir_nand_pbs::<E4>("GoldilocksExtension4, B=8, t0=92", 8, 92);
+}
+
+#[test]
+fn goldilocks_ext4_whir_blowup4_128bit_nand_pbs_end_to_end() {
+    run_whir_nand_pbs::<E4>("GoldilocksExtension4, B=4, t0=146", 4, 146);
 }
