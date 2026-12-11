@@ -1,4 +1,4 @@
-use algebra::{AsInto, Field, Goldilocks, GoldilocksExtension3};
+use algebra::{AsInto, Field, Goldilocks, GoldilocksExtension3, GoldilocksExtension4};
 use pcs::classical_profile::{Backend, ClassicalProfile, Role, Specification};
 use rand::{SeedableRng, rngs::StdRng};
 use snarks::packed_pbs::{self as pbs, canonical::classical};
@@ -10,9 +10,12 @@ mod fixture;
 
 type F = Goldilocks;
 type E = GoldilocksExtension3;
+type E4 = GoldilocksExtension4;
 
-#[test]
-fn goldilocks_whir_128bit_nand_pbs_end_to_end() {
+fn run_whir_nand_pbs<Ext>(label: &str)
+where
+    Ext: algebra::AbstractExtensionField<F> + serde::Serialize + serde::de::DeserializeOwned,
+{
     let width = 4usize;
     let cfg = pbs::Config::new::<F>(32, 21, 8, 5, 1, 1).unwrap();
     let roles = cfg.variables(width).unwrap().map(|num_vars| Role {
@@ -30,8 +33,8 @@ fn goldilocks_whir_128bit_nand_pbs_end_to_end() {
         blowup: 8,
         fragment_vars: None,
     };
-    let profile = ClassicalProfile::new_atomic_columns::<F, E>(specification).unwrap();
-    let bundle = profile.whir_parameters::<F, E>().unwrap();
+    let profile = ClassicalProfile::new_atomic_columns::<F, Ext>(specification).unwrap();
+    let bundle = profile.whir_parameters::<F, Ext>().unwrap();
 
     let sk = fixture::secret::<F>(42);
     let encryptor = Encryptor::new(sk.clone());
@@ -40,7 +43,7 @@ fn goldilocks_whir_128bit_nand_pbs_end_to_end() {
         Evaluator::from_public_evaluation_key(Evaluator::new(&sk).public_evaluation_key());
 
     let t_pre = Instant::now();
-    let setup = classical::preprocess::<F, E, _, _>(
+    let setup = classical::preprocess::<F, Ext, _, _>(
         &bundle,
         cfg,
         evaluator.binary_bootstrap_key().unwrap(),
@@ -67,7 +70,7 @@ fn goldilocks_whir_128bit_nand_pbs_end_to_end() {
         };
 
         let t_prove = Instant::now();
-        let proof = classical::prove::<F, E, _, _>(
+        let proof = classical::prove::<F, Ext, _, _>(
             &bundle,
             &setup,
             &statement,
@@ -82,21 +85,22 @@ fn goldilocks_whir_128bit_nand_pbs_end_to_end() {
         let (decoded, used): (
             classical::Proof<
                 F,
-                E,
-                pcs::matrix_weighted::whir::Proof<F, E, pcs::utils::hash::Digest512>,
-                pcs::matrix_weighted::whir::Proof<F, E, pcs::utils::hash::Digest512>,
+                Ext,
+                pcs::matrix_weighted::whir::Proof<F, Ext, pcs::utils::hash::Digest512>,
+                pcs::matrix_weighted::whir::Proof<F, Ext, pcs::utils::hash::Digest512>,
             >,
             usize,
         ) = bincode::serde::decode_from_slice(&bytes, bincode::config::standard()).unwrap();
         assert_eq!(used, bytes.len());
 
         let t_verify = Instant::now();
-        classical::verify::<F, E, _>(&bundle, &expected, &statement, &decoded).unwrap();
+        classical::verify::<F, Ext, _>(&bundle, &expected, &statement, &decoded).unwrap();
         let verify_ms = t_verify.elapsed().as_secs_f64() * 1e3;
 
         if left == 0 && right == 0 {
             println!(
-                "[WHIR 128-bit NAND PBS] preprocess={:.1}ms, prove={:.1}ms, verify={:.1}ms, proof_size={} bytes ({:.2} MiB)",
+                "[WHIR 128-bit NAND PBS ({})] preprocess={:.1}ms, prove={:.1}ms, verify={:.1}ms, proof_size={} bytes ({:.2} MiB)",
+                label,
                 pre_ms,
                 prove_ms,
                 verify_ms,
@@ -111,12 +115,24 @@ fn goldilocks_whir_128bit_nand_pbs_end_to_end() {
         let (bad_decoded, _): (
             classical::Proof<
                 F,
-                E,
-                pcs::matrix_weighted::whir::Proof<F, E, pcs::utils::hash::Digest512>,
-                pcs::matrix_weighted::whir::Proof<F, E, pcs::utils::hash::Digest512>,
+                Ext,
+                pcs::matrix_weighted::whir::Proof<F, Ext, pcs::utils::hash::Digest512>,
+                pcs::matrix_weighted::whir::Proof<F, Ext, pcs::utils::hash::Digest512>,
             >,
             usize,
         ) = bincode::serde::decode_from_slice(&bad, bincode::config::standard()).unwrap();
-        assert!(classical::verify::<F, E, _>(&bundle, &expected, &statement, &bad_decoded).is_err());
+        assert!(
+            classical::verify::<F, Ext, _>(&bundle, &expected, &statement, &bad_decoded).is_err()
+        );
     }
+}
+
+#[test]
+fn goldilocks_whir_128bit_nand_pbs_end_to_end() {
+    run_whir_nand_pbs::<E>("GoldilocksExtension3");
+}
+
+#[test]
+fn goldilocks_ext4_whir_128bit_nand_pbs_end_to_end() {
+    run_whir_nand_pbs::<E4>("GoldilocksExtension4");
 }
