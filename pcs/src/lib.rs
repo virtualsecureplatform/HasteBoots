@@ -21,6 +21,8 @@ pub mod rolling_fri;
 pub mod utils;
 /// WHIR Reed-Solomon proximity testing and multilinear PCS (refs/2024-1586.pdf).
 pub mod whir;
+/// Relaxed Modular PCS (refs/2026-347.pdf) instantiated with joint-tree WHIR.
+pub mod mod_whir;
 
 use algebra::{AbstractExtensionField, Field, MultilinearExtension};
 use helper::Transcript;

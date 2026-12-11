@@ -139,3 +139,92 @@ fn goldilocks_ext4_whir_128bit_nand_pbs_end_to_end() {
 fn goldilocks_ext4_whir_blowup4_128bit_nand_pbs_end_to_end() {
     run_whir_nand_pbs::<E4>("GoldilocksExtension4, B=4, t0=146", 4, 146);
 }
+
+#[test]
+fn goldilocks_ext4_whir_joint_batch_pbs_role_benchmark() {
+    use algebra::AbstractExtensionField;
+    use helper::Transcript;
+    use pcs::whir::{self, Parameters as WhirParams};
+    use sha2::Sha512;
+
+    // Simulate batching 32 PBS Role-0 witness polynomials in ONE joint WHIR tree
+    // at unconditional 128-bit GoldilocksExtension4 security (B=8, t0=92).
+    let m0 = 12usize;
+    let num_tables = 32usize;
+    let params = WhirParams::<F, E4>::new(m0, 8, 92).unwrap();
+    let len = 1usize << m0;
+
+    let tables: Vec<Vec<F>> = (0..num_tables)
+        .map(|r| {
+            (0..len)
+                .map(|i| F::from(((i * (17 + r * 3) + r + 1) % 997) + 1))
+                .collect()
+        })
+        .collect();
+    let weights: Vec<Vec<E4>> = (0..num_tables)
+        .map(|r| {
+            (0..len)
+                .map(|i| E4::from_base(F::from((i * (29 + r * 5) + 7) % 1009)))
+                .collect()
+        })
+        .collect();
+    let claims: Vec<E4> = tables
+        .iter()
+        .zip(&weights)
+        .map(|(t, w)| {
+            t.iter()
+                .zip(w)
+                .fold(E4::from_base(F::from(0usize)), |acc, (&f, &wv)| {
+                    acc + E4::from_base(f) * wv
+                })
+        })
+        .collect();
+
+    let t_commit = Instant::now();
+    let (comm, state) = whir::commit_batch::<F, E4, Sha512>(&params, tables).unwrap();
+    let commit_ms = t_commit.elapsed().as_secs_f64() * 1e3;
+
+    let t_prove = Instant::now();
+    let mut pt = Transcript::<E4>::new_direct_extension::<F>();
+    let proof =
+        whir::prove_joint_batch::<F, E4, Sha512>(&params, &mut pt, &state, weights.clone(), &claims)
+            .unwrap();
+    let prove_ms = t_prove.elapsed().as_secs_f64() * 1e3;
+
+    let bytes = bincode::serde::encode_to_vec(&proof, bincode::config::standard()).unwrap();
+    let t_verify = Instant::now();
+    let mut vt = Transcript::<E4>::new_direct_extension::<F>();
+    whir::verify_joint_batch::<F, E4, Sha512, _>(
+        &params,
+        &mut vt,
+        &comm,
+        &claims,
+        &proof,
+        |z_star| {
+            let mut out = Vec::with_capacity(num_tables);
+            for w in &weights {
+                let mut cur = w.clone();
+                for &z in z_star {
+                    let half = cur.len() / 2;
+                    for i in 0..half {
+                        cur[i] = cur[2 * i] + z * (cur[2 * i + 1] - cur[2 * i]);
+                    }
+                    cur.truncate(half);
+                }
+                out.push(cur[0]);
+            }
+            Ok(out)
+        },
+    )
+    .expect("verify 32-table joint-batch WHIR proof");
+    let verify_ms = t_verify.elapsed().as_secs_f64() * 1e3;
+
+    println!(
+        "[WHIR Joint-Tree 32-Table PBS Role (GoldilocksExtension4, B=8, t0=92)] commit={:.1}ms, prove={:.1}ms, verify={:.1}ms, proof_size={} bytes ({:.2} MiB)",
+        commit_ms,
+        prove_ms,
+        verify_ms,
+        bytes.len(),
+        bytes.len() as f64 / (1024.0 * 1024.0)
+    );
+}

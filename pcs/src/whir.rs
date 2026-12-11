@@ -37,6 +37,8 @@ pub struct Parameters<F, E> {
     pub final_vars: usize,
     /// Primitive `N_0`-th root of unity in `F`, where `N_0 = 2^{m_0} * blowup`.
     pub domain_root: F,
+    /// Optional Fiat-Shamir Proof-of-Work grinding bits (0 = disabled; e.g. 16 bits).
+    pub pow_bits: usize,
     #[serde(skip)]
     _ext: PhantomData<E>,
 }
@@ -135,8 +137,19 @@ where
             queries,
             final_vars: remaining,
             domain_root: root,
+            pow_bits: 0,
             _ext: PhantomData,
         })
+    }
+
+    /// Enable Fiat-Shamir Proof-of-Work grinding with `pow_bits` leading zero bits
+    /// (`refs/2024-1586.pdf` §7), reducing query counts for a small hashing cost.
+    pub fn with_pow_bits(mut self, pow_bits: usize) -> Result<Self, Error> {
+        if pow_bits > 64 {
+            return Err(Error("pow_bits exceeds 64"));
+        }
+        self.pow_bits = pow_bits;
+        Ok(self)
     }
 
     /// Number of WHIR folding rounds `M`.
@@ -277,6 +290,8 @@ pub struct Proof<F, E, O> {
     pub final_poly: Vec<E>,
     /// Final coset block openings from `f_{M-1}` (empty when `M == 1`, using `base_openings`).
     pub final_ext_openings: Vec<ExtBlockOpening<E, O>>,
+    /// Proof-of-Work grinding nonce bound before coset queries (0 when `pow_bits == 0`).
+    pub pow_nonce: u64,
 }
 
 /// Commit a multilinear polynomial given by its `2^{m_0}` Boolean evaluations.
@@ -353,6 +368,9 @@ where
     let k0 = params.folding_factors[0];
     let (initial_sumcheck, mut prev_alphas) =
         prove_sumcheck_rounds(transcript, &mut f_evals, &mut weight_table, &mut sigma, k0, 0);
+
+    // Optional Fiat-Shamir PoW grinding before coset queries.
+    let pow_nonce = grind_pow::<H, E>(transcript, params.pow_bits);
 
     let num_rounds = params.num_rounds();
     let mut base_openings = Vec::new();
@@ -524,6 +542,7 @@ where
         rounds,
         final_poly,
         final_ext_openings,
+        pow_nonce,
     })
 }
 
@@ -570,6 +589,7 @@ where
     let k0 = params.folding_factors[0];
     let mut prev_alphas =
         verify_sumcheck_rounds(transcript, &proof.initial_sumcheck, &mut sigma, k0, 0)?;
+    verify_pow::<H, E>(transcript, params.pow_bits, proof.pow_nonce)?;
     let mut all_alphas = prev_alphas.clone();
 
     let mut prev_root = commitment.root;
@@ -2573,6 +2593,366 @@ where
     Ok(())
 }
 
+fn leading_zero_bits(bytes: &[u8]) -> usize {
+    let mut zeros = 0usize;
+    for &b in bytes {
+        if b == 0 {
+            zeros += 8;
+        } else {
+            zeros += b.leading_zeros() as usize;
+            break;
+        }
+    }
+    zeros
+}
+
+fn grind_pow<H: Hash, E: Field>(transcript: &mut Transcript<E>, pow_bits: usize) -> u64 {
+    if pow_bits == 0 {
+        return 0;
+    }
+    let mut seed = [0u8; 32];
+    transcript.get_challenge_bytes(b"WHIR PoW seed v1", &mut seed);
+    let mut nonce = 0u64;
+    loop {
+        let mut hasher = H::new();
+        hasher.update_hash_value(&seed);
+        hasher.update_hash_value(&nonce.to_le_bytes());
+        let digest = hasher.output_reset();
+        if leading_zero_bits(digest.as_ref()) >= pow_bits {
+            transcript.append_message(b"WHIR PoW nonce v1", &nonce);
+            return nonce;
+        }
+        nonce = nonce.wrapping_add(1);
+    }
+}
+
+fn verify_pow<H: Hash, E: Field>(
+    transcript: &mut Transcript<E>,
+    pow_bits: usize,
+    nonce: u64,
+) -> Result<(), Error> {
+    if pow_bits == 0 {
+        return Ok(());
+    }
+    let mut seed = [0u8; 32];
+    transcript.get_challenge_bytes(b"WHIR PoW seed v1", &mut seed);
+    let mut hasher = H::new();
+    hasher.update_hash_value(&seed);
+    hasher.update_hash_value(&nonce.to_le_bytes());
+    let digest = hasher.output_reset();
+    if leading_zero_bits(digest.as_ref()) < pow_bits {
+        return Err(Error("invalid WHIR PoW grinding nonce"));
+    }
+    transcript.append_message(b"WHIR PoW nonce v1", &nonce);
+    Ok(())
+}
+
+/// Fragmented WHIR parameters (`refs/2025-1354.pdf` Shred-to-Shine + WHIR):
+/// splits a `2^{total_vars}` polynomial into `2^{total_vars - fragment_vars}`
+/// cache-friendly fragments committed in a single joint Merkle tree.
+#[derive(Clone, Debug, Serialize)]
+pub struct FragmentedParams<F, E> {
+    /// Logical multilinear variables `m_0`.
+    pub total_vars: usize,
+    /// Per-fragment multilinear variables `m_frag <= total_vars`.
+    pub fragment_vars: usize,
+    /// Number of fragments `R = 2^{total_vars - fragment_vars}`.
+    pub num_fragments: usize,
+    /// Underlying WHIR parameters for each `2^{fragment_vars}` fragment.
+    pub inner: Parameters<F, E>,
+}
+
+impl<F, E> FragmentedParams<F, E>
+where
+    F: NTTField + Serialize,
+    E: AbstractExtensionField<F> + Serialize,
+{
+    /// Construct fragmented WHIR parameters with per-fragment cap `fragment_vars`.
+    pub fn new(
+        total_vars: usize,
+        fragment_vars: usize,
+        blowup: usize,
+        initial_queries: usize,
+    ) -> Result<Self, Error> {
+        if fragment_vars == 0 || fragment_vars > total_vars {
+            return Err(Error("invalid fragmented WHIR geometry"));
+        }
+        let num_fragments = 1usize << (total_vars - fragment_vars);
+        let inner = Parameters::<F, E>::new(fragment_vars, blowup, initial_queries)?;
+        Ok(Self {
+            total_vars,
+            fragment_vars,
+            num_fragments,
+            inner,
+        })
+    }
+}
+
+/// Proof for a fragmented WHIR opening: per-fragment partial claims plus one
+/// shared `JointBatchProof` across all fragments.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct FragmentedProof<F, E, O> {
+    /// Partial claims `[<f_frag_r, w_frag_r>]` summing to the total claim.
+    pub fragment_claims: Vec<E>,
+    /// Single joint-tree batched WHIR proof authenticating all fragments.
+    pub batch_proof: JointBatchProof<F, E, O>,
+}
+
+/// Commit a `2^{total_vars}` polynomial as `num_fragments` cache-friendly fragments
+/// in a single joint Merkle tree.
+pub fn commit_fragmented<F, E, H>(
+    params: &FragmentedParams<F, E>,
+    evals: &[F],
+) -> Result<(Commitment<H::Output>, BatchState<F, H>), Error>
+where
+    F: NTTField + Serialize,
+    E: AbstractExtensionField<F> + Serialize,
+    H: Hash + Send + Sync,
+{
+    let expected_len = 1usize << params.total_vars;
+    if evals.len() != expected_len {
+        return Err(Error("fragmented evaluation length mismatch"));
+    }
+    let frag_len = 1usize << params.fragment_vars;
+    let fragments: Vec<Vec<F>> = evals.chunks_exact(frag_len).map(|c| c.to_vec()).collect();
+    commit_batch::<F, E, H>(&params.inner, fragments)
+}
+
+/// Prove `<f, weight_table> = claim` for a fragmented WHIR commitment using
+/// one joint-tree batched WHIR proof.
+pub fn prove_fragmented<F, E, H>(
+    params: &FragmentedParams<F, E>,
+    transcript: &mut Transcript<E>,
+    state: &BatchState<F, H>,
+    weight_table: &[E],
+    claim: E,
+) -> Result<FragmentedProof<F, E, H::Output>, Error>
+where
+    F: NTTField + Serialize,
+    E: AbstractExtensionField<F> + Serialize,
+    H: Hash + Send + Sync,
+{
+    let expected_len = 1usize << params.total_vars;
+    if weight_table.len() != expected_len || state.evals.len() != params.num_fragments {
+        return Err(Error("fragmented prover input mismatch"));
+    }
+    let frag_len = 1usize << params.fragment_vars;
+    let w_frags: Vec<Vec<E>> = weight_table
+        .chunks_exact(frag_len)
+        .map(|c| c.to_vec())
+        .collect();
+    let fragment_claims: Vec<E> = state
+        .evals
+        .iter()
+        .zip(&w_frags)
+        .map(|(f_frag, w_frag)| {
+            f_frag
+                .iter()
+                .zip(w_frag)
+                .fold(E::zero(), |acc, (&f, &w)| acc + E::from_base(f) * w)
+        })
+        .collect();
+    let sum_claims = fragment_claims
+        .iter()
+        .copied()
+        .fold(E::zero(), |a, b| a + b);
+    if sum_claims != claim {
+        return Err(Error("fragmented claims do not sum to target claim"));
+    }
+    transcript.append_message(b"WHIR fragmented claims v1", &(&fragment_claims, claim));
+    let batch_proof = prove_joint_batch::<F, E, H>(
+        &params.inner,
+        transcript,
+        state,
+        w_frags,
+        &fragment_claims,
+    )?;
+    Ok(FragmentedProof {
+        fragment_claims,
+        batch_proof,
+    })
+}
+
+/// Verify a `FragmentedProof` given a callback `eval_frag_weights(z_star)` returning
+/// `[w_frag_0(z*), ..., w_frag_{R-1}(z*)]`.
+pub fn verify_fragmented<F, E, H, W>(
+    params: &FragmentedParams<F, E>,
+    transcript: &mut Transcript<E>,
+    commitment: &Commitment<H::Output>,
+    claim: E,
+    proof: &FragmentedProof<F, E, H::Output>,
+    eval_frag_weights: W,
+) -> Result<(), Error>
+where
+    F: NTTField + Serialize,
+    E: AbstractExtensionField<F> + Serialize,
+    H: Hash + Send + Sync,
+    W: FnOnce(&[E]) -> Result<Vec<E>, Error>,
+{
+    if proof.fragment_claims.len() != params.num_fragments {
+        return Err(Error("unexpected fragment claim count"));
+    }
+    let sum_claims = proof
+        .fragment_claims
+        .iter()
+        .copied()
+        .fold(E::zero(), |a, b| a + b);
+    if sum_claims != claim {
+        return Err(Error("fragmented claims sum check failed"));
+    }
+    transcript.append_message(b"WHIR fragmented claims v1", &(&proof.fragment_claims, claim));
+    verify_joint_batch::<F, E, H, W>(
+        &params.inner,
+        transcript,
+        commitment,
+        &proof.fragment_claims,
+        &proof.batch_proof,
+        eval_frag_weights,
+    )
+}
+
+/// Zero-knowledge masked WHIR prover state: commits a witness polynomial `f`
+/// padded with a uniform random half (variable `X_{m_0}` = 1) to hide evaluations
+/// under coset queries, paired with a fresh blinding polynomial during opening.
+pub struct ZkState<F, H: Hash + Send + Sync> {
+    /// Underlying `(m_0 + 1)`-variable WHIR state (`[f_evals || random_mask]`).
+    pub inner: State<F, H>,
+}
+
+impl<F, H: Hash + Send + Sync> ZkState<F, H> {
+    /// Public hiding Merkle commitment root.
+    pub fn commitment(&self) -> Commitment<H::Output> {
+        self.inner.commitment()
+    }
+}
+
+/// Zero-knowledge WHIR opening proof: commits a fresh blinding polynomial `g`,
+/// reveals `<g, w>` masked, and proves `<f + rho * g, w>` via WHIR.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct ZkProof<F, E, O> {
+    /// Merkle root of the fresh blinding polynomial `g`.
+    pub mask_root: O,
+    /// Blinding evaluation `sigma_g = <g, (w, 0)>`.
+    pub mask_claim: E,
+    /// Single WHIR proof on the masked linear combination `f_zk + rho * g_zk`.
+    pub whir_proof: MultiRootProof<F, E, O>,
+}
+
+/// Commit a `2^{m_0}` witness polynomial with uniform random base-field padding
+/// into a `(m_0 + 1)`-variable WHIR commitment (`params_zk.num_vars == m_0 + 1`).
+pub fn commit_zk<F, E, H, R>(
+    params_zk: &Parameters<F, E>,
+    evals: &[F],
+    rng: &mut R,
+) -> Result<(Commitment<H::Output>, ZkState<F, H>), Error>
+where
+    F: NTTField + Serialize,
+    E: AbstractExtensionField<F> + Serialize,
+    H: Hash + Send + Sync,
+    R: rand::Rng + rand::CryptoRng,
+{
+    if params_zk.num_vars == 0 {
+        return Err(Error("ZK WHIR requires at least 1 variable"));
+    }
+    let half = 1usize << (params_zk.num_vars - 1);
+    if evals.len() != half {
+        return Err(Error("ZK witness length mismatch"));
+    }
+    let mut padded = Vec::with_capacity(half * 2);
+    padded.extend_from_slice(evals);
+    for _ in 0..half {
+        let r: u64 = rng.random();
+        padded.push(F::from(r as usize));
+    }
+    let (comm, inner) = commit::<F, E, H>(params_zk, padded)?;
+    Ok((comm, ZkState { inner }))
+}
+
+/// Prove `<f, weight_table> = claim` with zero-knowledge sumcheck + oracle masking.
+pub fn prove_zk<F, E, H, R>(
+    params_zk: &Parameters<F, E>,
+    transcript: &mut Transcript<E>,
+    state: &ZkState<F, H>,
+    weight_table: &[E],
+    claim: E,
+    rng: &mut R,
+) -> Result<ZkProof<F, E, H::Output>, Error>
+where
+    F: NTTField + Serialize,
+    E: AbstractExtensionField<F> + Serialize,
+    H: Hash + Send + Sync,
+    R: rand::Rng + rand::CryptoRng,
+{
+    let full_len = 1usize << params_zk.num_vars;
+    let half = full_len / 2;
+    if weight_table.len() != half {
+        return Err(Error("ZK weight length mismatch"));
+    }
+    let mut mask_evals = Vec::with_capacity(full_len);
+    for _ in 0..full_len {
+        let r: u64 = rng.random();
+        mask_evals.push(F::from(r as usize));
+    }
+    let (mask_comm, mask_state) = commit::<F, E, H>(params_zk, mask_evals)?;
+
+    let mut padded_w = vec![E::zero(); full_len];
+    padded_w[..half].copy_from_slice(weight_table);
+
+    let mask_claim: E = mask_state.evals[..half]
+        .iter()
+        .zip(weight_table)
+        .fold(E::zero(), |acc, (&m, &w)| acc + E::from_base(m) * w);
+
+    transcript.append_message(b"WHIR ZK mask v1", &(mask_comm.root, mask_claim));
+    let whir_proof = prove_multi_root::<F, E, H>(
+        params_zk,
+        transcript,
+        &[&state.inner, &mask_state],
+        vec![padded_w.clone(), padded_w],
+        &[claim, mask_claim],
+    )?;
+    Ok(ZkProof {
+        mask_root: mask_comm.root,
+        mask_claim,
+        whir_proof,
+    })
+}
+
+/// Verify a `ZkProof` given a callback `eval_w(z_prefix)` evaluating the original
+/// `m_0`-variable weight polynomial at `z_star[0..m_0]`.
+pub fn verify_zk<F, E, H, W>(
+    params_zk: &Parameters<F, E>,
+    transcript: &mut Transcript<E>,
+    commitment: &Commitment<H::Output>,
+    claim: E,
+    proof: &ZkProof<F, E, H::Output>,
+    eval_w: W,
+) -> Result<(), Error>
+where
+    F: NTTField + Serialize,
+    E: AbstractExtensionField<F> + Serialize,
+    H: Hash + Send + Sync,
+    W: FnOnce(&[E]) -> Result<E, Error>,
+{
+    transcript.append_message(b"WHIR ZK mask v1", &(proof.mask_root, proof.mask_claim));
+    let mask_comm = Commitment {
+        root: proof.mask_root,
+    };
+    let m0 = params_zk.num_vars - 1;
+    verify_multi_root::<F, E, H, _>(
+        params_zk,
+        transcript,
+        &[commitment.clone(), mask_comm],
+        &[claim, proof.mask_claim],
+        &proof.whir_proof,
+        |z_star| {
+            // Padded weight is (1 - z_star[m0]) * w(z_star[0..m0]).
+            let w_val = (E::one() - z_star[m0]) * eval_w(&z_star[..m0])?;
+            Ok(vec![w_val, w_val])
+        },
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2818,5 +3198,111 @@ mod tests {
             )
             .is_err()
         );
+    }
+
+    #[test]
+    fn whir_pow_grinding_fragmented_and_zk() {
+        use rand::{SeedableRng, rngs::StdRng};
+
+        // 1. PoW grinding (12 bits for fast unit test).
+        let m0 = 10;
+        let params_pow = Parameters::<F, E4>::new(m0, 4, 24)
+            .unwrap()
+            .with_pow_bits(12)
+            .unwrap();
+        let n = 1usize << m0;
+        let evals: Vec<F> = (0..n).map(|i| F::new((i as u64 * 19 + 5) % 997)).collect();
+        let (comm, state) = commit::<F, E4, Sha512>(&params_pow, evals.clone()).unwrap();
+        let weights: Vec<E4> = (0..n)
+            .map(|i| E4::from_base(F::new((i as u64 * 29 + 11) % 1009)))
+            .collect();
+        let claim: E4 = evals
+            .iter()
+            .zip(&weights)
+            .fold(E4::zero(), |acc, (&f, &w)| acc + E4::from_base(f) * w);
+
+        let mut pt = Transcript::<E4>::new_direct_extension::<F>();
+        let proof = prove::<F, E4, Sha512>(&params_pow, &mut pt, &state, weights.clone(), claim)
+            .unwrap();
+        let mut vt = Transcript::<E4>::new_direct_extension::<F>();
+        verify::<F, E4, Sha512, _>(&params_pow, &mut vt, &comm, claim, &proof, |alphas| {
+            let mut cur = weights.clone();
+            for &a in alphas {
+                let half = cur.len() / 2;
+                for i in 0..half {
+                    cur[i] = cur[2 * i] + a * (cur[2 * i + 1] - cur[2 * i]);
+                }
+                cur.truncate(half);
+            }
+            Ok(cur)
+        })
+        .expect("verify PoW proof");
+
+        // Tampered PoW nonce must reject.
+        let mut bad_pow = proof.clone();
+        bad_pow.pow_nonce = bad_pow.pow_nonce.wrapping_add(1);
+        let mut vt_bad = Transcript::<E4>::new_direct_extension::<F>();
+        assert!(
+            verify::<F, E4, Sha512, _>(&params_pow, &mut vt_bad, &comm, claim, &bad_pow, |_| {
+                Ok(vec![])
+            })
+            .is_err()
+        );
+
+        // 2. Fragmented WHIR (Shred-to-Shine 2025-1354 + WHIR): split m0=10 into 4 fragments of m_frag=8.
+        let fparams = FragmentedParams::<F, E4>::new(10, 8, 4, 24).unwrap();
+        let (fcomm, fstate) = commit_fragmented::<F, E4, Sha512>(&fparams, &evals).unwrap();
+        let mut fpt = Transcript::<E4>::new_direct_extension::<F>();
+        let fproof =
+            prove_fragmented::<F, E4, Sha512>(&fparams, &mut fpt, &fstate, &weights, claim)
+                .unwrap();
+        let mut fvt = Transcript::<E4>::new_direct_extension::<F>();
+        verify_fragmented::<F, E4, Sha512, _>(
+            &fparams,
+            &mut fvt,
+            &fcomm,
+            claim,
+            &fproof,
+            |z_star| {
+                let frag_len = 1usize << 8;
+                let mut out = Vec::with_capacity(4);
+                for chunk in weights.chunks_exact(frag_len) {
+                    let mut cur = chunk.to_vec();
+                    for &z in z_star {
+                        let half = cur.len() / 2;
+                        for i in 0..half {
+                            cur[i] = cur[2 * i] + z * (cur[2 * i + 1] - cur[2 * i]);
+                        }
+                        cur.truncate(half);
+                    }
+                    out.push(cur[0]);
+                }
+                Ok(out)
+            },
+        )
+        .expect("verify fragmented WHIR");
+
+        // 3. Zero-Knowledge WHIR (masked commitment + masked sumcheck/opening).
+        let params_zk = Parameters::<F, E4>::new(m0 + 1, 4, 24).unwrap();
+        let mut rng = StdRng::seed_from_u64(12345);
+        let (zk_comm, zk_state) =
+            commit_zk::<F, E4, Sha512, _>(&params_zk, &evals, &mut rng).unwrap();
+        let mut zpt = Transcript::<E4>::new_direct_extension::<F>();
+        let zk_proof =
+            prove_zk::<F, E4, Sha512, _>(&params_zk, &mut zpt, &zk_state, &weights, claim, &mut rng)
+                .unwrap();
+        let mut zvt = Transcript::<E4>::new_direct_extension::<F>();
+        verify_zk::<F, E4, Sha512, _>(&params_zk, &mut zvt, &zk_comm, claim, &zk_proof, |z_pref| {
+            let mut cur = weights.clone();
+            for &z in z_pref {
+                let half = cur.len() / 2;
+                for i in 0..half {
+                    cur[i] = cur[2 * i] + z * (cur[2 * i + 1] - cur[2 * i]);
+                }
+                cur.truncate(half);
+            }
+            Ok(cur[0])
+        })
+        .expect("verify ZK WHIR");
     }
 }
