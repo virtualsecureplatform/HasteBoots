@@ -19,6 +19,8 @@ pub mod pipfri;
 pub mod rolling_fri;
 /// utils, mainly used to implement linear time encodable code now
 pub mod utils;
+/// WHIR Reed-Solomon proximity testing and multilinear PCS (refs/2024-1586.pdf).
+pub mod whir;
 
 use algebra::{AbstractExtensionField, Field, MultilinearExtension};
 use helper::Transcript;

@@ -18,6 +18,8 @@ pub enum Backend {
     PolyfrimDictionary,
     /// Fragmented PipFRI with an unmasked virtual initial word and shared queries.
     FragmentedPipfriVirtual,
+    /// Matrix-weighted WHIR PCS (refs/2024-1586.pdf, Construction 5.1 + 5.5).
+    Whir,
 }
 
 /// One trusted source/helper geometry, in the canonical four-role order.
@@ -290,6 +292,37 @@ impl ClassicalProfile {
                     cap,
                 )
                 .map_err(|_| "unsupported virtual fragmented geometry or domain")
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(ProfileParameters {
+            profile: self.clone(),
+            roles: roles.try_into().map_err(|_| "role count")?,
+        })
+    }
+    /// Construct all four WHIR canonical PCS parameter sets with the bound basis.
+    pub fn whir_parameters<F, E>(
+        &self,
+    ) -> Result<ProfileParameters<crate::matrix_weighted::whir::Parameters<F, E>>, &'static str>
+    where
+        F: NTTField + Serialize,
+        E: AbstractExtensionField<F> + Serialize,
+    {
+        self.validate_field::<F, E>()?;
+        if self.specification.backend != Backend::Whir {
+            return Err("profile backend mismatch");
+        }
+        let roles = self
+            .specification
+            .roles
+            .iter()
+            .map(|role| {
+                crate::matrix_weighted::whir::Parameters::<F, E>::new(
+                    role.num_vars,
+                    role.width,
+                    self.specification.blowup,
+                    role.queries,
+                )
+                .map_err(|_| "unsupported WHIR geometry or domain")
             })
             .collect::<Result<Vec<_>, _>>()?;
         Ok(ProfileParameters {

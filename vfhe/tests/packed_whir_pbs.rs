@@ -1,0 +1,122 @@
+use algebra::{AsInto, Field, Goldilocks, GoldilocksExtension3};
+use pcs::classical_profile::{Backend, ClassicalProfile, Role, Specification};
+use rand::{SeedableRng, rngs::StdRng};
+use snarks::packed_pbs::{self as pbs, canonical::classical};
+use std::time::Instant;
+use vfhe::{Decryptor, Encryptor, bfhe::Evaluator};
+
+#[path = "common/canonical_pbs.rs"]
+mod fixture;
+
+type F = Goldilocks;
+type E = GoldilocksExtension3;
+
+#[test]
+fn goldilocks_whir_128bit_nand_pbs_end_to_end() {
+    let width = 4usize;
+    let cfg = pbs::Config::new::<F>(32, 21, 8, 5, 1, 1).unwrap();
+    let roles = cfg.variables(width).unwrap().map(|num_vars| Role {
+        num_vars,
+        width,
+        // 128-bit Johnson-bound WHIR schedule at blowup = 8 (rho_0 = 1/8):
+        // t_0 = 90, t_1 = 45, t_2 = 30, ...
+        queries: 90,
+        left_vars: None,
+        block_width: None,
+    });
+    let specification = Specification {
+        backend: Backend::Whir,
+        roles,
+        blowup: 8,
+        fragment_vars: None,
+    };
+    let profile = ClassicalProfile::new_atomic_columns::<F, E>(specification).unwrap();
+    let bundle = profile.whir_parameters::<F, E>().unwrap();
+
+    let sk = fixture::secret::<F>(42);
+    let encryptor = Encryptor::new(sk.clone());
+    let decryptor = Decryptor::new(sk.clone());
+    let evaluator =
+        Evaluator::from_public_evaluation_key(Evaluator::new(&sk).public_evaluation_key());
+
+    let t_pre = Instant::now();
+    let setup = classical::preprocess::<F, E, _, _>(
+        &bundle,
+        cfg,
+        evaluator.binary_bootstrap_key().unwrap(),
+        evaluator.rlwe_key_switching_key().unwrap().as_slice(),
+        &mut StdRng::seed_from_u64(94),
+    )
+    .unwrap();
+    let pre_ms = t_pre.elapsed().as_secs_f64() * 1e3;
+    let expected = setup.verifier();
+
+    for (left, right) in [(0usize, 0usize), (0, 1), (1, 0), (1, 1)] {
+        let x = encryptor.encrypt(left.as_into());
+        let y = encryptor.encrypt(right.as_into());
+        let (out, trace) = evaluator.nand(&x, &y);
+        let value: <F as Field>::Value = (1 - left * right).as_into();
+        assert_eq!(decryptor.decrypt_with_noise(&out).0, value);
+        let statement = pbs::Statement {
+            left_a: x.a(),
+            left_b: x.b(),
+            right_a: y.a(),
+            right_b: y.b(),
+            output_a: out.a(),
+            output_b: out.b(),
+        };
+
+        let t_prove = Instant::now();
+        let proof = classical::prove::<F, E, _, _>(
+            &bundle,
+            &setup,
+            &statement,
+            &trace,
+            &mut StdRng::seed_from_u64(95),
+        )
+        .unwrap();
+        let prove_ms = t_prove.elapsed().as_secs_f64() * 1e3;
+        drop(trace);
+
+        let bytes = bincode::serde::encode_to_vec(&proof, bincode::config::standard()).unwrap();
+        let (decoded, used): (
+            classical::Proof<
+                F,
+                E,
+                pcs::matrix_weighted::whir::Proof<F, E, pcs::utils::hash::Digest512>,
+                pcs::matrix_weighted::whir::Proof<F, E, pcs::utils::hash::Digest512>,
+            >,
+            usize,
+        ) = bincode::serde::decode_from_slice(&bytes, bincode::config::standard()).unwrap();
+        assert_eq!(used, bytes.len());
+
+        let t_verify = Instant::now();
+        classical::verify::<F, E, _>(&bundle, &expected, &statement, &decoded).unwrap();
+        let verify_ms = t_verify.elapsed().as_secs_f64() * 1e3;
+
+        if left == 0 && right == 0 {
+            println!(
+                "[WHIR 128-bit NAND PBS] preprocess={:.1}ms, prove={:.1}ms, verify={:.1}ms, proof_size={} bytes ({:.2} MiB)",
+                pre_ms,
+                prove_ms,
+                verify_ms,
+                bytes.len(),
+                bytes.len() as f64 / (1024.0 * 1024.0)
+            );
+        }
+
+        // Tampered proof must fail verification.
+        let mut bad = bytes;
+        bad[0] ^= 1;
+        let (bad_decoded, _): (
+            classical::Proof<
+                F,
+                E,
+                pcs::matrix_weighted::whir::Proof<F, E, pcs::utils::hash::Digest512>,
+                pcs::matrix_weighted::whir::Proof<F, E, pcs::utils::hash::Digest512>,
+            >,
+            usize,
+        ) = bincode::serde::decode_from_slice(&bad, bincode::config::standard()).unwrap();
+        assert!(classical::verify::<F, E, _>(&bundle, &expected, &statement, &bad_decoded).is_err());
+    }
+}

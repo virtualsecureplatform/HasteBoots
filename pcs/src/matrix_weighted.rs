@@ -28,6 +28,8 @@ pub mod fragmented_pipfri;
 pub mod masked_polyfrim;
 /// Experimental non-hiding direct packed PolyFRIM canonical adapter.
 pub mod polyfrim;
+/// Matrix-weighted canonical PCS adapter backed by WHIR (refs/2024-1586.pdf).
+pub mod whir;
 
 /// Invalid parameters or a rejected matrix-weighted opening.
 #[derive(Debug, thiserror::Error)]
@@ -1058,7 +1060,7 @@ mod atomic_columns_tests {
         }
     }
     fn check<F: NTTField>() {
-        for (domain, count) in [(2, 64), (32, 1), (32, 17), (128, 256)] {
+        for (domain, count) in [(2, 64), (32, 1), (32, 17), (32, 128), (128, 256)] {
             let mut actual = Transcript::<F>::new_classical_atomic_columns(&[77; 64]);
             let mut expected = Transcript::<F>::new_classical_atomic_columns(&[77; 64]);
             let columns = sample_columns(&mut actual, domain, count);
