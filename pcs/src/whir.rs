@@ -318,6 +318,9 @@ pub struct RoundProof<E, O> {
     pub ext_openings: Vec<ExtBlockOpening<E, O>>,
     /// `k_i`-round sumcheck polynomials for round `i`.
     pub sumcheck: Vec<SumcheckPoly<E>>,
+    /// Per-round PoW grinding nonce bound immediately before round `i - 1` coset queries
+    /// (`0` when `pow_bits == 0`).
+    pub pow_nonce: u64,
 }
 
 /// Complete WHIR proof (Construction 5.1).
@@ -417,9 +420,6 @@ where
         0,
     );
 
-    // Optional Fiat-Shamir PoW grinding before coset queries.
-    let pow_nonce = grind_pow::<H, E>(transcript, params.pow_bits);
-
     let num_rounds = params.num_rounds();
     let mut base_openings = Vec::new();
     let mut rounds = Vec::with_capacity(num_rounds.saturating_sub(1));
@@ -452,6 +452,9 @@ where
         let z_ood = sample_ext_challenge::<F, E>(transcript, b"WHIR ood point v1");
         let y_ood = eval_multilinear_at_pow(&f_evals, z_ood, m_i);
         transcript.append_message(b"WHIR ood eval v1", &(round as u64, y_ood));
+
+        // Per-round Fiat-Shamir PoW grinding immediately before coset query sampling (`2024-1586.pdf` Sec. 5.1.3).
+        let round_pow_nonce = grind_pow::<H, E>(transcript, params.pow_bits);
 
         // Sample t_{i-1} coset block indices in previous domain and shift gamma_i.
         let prev_k = params.folding_factors[round - 1];
@@ -543,6 +546,7 @@ where
             ood_eval: y_ood,
             ext_openings,
             sumcheck: sumcheck_i,
+            pow_nonce: round_pow_nonce,
         });
 
         prev_alphas = alphas_i;
@@ -553,6 +557,9 @@ where
     // Final polynomial f_M sent in the clear.
     let final_poly = f_evals;
     transcript.append_message(b"WHIR final poly v1", &final_poly);
+
+    // Final-round PoW grinding immediately before final coset queries.
+    let pow_nonce = grind_pow::<H, E>(transcript, params.pow_bits);
 
     // Final coset queries against the last committed oracle (round M - 1).
     let last_round = num_rounds - 1;
@@ -641,7 +648,6 @@ where
     let k0 = params.folding_factors[0];
     let mut prev_alphas =
         verify_sumcheck_rounds(transcript, &proof.initial_sumcheck, &mut sigma, k0, 0)?;
-    verify_pow::<H, E>(transcript, params.pow_bits, proof.pow_nonce)?;
     let mut all_alphas = prev_alphas.clone();
 
     let mut prev_root = commitment.root;
@@ -655,6 +661,7 @@ where
         transcript.append_message(b"WHIR round root v1", &(round as u64, rp.root));
         let z_ood = sample_ext_challenge::<F, E>(transcript, b"WHIR ood point v1");
         transcript.append_message(b"WHIR ood eval v1", &(round as u64, rp.ood_eval));
+        verify_pow::<H, E>(transcript, params.pow_bits, rp.pow_nonce)?;
 
         let prev_k = params.folding_factors[round - 1];
         let prev_domain_bits = params.domain_bits(round - 1);
@@ -748,6 +755,7 @@ where
 
     // Final polynomial f_M.
     transcript.append_message(b"WHIR final poly v1", &proof.final_poly);
+    verify_pow::<H, E>(transcript, params.pow_bits, proof.pow_nonce)?;
 
     // Final coset queries against the last committed oracle (round M - 1).
     let last_round = num_rounds - 1;
@@ -1990,6 +1998,7 @@ where
             ood_eval: y_ood,
             ext_openings,
             sumcheck: sumcheck_i,
+            pow_nonce: 0,
         });
 
         prev_alphas = alphas_i;
@@ -2746,6 +2755,7 @@ where
             ood_eval: y_ood,
             ext_openings,
             sumcheck: sumcheck_i,
+            pow_nonce: 0,
         });
 
         prev_alphas = alphas_i;
@@ -3114,7 +3124,8 @@ where
     Ok(())
 }
 
-fn leading_zero_bits(bytes: &[u8]) -> usize {
+/// Count leading zero bits in a big-endian byte digest (for Fiat-Shamir PoW verification).
+pub fn leading_zero_bits(bytes: &[u8]) -> usize {
     let mut zeros = 0usize;
     for &b in bytes {
         if b == 0 {
@@ -3127,24 +3138,75 @@ fn leading_zero_bits(bytes: &[u8]) -> usize {
     zeros
 }
 
-fn grind_pow<H: Hash, E: Field>(transcript: &mut Transcript<E>, pow_bits: usize) -> u64 {
+/// Pure predicate checking that `digest` has at least `pow_bits` leading zero bits.
+pub fn check_pow_digest(digest: &[u8], pow_bits: usize) -> bool {
+    leading_zero_bits(digest) >= pow_bits
+}
+
+fn grind_pow_chunk<H: Hash>(seed: &[u8; 32], start_nonce: u64, batches_of_8: usize, pow_bits: usize) -> Option<u64> {
+    let mut bufs = [[0u8; 40]; 8];
+    for buf in &mut bufs {
+        buf[..32].copy_from_slice(seed);
+    }
+    for b in 0..batches_of_8 {
+        let base = start_nonce.wrapping_add((b * 8) as u64);
+        for lane in 0..8 {
+            bufs[lane][32..40].copy_from_slice(&base.wrapping_add(lane as u64).to_le_bytes());
+        }
+        let slices: [&[u8]; 8] = [
+            &bufs[0], &bufs[1], &bufs[2], &bufs[3], &bufs[4], &bufs[5], &bufs[6], &bufs[7],
+        ];
+        let digests = H::hash_8x(slices);
+        for lane in 0..8 {
+            if check_pow_digest(digests[lane].as_ref(), pow_bits) {
+                return Some(base.wrapping_add(lane as u64));
+            }
+        }
+    }
+    None
+}
+
+fn grind_pow<H: Hash + Send + Sync, E: Field>(transcript: &mut Transcript<E>, pow_bits: usize) -> u64 {
     if pow_bits == 0 {
         return 0;
     }
     let mut seed = [0u8; 32];
     transcript.get_challenge_bytes(b"WHIR PoW seed v1", &mut seed);
-    let mut nonce = 0u64;
-    loop {
-        let mut hasher = H::new();
-        hasher.update_hash_value(&seed);
-        hasher.update_hash_value(&nonce.to_le_bytes());
-        let digest = hasher.output_reset();
-        if leading_zero_bits(digest.as_ref()) >= pow_bits {
-            transcript.append_message(b"WHIR PoW nonce v1", &nonce);
-            return nonce;
+    let nonce = if pow_bits <= 13 {
+        let mut base = 0u64;
+        loop {
+            if let Some(hit) = grind_pow_chunk::<H>(&seed, base, 64, pow_bits) {
+                break hit;
+            }
+            base = base.wrapping_add(512);
         }
-        nonce = nonce.wrapping_add(1);
-    }
+    } else {
+        use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+        let found = AtomicBool::new(false);
+        let winning = AtomicU64::new(0);
+        let chunk_size = 4096u64;
+        let num_threads = rayon::current_num_threads().max(1) as u64;
+        let mut wave_base = 0u64;
+        loop {
+            (0..num_threads * 4).into_par_iter().for_each(|t| {
+                if found.load(Ordering::Relaxed) {
+                    return;
+                }
+                let start = wave_base.wrapping_add(t * chunk_size);
+                if let Some(hit) = grind_pow_chunk::<H>(&seed, start, (chunk_size / 8) as usize, pow_bits) {
+                    if !found.swap(true, Ordering::AcqRel) {
+                        winning.store(hit, Ordering::Release);
+                    }
+                }
+            });
+            if found.load(Ordering::Acquire) {
+                break winning.load(Ordering::Acquire);
+            }
+            wave_base = wave_base.wrapping_add(num_threads * 4 * chunk_size);
+        }
+    };
+    transcript.append_message(b"WHIR PoW nonce v1", &nonce);
+    nonce
 }
 
 fn verify_pow<H: Hash, E: Field>(
@@ -3161,7 +3223,7 @@ fn verify_pow<H: Hash, E: Field>(
     hasher.update_hash_value(&seed);
     hasher.update_hash_value(&nonce.to_le_bytes());
     let digest = hasher.output_reset();
-    if leading_zero_bits(digest.as_ref()) < pow_bits {
+    if !check_pow_digest(digest.as_ref(), pow_bits) {
         return Err(Error("invalid WHIR PoW grinding nonce"));
     }
     transcript.append_message(b"WHIR PoW nonce v1", &nonce);
@@ -3552,6 +3614,12 @@ where
             num_rows,
             inner,
         })
+    }
+
+    /// Enable per-round Fiat-Shamir PoW grinding (`pow_bits` leading zero bits on SHA-512).
+    pub fn with_pow_bits(mut self, pow_bits: usize) -> Result<Self, Error> {
+        self.inner = self.inner.with_pow_bits(pow_bits)?;
+        Ok(self)
     }
 
     /// Cryptographic digest binding all trusted LiftWHIR parameters and fields.
@@ -4037,7 +4105,6 @@ where
     let k0 = inner.folding_factors[0];
     let (initial_sumcheck, mut prev_alphas) =
         prove_sumcheck_rounds(transcript, &mut f_evals, &mut row_weights, &mut sigma, k0, 0);
-    let pow_nonce = grind_pow::<H, E>(transcript, inner.pow_bits);
 
     let num_rounds = inner.num_rounds();
     let mut column_openings = Vec::new();
@@ -4068,6 +4135,7 @@ where
         let z_ood = sample_ext_challenge::<F, E>(transcript, b"WHIR ood point v1");
         let y_ood = eval_multilinear_at_pow(&f_evals, z_ood, m_i);
         transcript.append_message(b"WHIR ood eval v1", &(round as u64, y_ood));
+        let round_pow_nonce = grind_pow::<H, E>(transcript, inner.pow_bits);
 
         let prev_k = inner.folding_factors[round - 1];
         let prev_domain_bits = inner.domain_bits(round - 1);
@@ -4162,6 +4230,7 @@ where
             ood_eval: y_ood,
             ext_openings,
             sumcheck: sumcheck_i,
+            pow_nonce: round_pow_nonce,
         });
 
         prev_alphas = alphas_i;
@@ -4171,6 +4240,7 @@ where
 
     let final_poly = f_evals;
     transcript.append_message(b"WHIR final poly v1", &final_poly);
+    let pow_nonce = grind_pow::<H, E>(transcript, inner.pow_bits);
 
     let last_round = num_rounds - 1;
     let last_k = inner.folding_factors[last_round];
@@ -4281,7 +4351,6 @@ where
     let k0 = inner.folding_factors[0];
     let mut prev_alphas =
         verify_sumcheck_rounds(transcript, &proof.initial_sumcheck, &mut sigma, k0, 0)?;
-    verify_pow::<H, E>(transcript, inner.pow_bits, proof.pow_nonce)?;
     let mut all_alphas = prev_alphas.clone();
 
     let mut prev_root = proof.tree_root;
@@ -4295,6 +4364,7 @@ where
         transcript.append_message(b"WHIR round root v1", &(round as u64, rp.root));
         let z_ood = sample_ext_challenge::<F, E>(transcript, b"WHIR ood point v1");
         transcript.append_message(b"WHIR ood eval v1", &(round as u64, rp.ood_eval));
+        verify_pow::<H, E>(transcript, inner.pow_bits, rp.pow_nonce)?;
 
         let prev_k = inner.folding_factors[round - 1];
         let prev_domain_bits = inner.domain_bits(round - 1);
@@ -4397,6 +4467,7 @@ where
     }
 
     transcript.append_message(b"WHIR final poly v1", &proof.final_poly);
+    verify_pow::<H, E>(transcript, inner.pow_bits, proof.pow_nonce)?;
 
     let last_round = num_rounds - 1;
     let last_k = inner.folding_factors[last_round];
@@ -4714,7 +4785,6 @@ where
     let k0 = inner.folding_factors[0];
     let (initial_sumcheck, mut prev_alphas) =
         prove_sumcheck_rounds(transcript, &mut f_evals, &mut row_weights, &mut sigma, k0, 0);
-    let pow_nonce = grind_pow::<H, E>(transcript, inner.pow_bits);
 
     let num_rounds = inner.num_rounds();
     let mut column_values: Vec<Vec<Vec<F>>> = Vec::new();
@@ -4746,6 +4816,7 @@ where
         let z_ood = sample_ext_challenge::<F, E>(transcript, b"WHIR ood point v1");
         let y_ood = eval_multilinear_at_pow(&f_evals, z_ood, m_i);
         transcript.append_message(b"WHIR ood eval v1", &(round as u64, y_ood));
+        let round_pow_nonce = grind_pow::<H, E>(transcript, inner.pow_bits);
 
         let prev_k = inner.folding_factors[round - 1];
         let prev_domain_bits = inner.domain_bits(round - 1);
@@ -4865,6 +4936,7 @@ where
             ood_eval: y_ood,
             ext_openings,
             sumcheck: sumcheck_i,
+            pow_nonce: round_pow_nonce,
         });
 
         prev_alphas = alphas_i;
@@ -4874,6 +4946,7 @@ where
 
     let final_poly = f_evals;
     transcript.append_message(b"WHIR final poly v1", &final_poly);
+    let pow_nonce = grind_pow::<H, E>(transcript, inner.pow_bits);
 
     let last_round = num_rounds - 1;
     let last_k = inner.folding_factors[last_round];
@@ -5029,7 +5102,6 @@ where
     let k0 = inner.folding_factors[0];
     let mut prev_alphas =
         verify_sumcheck_rounds(transcript, &proof.initial_sumcheck, &mut sigma, k0, 0)?;
-    verify_pow::<H, E>(transcript, inner.pow_bits, proof.pow_nonce)?;
     let mut all_alphas = prev_alphas.clone();
 
     let mut prev_root = H::Output::default();
@@ -5043,6 +5115,7 @@ where
         transcript.append_message(b"WHIR round root v1", &(round as u64, rp.root));
         let z_ood = sample_ext_challenge::<F, E>(transcript, b"WHIR ood point v1");
         transcript.append_message(b"WHIR ood eval v1", &(round as u64, rp.ood_eval));
+        verify_pow::<H, E>(transcript, inner.pow_bits, rp.pow_nonce)?;
 
         let prev_k = inner.folding_factors[round - 1];
         let prev_domain_bits = inner.domain_bits(round - 1);
@@ -5203,6 +5276,7 @@ where
     }
 
     transcript.append_message(b"WHIR final poly v1", &proof.final_poly);
+    verify_pow::<H, E>(transcript, inner.pow_bits, proof.pow_nonce)?;
 
     let last_round = num_rounds - 1;
     let last_k = inner.folding_factors[last_round];

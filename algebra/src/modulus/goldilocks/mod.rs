@@ -136,8 +136,8 @@ fn reduce96((x_lo, x_hi): (u64, u32)) -> u64 {
 
 /// Reduces to a 64-bit value. The result might not be in canonical form; it could be in between the
 /// field order and `2^64`.
-#[inline]
-fn reduce128(x: u128) -> u64 {
+#[inline(always)]
+pub(crate) fn reduce128(x: u128) -> u64 {
     let (x_lo, x_hi) = split(x); // This is a no-op
     let x_hi_hi = x_hi >> 32;
     let x_hi_lo = x_hi & EPSILON;
@@ -148,6 +148,15 @@ fn reduce128(x: u128) -> u64 {
     }
     let t1 = x_hi_lo * EPSILON;
     unsafe { add_no_canonicalize_trashing_input(t0, t1) }
+}
+
+/// Reduces `lo + 2^128 * hi` modulo `P` (requires `hi < 2^31`).
+/// Uses `2^128 = 2^32 * 2^96 ≡ -2^32 (mod P)`.
+#[inline(always)]
+pub(crate) fn reduce160(lo: u128, hi: u64) -> u64 {
+    use crate::reduce::SubReduce;
+    let lo_r = reduce128(lo);
+    lo_r.sub_reduce(hi << 32, GoldilocksModulus)
 }
 
 #[inline]

@@ -40,14 +40,24 @@ fn main() {
     let width = 4usize;
     let blowup = 4usize;
     let use_johnson = std::env::args().any(|a| a == "--johnson");
-    // Lean-certified unconditional 128-bit Beyond-Johnson schedule (`2026-2056.pdf`, Prop. C.2: t0=124)
-    // vs Johnson-bound schedule (`t0=146`).
-    let queries = if use_johnson { 146usize } else { 124usize };
+    let no_pow = std::env::args().any(|a| a == "--no-pow");
+    let use_zk = std::env::args().any(|a| a == "--zk");
+    // Lean-certified unconditional 128-bit schedules:
+    // - Default: Beyond-Johnson (`2026-2056.pdf`, Prop. C.2) + 18-bit per-round SHA-512 PoW (`t0=108`)
+    // - --no-pow: Beyond-Johnson without PoW (`t0=124`)
+    // - --johnson: Johnson bound without PoW (`t0=146`)
+    let (queries, pow_bits) = if use_johnson {
+        (146usize, 0usize)
+    } else if no_pow {
+        (124usize, 0usize)
+    } else {
+        (108usize, 18usize)
+    };
     let cfg = pbs::Config::new::<F>(1024, 728, 8, 5, 1, 1).unwrap();
     let dims = cfg.variables(width).unwrap();
     println!(
-        "=== Native 128-bit Goldilocks TFHE PBS (N=1024, lwe=728, width={}, dims={:?}, B={}, t0={}) ===",
-        width, dims, blowup, queries
+        "=== Native 128-bit Goldilocks TFHE PBS (N=1024, lwe=728, width={}, dims={:?}, B={}, t0={}, pow_bits={}, zk={}) ===",
+        width, dims, blowup, queries, pow_bits, use_zk
     );
 
     let roles = dims.map(|num_vars| Role {
@@ -64,7 +74,13 @@ fn main() {
         fragment_vars: None,
     };
     let profile = ClassicalProfile::new_atomic_columns::<F, E4>(specification).unwrap();
-    let bundle = profile.whir_parameters::<F, E4>().unwrap();
+    let bundle = if pow_bits > 0 {
+        profile
+            .whir_parameters_with_pow_bits::<F, E4>(pow_bits)
+            .unwrap()
+    } else {
+        profile.whir_parameters::<F, E4>().unwrap()
+    };
 
     let native_params = *GOLDILOCKS_BINARY_128_BITS_PARAMETERS;
     let sk = SecretKeyPack::with_rng(native_params, Prg::from_seed(Block::from([42u8; 16])));
@@ -147,6 +163,39 @@ fn main() {
         let t_verify = Instant::now();
         classical::verify::<F, E4, _>(&bundle, &expected, &statement, &decoded).unwrap();
         (prove_s, bytes, t_verify.elapsed().as_secs_f64(), "v12 LiftWHIR")
+    } else if use_zk {
+        let t_prove = Instant::now();
+        let proof = classical::prove_gkr_zk_with_statistics::<F, E4, _, _>(
+            &bundle,
+            &setup,
+            &statement,
+            &trace,
+            &mut StdRng::seed_from_u64(951),
+            &mut stats,
+        )
+        .unwrap();
+        let prove_s = t_prove.elapsed().as_secs_f64();
+        drop(trace);
+        let bytes = bincode::serde::encode_to_vec(&proof, bincode::config::standard()).unwrap();
+        let (decoded, used): (
+            classical::GkrZkProof<
+                F,
+                E4,
+                pcs::matrix_weighted::whir::Proof<F, E4, pcs::utils::hash::Digest512>,
+                pcs::matrix_weighted::whir::Proof<F, E4, pcs::utils::hash::Digest512>,
+                pcs::matrix_weighted::whir::MultiRootProof<F, E4, pcs::utils::hash::Digest512>,
+            >,
+            usize,
+        ) = bincode::serde::decode_from_slice(&bytes, bincode::config::standard()).unwrap();
+        assert_eq!(used, bytes.len());
+        let t_verify = Instant::now();
+        classical::verify_gkr_zk::<F, E4, _>(&bundle, &expected, &statement, &decoded).unwrap();
+        (
+            prove_s,
+            bytes,
+            t_verify.elapsed().as_secs_f64(),
+            "v14 LiftWHIR+LogUp-GKR+ZK",
+        )
     } else {
         let t_prove = Instant::now();
         let proof = classical::prove_gkr_with_statistics::<F, E4, _, _>(
@@ -199,10 +248,11 @@ fn main() {
     );
 
     println!(
-        "[Native WHIR PBS ({}, GoldilocksExtension4, B={}, t0={})] preprocess={:.2}s, prove={:.2}s, verify={:.2}s, proof_size={} bytes ({:.2} MiB), peak_rss={:.1} MiB",
+        "[Native WHIR PBS ({}, GoldilocksExtension4, B={}, t0={}, pow_bits={})] preprocess={:.2}s, prove={:.2}s, verify={:.2}s, proof_size={} bytes ({:.2} MiB), peak_rss={:.1} MiB",
         mode_label,
         blowup,
         queries,
+        pow_bits,
         pre_s,
         prove_s,
         verify_s,

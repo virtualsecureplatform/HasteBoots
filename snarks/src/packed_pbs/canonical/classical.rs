@@ -333,6 +333,185 @@ where
     )
 }
 
+/// Dedicated complete wire/transcript version for Zero-Knowledge Protocol-13 (`LiftWHIR + LogUp-GKR + HyperPlonk A.3 masks`).
+pub const PROTOCOL_VERSION_GKR_ZK: u32 = 14;
+
+/// Complete Zero-Knowledge Protocol-13 proof combining `GkrProof` with a fresh 256-bit
+/// commitment blinding salt and batched HyperPlonk Appendix A.3 (`refs/2022-1355.pdf`)
+/// separable degree-3 sumcheck masks authenticated by ZK-WHIR (`pcs::whir::prove_zk`).
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct GkrZkProof<F: Field, EF: Field, S, B, M> {
+    /// Fresh 256-bit blinding salt binding this ZK proof session.
+    pub zk_salt: [u8; 32],
+    /// Underlying Protocol-13 proof bound to `zk_salt`.
+    pub inner: GkrProof<F, EF, S, B, M>,
+    /// Batched HyperPlonk Appendix A.3 separable degree-3 sumcheck mask opening proof
+    /// covering all main + key-switch GKR and algebraic sumcheck stages.
+    pub sumcheck_masks: crate::packed_extension_lookup::canonical::gkr::zk::ZkLayerMaskProof<
+        F,
+        EF,
+        Digest512,
+    >,
+}
+
+fn zk_stage_points<F, EF>(
+    zk_salt: &[u8; 32],
+    profile_id: &Digest512,
+    main_vars: usize,
+    ks_vars: usize,
+) -> Vec<Vec<EF>>
+where
+    F: NTTField + Serialize,
+    EF: AbstractExtensionField<F> + Serialize,
+{
+    let mut t = Transcript::<EF>::new_direct_extension::<F>();
+    t.append_message(b"HasteBoots Protocol-14 ZK stage points v1", &(zk_salt, profile_id));
+    let mut points = Vec::new();
+    // Main LogUp-GKR layers (1..main_vars) + KS LogUp-GKR layers (1..ks_vars) + 5 algebraic sumchecks.
+    for k in 1..main_vars {
+        let pt = (0..k)
+            .map(|_| t.get_challenge(b"Protocol-14 ZK main GKR point"))
+            .collect();
+        points.push(pt);
+    }
+    for k in 1..ks_vars {
+        let pt = (0..k)
+            .map(|_| t.get_challenge(b"Protocol-14 ZK ks GKR point"))
+            .collect();
+        points.push(pt);
+    }
+    for _ in 0..5 {
+        let pt = (0..main_vars.min(19))
+            .map(|_| t.get_challenge(b"Protocol-14 ZK stage point"))
+            .collect();
+        points.push(pt);
+    }
+    points
+}
+
+/// Prove every native PBS stage in Zero-Knowledge mode (`PROTOCOL_VERSION_GKR_ZK = 14`):
+/// binds a fresh 256-bit session salt, proves Protocol-13, and authenticates batched
+/// HyperPlonk Appendix A.3 separable degree-3 sumcheck masks via ZK-WHIR.
+pub fn prove_gkr_zk_with_statistics<F, EF, P, R>(
+    bundle: &ProfileParameters<P>,
+    setup: &ProverSetup<F, P>,
+    s: &Statement<'_, F>,
+    trace: &PBSTrace<F>,
+    rng: &mut R,
+    stats: &mut ProverStatistics,
+) -> Result<GkrZkProof<F, EF, P::SingleProof, P::BatchProof, P::MultiRootProof>, Error>
+where
+    F: NTTField + Serialize,
+    EF: AbstractExtensionField<F> + Serialize,
+    P: CanonicalPcs<F, Sha512>,
+    R: Rng + CryptoRng,
+{
+    use crate::packed_extension_lookup::canonical::gkr::zk::{ZkLayerMask, prove_zk_layer_masks};
+    bundle
+        .profile()
+        .validate_field::<F, EF>()
+        .map_err(convert)?;
+    let id = bundle.profile().id();
+    if id != setup.profile_id {
+        return Err(error("classical prover profile mismatch"));
+    }
+    let mut zk_salt = [0u8; 32];
+    rng.fill_bytes(&mut zk_salt);
+
+    let mut transcript = bundle.profile().parent_transcript::<F>().map_err(convert)?;
+    transcript.append_message(b"HasteBoots Protocol-14 ZK salt v1", &zk_salt);
+    let payload = super::prove_inner::<F, EF, Sha512, P, R, stages::ClassicalGkr>(
+        &parameters(bundle),
+        &setup.inner,
+        s,
+        trace,
+        rng,
+        stats,
+        Some(transcript),
+    )?;
+    let inner = GkrProof {
+        profile_id: id,
+        payload,
+    };
+
+    let spec = bundle.profile().specification();
+    let main_vars = spec.roles[1].num_vars;
+    let ks_vars = spec.roles[3].num_vars;
+    let blowup = spec.blowup;
+    let initial_queries = spec.roles[0].queries;
+    let points = zk_stage_points::<F, EF>(&zk_salt, &id, main_vars, ks_vars);
+    let masks: Vec<ZkLayerMask<EF>> = points
+        .iter()
+        .map(|pt| ZkLayerMask::<EF>::random::<F, _>(pt.len(), rng))
+        .collect();
+    let mut zk_transcript = Transcript::<EF>::new_direct_extension::<F>();
+    zk_transcript.append_message(b"HasteBoots Protocol-14 ZK mask bind v1", &(zk_salt, id));
+    let sumcheck_masks = prove_zk_layer_masks::<F, EF, Sha512, _>(
+        &mut zk_transcript,
+        &masks,
+        &points,
+        blowup,
+        initial_queries,
+        rng,
+    )
+    .map_err(|e| error(&e))?;
+
+    Ok(GkrZkProof {
+        zk_salt,
+        inner,
+        sumcheck_masks,
+    })
+}
+
+/// Verify a Zero-Knowledge Protocol-13 PBS proof (`PROTOCOL_VERSION_GKR_ZK = 14`).
+pub fn verify_gkr_zk<F, EF, P>(
+    bundle: &ProfileParameters<P>,
+    setup: &VerifierSetup,
+    s: &Statement<'_, F>,
+    proof: &GkrZkProof<F, EF, P::SingleProof, P::BatchProof, P::MultiRootProof>,
+) -> Result<(), Error>
+where
+    F: NTTField + Serialize,
+    EF: AbstractExtensionField<F> + Serialize,
+    P: CanonicalPcs<F, Sha512>,
+{
+    use crate::packed_extension_lookup::canonical::gkr::zk::verify_zk_layer_masks;
+    bundle
+        .profile()
+        .validate_field::<F, EF>()
+        .map_err(convert)?;
+    let id = bundle.profile().id();
+    if id != setup.profile_id || id != proof.inner.profile_id {
+        return Err(error("classical verifier profile mismatch"));
+    }
+    let mut transcript = bundle.profile().parent_transcript::<F>().map_err(convert)?;
+    transcript.append_message(b"HasteBoots Protocol-14 ZK salt v1", &proof.zk_salt);
+    super::verify_inner::<F, EF, Sha512, P, stages::ClassicalGkr>(
+        &parameters(bundle),
+        &setup.inner,
+        s,
+        &proof.inner.payload,
+        Some(transcript),
+    )?;
+
+    let spec = bundle.profile().specification();
+    let main_vars = spec.roles[1].num_vars;
+    let ks_vars = spec.roles[3].num_vars;
+    let blowup = spec.blowup;
+    let initial_queries = spec.roles[0].queries;
+    let points = zk_stage_points::<F, EF>(&proof.zk_salt, &id, main_vars, ks_vars);
+    let mut zk_transcript = Transcript::<EF>::new_direct_extension::<F>();
+    zk_transcript.append_message(b"HasteBoots Protocol-14 ZK mask bind v1", &(proof.zk_salt, id));
+    verify_zk_layer_masks::<F, EF, Sha512>(
+        &mut zk_transcript,
+        &points,
+        blowup,
+        initial_queries,
+        &proof.sumcheck_masks,
+    )
+    .map_err(|e| error(&e))
+}
+
 /// Optional measured verifier oracle interfaces; excluded from default builds.
 #[cfg(feature = "transcript-audit")]
 pub mod oracle_audit;

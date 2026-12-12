@@ -42,6 +42,67 @@ impl HasTwoAdicBionmialExtension<2> for Goldilocks {
 /// Extension of Goldilocks field.
 pub type GoldilocksExtension = BinomialExtensionField<Goldilocks, 2>;
 
+#[inline(always)]
+fn add160(lo: u128, hi: u64, prod: u128) -> (u128, u64) {
+    let (lo2, carry) = lo.overflowing_add(prod);
+    (lo2, hi + u64::from(carry))
+}
+
+#[inline(always)]
+fn mul7_160(lo: u128, hi: u64) -> (u128, u64) {
+    let lo_lo = (lo as u64) as u128;
+    let lo_hi = (lo >> 64) as u128;
+    let t0 = lo_lo * 7;
+    let t1 = lo_hi * 7 + (t0 >> 64);
+    let new_lo = (t0 as u64 as u128) | ((t1 as u64 as u128) << 64);
+    let new_hi = hi * 7 + (t1 >> 64) as u64;
+    (new_lo, new_hi)
+}
+
+/// Fast `GoldilocksExtension4` multiplication (`F[X]/(X^4 - 7)`) using lazy 160-bit
+/// accumulation and only 4 Goldilocks reductions (down from 22 modular muls).
+#[inline(always)]
+fn goldilocks_ext4_mul(a: &[Goldilocks; 4], b: &[Goldilocks; 4]) -> [Goldilocks; 4] {
+    use crate::modulus::reduce160;
+    let a0 = a[0].0 as u128;
+    let a1 = a[1].0 as u128;
+    let a2 = a[2].0 as u128;
+    let a3 = a[3].0 as u128;
+    let b0 = b[0].0 as u128;
+    let b1 = b[1].0 as u128;
+    let b2 = b[2].0 as u128;
+    let b3 = b[3].0 as u128;
+
+    // c0 = a0*b0 + 7*(a1*b3 + a2*b2 + a3*b1)
+    let (lo, hi) = add160(a1 * b3, 0, a2 * b2);
+    let (lo, hi) = add160(lo, hi, a3 * b1);
+    let (lo, hi) = mul7_160(lo, hi);
+    let (lo, hi) = add160(lo, hi, a0 * b0);
+    let c0 = Goldilocks::new(reduce160(lo, hi));
+
+    // c1 = a0*b1 + a1*b0 + 7*(a2*b3 + a3*b2)
+    let (lo, hi) = add160(a2 * b3, 0, a3 * b2);
+    let (lo, hi) = mul7_160(lo, hi);
+    let (lo, hi) = add160(lo, hi, a0 * b1);
+    let (lo, hi) = add160(lo, hi, a1 * b0);
+    let c1 = Goldilocks::new(reduce160(lo, hi));
+
+    // c2 = a0*b2 + a1*b1 + a2*b0 + 7*(a3*b3)
+    let (lo, hi) = mul7_160(a3 * b3, 0);
+    let (lo, hi) = add160(lo, hi, a0 * b2);
+    let (lo, hi) = add160(lo, hi, a1 * b1);
+    let (lo, hi) = add160(lo, hi, a2 * b0);
+    let c2 = Goldilocks::new(reduce160(lo, hi));
+
+    // c3 = a0*b3 + a1*b2 + a2*b1 + a3*b0
+    let (lo, hi) = add160(a0 * b3, 0, a1 * b2);
+    let (lo, hi) = add160(lo, hi, a2 * b1);
+    let (lo, hi) = add160(lo, hi, a3 * b0);
+    let c3 = Goldilocks::new(reduce160(lo, hi));
+
+    [c0, c1, c2, c3]
+}
+
 // Each defining polynomial is checked by an independent Rabin test in
 // tests/extension_parameters.rs. No primitive-generator capability is claimed.
 impl crate::BinomialExtensionParameters<4> for Goldilocks {
@@ -50,6 +111,10 @@ impl crate::BinomialExtensionParameters<4> for Goldilocks {
     }
     fn binomial_dth_root() -> Self {
         Self::new(281474976710656)
+    }
+    #[inline(always)]
+    fn specialized_mul(a: &[Self; 4], b: &[Self; 4]) -> Option<[Self; 4]> {
+        Some(goldilocks_ext4_mul(a, b))
     }
 }
 /// Degree-4 polynomial-basis extension defined by X^4-7.

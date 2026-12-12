@@ -13,5 +13,6 @@ pub use baby_bear::{
 };
 pub use barrett::BarrettModulus;
 pub use goldilocks::{GoldilocksModulus, P as GOLDILOCKS_P, to_canonical_u64};
+pub(crate) use goldilocks::reduce160;
 pub use powof2::PowOf2Modulus;
 pub use shoup::ShoupFactor;

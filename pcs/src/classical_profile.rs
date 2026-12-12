@@ -330,6 +330,40 @@ impl ClassicalProfile {
             roles: roles.try_into().map_err(|_| "role count")?,
         })
     }
+    /// Construct all four WHIR canonical PCS parameter sets with per-round Fiat-Shamir PoW grinding
+    /// (`pow_bits` leading zero bits on SHA-512; `refs/2024-1586.pdf` Sec. 5.1.3).
+    pub fn whir_parameters_with_pow_bits<F, E>(
+        &self,
+        pow_bits: usize,
+    ) -> Result<ProfileParameters<crate::matrix_weighted::whir::Parameters<F, E>>, &'static str>
+    where
+        F: NTTField + Serialize,
+        E: AbstractExtensionField<F> + Serialize,
+    {
+        self.validate_field::<F, E>()?;
+        if self.specification.backend != Backend::Whir {
+            return Err("profile backend mismatch");
+        }
+        let roles = self
+            .specification
+            .roles
+            .iter()
+            .map(|role| {
+                crate::matrix_weighted::whir::Parameters::<F, E>::new(
+                    role.num_vars,
+                    role.width,
+                    self.specification.blowup,
+                    role.queries,
+                )
+                .and_then(|p| p.with_pow_bits(pow_bits))
+                .map_err(|_| "unsupported WHIR geometry, domain, or pow_bits")
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(ProfileParameters {
+            profile: self.clone(),
+            roles: roles.try_into().map_err(|_| "role count")?,
+        })
+    }
     /// Validate descriptor structure and bind the trusted field representation.
     /// Native-domain availability and actual PCS-context equality are checked
     /// by backend setup; this descriptor cannot stand in for those checks.

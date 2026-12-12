@@ -163,6 +163,15 @@ where
         })
     }
 
+    /// Enable per-round Fiat-Shamir PoW grinding (`pow_bits` leading zero bits on SHA-512).
+    pub fn with_pow_bits(mut self, pow_bits: usize) -> Result<Self, Error> {
+        self.inner = match self.inner {
+            InnerParams::Plain(p) => InnerParams::Plain(p.with_pow_bits(pow_bits)?),
+            InnerParams::Lifted(lp) => InnerParams::Lifted(lp.with_pow_bits(pow_bits)?),
+        };
+        Ok(self)
+    }
+
     /// Logical Boolean cell variables.
     pub fn num_vars(&self) -> usize {
         self.logical_vars

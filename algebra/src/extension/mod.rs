@@ -143,6 +143,11 @@ pub trait BinomialExtensionParameters<const D: usize>: Field {
     fn binomial_w() -> Self;
     /// W^((|F|-1)/D), used to apply the base-field Frobenius.
     fn binomial_dth_root() -> Self;
+    /// Optional specialized multiplication in `F[X]/(X^D - W)`.
+    #[inline(always)]
+    fn specialized_mul(_a: &[Self; D], _b: &[Self; D]) -> Option<[Self; D]> {
+        None
+    }
 }
 impl<F: BinomiallyExtendable<D>, const D: usize> BinomialExtensionParameters<D> for F {
     fn binomial_w() -> Self {

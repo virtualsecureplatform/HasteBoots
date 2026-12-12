@@ -363,10 +363,13 @@ impl<F: Field + BinomialExtensionParameters<D>, const D: usize> Mul
 {
     type Output = Self;
 
-    #[inline]
+    #[inline(always)]
     fn mul(self, rhs: Self) -> Self::Output {
         let a = self.value;
         let b = rhs.value;
+        if let Some(value) = F::specialized_mul(&a, &b) {
+            return Self { value };
+        }
         let w = F::binomial_w();
         let w_af = w;
 
@@ -377,9 +380,16 @@ impl<F: Field + BinomialExtensionParameters<D>, const D: usize> Mul
                 res.value[1] = a[0] * b[1] + a[1] * b[0];
                 res
             }
-            3 => Self {
-                value: cubic_mul(&a, &b, w).to_vec().try_into().unwrap(),
-            },
+            3 => {
+                let mut res = Self::default();
+                res.value[..3].copy_from_slice(&cubic_mul(&a, &b, w));
+                res
+            }
+            4 => {
+                let mut res = Self::default();
+                res.value[..4].copy_from_slice(&quartic_mul(&a, &b, w));
+                res
+            }
             6 => {
                 let mut res = Self::default();
                 res.value[..6].copy_from_slice(&sextic_mul(&a, &b, w));
@@ -523,6 +533,11 @@ impl<F: Field + BinomialExtensionParameters<D> + Packable, const D: usize>
                     .try_into()
                     .unwrap(),
             }),
+            4 => {
+                let mut res = Self::default();
+                res.value[..4].copy_from_slice(&quartic_inv(&self.value, F::binomial_w()));
+                Some(res)
+            }
             _ => Some(self.frobenius_inv()),
         }
     }
@@ -774,6 +789,56 @@ fn sextic_mul<F: Field>(a: &[F], b: &[F], w: F) -> [F; 6] {
     ]
 }
 
+/// 2-level Karatsuba multiplication for quartic binomial extension `F[X]/(X^4 - w)`
+/// (9 base multiplications + 3 multiplications by `w`, versus 22 in generic schoolbook).
+#[inline]
+fn quartic_mul<F: Field>(a: &[F], b: &[F], w: F) -> [F; 4] {
+    let l0 = a[0] * b[0];
+    let l2 = a[1] * b[1];
+    let l1 = (a[0] + a[1]) * (b[0] + b[1]) - l0 - l2;
+
+    let h0 = a[2] * b[2];
+    let h2 = a[3] * b[3];
+    let h1 = (a[2] + a[3]) * (b[2] + b[3]) - h0 - h2;
+
+    let s0 = a[0] + a[2];
+    let s1 = a[1] + a[3];
+    let t0 = b[0] + b[2];
+    let t1 = b[1] + b[3];
+    let m0 = s0 * t0;
+    let m2 = s1 * t1;
+    let m1 = (s0 + s1) * (t0 + t1) - m0 - m2;
+
+    let c0 = m0 - l0 - h0;
+    let c1 = m1 - l1 - h1;
+    let c2 = m2 - l2 - h2;
+
+    [l0 + w * (c2 + h0), l1 + w * h1, l2 + c0 + w * h2, c1]
+}
+
+/// Fast quartic inversion in `F[X]/(X^4 - w)` via the quadratic subfield `F[Y]/(Y^2 - w)` (`Y = X^2`).
+#[inline]
+fn quartic_inv<F: Field>(a: &[F], w: F) -> [F; 4] {
+    // Write a(X) = (a0 + a2*Y) + X*(a1 + a3*Y).
+    // Norm into F[Y]/(Y^2 - w): N(a) = (a0 + a2*Y)^2 - Y*(a1 + a3*Y)^2 = n0 + n1*Y.
+    let a00 = a[0] * a[0];
+    let a22 = a[2] * a[2];
+    let a11 = a[1] * a[1];
+    let a33 = a[3] * a[3];
+    let a02 = a[0] * a[2];
+    let a13 = a[1] * a[3];
+    let n0 = a00 + w * (a22 - (a13 + a13));
+    let n1 = (a02 + a02) - a11 - w * a33;
+    let [i0, i1] = qudratic_inv(&[n0, n1], w);
+    // a^{-1} = ((a0 + a2*Y) - X*(a1 + a3*Y)) * (i0 + i1*Y)
+    [
+        a[0] * i0 + w * a[2] * i1,
+        -(a[1] * i0 + w * a[3] * i1),
+        a[0] * i1 + a[2] * i0,
+        -(a[1] * i1 + a[3] * i0),
+    ]
+}
+
 /// karatsuba multiplication for cubic extension field
 #[inline]
 fn cubic_mul<F: Field>(a: &[F], b: &[F], w: F) -> [F; 3] {
@@ -840,5 +905,70 @@ mod wire_shape_tests {
         exact_degree::<crate::Goldilocks, crate::GoldilocksExtension3>();
         exact_degree::<crate::Goldilocks, crate::GoldilocksExtension4>();
         exact_degree::<crate::Goldilocks, crate::GoldilocksExtension5>();
+    }
+
+    #[test]
+    fn goldilocks_ext4_fast_mul_and_inv_match_schoolbook() {
+        use crate::{Goldilocks, GoldilocksExtension4, modulus::GOLDILOCKS_P};
+        use rand::{RngCore, SeedableRng, rngs::StdRng};
+
+        let schoolbook = |a: GoldilocksExtension4, b: GoldilocksExtension4| -> GoldilocksExtension4 {
+            let w = Goldilocks::new(7);
+            let mut out = [Goldilocks::zero(); 4];
+            for i in 0..4 {
+                for j in 0..4 {
+                    if i + j >= 4 {
+                        out[i + j - 4] += a.value[i] * w * b.value[j];
+                    } else {
+                        out[i + j] += a.value[i] * b.value[j];
+                    }
+                }
+            }
+            GoldilocksExtension4 { value: out }
+        };
+
+        let mut rng = StdRng::seed_from_u64(424242);
+        let edge_vals = [
+            0u64,
+            1,
+            2,
+            7,
+            GOLDILOCKS_P - 1,
+            GOLDILOCKS_P,
+            u64::MAX - 1,
+            u64::MAX,
+        ];
+        let mut samples = Vec::new();
+        for &v in &edge_vals {
+            samples.push(GoldilocksExtension4 {
+                value: [Goldilocks::new(v); 4],
+            });
+        }
+        for _ in 0..256 {
+            samples.push(GoldilocksExtension4 {
+                value: [
+                    Goldilocks::new(rng.next_u64()),
+                    Goldilocks::new(rng.next_u64()),
+                    Goldilocks::new(rng.next_u64()),
+                    Goldilocks::new(rng.next_u64()),
+                ],
+            });
+        }
+
+        for a in &samples {
+            for b in samples.iter().take(32) {
+                let fast = *a * *b;
+                let ref_sb = schoolbook(*a, *b);
+                let ref_kara = GoldilocksExtension4 {
+                    value: quartic_mul(&a.value, &b.value, Goldilocks::new(7)),
+                };
+                assert_eq!(fast, ref_sb);
+                assert_eq!(ref_kara, ref_sb);
+            }
+            if !a.is_zero() {
+                let inv = a.inv();
+                assert_eq!(*a * inv, GoldilocksExtension4::one());
+            }
+        }
     }
 }

@@ -436,7 +436,6 @@ where
         .map(|&[_, _, q0, q1]| one_minus_mu0 * q0 + mu0 * q1)
         .collect();
 
-    let inv_two = EF::one() / (EF::one() + EF::one());
     let mut layers = Vec::with_capacity(n.saturating_sub(1));
 
     // 4. Layers k = 1 .. n - 1: batched `eq`-tensor factored degree-3 sumchecks
@@ -471,20 +470,25 @@ where
         let mut sumcheck = Vec::with_capacity(layer);
         let mut rhos = Vec::with_capacity(layer);
 
-        // Round 0: read directly from `leaf_q` (if `layer + 1 == n`) or `tree_p/tree_q[layer + 1]`
+        // Round 0: Gruen s(1) elimination (`refs/2026-587.pdf`, Sec. 4.1) + leading-coeff a2,
+        // reading directly from `leaf_q` (if `layer + 1 == n`) or `tree_p/tree_q[layer + 1]`
         // without allocating or copying full `2^layer` vectors first.
         let half0 = 1usize << (layer - 1);
         let tail_eq0 = &eq_tables[layer - 1];
-        let (g0_0, g1_0, g2_0) = if layer + 1 == n {
+        let r_j0 = cur_r[0];
+        let l0_0 = eq_prefix * (EF::one() - r_j0);
+        let l1_at_1_0 = eq_prefix * r_j0;
+        let need_g1_0 = l1_at_1_0.is_zero();
+        let (g0_0, g1_fallback_0, a2_0) = if layer + 1 == n {
             let compute_b = |b: usize| -> (EF, EF, EF) {
                 let w = tail_eq0[b];
                 let base = 4 * b;
                 let mut s0 = EF::zero();
                 let mut s1 = EF::zero();
-                let mut s2 = EF::zero();
+                let mut sinf = EF::zero();
                 if let Some(llen) = uniform_logical_len {
                     if base + 3 < llen {
-                        // Fast path (all 4 leaf mask bits = 1): zero p-multiplications!
+                        // Fast path (all 4 leaf mask bits = 1): zero p-muls, zero ap in sinf!
                         for ci in 0..count {
                             let ap = alpha_p[ci];
                             let aq = alpha_q[ci];
@@ -494,13 +498,13 @@ where
                             let q0_1 = qn[base + 2];
                             let q1_1 = qn[base + 3];
                             s0 += ap * (q1_0 + q0_0) + aq * (q0_0 * q1_0);
-                            s1 += ap * (q1_1 + q0_1) + aq * (q0_1 * q1_1);
-                            let q0_2 = q0_1 + q0_1 - q0_0;
-                            let q1_2 = q1_1 + q1_1 - q1_0;
-                            s2 += ap * (q1_2 + q0_2) + aq * (q0_2 * q1_2);
+                            sinf += aq * ((q0_1 - q0_0) * (q1_1 - q1_0));
+                            if need_g1_0 {
+                                s1 += ap * (q1_1 + q0_1) + aq * (q0_1 * q1_1);
+                            }
                         }
                     } else if base >= llen {
-                        // Fast path (all 4 leaf mask bits = 0): zero ap and p-multiplications!
+                        // Fast path (all 4 leaf mask bits = 0): zero ap and zero p-muls!
                         for ci in 0..count {
                             let aq = alpha_q[ci];
                             let qn = &leaf_q[ci];
@@ -509,18 +513,18 @@ where
                             let q0_1 = qn[base + 2];
                             let q1_1 = qn[base + 3];
                             s0 += aq * (q0_0 * q1_0);
-                            s1 += aq * (q0_1 * q1_1);
-                            let q0_2 = q0_1 + q0_1 - q0_0;
-                            let q1_2 = q1_1 + q1_1 - q1_0;
-                            s2 += aq * (q0_2 * q1_2);
+                            sinf += aq * ((q0_1 - q0_0) * (q1_1 - q1_0));
+                            if need_g1_0 {
+                                s1 += aq * (q0_1 * q1_1);
+                            }
                         }
                     } else {
                         let p0_0 = if base < llen { EF::one() } else { EF::zero() };
                         let p1_0 = if base + 1 < llen { EF::one() } else { EF::zero() };
                         let p0_1 = if base + 2 < llen { EF::one() } else { EF::zero() };
                         let p1_1 = if base + 3 < llen { EF::one() } else { EF::zero() };
-                        let p0_2 = p0_1 + p0_1 - p0_0;
-                        let p1_2 = p1_1 + p1_1 - p1_0;
+                        let dp0 = p0_1 - p0_0;
+                        let dp1 = p1_1 - p1_0;
                         for ci in 0..count {
                             let ap = alpha_p[ci];
                             let aq = alpha_q[ci];
@@ -529,11 +533,13 @@ where
                             let q1_0 = qn[base + 1];
                             let q0_1 = qn[base + 2];
                             let q1_1 = qn[base + 3];
+                            let dq0 = q0_1 - q0_0;
+                            let dq1 = q1_1 - q1_0;
                             s0 += ap * (p0_0 * q1_0 + p1_0 * q0_0) + aq * (q0_0 * q1_0);
-                            s1 += ap * (p0_1 * q1_1 + p1_1 * q0_1) + aq * (q0_1 * q1_1);
-                            let q0_2 = q0_1 + q0_1 - q0_0;
-                            let q1_2 = q1_1 + q1_1 - q1_0;
-                            s2 += ap * (p0_2 * q1_2 + p1_2 * q0_2) + aq * (q0_2 * q1_2);
+                            sinf += ap * (dp0 * dq1 + dp1 * dq0) + aq * (dq0 * dq1);
+                            if need_g1_0 {
+                                s1 += ap * (p0_1 * q1_1 + p1_1 * q0_1) + aq * (q0_1 * q1_1);
+                            }
                         }
                     }
                 } else {
@@ -546,30 +552,40 @@ where
                         let q1_0 = qn[base + 1];
                         let q0_1 = qn[base + 2];
                         let q1_1 = qn[base + 3];
-                        let q0_2 = q0_1 + q0_1 - q0_0;
-                        let q1_2 = q1_1 + q1_1 - q1_0;
+                        let dq0 = q0_1 - q0_0;
+                        let dq1 = q1_1 - q1_0;
                         if base + 3 < llen {
                             s0 += ap * (q1_0 + q0_0) + aq * (q0_0 * q1_0);
-                            s1 += ap * (q1_1 + q0_1) + aq * (q0_1 * q1_1);
-                            s2 += ap * (q1_2 + q0_2) + aq * (q0_2 * q1_2);
+                            sinf += aq * (dq0 * dq1);
+                            if need_g1_0 {
+                                s1 += ap * (q1_1 + q0_1) + aq * (q0_1 * q1_1);
+                            }
                         } else if base >= llen {
                             s0 += aq * (q0_0 * q1_0);
-                            s1 += aq * (q0_1 * q1_1);
-                            s2 += aq * (q0_2 * q1_2);
+                            sinf += aq * (dq0 * dq1);
+                            if need_g1_0 {
+                                s1 += aq * (q0_1 * q1_1);
+                            }
                         } else {
                             let p0_0 = if base < llen { EF::one() } else { EF::zero() };
                             let p1_0 = if base + 1 < llen { EF::one() } else { EF::zero() };
                             let p0_1 = if base + 2 < llen { EF::one() } else { EF::zero() };
                             let p1_1 = if base + 3 < llen { EF::one() } else { EF::zero() };
-                            let p0_2 = p0_1 + p0_1 - p0_0;
-                            let p1_2 = p1_1 + p1_1 - p1_0;
+                            let dp0 = p0_1 - p0_0;
+                            let dp1 = p1_1 - p1_0;
                             s0 += ap * (p0_0 * q1_0 + p1_0 * q0_0) + aq * (q0_0 * q1_0);
-                            s1 += ap * (p0_1 * q1_1 + p1_1 * q0_1) + aq * (q0_1 * q1_1);
-                            s2 += ap * (p0_2 * q1_2 + p1_2 * q0_2) + aq * (q0_2 * q1_2);
+                            sinf += ap * (dp0 * dq1 + dp1 * dq0) + aq * (dq0 * dq1);
+                            if need_g1_0 {
+                                s1 += ap * (p0_1 * q1_1 + p1_1 * q0_1) + aq * (q0_1 * q1_1);
+                            }
                         }
                     }
                 }
-                (w * s0, w * s1, w * s2)
+                if need_g1_0 {
+                    (w * s0, w * s1, w * sinf)
+                } else {
+                    (w * s0, EF::zero(), w * sinf)
+                }
             };
             if half0 >= 1024 {
                 (0..half0)
@@ -593,7 +609,7 @@ where
                 let base = 4 * b;
                 let mut s0 = EF::zero();
                 let mut s1 = EF::zero();
-                let mut s2 = EF::zero();
+                let mut sinf = EF::zero();
                 for ci in 0..count {
                     let ap = alpha_p[ci];
                     let aq = alpha_q[ci];
@@ -607,15 +623,21 @@ where
                     let q1_0 = qc[base + 1];
                     let q0_1 = qc[base + 2];
                     let q1_1 = qc[base + 3];
+                    let dp0 = p0_1 - p0_0;
+                    let dp1 = p1_1 - p1_0;
+                    let dq0 = q0_1 - q0_0;
+                    let dq1 = q1_1 - q1_0;
                     s0 += ap * (p0_0 * q1_0 + p1_0 * q0_0) + aq * (q0_0 * q1_0);
-                    s1 += ap * (p0_1 * q1_1 + p1_1 * q0_1) + aq * (q0_1 * q1_1);
-                    let p0_2 = p0_1 + p0_1 - p0_0;
-                    let p1_2 = p1_1 + p1_1 - p1_0;
-                    let q0_2 = q0_1 + q0_1 - q0_0;
-                    let q1_2 = q1_1 + q1_1 - q1_0;
-                    s2 += ap * (p0_2 * q1_2 + p1_2 * q0_2) + aq * (q0_2 * q1_2);
+                    sinf += ap * (dp0 * dq1 + dp1 * dq0) + aq * (dq0 * dq1);
+                    if need_g1_0 {
+                        s1 += ap * (p0_1 * q1_1 + p1_1 * q0_1) + aq * (q0_1 * q1_1);
+                    }
                 }
-                (w * s0, w * s1, w * s2)
+                if need_g1_0 {
+                    (w * s0, w * s1, w * sinf)
+                } else {
+                    (w * s0, EF::zero(), w * sinf)
+                }
             };
             if half0 >= 1024 {
                 (0..half0)
@@ -633,18 +655,21 @@ where
             }
         };
 
-        // Emit round 0 degree-3 polynomial.
+        // Emit round 0 degree-3 polynomial (g1 recovered in O(1) via Gruen's identity!).
         let poly0 = {
             let a0 = g0_0;
-            let a2 = (g2_0 - g1_0 - g1_0 + g0_0) * inv_two;
+            let a2 = a2_0;
+            let g1_0 = if need_g1_0 {
+                g1_fallback_0
+            } else {
+                (claim - l0_0 * a0) * l1_at_1_0.inv()
+            };
             let a1 = g1_0 - a0 - a2;
-            let r_j = cur_r[0];
-            let l0 = eq_prefix * (EF::one() - r_j);
-            let l1 = eq_prefix * (r_j + r_j - EF::one());
+            let l1 = l1_at_1_0 - l0_0;
             CubicPoly {
-                c0: l0 * a0,
-                c1: l0 * a1 + l1 * a0,
-                c2: l0 * a2 + l1 * a1,
+                c0: l0_0 * a0,
+                c1: l0_0 * a1 + l1 * a0,
+                c2: l0_0 * a2 + l1 * a1,
                 c3: l1 * a2,
             }
         };
@@ -773,15 +798,19 @@ where
             }
         }
 
-        // Rounds 1 .. layer - 1 on the already-halved working buffers.
+        // Rounds 1 .. layer - 1 on the already-halved working buffers (Gruen s(1) elimination + a2).
         for round in 1..layer {
             let half = 1usize << (layer - 1 - round);
             let tail_eq = &eq_tables[layer - 1 - round];
+            let r_j = cur_r[round];
+            let l0 = eq_prefix * (EF::one() - r_j);
+            let l1_at_1 = eq_prefix * r_j;
+            let need_g1 = l1_at_1.is_zero();
             let compute_b = |b: usize| -> (EF, EF, EF) {
                 let w = tail_eq[b];
                 let mut s0 = EF::zero();
                 let mut s1 = EF::zero();
-                let mut s2 = EF::zero();
+                let mut sinf = EF::zero();
                 if shared_leaf_p {
                     let p0_0 = p0_vecs[0][2 * b];
                     let p0_1 = p0_vecs[0][2 * b + 1];
@@ -798,10 +827,10 @@ where
                             let q1_0 = q1_vecs[ci][2 * b];
                             let q1_1 = q1_vecs[ci][2 * b + 1];
                             s0 += ap * (q1_0 + q0_0) + aq * (q0_0 * q1_0);
-                            s1 += ap * (q1_1 + q0_1) + aq * (q0_1 * q1_1);
-                            let q0_2 = q0_1 + q0_1 - q0_0;
-                            let q1_2 = q1_1 + q1_1 - q1_0;
-                            s2 += ap * (q1_2 + q0_2) + aq * (q0_2 * q1_2);
+                            sinf += aq * ((q0_1 - q0_0) * (q1_1 - q1_0));
+                            if need_g1 {
+                                s1 += ap * (q1_1 + q0_1) + aq * (q0_1 * q1_1);
+                            }
                         }
                     } else if p0_0 == zero && p0_1 == zero && p1_0 == zero && p1_1 == zero {
                         for ci in 0..count {
@@ -811,14 +840,14 @@ where
                             let q1_0 = q1_vecs[ci][2 * b];
                             let q1_1 = q1_vecs[ci][2 * b + 1];
                             s0 += aq * (q0_0 * q1_0);
-                            s1 += aq * (q0_1 * q1_1);
-                            let q0_2 = q0_1 + q0_1 - q0_0;
-                            let q1_2 = q1_1 + q1_1 - q1_0;
-                            s2 += aq * (q0_2 * q1_2);
+                            sinf += aq * ((q0_1 - q0_0) * (q1_1 - q1_0));
+                            if need_g1 {
+                                s1 += aq * (q0_1 * q1_1);
+                            }
                         }
                     } else {
-                        let p0_2 = p0_1 + p0_1 - p0_0;
-                        let p1_2 = p1_1 + p1_1 - p1_0;
+                        let dp0 = p0_1 - p0_0;
+                        let dp1 = p1_1 - p1_0;
                         for ci in 0..count {
                             let ap = alpha_p[ci];
                             let aq = alpha_q[ci];
@@ -826,11 +855,13 @@ where
                             let q0_1 = q0_vecs[ci][2 * b + 1];
                             let q1_0 = q1_vecs[ci][2 * b];
                             let q1_1 = q1_vecs[ci][2 * b + 1];
+                            let dq0 = q0_1 - q0_0;
+                            let dq1 = q1_1 - q1_0;
                             s0 += ap * (p0_0 * q1_0 + p1_0 * q0_0) + aq * (q0_0 * q1_0);
-                            s1 += ap * (p0_1 * q1_1 + p1_1 * q0_1) + aq * (q0_1 * q1_1);
-                            let q0_2 = q0_1 + q0_1 - q0_0;
-                            let q1_2 = q1_1 + q1_1 - q1_0;
-                            s2 += ap * (p0_2 * q1_2 + p1_2 * q0_2) + aq * (q0_2 * q1_2);
+                            sinf += ap * (dp0 * dq1 + dp1 * dq0) + aq * (dq0 * dq1);
+                            if need_g1 {
+                                s1 += ap * (p0_1 * q1_1 + p1_1 * q0_1) + aq * (q0_1 * q1_1);
+                            }
                         }
                     }
                 } else {
@@ -845,18 +876,24 @@ where
                         let q0_1 = q0_vecs[ci][2 * b + 1];
                         let q1_0 = q1_vecs[ci][2 * b];
                         let q1_1 = q1_vecs[ci][2 * b + 1];
+                        let dp0 = p0_1 - p0_0;
+                        let dp1 = p1_1 - p1_0;
+                        let dq0 = q0_1 - q0_0;
+                        let dq1 = q1_1 - q1_0;
                         s0 += ap * (p0_0 * q1_0 + p1_0 * q0_0) + aq * (q0_0 * q1_0);
-                        s1 += ap * (p0_1 * q1_1 + p1_1 * q0_1) + aq * (q0_1 * q1_1);
-                        let p0_2 = p0_1 + p0_1 - p0_0;
-                        let p1_2 = p1_1 + p1_1 - p1_0;
-                        let q0_2 = q0_1 + q0_1 - q0_0;
-                        let q1_2 = q1_1 + q1_1 - q1_0;
-                        s2 += ap * (p0_2 * q1_2 + p1_2 * q0_2) + aq * (q0_2 * q1_2);
+                        sinf += ap * (dp0 * dq1 + dp1 * dq0) + aq * (dq0 * dq1);
+                        if need_g1 {
+                            s1 += ap * (p0_1 * q1_1 + p1_1 * q0_1) + aq * (q0_1 * q1_1);
+                        }
                     }
                 }
-                (w * s0, w * s1, w * s2)
+                if need_g1 {
+                    (w * s0, w * s1, w * sinf)
+                } else {
+                    (w * s0, EF::zero(), w * sinf)
+                }
             };
-            let (g0, g1, g2) = if half >= 1024 {
+            let (g0, g1_fallback, a2) = if half >= 1024 {
                 (0..half)
                     .into_par_iter()
                     .map(compute_b)
@@ -872,11 +909,13 @@ where
             };
 
             let a0 = g0;
-            let a2 = (g2 - g1 - g1 + g0) * inv_two;
+            let g1 = if need_g1 {
+                g1_fallback
+            } else {
+                (claim - l0 * a0) * l1_at_1.inv()
+            };
             let a1 = g1 - a0 - a2;
-            let r_j = cur_r[round];
-            let l0 = eq_prefix * (EF::one() - r_j);
-            let l1 = eq_prefix * (r_j + r_j - EF::one());
+            let l1 = l1_at_1 - l0;
             let poly = CubicPoly {
                 c0: l0 * a0,
                 c1: l0 * a1 + l1 * a0,
