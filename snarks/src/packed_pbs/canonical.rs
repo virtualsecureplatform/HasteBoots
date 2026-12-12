@@ -6,6 +6,7 @@ use algebra::{AbstractExtensionField, Field};
 use ks::canonical::protocol as final_stage;
 use pcs::matrix_weighted::backend::CanonicalPcs;
 use rand::{CryptoRng, Rng};
+use rayon::prelude::*;
 
 /// Distinct complete proof framing. Backend and parameters remain caller inputs.
 pub const PROTOCOL_VERSION: u32 = 10;
@@ -22,15 +23,24 @@ pub struct Parameters<'a, P> {
     pub final_stage: final_stage::Parameters<'a, P>,
 }
 #[derive(Clone, Debug, Serialize, Deserialize)]
-pub struct BackendProof<F: Field, O, S, B, D, K> {
+pub struct BackendProof<
+    F: Field,
+    O,
+    S,
+    B,
+    D,
+    K,
+    Had = relation::CanonicalRelationProof<F, S>,
+    NttP = Vec<ntt::CanonicalProof<F, B>>,
+> {
     pub protocol_version: u32,
     pub coefficients: Vec<Commitment<O>>,
     pub evaluations: Vec<Commitment<O>>,
     pub decomposition_inputs: Vec<Commitment<O>>,
     pub accumulators: Vec<Commitment<O>>,
     pub final_accumulator: Vec<F>,
-    pub hadamard: relation::CanonicalRelationProof<F, S>,
-    pub ntt: Vec<ntt::CanonicalProof<F, B>>,
+    pub hadamard: Had,
+    pub ntt: NttP,
     pub decomposition: Vec<D>,
     pub accumulator: acc::CanonicalProof<F, B>,
     pub monomial: mono::canonical::Proof<F, O, B, S>,
@@ -351,7 +361,16 @@ fn prove_inner<F, EF, H, P, R, D>(
     stats: &mut ProverStatistics,
     transcript: Option<Transcript<F>>,
 ) -> Result<
-    BackendProof<F, H::Output, P::SingleProof, P::BatchProof, D::Decomposition, D::KeySwitch>,
+    BackendProof<
+        F,
+        H::Output,
+        P::SingleProof,
+        P::BatchProof,
+        D::Decomposition,
+        D::KeySwitch,
+        D::Hadamard,
+        D::Ntt,
+    >,
     Error,
 >
 where
@@ -396,16 +415,20 @@ where
     let final_acc = pp.coefficients.normalize_values(final_acc);
     let (coefficients, co_states) = commit::<F, H, P, R>(pp.coefficients, &co_tables, rng)?;
     drop(co_tables);
-    F::init_ntt_table(cfg.n.ilog2()).map_err(convert)?;
-    let native = F::get_ntt_table(cfg.n.ilog2()).map_err(convert)?;
-    let tables = co_states
-        .iter()
-        .map(|state| {
-            let mut v = P::table(state).values().to_vec();
-            for poly in v.chunks_exact_mut(cfg.n) {
+    let log_n = cfg.n.ilog2();
+    F::init_ntt_table(log_n).map_err(convert)?;
+    let co_slices: Vec<&[F]> = co_states.iter().map(|state| P::table(state).values()).collect();
+    let eval_num_vars = pp.evaluations.num_vars();
+    let poly_len = cfg.n;
+    let tables = co_slices
+        .par_iter()
+        .map(|&src| {
+            let native = F::get_ntt_table(log_n).map_err(convert)?;
+            let mut v = src.to_vec();
+            for poly in v.chunks_exact_mut(poly_len) {
                 native.transform_slice(poly);
             }
-            PackedTable::new(pp.evaluations.num_vars(), width, v).map_err(convert)
+            PackedTable::new(eval_num_vars, width, v).map_err(convert)
         })
         .collect::<Result<Vec<_>, _>>()?;
     let (evaluations, ev_states) = commit::<F, H, P, R>(pp.evaluations, &tables, rng)?;
@@ -453,22 +476,16 @@ where
         .flat_map(|i| [&ev[i], &key[i]])
         .chain(std::iter::once(&ev[2 * d]))
         .collect();
-    let hadamard = relation::prove_canonical::<F, H, P>(
+    let hadamard = D::hadamard(
         &mut trans,
         &shape(pp.evaluations.num_vars(), width, 2 * d),
         &factors,
-        &mut relation::ProverStatistics::default(),
-    )
-    .map_err(convert)?;
+    )?;
     stats.hadamard += timer.elapsed();
     let timer = Instant::now();
     let ntt_shape =
         ntt::Shape::new_canonical::<F, H, P>(pp.coefficients, cfg.n).map_err(convert)?;
-    let ntt = (0..2 * d + 1)
-        .map(|i| {
-            ntt::prove_canonical::<F, H, P>(&mut trans, &ntt_shape, &co[i], &ev[i]).map_err(convert)
-        })
-        .collect::<Result<Vec<_>, _>>()?;
+    let ntt = D::ntt(&mut trans, &ntt_shape, &co, &ev)?;
     stats.ntt += timer.elapsed();
     let timer = Instant::now();
     let config = cfg.decomposition::<F>()?;
@@ -576,6 +593,8 @@ fn verify_inner<F, EF, H, P, D>(
         P::BatchProof,
         D::Decomposition,
         D::KeySwitch,
+        D::Hadamard,
+        D::Ntt,
     >,
     transcript: Option<Transcript<F>>,
 ) -> Result<(), Error>
@@ -614,7 +633,7 @@ where
         &proof.accumulators,
         &proof.final_accumulator,
     )?;
-    if proof.ntt.len() != 2 * d + 1 || proof.decomposition.len() != 2 {
+    if proof.decomposition.len() != 2 {
         return Err(error("child proof counts"));
     }
     let co = public(pp.coefficients, &proof.coefficients);
@@ -629,19 +648,15 @@ where
             commitment: s.commitment,
         })
         .collect();
-    relation::verify_canonical::<F, H, P>(
+    D::verify_hadamard(
         &mut trans,
         &shape(pp.evaluations.num_vars(), width, 2 * d),
         &factors,
         &proof.hadamard,
-    )
-    .map_err(convert)?;
+    )?;
     let ntt_shape =
         ntt::Shape::new_canonical::<F, H, P>(pp.coefficients, cfg.n).map_err(convert)?;
-    for i in 0..2 * d + 1 {
-        ntt::verify_canonical::<F, H, P>(&mut trans, &ntt_shape, &co[i], &ev[i], &proof.ntt[i])
-            .map_err(convert)?;
-    }
+    D::verify_ntt(&mut trans, &ntt_shape, &co, &ev, &proof.ntt)?;
     for half in 0..2 {
         D::verify_decomposition(
             &mut trans,

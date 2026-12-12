@@ -8,6 +8,7 @@ use crate::{
 use algebra::{AbstractExtensionField, Field};
 use pcs::matrix_weighted::backend::CanonicalPcs;
 use rand::{CryptoRng, Rng};
+use rayon::prelude::*;
 
 /// Reconstruction, zero borrow endpoints, and every limb's integer comparison.
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -93,29 +94,59 @@ where
             return Err(error("source table shape"));
         }
     }
-    let mut borrows = vec![vec![F::zero(); source.table().values().len()]; d + 1];
+    let total_len = source.table().values().len();
+    let logical_len = config.logical_len();
     let radix = config.radix()?;
     let bounds = (0..d)
         .map(|i| config.modulus_digit::<F>(i))
         .collect::<Result<Vec<_>, _>>()?;
-    for row in 0..config.logical_len() {
-        let mut carry = 0;
-        for i in 0..d {
-            let digit: usize = digits[i].table().values()[row]
-                .canonicalized()
-                .value()
-                .try_into()
-                .map_err(|_| error("digit conversion"))?;
-            if digit >= radix {
-                return Err(error("out-of-range digit"));
+    let digit_slices: Vec<&[F]> = digits.iter().map(|dig| dig.table().values()).collect();
+    let zero_f = F::zero();
+    let one_f = F::one();
+    let chunk_size = 4096usize;
+    let num_chunks = logical_len.div_ceil(chunk_size);
+    let chunk_results: Vec<Vec<Vec<F>>> = (0..num_chunks)
+        .into_par_iter()
+        .map(|chunk_idx| {
+            let start = chunk_idx * chunk_size;
+            let end = (start + chunk_size).min(logical_len);
+            let len = end - start;
+            let mut local = vec![vec![zero_f; len]; d];
+            for offset in 0..len {
+                let row = start + offset;
+                let mut carry = 0usize;
+                for i in 0..d {
+                    let digit: usize = digit_slices[i][row]
+                        .canonicalized()
+                        .value()
+                        .try_into()
+                        .map_err(|_| error("digit conversion"))?;
+                    if digit >= radix {
+                        return Err(error("out-of-range digit"));
+                    }
+                    carry = usize::from(digit + carry > bounds[i]);
+                    if carry != 0 {
+                        local[i][offset] = one_f;
+                    }
+                }
+                if carry != 0 {
+                    return Err(error("digit string is not below the modulus"));
+                }
             }
-            carry = usize::from(digit + carry > bounds[i]);
-            borrows[i + 1][row] = field::<F>(carry)?;
-        }
-        if carry != 0 {
-            return Err(error("digit string is not below the modulus"));
-        }
-    }
+            Ok(local)
+        })
+        .collect::<Result<Vec<_>, Error>>()?;
+    let mut borrows = vec![vec![zero_f; total_len]; d + 1];
+    borrows[1..]
+        .par_iter_mut()
+        .enumerate()
+        .for_each(|(i, dst)| {
+            for (chunk_idx, chunk) in chunk_results.iter().enumerate() {
+                let start = chunk_idx * chunk_size;
+                let src = &chunk[i];
+                dst[start..start + src.len()].copy_from_slice(src);
+            }
+        });
     borrows
         .into_iter()
         .map(|v| PackedTable::new(pp.num_vars(), pp.width(), v).map_err(convert))

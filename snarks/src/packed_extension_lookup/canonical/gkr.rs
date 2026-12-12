@@ -9,7 +9,6 @@
 use super::*;
 pub use crate::packed_extension_lookup::deferred::Request;
 use crate::packed_extension_lookup::shared::{all_challenges, child_shared};
-use crate::packed_opening_batch::{CanonicalOpeningBatch, CanonicalProof as Authentication};
 use rayon::prelude::*;
 
 /// Degree-3 univariate sumcheck polynomial `c0 + c1*X + c2*X^2 + c3*X^3`.
@@ -49,7 +48,7 @@ pub struct LayerProof<EF: Field> {
 
 /// Complete batched LogUp-GKR proof with zero helper commitments or helper openings.
 #[derive(Clone, Debug, Serialize, Deserialize)]
-pub struct Proof<F: Field, EF: Field, B> {
+pub struct Proof<F: Field, EF: Field, M> {
     /// Per-request multiplicities, fixed before compression challenges.
     pub multiplicities: Vec<Vec<F>>,
     /// Top layer (`k = 1`) projective outputs `[p_1(0), p_1(1), q_1(0), q_1(1)]` per request.
@@ -58,8 +57,8 @@ pub struct Proof<F: Field, EF: Field, B> {
     pub layers: Vec<LayerProof<EF>>,
     /// One common-query claim per original source registry slot at terminal point `r_n`.
     pub source_values: Vec<Vec<F>>,
-    /// Used source obligations, authenticated once at `r_n`.
-    pub source_opening: Authentication<B>,
+    /// All used source obligations authenticated in one multi-root opening at `r_n`.
+    pub source_opening: M,
 }
 
 fn preflight<F, EF, H, P>(
@@ -141,25 +140,30 @@ fn used_slots<F>(sources: usize, requests: &[Request<F>]) -> Vec<bool> {
     used
 }
 
-fn source_claims<F, H, P>(
-    parent: &mut Transcript<F>,
-    registry: &mut CanonicalOpeningBatch<'_, F, H, P>,
+fn unique_used_sources<F, H, P>(
     sources: &[CanonicalVerifierOracle<'_, H::Output, P>],
     used: &[bool],
-    query: &[algebra::matrix_weighted::MatrixPair<F>],
     values: &[Vec<F>],
-) -> Result<(), Error>
+) -> Result<Vec<usize>, Error>
 where
     F: PrimeField + Serialize,
     H: Hash + Send + Sync,
     P: CanonicalPcs<F, H>,
 {
     let mut representatives: Vec<(usize, H::Output)> = Vec::new();
+    let mut base_context: Option<H::Output> = None;
     for (i, source) in sources.iter().enumerate() {
         if !used[i] {
             continue;
         }
         let context = source.parameters.context().map_err(convert)?;
+        if let Some(bc) = base_context {
+            if bc != context {
+                return Err(error("gkr multi-root requires uniform source parameters"));
+            }
+        } else {
+            base_context = Some(context);
+        }
         if let Some((j, _)) = representatives
             .iter()
             .find(|(j, c)| *c == context && sources[*j].commitment.root == source.commitment.root)
@@ -168,13 +172,13 @@ where
                 return Err(error("inconsistent gkr source alias"));
             }
         } else {
-            registry
-                .push(parent, i, query.to_vec(), values[i].clone())
-                .map_err(convert)?;
             representatives.push((i, context));
         }
     }
-    Ok(())
+    if representatives.is_empty() {
+        return Err(error("gkr lookup has no used sources"));
+    }
+    Ok(representatives.into_iter().map(|(i, _)| i).collect())
 }
 
 /// Precompute suffix equality tables `eq_tables[s] = eq(r[k - s .. k], .)` in little-endian
@@ -218,7 +222,7 @@ pub fn prove<F, EF, H, P, R>(
     sources: &[&CanonicalProverOracle<'_, F, H, P>],
     requests: &[Request<F>],
     rng: &mut R,
-) -> Result<Proof<F, EF, P::BatchProof>, Error>
+) -> Result<Proof<F, EF, P::MultiRootProof>, Error>
 where
     F: PrimeField + Serialize,
     EF: AbstractExtensionField<F> + Serialize,
@@ -244,7 +248,7 @@ pub fn prove_with_statistics<F, EF, H, P, R>(
     requests: &[Request<F>],
     statistics: &mut ProverStatistics,
     _rng: &mut R,
-) -> Result<Proof<F, EF, P::BatchProof>, Error>
+) -> Result<Proof<F, EF, P::MultiRootProof>, Error>
 where
     F: PrimeField + Serialize,
     EF: AbstractExtensionField<F> + Serialize,
@@ -264,7 +268,6 @@ where
     )?;
     let requests = &requests[..];
     let (n, k, count) = preflight::<F, EF, H, P>(parent, helper, &public, requests)?;
-    let mut registry = CanonicalOpeningBatch::<F, H, P>::new(parent, &public).map_err(convert)?;
     let used = used_slots(sources.len(), requests);
 
     for (table, source) in witness.iter().zip(sources) {
@@ -312,14 +315,21 @@ where
     // 2. Build the projective fraction binary trees bottom-up (layers 1..=n) in parallel
     //    across all `count` requests (ZERO helper polynomial commitments!).
     //    Leaf layer `n`: p_n[j] = 1_{j < logical_len}, q_n[j] = r + g(j).
+    //    Fuse all source slots into a single memory pass per request (3x less RAM traffic).
     let leaf_q: Vec<Vec<EF>> = challenges
         .par_iter()
         .map(|(req_idx, c)| {
-            let mut q = vec![c.r; size];
-            for (&slot, &power) in requests[*req_idx].source_slots.iter().zip(&c.powers) {
-                for (out, &v) in q.iter_mut().zip(witness[slot].values()) {
-                    *out += power * v;
+            let slots = &requests[*req_idx].source_slots;
+            let slices: Vec<&[F]> = slots.iter().map(|&s| witness[s].values()).collect();
+            let powers = &c.powers;
+            let r = c.r;
+            let mut q = vec![EF::zero(); size];
+            for j in 0..size {
+                let mut acc = r;
+                for (sl, &pw) in slices.iter().zip(powers) {
+                    acc += pw * sl[j];
                 }
+                q[j] = acc;
             }
             q
         })
@@ -429,7 +439,18 @@ where
     let inv_two = EF::one() / (EF::one() + EF::one());
     let mut layers = Vec::with_capacity(n.saturating_sub(1));
 
-    // 4. Layers k = 1 .. n - 1: batched `eq`-tensor factored degree-3 sumchecks.
+    // 4. Layers k = 1 .. n - 1: batched `eq`-tensor factored degree-3 sumchecks
+    //    with zero-copy round-0 reading and small-value {0,1} leaf specialization
+    //    (`refs/2026-587.pdf`, Sections 4-5).
+    let req_logical_lens: Vec<usize> = challenges
+        .iter()
+        .map(|(req_idx, _)| requests[*req_idx].config.logical_len())
+        .collect();
+    let uniform_logical_len: Option<usize> = req_logical_lens
+        .first()
+        .copied()
+        .filter(|&first| req_logical_lens.iter().all(|&l| l == first));
+
     for layer in 1..n {
         let batch_alpha: EF = child.get_challenge(b"LogUp-GKR layer batch alpha");
         let mut alpha_p = Vec::with_capacity(count);
@@ -445,133 +466,374 @@ where
             cur_a *= batch_alpha;
         }
 
-        let cur_len = 1usize << layer;
-        // Split layer+1 tables into even (bit_0 = 0) and odd (bit_0 = 1) halves of length `2^layer`.
-        let (mut p0_vecs, mut p1_vecs, mut q0_vecs, mut q1_vecs): (
-            Vec<Vec<EF>>,
-            Vec<Vec<EF>>,
-            Vec<Vec<EF>>,
-            Vec<Vec<EF>>,
-        ) = if layer + 1 == n {
-            let mut p0s = Vec::with_capacity(count);
-            let mut p1s = Vec::with_capacity(count);
-            let mut q0s = Vec::with_capacity(count);
-            let mut q1s = Vec::with_capacity(count);
-            let built: Vec<_> = challenges
-                .par_iter()
-                .enumerate()
-                .map(|(ci, (req_idx, _))| {
-                    let logical_len = requests[*req_idx].config.logical_len();
-                    let qn = &leaf_q[ci];
-                    let mut p0 = vec![EF::zero(); cur_len];
-                    let mut p1 = vec![EF::zero(); cur_len];
-                    let mut q0 = vec![EF::zero(); cur_len];
-                    let mut q1 = vec![EF::zero(); cur_len];
-                    for x in 0..cur_len {
-                        if 2 * x < logical_len {
-                            p0[x] = EF::one();
-                        }
-                        if 2 * x + 1 < logical_len {
-                            p1[x] = EF::one();
-                        }
-                        q0[x] = qn[2 * x];
-                        q1[x] = qn[2 * x + 1];
-                    }
-                    (p0, p1, q0, q1)
-                })
-                .collect();
-            for (p0, p1, q0, q1) in built {
-                p0s.push(p0);
-                p1s.push(p1);
-                q0s.push(q0);
-                q1s.push(q1);
-            }
-            (p0s, p1s, q0s, q1s)
-        } else {
-            let built: Vec<_> = (0..count)
-                .into_par_iter()
-                .map(|ci| {
-                    let pc = &tree_p[layer + 1][ci];
-                    let qc = &tree_q[layer + 1][ci];
-                    let mut p0 = vec![EF::zero(); cur_len];
-                    let mut p1 = vec![EF::zero(); cur_len];
-                    let mut q0 = vec![EF::zero(); cur_len];
-                    let mut q1 = vec![EF::zero(); cur_len];
-                    for x in 0..cur_len {
-                        p0[x] = pc[2 * x];
-                        p1[x] = pc[2 * x + 1];
-                        q0[x] = qc[2 * x];
-                        q1[x] = qc[2 * x + 1];
-                    }
-                    (p0, p1, q0, q1)
-                })
-                .collect();
-            let mut p0s = Vec::with_capacity(count);
-            let mut p1s = Vec::with_capacity(count);
-            let mut q0s = Vec::with_capacity(count);
-            let mut q1s = Vec::with_capacity(count);
-            for (p0, p1, q0, q1) in built {
-                p0s.push(p0);
-                p1s.push(p1);
-                q0s.push(q0);
-                q1s.push(q1);
-            }
-            (p0s, p1s, q0s, q1s)
-        };
-
         let eq_tables = build_suffix_eq_tables(&cur_r);
         let mut eq_prefix = EF::one();
         let mut sumcheck = Vec::with_capacity(layer);
         let mut rhos = Vec::with_capacity(layer);
 
-        for round in 0..layer {
-            let half = 1usize << (layer - 1 - round);
-            let tail_eq = &eq_tables[layer - 1 - round];
-            // Compute degree-2 inner evaluations G(0), G(1), G(2) in parallel.
-            let (g0, g1, g2) = if half >= 1024 {
-                (0..half)
-                    .into_par_iter()
-                    .map(|b| {
-                        let w = tail_eq[b];
-                        let mut s0 = EF::zero();
-                        let mut s1 = EF::zero();
-                        let mut s2 = EF::zero();
+        // Round 0: read directly from `leaf_q` (if `layer + 1 == n`) or `tree_p/tree_q[layer + 1]`
+        // without allocating or copying full `2^layer` vectors first.
+        let half0 = 1usize << (layer - 1);
+        let tail_eq0 = &eq_tables[layer - 1];
+        let (g0_0, g1_0, g2_0) = if layer + 1 == n {
+            let compute_b = |b: usize| -> (EF, EF, EF) {
+                let w = tail_eq0[b];
+                let base = 4 * b;
+                let mut s0 = EF::zero();
+                let mut s1 = EF::zero();
+                let mut s2 = EF::zero();
+                if let Some(llen) = uniform_logical_len {
+                    if base + 3 < llen {
+                        // Fast path (all 4 leaf mask bits = 1): zero p-multiplications!
                         for ci in 0..count {
                             let ap = alpha_p[ci];
                             let aq = alpha_q[ci];
-                            let p0_0 = p0_vecs[ci][2 * b];
-                            let p0_1 = p0_vecs[ci][2 * b + 1];
-                            let p1_0 = p1_vecs[ci][2 * b];
-                            let p1_1 = p1_vecs[ci][2 * b + 1];
-                            let q0_0 = q0_vecs[ci][2 * b];
-                            let q0_1 = q0_vecs[ci][2 * b + 1];
-                            let q1_0 = q1_vecs[ci][2 * b];
-                            let q1_1 = q1_vecs[ci][2 * b + 1];
-
+                            let qn = &leaf_q[ci];
+                            let q0_0 = qn[base];
+                            let q1_0 = qn[base + 1];
+                            let q0_1 = qn[base + 2];
+                            let q1_1 = qn[base + 3];
+                            s0 += ap * (q1_0 + q0_0) + aq * (q0_0 * q1_0);
+                            s1 += ap * (q1_1 + q0_1) + aq * (q0_1 * q1_1);
+                            let q0_2 = q0_1 + q0_1 - q0_0;
+                            let q1_2 = q1_1 + q1_1 - q1_0;
+                            s2 += ap * (q1_2 + q0_2) + aq * (q0_2 * q1_2);
+                        }
+                    } else if base >= llen {
+                        // Fast path (all 4 leaf mask bits = 0): zero ap and p-multiplications!
+                        for ci in 0..count {
+                            let aq = alpha_q[ci];
+                            let qn = &leaf_q[ci];
+                            let q0_0 = qn[base];
+                            let q1_0 = qn[base + 1];
+                            let q0_1 = qn[base + 2];
+                            let q1_1 = qn[base + 3];
+                            s0 += aq * (q0_0 * q1_0);
+                            s1 += aq * (q0_1 * q1_1);
+                            let q0_2 = q0_1 + q0_1 - q0_0;
+                            let q1_2 = q1_1 + q1_1 - q1_0;
+                            s2 += aq * (q0_2 * q1_2);
+                        }
+                    } else {
+                        let p0_0 = if base < llen { EF::one() } else { EF::zero() };
+                        let p1_0 = if base + 1 < llen { EF::one() } else { EF::zero() };
+                        let p0_1 = if base + 2 < llen { EF::one() } else { EF::zero() };
+                        let p1_1 = if base + 3 < llen { EF::one() } else { EF::zero() };
+                        let p0_2 = p0_1 + p0_1 - p0_0;
+                        let p1_2 = p1_1 + p1_1 - p1_0;
+                        for ci in 0..count {
+                            let ap = alpha_p[ci];
+                            let aq = alpha_q[ci];
+                            let qn = &leaf_q[ci];
+                            let q0_0 = qn[base];
+                            let q1_0 = qn[base + 1];
+                            let q0_1 = qn[base + 2];
+                            let q1_1 = qn[base + 3];
                             s0 += ap * (p0_0 * q1_0 + p1_0 * q0_0) + aq * (q0_0 * q1_0);
                             s1 += ap * (p0_1 * q1_1 + p1_1 * q0_1) + aq * (q0_1 * q1_1);
-
-                            let p0_2 = p0_1 + p0_1 - p0_0;
-                            let p1_2 = p1_1 + p1_1 - p1_0;
                             let q0_2 = q0_1 + q0_1 - q0_0;
                             let q1_2 = q1_1 + q1_1 - q1_0;
                             s2 += ap * (p0_2 * q1_2 + p1_2 * q0_2) + aq * (q0_2 * q1_2);
                         }
-                        (w * s0, w * s1, w * s2)
-                    })
+                    }
+                } else {
+                    for ci in 0..count {
+                        let llen = req_logical_lens[ci];
+                        let ap = alpha_p[ci];
+                        let aq = alpha_q[ci];
+                        let qn = &leaf_q[ci];
+                        let q0_0 = qn[base];
+                        let q1_0 = qn[base + 1];
+                        let q0_1 = qn[base + 2];
+                        let q1_1 = qn[base + 3];
+                        let q0_2 = q0_1 + q0_1 - q0_0;
+                        let q1_2 = q1_1 + q1_1 - q1_0;
+                        if base + 3 < llen {
+                            s0 += ap * (q1_0 + q0_0) + aq * (q0_0 * q1_0);
+                            s1 += ap * (q1_1 + q0_1) + aq * (q0_1 * q1_1);
+                            s2 += ap * (q1_2 + q0_2) + aq * (q0_2 * q1_2);
+                        } else if base >= llen {
+                            s0 += aq * (q0_0 * q1_0);
+                            s1 += aq * (q0_1 * q1_1);
+                            s2 += aq * (q0_2 * q1_2);
+                        } else {
+                            let p0_0 = if base < llen { EF::one() } else { EF::zero() };
+                            let p1_0 = if base + 1 < llen { EF::one() } else { EF::zero() };
+                            let p0_1 = if base + 2 < llen { EF::one() } else { EF::zero() };
+                            let p1_1 = if base + 3 < llen { EF::one() } else { EF::zero() };
+                            let p0_2 = p0_1 + p0_1 - p0_0;
+                            let p1_2 = p1_1 + p1_1 - p1_0;
+                            s0 += ap * (p0_0 * q1_0 + p1_0 * q0_0) + aq * (q0_0 * q1_0);
+                            s1 += ap * (p0_1 * q1_1 + p1_1 * q0_1) + aq * (q0_1 * q1_1);
+                            s2 += ap * (p0_2 * q1_2 + p1_2 * q0_2) + aq * (q0_2 * q1_2);
+                        }
+                    }
+                }
+                (w * s0, w * s1, w * s2)
+            };
+            if half0 >= 1024 {
+                (0..half0)
+                    .into_par_iter()
+                    .map(compute_b)
                     .reduce(
                         || (EF::zero(), EF::zero(), EF::zero()),
                         |a, b| (a.0 + b.0, a.1 + b.1, a.2 + b.2),
                     )
             } else {
-                let mut g0 = EF::zero();
-                let mut g1 = EF::zero();
-                let mut g2 = EF::zero();
-                for b in 0..half {
-                    let w = tail_eq[b];
-                    let mut s0 = EF::zero();
-                    let mut s1 = EF::zero();
-                    let mut s2 = EF::zero();
+                (0..half0).fold((EF::zero(), EF::zero(), EF::zero()), |acc, b| {
+                    let v = compute_b(b);
+                    (acc.0 + v.0, acc.1 + v.1, acc.2 + v.2)
+                })
+            }
+        } else {
+            let p_next = &tree_p[layer + 1];
+            let q_next = &tree_q[layer + 1];
+            let compute_b = |b: usize| -> (EF, EF, EF) {
+                let w = tail_eq0[b];
+                let base = 4 * b;
+                let mut s0 = EF::zero();
+                let mut s1 = EF::zero();
+                let mut s2 = EF::zero();
+                for ci in 0..count {
+                    let ap = alpha_p[ci];
+                    let aq = alpha_q[ci];
+                    let pc = &p_next[ci];
+                    let qc = &q_next[ci];
+                    let p0_0 = pc[base];
+                    let p1_0 = pc[base + 1];
+                    let p0_1 = pc[base + 2];
+                    let p1_1 = pc[base + 3];
+                    let q0_0 = qc[base];
+                    let q1_0 = qc[base + 1];
+                    let q0_1 = qc[base + 2];
+                    let q1_1 = qc[base + 3];
+                    s0 += ap * (p0_0 * q1_0 + p1_0 * q0_0) + aq * (q0_0 * q1_0);
+                    s1 += ap * (p0_1 * q1_1 + p1_1 * q0_1) + aq * (q0_1 * q1_1);
+                    let p0_2 = p0_1 + p0_1 - p0_0;
+                    let p1_2 = p1_1 + p1_1 - p1_0;
+                    let q0_2 = q0_1 + q0_1 - q0_0;
+                    let q1_2 = q1_1 + q1_1 - q1_0;
+                    s2 += ap * (p0_2 * q1_2 + p1_2 * q0_2) + aq * (q0_2 * q1_2);
+                }
+                (w * s0, w * s1, w * s2)
+            };
+            if half0 >= 1024 {
+                (0..half0)
+                    .into_par_iter()
+                    .map(compute_b)
+                    .reduce(
+                        || (EF::zero(), EF::zero(), EF::zero()),
+                        |a, b| (a.0 + b.0, a.1 + b.1, a.2 + b.2),
+                    )
+            } else {
+                (0..half0).fold((EF::zero(), EF::zero(), EF::zero()), |acc, b| {
+                    let v = compute_b(b);
+                    (acc.0 + v.0, acc.1 + v.1, acc.2 + v.2)
+                })
+            }
+        };
+
+        // Emit round 0 degree-3 polynomial.
+        let poly0 = {
+            let a0 = g0_0;
+            let a2 = (g2_0 - g1_0 - g1_0 + g0_0) * inv_two;
+            let a1 = g1_0 - a0 - a2;
+            let r_j = cur_r[0];
+            let l0 = eq_prefix * (EF::one() - r_j);
+            let l1 = eq_prefix * (r_j + r_j - EF::one());
+            CubicPoly {
+                c0: l0 * a0,
+                c1: l0 * a1 + l1 * a0,
+                c2: l0 * a2 + l1 * a1,
+                c3: l1 * a2,
+            }
+        };
+        debug_assert_eq!(poly0.boolean_sum(), claim);
+        child.append_message(b"LogUp-GKR sumcheck poly v1", &(layer as u64, 0u64, &poly0));
+        let rho0: EF = child.get_challenge(b"LogUp-GKR sumcheck rho");
+        claim = poly0.eval(rho0);
+        eq_prefix *= eq_scalar(cur_r[0], rho0);
+        sumcheck.push(poly0);
+        rhos.push(rho0);
+
+        // Fold round 0 directly into `half0`-sized working buffers.
+        // On leaf layer with uniform `logical_len`, allocate only ONE shared `(p0, p1)` pair!
+        let shared_leaf_p = layer + 1 == n && uniform_logical_len.is_some();
+        let mut p0_vecs: Vec<Vec<EF>>;
+        let mut p1_vecs: Vec<Vec<EF>>;
+        let mut q0_vecs: Vec<Vec<EF>>;
+        let mut q1_vecs: Vec<Vec<EF>>;
+
+        if layer + 1 == n {
+            let q_built: Vec<(Vec<EF>, Vec<EF>)> = (0..count)
+                .into_par_iter()
+                .map(|ci| {
+                    let qn = &leaf_q[ci];
+                    let mut q0 = Vec::with_capacity(half0);
+                    let mut q1 = Vec::with_capacity(half0);
+                    for b in 0..half0 {
+                        let base = 4 * b;
+                        let a0 = qn[base];
+                        let a1 = qn[base + 1];
+                        q0.push(a0 + rho0 * (qn[base + 2] - a0));
+                        q1.push(a1 + rho0 * (qn[base + 3] - a1));
+                    }
+                    (q0, q1)
+                })
+                .collect();
+            q0_vecs = Vec::with_capacity(count);
+            q1_vecs = Vec::with_capacity(count);
+            for (q0, q1) in q_built {
+                q0_vecs.push(q0);
+                q1_vecs.push(q1);
+            }
+            if let Some(llen) = uniform_logical_len {
+                let mut p0 = Vec::with_capacity(half0);
+                let mut p1 = Vec::with_capacity(half0);
+                for b in 0..half0 {
+                    let base = 4 * b;
+                    if base + 3 < llen {
+                        p0.push(EF::one());
+                        p1.push(EF::one());
+                    } else if base >= llen {
+                        p0.push(EF::zero());
+                        p1.push(EF::zero());
+                    } else {
+                        let v00 = if base < llen { EF::one() } else { EF::zero() };
+                        let v10 = if base + 1 < llen { EF::one() } else { EF::zero() };
+                        let v01 = if base + 2 < llen { EF::one() } else { EF::zero() };
+                        let v11 = if base + 3 < llen { EF::one() } else { EF::zero() };
+                        p0.push(v00 + rho0 * (v01 - v00));
+                        p1.push(v10 + rho0 * (v11 - v10));
+                    }
+                }
+                p0_vecs = vec![p0];
+                p1_vecs = vec![p1];
+            } else {
+                let p_built: Vec<(Vec<EF>, Vec<EF>)> = (0..count)
+                    .into_par_iter()
+                    .map(|ci| {
+                        let llen = req_logical_lens[ci];
+                        let mut p0 = Vec::with_capacity(half0);
+                        let mut p1 = Vec::with_capacity(half0);
+                        for b in 0..half0 {
+                            let base = 4 * b;
+                            let v00 = if base < llen { EF::one() } else { EF::zero() };
+                            let v10 = if base + 1 < llen { EF::one() } else { EF::zero() };
+                            let v01 = if base + 2 < llen { EF::one() } else { EF::zero() };
+                            let v11 = if base + 3 < llen { EF::one() } else { EF::zero() };
+                            p0.push(v00 + rho0 * (v01 - v00));
+                            p1.push(v10 + rho0 * (v11 - v10));
+                        }
+                        (p0, p1)
+                    })
+                    .collect();
+                p0_vecs = Vec::with_capacity(count);
+                p1_vecs = Vec::with_capacity(count);
+                for (p0, p1) in p_built {
+                    p0_vecs.push(p0);
+                    p1_vecs.push(p1);
+                }
+            }
+        } else {
+            let p_next = &tree_p[layer + 1];
+            let q_next = &tree_q[layer + 1];
+            let built: Vec<_> = (0..count)
+                .into_par_iter()
+                .map(|ci| {
+                    let pc = &p_next[ci];
+                    let qc = &q_next[ci];
+                    let mut p0 = Vec::with_capacity(half0);
+                    let mut p1 = Vec::with_capacity(half0);
+                    let mut q0 = Vec::with_capacity(half0);
+                    let mut q1 = Vec::with_capacity(half0);
+                    for b in 0..half0 {
+                        let base = 4 * b;
+                        let a0 = pc[base];
+                        let a1 = pc[base + 1];
+                        let b0 = qc[base];
+                        let b1 = qc[base + 1];
+                        p0.push(a0 + rho0 * (pc[base + 2] - a0));
+                        p1.push(a1 + rho0 * (pc[base + 3] - a1));
+                        q0.push(b0 + rho0 * (qc[base + 2] - b0));
+                        q1.push(b1 + rho0 * (qc[base + 3] - b1));
+                    }
+                    (p0, p1, q0, q1)
+                })
+                .collect();
+            p0_vecs = Vec::with_capacity(count);
+            p1_vecs = Vec::with_capacity(count);
+            q0_vecs = Vec::with_capacity(count);
+            q1_vecs = Vec::with_capacity(count);
+            for (p0, p1, q0, q1) in built {
+                p0_vecs.push(p0);
+                p1_vecs.push(p1);
+                q0_vecs.push(q0);
+                q1_vecs.push(q1);
+            }
+        }
+
+        // Rounds 1 .. layer - 1 on the already-halved working buffers.
+        for round in 1..layer {
+            let half = 1usize << (layer - 1 - round);
+            let tail_eq = &eq_tables[layer - 1 - round];
+            let compute_b = |b: usize| -> (EF, EF, EF) {
+                let w = tail_eq[b];
+                let mut s0 = EF::zero();
+                let mut s1 = EF::zero();
+                let mut s2 = EF::zero();
+                if shared_leaf_p {
+                    let p0_0 = p0_vecs[0][2 * b];
+                    let p0_1 = p0_vecs[0][2 * b + 1];
+                    let p1_0 = p1_vecs[0][2 * b];
+                    let p1_1 = p1_vecs[0][2 * b + 1];
+                    let one = EF::one();
+                    let zero = EF::zero();
+                    if p0_0 == one && p0_1 == one && p1_0 == one && p1_1 == one {
+                        for ci in 0..count {
+                            let ap = alpha_p[ci];
+                            let aq = alpha_q[ci];
+                            let q0_0 = q0_vecs[ci][2 * b];
+                            let q0_1 = q0_vecs[ci][2 * b + 1];
+                            let q1_0 = q1_vecs[ci][2 * b];
+                            let q1_1 = q1_vecs[ci][2 * b + 1];
+                            s0 += ap * (q1_0 + q0_0) + aq * (q0_0 * q1_0);
+                            s1 += ap * (q1_1 + q0_1) + aq * (q0_1 * q1_1);
+                            let q0_2 = q0_1 + q0_1 - q0_0;
+                            let q1_2 = q1_1 + q1_1 - q1_0;
+                            s2 += ap * (q1_2 + q0_2) + aq * (q0_2 * q1_2);
+                        }
+                    } else if p0_0 == zero && p0_1 == zero && p1_0 == zero && p1_1 == zero {
+                        for ci in 0..count {
+                            let aq = alpha_q[ci];
+                            let q0_0 = q0_vecs[ci][2 * b];
+                            let q0_1 = q0_vecs[ci][2 * b + 1];
+                            let q1_0 = q1_vecs[ci][2 * b];
+                            let q1_1 = q1_vecs[ci][2 * b + 1];
+                            s0 += aq * (q0_0 * q1_0);
+                            s1 += aq * (q0_1 * q1_1);
+                            let q0_2 = q0_1 + q0_1 - q0_0;
+                            let q1_2 = q1_1 + q1_1 - q1_0;
+                            s2 += aq * (q0_2 * q1_2);
+                        }
+                    } else {
+                        let p0_2 = p0_1 + p0_1 - p0_0;
+                        let p1_2 = p1_1 + p1_1 - p1_0;
+                        for ci in 0..count {
+                            let ap = alpha_p[ci];
+                            let aq = alpha_q[ci];
+                            let q0_0 = q0_vecs[ci][2 * b];
+                            let q0_1 = q0_vecs[ci][2 * b + 1];
+                            let q1_0 = q1_vecs[ci][2 * b];
+                            let q1_1 = q1_vecs[ci][2 * b + 1];
+                            s0 += ap * (p0_0 * q1_0 + p1_0 * q0_0) + aq * (q0_0 * q1_0);
+                            s1 += ap * (p0_1 * q1_1 + p1_1 * q0_1) + aq * (q0_1 * q1_1);
+                            let q0_2 = q0_1 + q0_1 - q0_0;
+                            let q1_2 = q1_1 + q1_1 - q1_0;
+                            s2 += ap * (p0_2 * q1_2 + p1_2 * q0_2) + aq * (q0_2 * q1_2);
+                        }
+                    }
+                } else {
                     for ci in 0..count {
                         let ap = alpha_p[ci];
                         let aq = alpha_q[ci];
@@ -583,32 +845,38 @@ where
                         let q0_1 = q0_vecs[ci][2 * b + 1];
                         let q1_0 = q1_vecs[ci][2 * b];
                         let q1_1 = q1_vecs[ci][2 * b + 1];
-
                         s0 += ap * (p0_0 * q1_0 + p1_0 * q0_0) + aq * (q0_0 * q1_0);
                         s1 += ap * (p0_1 * q1_1 + p1_1 * q0_1) + aq * (q0_1 * q1_1);
-
                         let p0_2 = p0_1 + p0_1 - p0_0;
                         let p1_2 = p1_1 + p1_1 - p1_0;
                         let q0_2 = q0_1 + q0_1 - q0_0;
                         let q1_2 = q1_1 + q1_1 - q1_0;
                         s2 += ap * (p0_2 * q1_2 + p1_2 * q0_2) + aq * (q0_2 * q1_2);
                     }
-                    g0 += w * s0;
-                    g1 += w * s1;
-                    g2 += w * s2;
                 }
-                (g0, g1, g2)
+                (w * s0, w * s1, w * s2)
+            };
+            let (g0, g1, g2) = if half >= 1024 {
+                (0..half)
+                    .into_par_iter()
+                    .map(compute_b)
+                    .reduce(
+                        || (EF::zero(), EF::zero(), EF::zero()),
+                        |a, b| (a.0 + b.0, a.1 + b.1, a.2 + b.2),
+                    )
+            } else {
+                (0..half).fold((EF::zero(), EF::zero(), EF::zero()), |acc, b| {
+                    let v = compute_b(b);
+                    (acc.0 + v.0, acc.1 + v.1, acc.2 + v.2)
+                })
             };
 
-            // Multiply degree-2 G(X) by linear factor eq_prefix * eq(cur_r[round], X).
             let a0 = g0;
             let a2 = (g2 - g1 - g1 + g0) * inv_two;
             let a1 = g1 - a0 - a2;
-
             let r_j = cur_r[round];
             let l0 = eq_prefix * (EF::one() - r_j);
             let l1 = eq_prefix * (r_j + r_j - EF::one());
-
             let poly = CubicPoly {
                 c0: l0 * a0,
                 c1: l0 * a1 + l1 * a0,
@@ -627,16 +895,29 @@ where
             sumcheck.push(poly);
             rhos.push(rho);
 
-            // Fold p0, p1, q0, q1 in parallel across requests.
             if half >= 1024 {
-                p0_vecs.par_iter_mut().for_each(|v| fold_in_place(v, rho, half));
-                p1_vecs.par_iter_mut().for_each(|v| fold_in_place(v, rho, half));
-                q0_vecs.par_iter_mut().for_each(|v| fold_in_place(v, rho, half));
-                q1_vecs.par_iter_mut().for_each(|v| fold_in_place(v, rho, half));
+                rayon::join(
+                    || {
+                        rayon::join(
+                            || p0_vecs.par_iter_mut().for_each(|v| fold_in_place(v, rho, half)),
+                            || p1_vecs.par_iter_mut().for_each(|v| fold_in_place(v, rho, half)),
+                        )
+                    },
+                    || {
+                        rayon::join(
+                            || q0_vecs.par_iter_mut().for_each(|v| fold_in_place(v, rho, half)),
+                            || q1_vecs.par_iter_mut().for_each(|v| fold_in_place(v, rho, half)),
+                        )
+                    },
+                );
             } else {
+                for v in &mut p0_vecs {
+                    fold_in_place(v, rho, half);
+                }
+                for v in &mut p1_vecs {
+                    fold_in_place(v, rho, half);
+                }
                 for ci in 0..count {
-                    fold_in_place(&mut p0_vecs[ci], rho, half);
-                    fold_in_place(&mut p1_vecs[ci], rho, half);
                     fold_in_place(&mut q0_vecs[ci], rho, half);
                     fold_in_place(&mut q1_vecs[ci], rho, half);
                 }
@@ -644,7 +925,10 @@ where
         }
 
         let child_evals: Vec<[EF; 4]> = (0..count)
-            .map(|ci| [p0_vecs[ci][0], p1_vecs[ci][0], q0_vecs[ci][0], q1_vecs[ci][0]])
+            .map(|ci| {
+                let pi = if shared_leaf_p { 0 } else { ci };
+                [p0_vecs[pi][0], p1_vecs[pi][0], q0_vecs[ci][0], q1_vecs[ci][0]]
+            })
             .collect();
         child.append_message(b"LogUp-GKR child evals v1", &(layer as u64, &child_evals));
         let mu: EF = child.get_challenge(b"LogUp-GKR layer fold mu");
@@ -720,18 +1004,29 @@ where
     finish_child(parent, &mut child);
     statistics.terminal_evaluation += timer.elapsed();
 
-    // 6. Authenticate ONLY the original source tables at `pulled.query` (zero helper openings!).
+    // 6. Authenticate all used original source tables in ONE multi-root opening at `pulled.query`.
     let timer = std::time::Instant::now();
-    source_claims::<F, H, P>(
-        parent,
-        &mut registry,
-        &public,
-        &used,
-        &pulled.query,
-        &source_values,
-    )?;
-    let states: Vec<_> = sources.iter().map(|s| s.state).collect();
-    let source_opening = registry.prove(parent, &states).map_err(convert)?;
+    let reps = unique_used_sources::<F, H, P>(&public, &used, &source_values)?;
+    let pp0 = sources[reps[0]].parameters;
+    let mut norm_query_opt = None;
+    let mut roots = Vec::with_capacity(reps.len());
+    let mut states = Vec::with_capacity(reps.len());
+    let mut values_per_root = Vec::with_capacity(reps.len());
+    for &idx in &reps {
+        let (q, v) = pp0
+            .normalize_claim(pulled.query.clone(), source_values[idx].clone())
+            .map_err(convert)?;
+        if norm_query_opt.is_none() {
+            norm_query_opt = Some(q);
+        }
+        roots.push(sources[idx].commitment);
+        states.push(sources[idx].state);
+        values_per_root.push(vec![v]);
+    }
+    let norm_query = norm_query_opt.unwrap();
+    let source_opening = pp0
+        .open_multi_root(parent, &roots, &states, &[norm_query], &values_per_root)
+        .map_err(convert)?;
     statistics.openings += timer.elapsed();
 
     Ok(Proof {
@@ -758,7 +1053,7 @@ pub fn verify<F, EF, H, P>(
     helper: &P,
     sources: &[CanonicalVerifierOracle<'_, H::Output, P>],
     requests: &[Request<F>],
-    proof: &Proof<F, EF, P::BatchProof>,
+    proof: &Proof<F, EF, P::MultiRootProof>,
 ) -> Result<(), Error>
 where
     F: PrimeField + Serialize,
@@ -775,7 +1070,6 @@ where
     )?;
     let requests = &requests[..];
     let (n, k, count) = preflight::<F, EF, H, P>(parent, helper, sources, requests)?;
-    let mut registry = CanonicalOpeningBatch::<F, H, P>::new(parent, sources).map_err(convert)?;
     let used = used_slots(sources.len(), requests);
 
     if proof.multiplicities.len() != requests.len()
@@ -932,15 +1226,28 @@ where
 
     child.append_message(b"LogUp-GKR terminal sources v1", &proof.source_values);
     finish_child(parent, &mut child);
-    source_claims::<F, H, P>(
+    let reps = unique_used_sources::<F, H, P>(sources, &used, &proof.source_values)?;
+    let pp0 = sources[reps[0]].parameters;
+    let mut norm_query_opt = None;
+    let mut roots = Vec::with_capacity(reps.len());
+    let mut values_per_root = Vec::with_capacity(reps.len());
+    for &idx in &reps {
+        let (q, v) = pp0
+            .normalize_claim(pulled.query.clone(), proof.source_values[idx].clone())
+            .map_err(convert)?;
+        if norm_query_opt.is_none() {
+            norm_query_opt = Some(q);
+        }
+        roots.push(sources[idx].commitment);
+        values_per_root.push(vec![v]);
+    }
+    let norm_query = norm_query_opt.unwrap();
+    pp0.verify_multi_root(
         parent,
-        &mut registry,
-        sources,
-        &used,
-        &pulled.query,
-        &proof.source_values,
-    )?;
-    registry
-        .verify(parent, &proof.source_opening)
-        .map_err(convert)
+        &roots,
+        &[norm_query],
+        &values_per_root,
+        &proof.source_opening,
+    )
+    .map_err(convert)
 }

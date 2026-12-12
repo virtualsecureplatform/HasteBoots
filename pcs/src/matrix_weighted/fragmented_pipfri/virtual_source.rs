@@ -85,6 +85,7 @@ where
     type State = State<F, E, H>;
     type SingleProof = Proof<E, H::Output>;
     type BatchProof = Proof<E, H::Output>;
+    type MultiRootProof = Vec<Proof<E, H::Output>>;
     type Error = Error;
     const LINEAR_DOMAIN: &'static [u8] = b"virtual fragment canonical linear v2";
     const NTT_DOMAIN: &'static [u8] = b"virtual fragment canonical NTT v2";
@@ -254,5 +255,36 @@ where
             return Err(Error("virtual ordered matrix terminal equation"));
         }
         parent.finish_classical_child(&mut child).map_err(Error)
+    }
+    fn open_multi_root(
+        &self,
+        t: &mut Transcript<F>,
+        roots: &[&Commitment<H::Output>],
+        states: &[&Self::State],
+        queries: &[Vec<MatrixPair<F>>],
+        values_per_root: &[Vec<Vec<F>>],
+    ) -> Result<Self::MultiRootProof, Error> {
+        roots
+            .iter()
+            .zip(states)
+            .zip(values_per_root)
+            .map(|((r, s), v)| self.open_many(t, r, s, queries, v))
+            .collect()
+    }
+    fn verify_multi_root(
+        &self,
+        t: &mut Transcript<F>,
+        roots: &[&Commitment<H::Output>],
+        queries: &[Vec<MatrixPair<F>>],
+        values_per_root: &[Vec<Vec<F>>],
+        proof: &Self::MultiRootProof,
+    ) -> Result<(), Error> {
+        if proof.len() != roots.len() || values_per_root.len() != roots.len() {
+            return Err(Error("multi-root proof count mismatch"));
+        }
+        for ((r, v), p) in roots.iter().zip(values_per_root).zip(proof) {
+            <Self as CanonicalPcs<F, H>>::verify_many(self, t, r, queries, v, p)?;
+        }
+        Ok(())
     }
 }

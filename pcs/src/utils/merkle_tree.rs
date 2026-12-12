@@ -30,6 +30,13 @@ impl<H: Hash> MerkleRoot<H> {
     }
 }
 
+/// Deduplicated Merkle multiproof covering a sorted, unique set of leaf indices.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct MerkleMultiProof<O> {
+    /// Sibling digests required in bottom-up left-to-right order.
+    pub aux_hashes: Vec<O>,
+}
+
 /// Merkle Tree for Vector Commitment
 #[derive(Debug, Clone, Default)]
 pub struct MerkleTree<H: Hash + Send + Sync> {
@@ -129,5 +136,147 @@ impl<H: Hash + Send + Sync> MerkleTree<H> {
         });
 
         path_root == *committed_root
+    }
+
+    /// Generate a deduplicated Merkle multiproof for strictly increasing unique leaf indices.
+    pub fn query_multi(&self, sorted_unique_indices: &[usize]) -> MerkleMultiProof<H::Output> {
+        debug_assert!(!sorted_unique_indices.is_empty());
+        let mut cur = sorted_unique_indices.to_vec();
+        let mut aux_hashes = Vec::new();
+        let mut base = 0usize;
+        for layer in 0..self.depth {
+            let layer_len = 1usize << (self.depth - layer);
+            let mut next = Vec::with_capacity(cur.len());
+            let mut i = 0usize;
+            while i < cur.len() {
+                let idx = cur[i];
+                let sib = idx ^ 1;
+                if (idx & 1 == 0) && i + 1 < cur.len() && cur[i + 1] == sib {
+                    next.push(idx >> 1);
+                    i += 2;
+                } else {
+                    aux_hashes.push(self.tree[base + sib]);
+                    next.push(idx >> 1);
+                    i += 1;
+                }
+            }
+            base += layer_len;
+            cur = next;
+        }
+        MerkleMultiProof { aux_hashes }
+    }
+
+    /// Verify a deduplicated Merkle multiproof against `committed_root`.
+    pub fn check_multi(
+        committed_root: &H::Output,
+        depth: usize,
+        sorted_unique_indices: &[usize],
+        leaf_hashes: &[H::Output],
+        proof: &MerkleMultiProof<H::Output>,
+    ) -> bool {
+        if sorted_unique_indices.is_empty() || sorted_unique_indices.len() != leaf_hashes.len() {
+            return false;
+        }
+        let max_leaves = 1usize << depth;
+        for w in sorted_unique_indices.windows(2) {
+            if w[0] >= w[1] {
+                return false;
+            }
+        }
+        if *sorted_unique_indices.last().unwrap() >= max_leaves {
+            return false;
+        }
+
+        let mut cur: Vec<(usize, H::Output)> = sorted_unique_indices
+            .iter()
+            .copied()
+            .zip(leaf_hashes.iter().copied())
+            .collect();
+        let mut aux_pos = 0usize;
+        let mut hasher = H::new();
+
+        for _ in 0..depth {
+            let mut next = Vec::with_capacity(cur.len());
+            let mut i = 0usize;
+            while i < cur.len() {
+                let (idx, hash) = cur[i];
+                let (left, right) =
+                    if (idx & 1 == 0) && i + 1 < cur.len() && cur[i + 1].0 == (idx ^ 1) {
+                        let right = cur[i + 1].1;
+                        i += 2;
+                        (hash, right)
+                    } else {
+                        if aux_pos >= proof.aux_hashes.len() {
+                            return false;
+                        }
+                        let sib = proof.aux_hashes[aux_pos];
+                        aux_pos += 1;
+                        i += 1;
+                        if idx & 1 == 0 {
+                            (hash, sib)
+                        } else {
+                            (sib, hash)
+                        }
+                    };
+                hasher.update_hash_value(left.as_ref());
+                hasher.update_hash_value(right.as_ref());
+                let parent = hasher.output_reset();
+                next.push((idx >> 1, parent));
+            }
+            cur = next;
+        }
+
+        aux_pos == proof.aux_hashes.len()
+            && cur.len() == 1
+            && cur[0].0 == 0
+            && cur[0].1 == *committed_root
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use sha2::Sha512;
+
+    #[test]
+    fn merkle_multiproof_roundtrip_and_tamper() {
+        let n = 64usize;
+        let leaves: Vec<<Sha512 as Hash>::Output> = (0..n)
+            .map(|i| {
+                let mut h = Sha512::new();
+                h.update_hash_value(&(i as u64).to_le_bytes());
+                h.output_reset()
+            })
+            .collect();
+        let mut tree = MerkleTree::<Sha512>::new();
+        tree.generate(&leaves);
+
+        for indices in [
+            vec![0usize],
+            vec![63],
+            vec![0, 1, 2, 3],
+            vec![1, 4, 5, 17, 32, 33, 62],
+            (0..n).collect(),
+        ] {
+            let mp = tree.query_multi(&indices);
+            let q_leaves: Vec<_> = indices.iter().map(|&i| leaves[i]).collect();
+            assert!(MerkleTree::<Sha512>::check_multi(
+                &tree.root, tree.depth, &indices, &q_leaves, &mp
+            ));
+
+            // Tampered leaf must fail
+            let mut bad_leaves = q_leaves.clone();
+            bad_leaves[0] = leaves[(indices[0] + 1) % n];
+            assert!(!MerkleTree::<Sha512>::check_multi(
+                &tree.root, tree.depth, &indices, &bad_leaves, &mp
+            ));
+
+            // Extra aux hash must fail
+            let mut extra = mp.clone();
+            extra.aux_hashes.push(leaves[0]);
+            assert!(!MerkleTree::<Sha512>::check_multi(
+                &tree.root, tree.depth, &indices, &q_leaves, &extra
+            ));
+        }
     }
 }

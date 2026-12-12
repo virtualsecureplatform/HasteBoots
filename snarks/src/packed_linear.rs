@@ -12,6 +12,7 @@ use pcs::{
     matrix_weighted::{Opening, Parameters, backend::CanonicalPcs},
     utils::{code::RowCode, hash::Hash},
 };
+use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 use sumcheck::packed::challenge_pair;
 
@@ -32,6 +33,14 @@ pub struct CanonicalProof<F, P> {
     pub values: Vec<Vec<F>>,
     /// Openings against the expected source roots.
     pub openings: Vec<P>,
+}
+/// Authenticated evaluations backed by a single multi-root batched PCS opening.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct BatchedCanonicalProof<F, M> {
+    /// One vector per canonical source at the common query.
+    pub values: Vec<Vec<F>>,
+    /// Single multi-root opening authenticating every source root at the common query.
+    pub opening: M,
 }
 /// Existing Brakedown wire spelling, retaining its single-opening packet layout.
 pub type Proof<F, O> = CanonicalProof<F, Opening<F, O>>;
@@ -80,10 +89,13 @@ where
     P: CanonicalPcs<F, H>,
 {
     let query = query::<F, H, P>(trans, sources, relations)?;
+    let raw_values: Vec<Vec<F>> = tables
+        .par_iter()
+        .map(|table| table.evaluate(&query).map_err(convert))
+        .collect::<Result<_, _>>()?;
     let mut values = Vec::with_capacity(sources.len());
     let mut queries = Vec::with_capacity(sources.len());
-    for (source, table) in sources.iter().zip(tables) {
-        let value = table.evaluate(&query).map_err(convert)?;
+    for (source, value) in sources.iter().zip(raw_values) {
         let (q, v) = source
             .parameters
             .normalize_claim(query.clone(), value)
@@ -151,6 +163,91 @@ where
             .map_err(convert)?;
     }
     Ok(())
+}
+/// Prove linear identities and open all sources together in one multi-root PCS proof.
+pub fn prove_batched_canonical<F, H, P>(
+    trans: &mut Transcript<F>,
+    sources: &[&CanonicalProverOracle<'_, F, H, P>],
+    relations: &[Relation<F>],
+) -> Result<BatchedCanonicalProof<F, P::MultiRootProof>, Error>
+where
+    F: PrimeField + Serialize,
+    H: Hash + Send + Sync,
+    P: CanonicalPcs<F, H>,
+{
+    let public: Vec<_> = sources.iter().map(|s| s.verifier()).collect();
+    let states: Vec<_> = sources.iter().map(|s| s.state).collect();
+    let tables: Vec<_> = sources.iter().map(|s| s.table()).collect();
+    let query = query::<F, H, P>(trans, &public, relations)?;
+    let pp0 = public[0].parameters;
+    let ctx0 = pp0.context().map_err(convert)?;
+    for s in &public[1..] {
+        if s.parameters.context().map_err(convert)? != ctx0 {
+            return Err(error("batched linear requires uniform source parameters"));
+        }
+    }
+    let raw_values: Vec<Vec<F>> = tables
+        .par_iter()
+        .map(|table| table.evaluate(&query).map_err(convert))
+        .collect::<Result<_, _>>()?;
+    let mut values = Vec::with_capacity(public.len());
+    let mut norm_query_opt = None;
+    for value in raw_values {
+        let (q, v) = pp0.normalize_claim(query.clone(), value).map_err(convert)?;
+        if norm_query_opt.is_none() {
+            norm_query_opt = Some(q);
+        }
+        values.push(v);
+    }
+    check(&values, relations, pp0.width())?;
+    let norm_query = norm_query_opt.unwrap();
+    let roots: Vec<_> = public.iter().map(|s| s.commitment).collect();
+    let values_per_root: Vec<Vec<Vec<F>>> = values.iter().map(|v| vec![v.clone()]).collect();
+    let opening = pp0
+        .open_multi_root(trans, &roots, &states, &[norm_query], &values_per_root)
+        .map_err(convert)?;
+    Ok(BatchedCanonicalProof { values, opening })
+}
+/// Verify linear identities and one multi-root PCS proof across all sources.
+pub fn verify_batched_canonical<F, H, P>(
+    trans: &mut Transcript<F>,
+    sources: &[CanonicalVerifierOracle<'_, H::Output, P>],
+    relations: &[Relation<F>],
+    proof: &BatchedCanonicalProof<F, P::MultiRootProof>,
+) -> Result<(), Error>
+where
+    F: PrimeField + Serialize,
+    H: Hash + Send + Sync,
+    P: CanonicalPcs<F, H>,
+{
+    let query = query::<F, H, P>(trans, sources, relations)?;
+    if proof.values.len() != sources.len() {
+        return Err(error("incorrect source proof count"));
+    }
+    let pp0 = sources[0].parameters;
+    let ctx0 = pp0.context().map_err(convert)?;
+    for (source, value) in sources.iter().zip(&proof.values) {
+        if source.parameters.context().map_err(convert)? != ctx0 {
+            return Err(error("batched linear requires uniform source parameters"));
+        }
+        source.parameters.validate_values(value).map_err(convert)?;
+    }
+    check(&proof.values, relations, pp0.width())?;
+    let mut norm_query_opt = None;
+    let mut values_per_root = Vec::with_capacity(sources.len());
+    for value in &proof.values {
+        let (q, v) = pp0
+            .normalize_claim(query.clone(), value.clone())
+            .map_err(convert)?;
+        if norm_query_opt.is_none() {
+            norm_query_opt = Some(q);
+        }
+        values_per_root.push(vec![v]);
+    }
+    let norm_query = norm_query_opt.unwrap();
+    let roots: Vec<_> = sources.iter().map(|s| s.commitment).collect();
+    pp0.verify_multi_root(trans, &roots, &[norm_query], &values_per_root, &proof.opening)
+        .map_err(convert)
 }
 fn query<F, H, P>(
     trans: &mut Transcript<F>,

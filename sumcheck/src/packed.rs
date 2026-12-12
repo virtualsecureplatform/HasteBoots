@@ -175,6 +175,21 @@ pub fn prove_with_rounds<F, T>(
     shape: &PackedShape<F>,
     factors: &[PackedTable<F>],
     claimed_sum: &[F],
+    after_challenge: T,
+) -> Result<(PackedProof<F>, PackedSubclaim<F>, Vec<Vec<F>>), Error>
+where
+    F: PrimeField + Serialize,
+    T: FnMut(&mut Transcript<F>, usize, &MatrixPair<F>) -> Result<(), Error>,
+{
+    prove_with_rounds_owned(trans, shape, factors.to_vec(), claimed_sum, after_challenge)
+}
+
+/// Prove with owned factor tables, avoiding an upfront full-table clone.
+pub fn prove_with_rounds_owned<F, T>(
+    trans: &mut Transcript<F>,
+    shape: &PackedShape<F>,
+    mut tables: Vec<PackedTable<F>>,
+    claimed_sum: &[F],
     mut after_challenge: T,
 ) -> Result<(PackedProof<F>, PackedSubclaim<F>, Vec<Vec<F>>), Error>
 where
@@ -182,9 +197,8 @@ where
     T: FnMut(&mut Transcript<F>, usize, &MatrixPair<F>) -> Result<(), Error>,
 {
     let degree = shape.validate()?;
-    validate_tables(shape, factors)?;
+    validate_tables(shape, &tables)?;
     bind(trans, shape, claimed_sum)?;
-    let mut tables = factors.to_vec();
     let mut expected = claimed_sum.to_vec();
     let mut query = Vec::with_capacity(shape.num_vars);
     let mut rounds = Vec::with_capacity(shape.num_vars);
@@ -345,6 +359,33 @@ pub(crate) fn extrapolate<F: Field>(
     scratch: &mut DifferenceScratch<F>,
 ) {
     if output_len <= values.len() {
+        return;
+    }
+    if values.len() == 8 {
+        let mut d = [
+            values[0], values[1], values[2], values[3], values[4], values[5], values[6], values[7],
+        ];
+        let mut diag = [F::zero(); 8];
+        diag[0] = d[7];
+        for order in 1..8 {
+            let end = 8 - order;
+            for i in 0..end {
+                d[i] = d[i + 1] - d[i];
+            }
+            diag[order] = d[end - 1];
+        }
+        let extra = output_len - 8;
+        values.reserve(extra);
+        for _ in 0..extra {
+            diag[6] += diag[7];
+            diag[5] += diag[6];
+            diag[4] += diag[5];
+            diag[3] += diag[4];
+            diag[2] += diag[3];
+            diag[1] += diag[2];
+            diag[0] += diag[1];
+            values.push(diag[0]);
+        }
         return;
     }
     let differences = &mut scratch.differences;

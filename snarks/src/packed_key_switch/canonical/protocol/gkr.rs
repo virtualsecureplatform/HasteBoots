@@ -2,8 +2,8 @@
 pub use super::Parameters;
 use super::*;
 
-pub type Proof<F, EF, O, S, B> =
-    BackendProof<F, O, S, B, packed_decomposition::canonical::gkr::Proof<F, EF, O, S, B>>;
+pub type Proof<F, EF, O, S, B, M> =
+    BackendProof<F, O, S, B, packed_decomposition::canonical::gkr::Proof<F, EF, O, M>>;
 
 /// Prove original-key products, canonical negative-a digits via LogUp-GKR, and extraction.
 pub fn prove<F, EF, H, P, R>(
@@ -15,7 +15,7 @@ pub fn prove<F, EF, H, P, R>(
     b: F,
     coefficients: &[PackedTable<F>],
     rng: &mut R,
-) -> Result<Proof<F, EF, H::Output, P::SingleProof, P::BatchProof>, Error>
+) -> Result<Proof<F, EF, H::Output, P::SingleProof, P::BatchProof, P::MultiRootProof>, Error>
 where
     F: NTTField + Serialize,
     EF: AbstractExtensionField<F> + Serialize,
@@ -43,7 +43,7 @@ pub fn verify<F, EF, H, P>(
     acc: &[F],
     a: &[F],
     b: F,
-    proof: &Proof<F, EF, H::Output, P::SingleProof, P::BatchProof>,
+    proof: &Proof<F, EF, H::Output, P::SingleProof, P::BatchProof, P::MultiRootProof>,
 ) -> Result<(), Error>
 where
     F: NTTField + Serialize,

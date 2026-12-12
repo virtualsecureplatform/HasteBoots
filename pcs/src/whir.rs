@@ -5,7 +5,10 @@
 //! challenges and folding in an extension field `E: AbstractExtensionField<F>`.
 //! The initial committed oracle is stored and hashed in the base field `F`.
 
-use crate::utils::{hash::Hash, merkle_tree::MerkleTree};
+use crate::utils::{
+    hash::Hash,
+    merkle_tree::{MerkleMultiProof, MerkleTree},
+};
 use algebra::{AbstractExtensionField, Field, NTTField};
 use helper::{FiatShamirTranscript, Transcript};
 use rayon::prelude::*;
@@ -3684,17 +3687,20 @@ where
     let num_blocks = row_domain_len / block_size;
     let num_rows = params.num_rows;
 
-    // Hash column-major coset leaves in parallel.
+    // Hash column-major coset leaves in parallel using thread-local reusable scratch buffers.
     let leaves: Vec<H::Output> = (0..num_blocks)
         .into_par_iter()
-        .map(|block_idx| {
-            let start = block_idx * block_size;
-            let mut flat = Vec::with_capacity(num_rows * block_size);
-            for cw in &row_codewords {
-                flat.extend_from_slice(&cw[start..start + block_size]);
-            }
-            hash_lift_column_leaf::<F, H>(&context, block_idx, &flat)
-        })
+        .map_init(
+            || Vec::with_capacity(num_rows * block_size),
+            |flat, block_idx| {
+                let start = block_idx * block_size;
+                flat.clear();
+                for cw in &row_codewords {
+                    flat.extend_from_slice(&cw[start..start + block_size]);
+                }
+                hash_lift_column_leaf::<F, H>(&context, block_idx, flat)
+            },
+        )
         .collect();
 
     let mut tree = MerkleTree::<H>::new();
@@ -4269,6 +4275,748 @@ where
     }
     if lhs != sigma {
         return Err(Error("final LiftWHIR sumcheck evaluation failed"));
+    }
+    Ok(())
+}
+
+/// Multi-root batched LiftWHIR opening proof sharing one inner WHIR folding chain
+/// across `R` independently committed LiftWHIR tables (`R * m` total base-field rows).
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct LiftMultiRootProof<F, E, O> {
+    /// Raw Merkle tree roots for each committed LiftWHIR table.
+    pub tree_roots: Vec<O>,
+    /// Per-table commitment-time DEEP evaluations binding `tree_roots[t]` to `commitments[t]`.
+    pub commit_deep_evals: Vec<Vec<E>>,
+    /// Per-table evaluations of every row at the single fresh batch DEEP point.
+    pub batch_deep_evals: Vec<Vec<E>>,
+    /// Round-0 sumcheck polynomials (`k_0` quadratic polynomials).
+    pub initial_sumcheck: Vec<SumcheckPoly<E>>,
+    /// Per-table column values for each unique sorted round-0 query block index.
+    pub column_values: Vec<Vec<Vec<F>>>,
+    /// Per-table deduplicated Merkle multiproof covering all unique round-0 query indices.
+    pub column_multiproofs: Vec<MerkleMultiProof<O>>,
+    /// Shared intermediate WHIR rounds `1..num_rounds`.
+    pub rounds: Vec<RoundProof<E, O>>,
+    /// Shared final multilinear polynomial on `{0,1}^{final_vars}`.
+    pub final_poly: Vec<E>,
+    /// Shared final extension-field STIR openings (empty when `num_rounds == 1`).
+    pub final_ext_openings: Vec<ExtBlockOpening<E, O>>,
+    /// Proof-of-work nonce binding Round 0.
+    pub pow_nonce: u64,
+}
+
+/// Prove per-row weighted linear constraints `<U_{t,i}, row_weights> = row_eval_claims[t][i]`
+/// across `R` committed LiftWHIR tables sharing one `row_weights` vector, using a single
+/// batched LiftWHIR folding chain over all `R * m` rows and deduplicated Merkle multiproofs.
+pub fn lift_prove_multi_root<F, E, H>(
+    params: &LiftParameters<F, E>,
+    transcript: &mut Transcript<E>,
+    states: &[&LiftState<F, E, H>],
+    mut row_weights: Vec<E>,
+    row_eval_claims: &[Vec<E>],
+) -> Result<LiftMultiRootProof<F, E, H::Output>, Error>
+where
+    F: NTTField + Serialize,
+    E: AbstractExtensionField<F> + Serialize,
+    H: Hash + Send + Sync,
+{
+    let num_tables = states.len();
+    let num_rows = params.num_rows;
+    let row_len = 1usize << params.inner.num_vars;
+    if num_tables == 0
+        || row_eval_claims.len() != num_tables
+        || row_weights.len() != row_len
+        || row_eval_claims.iter().any(|c| c.len() != num_rows)
+    {
+        return Err(Error("LiftWHIR multi-root prover input shape mismatch"));
+    }
+    let context = params.context::<H>();
+    for st in states {
+        if st.context != context {
+            return Err(Error("LiftWHIR state parameter context mismatch"));
+        }
+    }
+
+    let bound_roots: Vec<H::Output> = states.iter().map(|s| s.bound_root).collect();
+    let tree_roots: Vec<H::Output> = states.iter().map(|s| s.tree.root).collect();
+    let commit_deep_evals: Vec<Vec<E>> = states.iter().map(|s| s.deep_evals.clone()).collect();
+
+    transcript.append_message(
+        b"HasteBoots LiftWHIR multi-root v1",
+        &(
+            context,
+            &bound_roots,
+            &tree_roots,
+            &commit_deep_evals,
+            row_eval_claims,
+        ),
+    );
+    let batch_deep_alpha = sample_ext_challenge::<F, E>(transcript, b"LiftWHIR batch DEEP alpha");
+
+    let flat_deep: Vec<E> = (0..num_tables * num_rows)
+        .into_par_iter()
+        .map(|idx| {
+            let t = idx / num_rows;
+            let i = idx % num_rows;
+            let row = &states[t].evals[i * row_len..(i + 1) * row_len];
+            eval_multilinear_at_pow_base::<F, E>(row, batch_deep_alpha, params.inner.num_vars)
+        })
+        .collect();
+    let batch_deep_evals: Vec<Vec<E>> = flat_deep
+        .chunks_exact(num_rows)
+        .map(|c| c.to_vec())
+        .collect();
+
+    transcript.append_message(b"LiftWHIR batch DEEP evals", &batch_deep_evals);
+    let row_challenges: Vec<E> = (0..num_tables * num_rows)
+        .map(|_| transcript.get_challenge(b"LiftWHIR multi-root row fold r"))
+        .collect();
+    let deep_gamma: E = transcript.get_challenge(b"LiftWHIR DEEP batch gamma");
+
+    // Cache-friendly tiled folding of all `R * m` base-field rows into one extension polynomial.
+    let mut f_evals = vec![E::zero(); row_len];
+    let tile = 256usize.min(row_len).max(1);
+    f_evals
+        .par_chunks_mut(tile)
+        .enumerate()
+        .for_each(|(tile_idx, out)| {
+            let j_start = tile_idx * tile;
+            let len = out.len();
+            for (t, st) in states.iter().enumerate() {
+                for i in 0..num_rows {
+                    let r = row_challenges[t * num_rows + i];
+                    let src = &st.evals[i * row_len + j_start..i * row_len + j_start + len];
+                    for (dst, &val) in out.iter_mut().zip(src) {
+                        *dst += r * val;
+                    }
+                }
+            }
+        });
+
+    add_pow_eq_table(
+        &mut row_weights,
+        batch_deep_alpha,
+        params.inner.num_vars,
+        deep_gamma,
+    );
+    let mut y_eval = E::zero();
+    let mut y_deep = E::zero();
+    for t in 0..num_tables {
+        for i in 0..num_rows {
+            let r = row_challenges[t * num_rows + i];
+            y_eval += r * row_eval_claims[t][i];
+            y_deep += r * batch_deep_evals[t][i];
+        }
+    }
+    let mut sigma = y_eval + deep_gamma * y_deep;
+
+    let inner = &params.inner;
+    let inner_context = inner.context::<H>();
+    let k0 = inner.folding_factors[0];
+    let (initial_sumcheck, mut prev_alphas) =
+        prove_sumcheck_rounds(transcript, &mut f_evals, &mut row_weights, &mut sigma, k0, 0);
+    let pow_nonce = grind_pow::<H, E>(transcript, inner.pow_bits);
+
+    let num_rounds = inner.num_rounds();
+    let mut column_values = Vec::new();
+    let mut column_multiproofs = Vec::new();
+    let mut rounds = Vec::with_capacity(num_rounds.saturating_sub(1));
+    let mut prev_ext_codeword: Option<Vec<E>> = None;
+    let mut prev_ext_tree: Option<MerkleTree<H>> = None;
+
+    for round in 1..num_rounds {
+        let m_i = inner.round_vars(round);
+        let domain_len_i = inner.domain_len(round);
+        let omega_i = inner.domain_generator(round);
+        let k_i = inner.folding_factors[round];
+        let block_size_i = 1usize << k_i;
+
+        let mut coeffs_i = f_evals.clone();
+        evals_to_monomial_coeffs(&mut coeffs_i);
+        let codeword_i = fft_bit_reversed_ext::<F, E>(&coeffs_i, domain_len_i, omega_i);
+        let leaves_i: Vec<H::Output> = codeword_i
+            .par_chunks_exact(block_size_i)
+            .enumerate()
+            .map(|(block_idx, block)| hash_ext_block::<E, H>(&inner_context, round, block_idx, block))
+            .collect();
+        let mut tree_i = MerkleTree::<H>::new();
+        tree_i.generate(&leaves_i);
+        let root_i = tree_i.root;
+
+        transcript.append_message(b"WHIR round root v1", &(round as u64, root_i));
+        let z_ood = sample_ext_challenge::<F, E>(transcript, b"WHIR ood point v1");
+        let y_ood = eval_multilinear_at_pow(&f_evals, z_ood, m_i);
+        transcript.append_message(b"WHIR ood eval v1", &(round as u64, y_ood));
+
+        let prev_k = inner.folding_factors[round - 1];
+        let prev_domain_bits = inner.domain_bits(round - 1);
+        let prev_num_blocks = 1usize << (prev_domain_bits - prev_k);
+        let t_prev = inner.queries[round - 1];
+        let query_indices = sample_indices(transcript, prev_num_blocks, t_prev);
+        let gamma_i = sample_ext_challenge::<F, E>(transcript, b"WHIR shift gamma v1");
+
+        let prev_omega = inner.domain_generator(round - 1);
+        let prev_block_size = 1usize << prev_k;
+        let mut folded_vals = Vec::with_capacity(t_prev);
+        let mut ext_openings = Vec::new();
+
+        if round == 1 {
+            let mut unique_indices = query_indices.clone();
+            unique_indices.sort_unstable();
+            unique_indices.dedup();
+            let opened: Vec<(Vec<Vec<F>>, MerkleMultiProof<H::Output>)> = states
+                .par_iter()
+                .map(|st| {
+                    let cols: Vec<Vec<F>> = unique_indices
+                        .iter()
+                        .map(|&block_idx| {
+                            let start = block_idx * prev_block_size;
+                            let mut flat = Vec::with_capacity(num_rows * prev_block_size);
+                            for cw in &st.row_codewords {
+                                flat.extend_from_slice(&cw[start..start + prev_block_size]);
+                            }
+                            flat
+                        })
+                        .collect();
+                    let mp = st.tree.query_multi(&unique_indices);
+                    (cols, mp)
+                })
+                .collect();
+            column_values = Vec::with_capacity(num_tables);
+            column_multiproofs = Vec::with_capacity(num_tables);
+            for (cols, mp) in opened {
+                column_values.push(cols);
+                column_multiproofs.push(mp);
+            }
+            let folded_unique: Vec<E> = unique_indices
+                .par_iter()
+                .enumerate()
+                .map(|(u_pos, &block_idx)| {
+                    let mut combined = vec![E::zero(); prev_block_size];
+                    for t in 0..num_tables {
+                        let flat = &column_values[t][u_pos];
+                        for i in 0..num_rows {
+                            let r = row_challenges[t * num_rows + i];
+                            let slice = &flat[i * prev_block_size..(i + 1) * prev_block_size];
+                            for (dst, &val) in combined.iter_mut().zip(slice) {
+                                *dst += r * val;
+                            }
+                        }
+                    }
+                    fold_block_ext(
+                        &combined,
+                        block_idx,
+                        prev_domain_bits,
+                        prev_omega,
+                        &prev_alphas,
+                    )
+                })
+                .collect();
+            for &block_idx in &query_indices {
+                let u_pos = unique_indices.binary_search(&block_idx).unwrap();
+                folded_vals.push(folded_unique[u_pos]);
+            }
+        } else {
+            let prev_cw = prev_ext_codeword.as_ref().expect("prev codeword");
+            let prev_t = prev_ext_tree.as_ref().expect("prev tree");
+            ext_openings.reserve(t_prev);
+            for &block_idx in &query_indices {
+                let start = block_idx * prev_block_size;
+                let block = prev_cw[start..start + prev_block_size].to_vec();
+                let folded = fold_block_ext(
+                    &block,
+                    block_idx,
+                    prev_domain_bits,
+                    prev_omega,
+                    &prev_alphas,
+                );
+                folded_vals.push(folded);
+                ext_openings.push(ExtBlockOpening {
+                    values: block,
+                    path: prev_t.query(block_idx),
+                });
+            }
+        }
+
+        let mut gamma_pow = gamma_i;
+        sigma += gamma_pow * y_ood;
+        add_pow_eq_table(&mut row_weights, z_ood, m_i, gamma_pow);
+
+        let mut base_pts_and_scales = Vec::with_capacity(t_prev);
+        let prev_folded_omega = pow_u64(prev_omega, 1u64 << prev_k);
+        let prev_folded_bits = prev_domain_bits - prev_k;
+        for (&block_idx, &folded_val) in query_indices.iter().zip(&folded_vals) {
+            gamma_pow *= gamma_i;
+            sigma += gamma_pow * folded_val;
+            let z_j = pow_u64(
+                prev_folded_omega,
+                bit_reverse_index(block_idx, prev_folded_bits) as u64,
+            );
+            base_pts_and_scales.push((z_j, gamma_pow));
+        }
+        add_many_pow_eq_tables_base::<F, E>(&mut row_weights, &base_pts_and_scales, m_i);
+
+        let (sumcheck_i, alphas_i) = prove_sumcheck_rounds(
+            transcript,
+            &mut f_evals,
+            &mut row_weights,
+            &mut sigma,
+            k_i,
+            round,
+        );
+
+        rounds.push(RoundProof {
+            root: root_i,
+            ood_eval: y_ood,
+            ext_openings,
+            sumcheck: sumcheck_i,
+        });
+
+        prev_alphas = alphas_i;
+        prev_ext_codeword = Some(codeword_i);
+        prev_ext_tree = Some(tree_i);
+    }
+
+    let final_poly = f_evals;
+    transcript.append_message(b"WHIR final poly v1", &final_poly);
+
+    let last_round = num_rounds - 1;
+    let last_k = inner.folding_factors[last_round];
+    let last_domain_bits = inner.domain_bits(last_round);
+    let last_num_blocks = 1usize << (last_domain_bits - last_k);
+    let last_block_size = 1usize << last_k;
+    let t_last = inner.queries[last_round];
+    let final_indices = sample_indices(transcript, last_num_blocks, t_last);
+
+    let mut final_ext_openings = Vec::new();
+    if num_rounds == 1 {
+        let mut unique_indices = final_indices.clone();
+        unique_indices.sort_unstable();
+        unique_indices.dedup();
+        let opened: Vec<(Vec<Vec<F>>, MerkleMultiProof<H::Output>)> = states
+            .par_iter()
+            .map(|st| {
+                let cols: Vec<Vec<F>> = unique_indices
+                    .iter()
+                    .map(|&block_idx| {
+                        let start = block_idx * last_block_size;
+                        let mut flat = Vec::with_capacity(num_rows * last_block_size);
+                        for cw in &st.row_codewords {
+                            flat.extend_from_slice(&cw[start..start + last_block_size]);
+                        }
+                        flat
+                    })
+                    .collect();
+                let mp = st.tree.query_multi(&unique_indices);
+                (cols, mp)
+            })
+            .collect();
+        column_values = Vec::with_capacity(num_tables);
+        column_multiproofs = Vec::with_capacity(num_tables);
+        for (cols, mp) in opened {
+            column_values.push(cols);
+            column_multiproofs.push(mp);
+        }
+    } else {
+        let prev_cw = prev_ext_codeword.as_ref().expect("last codeword");
+        let prev_t = prev_ext_tree.as_ref().expect("last tree");
+        final_ext_openings.reserve(t_last);
+        for &block_idx in &final_indices {
+            let start = block_idx * last_block_size;
+            let block = prev_cw[start..start + last_block_size].to_vec();
+            final_ext_openings.push(ExtBlockOpening {
+                values: block,
+                path: prev_t.query(block_idx),
+            });
+        }
+    }
+
+    Ok(LiftMultiRootProof {
+        tree_roots,
+        commit_deep_evals,
+        batch_deep_evals,
+        initial_sumcheck,
+        column_values,
+        column_multiproofs,
+        rounds,
+        final_poly,
+        final_ext_openings,
+        pow_nonce,
+    })
+}
+
+/// Verify a multi-root batched LiftWHIR proof across `R` commitments sharing one
+/// `row_weights` vector, checking all `R` deduplicated Merkle multiproofs in parallel.
+pub fn lift_verify_multi_root<F, E, H, W>(
+    params: &LiftParameters<F, E>,
+    transcript: &mut Transcript<E>,
+    commitments: &[Commitment<H::Output>],
+    row_eval_claims: &[Vec<E>],
+    proof: &LiftMultiRootProof<F, E, H::Output>,
+    eval_row_w0_on_final_cube: W,
+) -> Result<(), Error>
+where
+    F: NTTField + Serialize,
+    E: AbstractExtensionField<F> + Serialize,
+    H: Hash + Send + Sync,
+    W: FnOnce(&[E]) -> Result<Vec<E>, Error>,
+{
+    let inner = &params.inner;
+    let num_rounds = inner.num_rounds();
+    let num_tables = commitments.len();
+    let num_rows = params.num_rows;
+    if num_tables == 0
+        || row_eval_claims.len() != num_tables
+        || proof.tree_roots.len() != num_tables
+        || proof.commit_deep_evals.len() != num_tables
+        || proof.batch_deep_evals.len() != num_tables
+        || proof.column_values.len() != num_tables
+        || proof.column_multiproofs.len() != num_tables
+        || row_eval_claims.iter().any(|c| c.len() != num_rows)
+        || proof.commit_deep_evals.iter().any(|c| c.len() != num_rows)
+        || proof.batch_deep_evals.iter().any(|c| c.len() != num_rows)
+        || proof.rounds.len() + 1 != num_rounds
+        || proof.final_poly.len() != (1usize << inner.final_vars)
+    {
+        return Err(Error("unexpected LiftWHIR multi-root proof shape"));
+    }
+
+    let context = params.context::<H>();
+    let bound_roots: Vec<H::Output> = commitments.iter().map(|c| c.root).collect();
+    for t in 0..num_tables {
+        let expected_bound_root = compute_lift_bound_root::<E, H>(
+            &context,
+            &proof.tree_roots[t],
+            &proof.commit_deep_evals[t],
+        );
+        if expected_bound_root != commitments[t].root {
+            return Err(Error("LiftWHIR multi-root commitment binding mismatch"));
+        }
+    }
+
+    transcript.append_message(
+        b"HasteBoots LiftWHIR multi-root v1",
+        &(
+            context,
+            &bound_roots,
+            &proof.tree_roots,
+            &proof.commit_deep_evals,
+            row_eval_claims,
+        ),
+    );
+    let batch_deep_alpha = sample_ext_challenge::<F, E>(transcript, b"LiftWHIR batch DEEP alpha");
+    transcript.append_message(b"LiftWHIR batch DEEP evals", &proof.batch_deep_evals);
+    let row_challenges: Vec<E> = (0..num_tables * num_rows)
+        .map(|_| transcript.get_challenge(b"LiftWHIR multi-root row fold r"))
+        .collect();
+    let deep_gamma: E = transcript.get_challenge(b"LiftWHIR DEEP batch gamma");
+
+    let mut y_eval = E::zero();
+    let mut y_deep = E::zero();
+    for t in 0..num_tables {
+        for i in 0..num_rows {
+            let r = row_challenges[t * num_rows + i];
+            y_eval += r * row_eval_claims[t][i];
+            y_deep += r * proof.batch_deep_evals[t][i];
+        }
+    }
+    let mut sigma = y_eval + deep_gamma * y_deep;
+
+    let inner_context = inner.context::<H>();
+    let k0 = inner.folding_factors[0];
+    let mut prev_alphas =
+        verify_sumcheck_rounds(transcript, &proof.initial_sumcheck, &mut sigma, k0, 0)?;
+    verify_pow::<H, E>(transcript, inner.pow_bits, proof.pow_nonce)?;
+    let mut all_alphas = prev_alphas.clone();
+
+    let mut prev_root = H::Output::default();
+    let mut constraints: Vec<ShiftConstraint<E>> = Vec::with_capacity(num_rounds.saturating_sub(1));
+
+    for round in 1..num_rounds {
+        let rp = &proof.rounds[round - 1];
+        let m_i = inner.round_vars(round);
+        let k_i = inner.folding_factors[round];
+
+        transcript.append_message(b"WHIR round root v1", &(round as u64, rp.root));
+        let z_ood = sample_ext_challenge::<F, E>(transcript, b"WHIR ood point v1");
+        transcript.append_message(b"WHIR ood eval v1", &(round as u64, rp.ood_eval));
+
+        let prev_k = inner.folding_factors[round - 1];
+        let prev_domain_bits = inner.domain_bits(round - 1);
+        let prev_folded_bits = prev_domain_bits - prev_k;
+        let prev_num_blocks = 1usize << prev_folded_bits;
+        let prev_block_size = 1usize << prev_k;
+        let prev_omega = inner.domain_generator(round - 1);
+        let t_prev = inner.queries[round - 1];
+        let query_indices = sample_indices(transcript, prev_num_blocks, t_prev);
+        let gamma_i = sample_ext_challenge::<F, E>(transcript, b"WHIR shift gamma v1");
+
+        let mut folded_vals = Vec::with_capacity(t_prev);
+        if round == 1 {
+            if !rp.ext_openings.is_empty() {
+                return Err(Error("unexpected LiftWHIR multi-root ext openings at round 1"));
+            }
+            let mut unique_indices = query_indices.clone();
+            unique_indices.sort_unstable();
+            unique_indices.dedup();
+            let expected_flat_len = num_rows * prev_block_size;
+
+            (0..num_tables).into_par_iter().try_for_each(|t| {
+                let cols = &proof.column_values[t];
+                if cols.len() != unique_indices.len() {
+                    return Err(Error("unexpected LiftWHIR multi-root column count"));
+                }
+                let mut leaf_hashes = Vec::with_capacity(unique_indices.len());
+                for (&block_idx, flat_vals) in unique_indices.iter().zip(cols) {
+                    if flat_vals.len() != expected_flat_len {
+                        return Err(Error("unexpected LiftWHIR multi-root column block size"));
+                    }
+                    leaf_hashes.push(hash_lift_column_leaf::<F, H>(&context, block_idx, flat_vals));
+                }
+                if !MerkleTree::<H>::check_multi(
+                    &proof.tree_roots[t],
+                    prev_folded_bits,
+                    &unique_indices,
+                    &leaf_hashes,
+                    &proof.column_multiproofs[t],
+                ) {
+                    return Err(Error("invalid LiftWHIR multi-root Merkle multiproof"));
+                }
+                Ok(())
+            })?;
+
+            let folded_unique: Vec<E> = unique_indices
+                .par_iter()
+                .enumerate()
+                .map(|(u_pos, &block_idx)| {
+                    let mut combined = vec![E::zero(); prev_block_size];
+                    for t in 0..num_tables {
+                        let flat = &proof.column_values[t][u_pos];
+                        for i in 0..num_rows {
+                            let r = row_challenges[t * num_rows + i];
+                            let slice = &flat[i * prev_block_size..(i + 1) * prev_block_size];
+                            for (dst, &val) in combined.iter_mut().zip(slice) {
+                                *dst += r * val;
+                            }
+                        }
+                    }
+                    fold_block_ext(
+                        &combined,
+                        block_idx,
+                        prev_domain_bits,
+                        prev_omega,
+                        &prev_alphas,
+                    )
+                })
+                .collect();
+            for &block_idx in &query_indices {
+                let u_pos = unique_indices.binary_search(&block_idx).unwrap();
+                folded_vals.push(folded_unique[u_pos]);
+            }
+        } else {
+            if rp.ext_openings.len() != t_prev {
+                return Err(Error("unexpected extension opening count"));
+            }
+            for (&block_idx, opening) in query_indices.iter().zip(&rp.ext_openings) {
+                if opening.values.len() != prev_block_size {
+                    return Err(Error("unexpected extension block size"));
+                }
+                let leaf =
+                    hash_ext_block::<E, H>(&inner_context, round - 1, block_idx, &opening.values);
+                if opening.path.is_empty()
+                    || opening.path[0] != leaf
+                    || opening.path.len() != prev_folded_bits + 1
+                    || !MerkleTree::<H>::check(&prev_root, block_idx, &opening.path)
+                {
+                    return Err(Error("invalid intermediate Merkle opening"));
+                }
+                folded_vals.push(fold_block_ext(
+                    &opening.values,
+                    block_idx,
+                    prev_domain_bits,
+                    prev_omega,
+                    &prev_alphas,
+                ));
+            }
+        }
+
+        let mut points = Vec::with_capacity(1 + t_prev);
+        points.push(z_ood);
+        let mut gamma_pow = gamma_i;
+        sigma += gamma_pow * rp.ood_eval;
+
+        let prev_folded_omega = pow_u64(prev_omega, 1u64 << prev_k);
+        for (&block_idx, &folded_val) in query_indices.iter().zip(&folded_vals) {
+            gamma_pow *= gamma_i;
+            sigma += gamma_pow * folded_val;
+            let z_j = E::from_base(pow_u64(
+                prev_folded_omega,
+                bit_reverse_index(block_idx, prev_folded_bits) as u64,
+            ));
+            points.push(z_j);
+        }
+
+        constraints.push(ShiftConstraint {
+            var_offset: inner.num_vars - m_i,
+            m_i,
+            points,
+            gamma: gamma_i,
+        });
+
+        let alphas_i = verify_sumcheck_rounds(transcript, &rp.sumcheck, &mut sigma, k_i, round)?;
+        all_alphas.extend_from_slice(&alphas_i);
+        prev_alphas = alphas_i;
+        prev_root = rp.root;
+    }
+
+    transcript.append_message(b"WHIR final poly v1", &proof.final_poly);
+
+    let last_round = num_rounds - 1;
+    let last_k = inner.folding_factors[last_round];
+    let last_domain_bits = inner.domain_bits(last_round);
+    let last_folded_bits = last_domain_bits - last_k;
+    let last_num_blocks = 1usize << last_folded_bits;
+    let last_block_size = 1usize << last_k;
+    let last_omega = inner.domain_generator(last_round);
+    let last_folded_omega = pow_u64(last_omega, 1u64 << last_k);
+    let t_last = inner.queries[last_round];
+    let final_indices = sample_indices(transcript, last_num_blocks, t_last);
+
+    if num_rounds == 1 {
+        if !proof.final_ext_openings.is_empty() {
+            return Err(Error("unexpected final LiftWHIR multi-root ext openings"));
+        }
+        let mut unique_indices = final_indices.clone();
+        unique_indices.sort_unstable();
+        unique_indices.dedup();
+        let expected_flat_len = num_rows * last_block_size;
+
+        (0..num_tables).into_par_iter().try_for_each(|t| {
+            let cols = &proof.column_values[t];
+            if cols.len() != unique_indices.len() {
+                return Err(Error("unexpected final LiftWHIR multi-root column count"));
+            }
+            let mut leaf_hashes = Vec::with_capacity(unique_indices.len());
+            for (&block_idx, flat_vals) in unique_indices.iter().zip(cols) {
+                if flat_vals.len() != expected_flat_len {
+                    return Err(Error("unexpected final LiftWHIR multi-root column block size"));
+                }
+                leaf_hashes.push(hash_lift_column_leaf::<F, H>(&context, block_idx, flat_vals));
+            }
+            if !MerkleTree::<H>::check_multi(
+                &proof.tree_roots[t],
+                last_folded_bits,
+                &unique_indices,
+                &leaf_hashes,
+                &proof.column_multiproofs[t],
+            ) {
+                return Err(Error("invalid final LiftWHIR multi-root Merkle multiproof"));
+            }
+            Ok(())
+        })?;
+
+        for (u_pos, &block_idx) in unique_indices.iter().enumerate() {
+            let mut combined = vec![E::zero(); last_block_size];
+            for t in 0..num_tables {
+                let flat = &proof.column_values[t][u_pos];
+                for i in 0..num_rows {
+                    let r = row_challenges[t * num_rows + i];
+                    let slice = &flat[i * last_block_size..(i + 1) * last_block_size];
+                    for (dst, &val) in combined.iter_mut().zip(slice) {
+                        *dst += r * val;
+                    }
+                }
+            }
+            let folded = fold_block_ext(
+                &combined,
+                block_idx,
+                last_domain_bits,
+                last_omega,
+                &prev_alphas,
+            );
+            let z_j = E::from_base(pow_u64(
+                last_folded_omega,
+                bit_reverse_index(block_idx, last_folded_bits) as u64,
+            ));
+            let expected = eval_multilinear_at_pow(&proof.final_poly, z_j, inner.final_vars);
+            if folded != expected {
+                return Err(Error(
+                    "final LiftWHIR multi-root polynomial coset consistency check failed",
+                ));
+            }
+        }
+    } else {
+        if proof.final_ext_openings.len() != t_last {
+            return Err(Error("unexpected final extension opening count"));
+        }
+        for (&block_idx, opening) in final_indices.iter().zip(&proof.final_ext_openings) {
+            if opening.values.len() != last_block_size {
+                return Err(Error("unexpected final extension block size"));
+            }
+            let leaf =
+                hash_ext_block::<E, H>(&inner_context, last_round, block_idx, &opening.values);
+            if opening.path.is_empty()
+                || opening.path[0] != leaf
+                || opening.path.len() != last_folded_bits + 1
+                || !MerkleTree::<H>::check(&prev_root, block_idx, &opening.path)
+            {
+                return Err(Error("invalid final extension Merkle opening"));
+            }
+            let folded = fold_block_ext(
+                &opening.values,
+                block_idx,
+                last_domain_bits,
+                last_omega,
+                &prev_alphas,
+            );
+            let z_j = E::from_base(pow_u64(
+                last_folded_omega,
+                bit_reverse_index(block_idx, last_folded_bits) as u64,
+            ));
+            let expected = eval_multilinear_at_pow(&proof.final_poly, z_j, inner.final_vars);
+            if folded != expected {
+                return Err(Error(
+                    "final LiftWHIR multi-root polynomial coset consistency check failed",
+                ));
+            }
+        }
+    }
+
+    let mut w_final = eval_row_w0_on_final_cube(&all_alphas)?;
+    if w_final.len() != proof.final_poly.len() {
+        return Err(Error("final LiftWHIR multi-root weight cube length mismatch"));
+    }
+    let m_final = inner.final_vars;
+    {
+        let mut z_pow = batch_deep_alpha;
+        let mut prefix_factor = deep_gamma;
+        for &a in &all_alphas {
+            prefix_factor *= eq_term(z_pow, a);
+            z_pow *= z_pow;
+        }
+        add_pow_eq_table(&mut w_final, z_pow, m_final, prefix_factor);
+    }
+    for c in &constraints {
+        let prefix_alphas = &all_alphas[c.var_offset..];
+        let mut gamma_pow = c.gamma;
+        for &z in &c.points {
+            let mut z_pow = z;
+            let mut prefix_factor = gamma_pow;
+            for &a in prefix_alphas {
+                prefix_factor *= eq_term(z_pow, a);
+                z_pow *= z_pow;
+            }
+            add_pow_eq_table(&mut w_final, z_pow, m_final, prefix_factor);
+            gamma_pow *= c.gamma;
+        }
+    }
+
+    let mut lhs = E::zero();
+    for (&f_val, &w_val) in proof.final_poly.iter().zip(&w_final) {
+        lhs += f_val * w_val;
+    }
+    if lhs != sigma {
+        return Err(Error("final LiftWHIR multi-root sumcheck evaluation failed"));
     }
     Ok(())
 }

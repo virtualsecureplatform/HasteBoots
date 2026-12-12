@@ -217,6 +217,7 @@ fn goldilocks_ext4_liftwhir_logup_gkr_128bit_nand_pbs_end_to_end() {
                 E4,
                 pcs::matrix_weighted::whir::Proof<F, E4, pcs::utils::hash::Digest512>,
                 pcs::matrix_weighted::whir::Proof<F, E4, pcs::utils::hash::Digest512>,
+                pcs::matrix_weighted::whir::MultiRootProof<F, E4, pcs::utils::hash::Digest512>,
             >,
             usize,
         ) = bincode::serde::decode_from_slice(&bytes, bincode::config::standard()).unwrap();
@@ -246,6 +247,7 @@ fn goldilocks_ext4_liftwhir_logup_gkr_128bit_nand_pbs_end_to_end() {
                 E4,
                 pcs::matrix_weighted::whir::Proof<F, E4, pcs::utils::hash::Digest512>,
                 pcs::matrix_weighted::whir::Proof<F, E4, pcs::utils::hash::Digest512>,
+                pcs::matrix_weighted::whir::MultiRootProof<F, E4, pcs::utils::hash::Digest512>,
             >,
             usize,
         ) = bincode::serde::decode_from_slice(&bad, bincode::config::standard()).unwrap();

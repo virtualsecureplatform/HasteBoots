@@ -353,6 +353,7 @@ where
     type State = State<F, E, H>;
     type SingleProof = Proof<E, H::Output>;
     type BatchProof = Proof<E, H::Output>;
+    type MultiRootProof = Vec<Proof<E, H::Output>>;
     type Error = Error;
     const LINEAR_DOMAIN: &'static [u8] = b"compact unmasked packed canonical linear v1";
     const NTT_DOMAIN: &'static [u8] = b"compact unmasked packed tensor NTT v1";
@@ -432,6 +433,37 @@ where
         p: &Self::BatchProof,
     ) -> Result<(), Error> {
         self.verify_many::<H>(t, root, q, v, p)
+    }
+    fn open_multi_root(
+        &self,
+        t: &mut Transcript<F>,
+        roots: &[&Commitment<H::Output>],
+        states: &[&Self::State],
+        queries: &[Vec<MatrixPair<F>>],
+        values_per_root: &[Vec<Vec<F>>],
+    ) -> Result<Self::MultiRootProof, Error> {
+        roots
+            .iter()
+            .zip(states)
+            .zip(values_per_root)
+            .map(|((r, s), v)| self.open_many::<H>(t, r, s, queries, v))
+            .collect()
+    }
+    fn verify_multi_root(
+        &self,
+        t: &mut Transcript<F>,
+        roots: &[&Commitment<H::Output>],
+        queries: &[Vec<MatrixPair<F>>],
+        values_per_root: &[Vec<Vec<F>>],
+        proof: &Self::MultiRootProof,
+    ) -> Result<(), Error> {
+        if proof.len() != roots.len() || values_per_root.len() != roots.len() {
+            return Err(Error("multi-root proof count mismatch"));
+        }
+        for ((r, v), p) in roots.iter().zip(values_per_root).zip(proof) {
+            self.verify_many::<H>(t, r, queries, v, p)?;
+        }
+        Ok(())
     }
 }
 

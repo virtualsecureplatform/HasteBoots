@@ -3,15 +3,15 @@
 use super::*;
 use crate::packed_extension_lookup::canonical::gkr as comparisons;
 
-/// Radix decomposition proof using LogUp-GKR (zero reciprocal helper commitments/openings).
+/// Radix decomposition proof using LogUp-GKR and multi-root batched openings.
 #[derive(Clone, Debug, Serialize, Deserialize)]
-pub struct Proof<F: Field, EF: Field, O, S, B> {
+pub struct Proof<F: Field, EF: Field, O, M> {
     /// Original borrow roots, in least-significant-first order.
     pub borrow_commitments: Vec<Commitment<O>>,
     /// Reconstruction and initial/final zero-borrow identities.
-    pub linear: packed_linear::CanonicalProof<F, S>,
+    pub linear: packed_linear::BatchedCanonicalProof<F, M>,
     /// All limb transitions proved via batched LogUp-GKR with zero helper roots.
-    pub comparisons: comparisons::Proof<F, EF, B>,
+    pub comparisons: comparisons::Proof<F, EF, M>,
 }
 
 fn bind<F, EF, H, P>(
@@ -41,7 +41,7 @@ pub fn prove<F, EF, H, P, R>(
     helper: &P,
     digits: &[&CanonicalProverOracle<'_, F, H, P>],
     rng: &mut R,
-) -> Result<Proof<F, EF, H::Output, P::SingleProof, P::BatchProof>, Error>
+) -> Result<Proof<F, EF, H::Output, P::MultiRootProof>, Error>
 where
     F: PrimeField + Serialize,
     EF: AbstractExtensionField<F> + Serialize,
@@ -71,7 +71,7 @@ pub fn prove_with_statistics<F, EF, H, P, R>(
     digits: &[&CanonicalProverOracle<'_, F, H, P>],
     statistics: &mut crate::packed_extension_lookup::ProverStatistics,
     rng: &mut R,
-) -> Result<Proof<F, EF, H::Output, P::SingleProof, P::BatchProof>, Error>
+) -> Result<Proof<F, EF, H::Output, P::MultiRootProof>, Error>
 where
     F: PrimeField + Serialize,
     EF: AbstractExtensionField<F> + Serialize,
@@ -104,9 +104,12 @@ where
     let mut linear_sources = vec![source];
     linear_sources.extend(digits.iter().copied());
     linear_sources.extend(borrows.iter());
-    let linear =
-        packed_linear::prove_canonical::<F, H, P>(trans, &linear_sources, &relations::<F>(config)?)
-            .map_err(convert)?;
+    let linear = packed_linear::prove_batched_canonical::<F, H, P>(
+        trans,
+        &linear_sources,
+        &relations::<F>(config)?,
+    )
+    .map_err(convert)?;
     let registry: Vec<_> = digits.iter().copied().chain(borrows.iter()).collect();
     let comparisons = comparisons::prove_with_statistics::<F, EF, H, P, R>(
         trans,
@@ -132,7 +135,7 @@ pub fn verify<F, EF, H, P>(
     borrow: &P,
     helper: &P,
     digits: &[CanonicalVerifierOracle<'_, H::Output, P>],
-    proof: &Proof<F, EF, H::Output, P::SingleProof, P::BatchProof>,
+    proof: &Proof<F, EF, H::Output, P::MultiRootProof>,
 ) -> Result<(), Error>
 where
     F: PrimeField + Serialize,
@@ -164,7 +167,7 @@ where
             commitment: s.commitment,
         });
     }
-    packed_linear::verify_canonical::<F, H, P>(
+    packed_linear::verify_batched_canonical::<F, H, P>(
         trans,
         &linear_sources,
         &relations::<F>(config)?,

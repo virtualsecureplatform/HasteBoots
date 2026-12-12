@@ -153,6 +153,7 @@ fn main() {
                 E4,
                 pcs::matrix_weighted::whir::Proof<F, E4, pcs::utils::hash::Digest512>,
                 pcs::matrix_weighted::whir::Proof<F, E4, pcs::utils::hash::Digest512>,
+                pcs::matrix_weighted::whir::MultiRootProof<F, E4, pcs::utils::hash::Digest512>,
             >,
             usize,
         ) = bincode::serde::decode_from_slice(&bytes, bincode::config::standard()).unwrap();

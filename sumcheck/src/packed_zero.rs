@@ -107,7 +107,7 @@ where
     let degree = bind(trans, shape)?;
     validate_tables(shape, factors)?;
     let points = sample_points(trans, shape);
-    let equality: Vec<_> = points.iter().map(|p| equality_table(p)).collect();
+    let equality: Vec<_> = points.par_iter().map(|p| equality_table(p)).collect();
     let first = first_evaluations(shape, factors, degree, &equality);
     check_first(shape, degree, &first)?;
     let (pair, mixing, claim) = reduce(trans, shape, &first)?;
@@ -117,10 +117,10 @@ where
         .par_iter()
         .map(|t| t.borrow().fold(&pair).map_err(shape_error))
         .collect::<Result<Vec<_>, _>>()?;
-    folded.push(eq.clone());
+    folded.push(eq);
     let reduced = reduced_shape(shape);
     let (rest, subclaim, mut terminals) =
-        packed::prove_with_rounds(trans, &reduced, &folded, &claim, |t, i, pair| {
+        packed::prove_with_rounds_owned(trans, &reduced, folded, &claim, |t, i, pair| {
             after_challenge(t, i + 1, pair)
         })?;
     let equality = terminals
@@ -302,16 +302,27 @@ fn sample_points<F: PrimeField>(trans: &mut Transcript<F>, shape: &PackedShape<F
 }
 
 fn equality_table<F: PrimeField>(point: &[F]) -> Vec<F> {
-    let mut values = vec![F::one()];
+    let total = 1usize << point.len();
+    let mut values = vec![F::zero(); total];
+    values[0] = F::one();
+    let mut len = 1usize;
     for &r in point {
-        let mut next = Vec::with_capacity(values.len() * 2);
-        for &v in &values {
-            next.push((F::one() - r) * v);
+        let one_minus_r = F::one() - r;
+        let (lo, hi) = values[..2 * len].split_at_mut(len);
+        if len >= 4096 {
+            lo.par_iter_mut().zip(hi.par_iter_mut()).for_each(|(a, b)| {
+                let v = *a;
+                *a = one_minus_r * v;
+                *b = r * v;
+            });
+        } else {
+            for (a, b) in lo.iter_mut().zip(hi.iter_mut()) {
+                let v = *a;
+                *a = one_minus_r * v;
+                *b = r * v;
+            }
         }
-        for &v in &values {
-            next.push(r * v);
-        }
-        values = next;
+        len *= 2;
     }
     values
 }
@@ -353,13 +364,15 @@ fn mixed_equality<F: PrimeField>(
 ) -> Result<PackedTable<F>, Error> {
     let k = shape.width;
     let mut eq = vec![F::zero(); equality[0].len() * k];
-    for (b, out) in eq.chunks_exact_mut(k).enumerate() {
+    eq.par_chunks_exact_mut(k).enumerate().for_each(|(b, out)| {
         for a in 0..k {
+            let mut acc = F::zero();
             for c in 0..k {
-                out[a] += mixing[a * k + c] * equality[c][b];
+                acc += mixing[a * k + c] * equality[c][b];
             }
+            out[a] = acc;
         }
-    }
+    });
     PackedTable::new(shape.num_vars - 1, k, eq).map_err(shape_error)
 }
 

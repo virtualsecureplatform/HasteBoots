@@ -49,6 +49,17 @@ pub struct CanonicalRelationProof<F, P> {
     pub openings: Vec<P>,
 }
 
+/// Complete proof of one committed vector relation using one multi-root batched PCS opening.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct BatchedCanonicalRelationProof<F, M> {
+    /// ZeroCheck proof, excluding the matrix-weighted commitment opening.
+    pub zero: ZeroProof<F>,
+    /// Claimed terminal vector for every committed factor.
+    pub values: Vec<Vec<F>>,
+    /// Single multi-root batched opening authenticating all factors at the ZeroCheck query.
+    pub opening: M,
+}
+
 /// Legacy Brakedown relation spelling and unchanged single-opening layout.
 pub type RelationProof<F, O> = CanonicalRelationProof<F, Opening<F, O>>;
 /// Pack distinct consecutive rows into lanes, padding to a Boolean domain.
@@ -478,6 +489,110 @@ where
             .map_err(convert)?;
     }
     Ok(())
+}
+
+/// Prove a committed polynomial relation and open all factors in one multi-root PCS proof.
+pub fn prove_batched_canonical<F, H, P>(
+    trans: &mut Transcript<F>,
+    shape: &PackedShape<F>,
+    sources: &[&crate::packed_oracle::CanonicalProverOracle<'_, F, H, P>],
+    statistics: &mut ProverStatistics,
+) -> Result<BatchedCanonicalRelationProof<F, P::MultiRootProof>, Error>
+where
+    F: PrimeField + Serialize,
+    H: Hash + Send + Sync,
+    P: CanonicalPcs<F, H>,
+{
+    let public: Vec<_> = sources.iter().map(|s| s.verifier()).collect();
+    let factors: Vec<_> = sources.iter().map(|s| s.table()).collect();
+    let states: Vec<_> = sources.iter().map(|s| s.state).collect();
+    if public.is_empty() || states.len() != shape.num_factors {
+        return Err(Error("incorrect factor commitment count".into()));
+    }
+    let pp0 = public[0].parameters;
+    let ctx0 = pp0.context().map_err(convert)?;
+    for s in &public[1..] {
+        if s.parameters.context().map_err(convert)? != ctx0 {
+            return Err(Error(
+                "batched relation requires uniform source parameters".into(),
+            ));
+        }
+    }
+    let normalized = canonical_shape::<F, H, P>(shape, pp0);
+    bind_sources::<F, H, P>(trans, &normalized, &public, false)?;
+    let timer = Instant::now();
+    let (zero, subclaim, values) =
+        packed_zero::prove_with_borrowed_terminal_values(trans, &normalized, &factors)
+            .map_err(convert)?;
+    statistics.zero_check += timer.elapsed();
+    let timer = Instant::now();
+    let values: Vec<_> = public
+        .iter()
+        .zip(values)
+        .map(|(s, v)| s.parameters.normalize_values(v))
+        .collect();
+    subclaim.check(&normalized, &values).map_err(convert)?;
+    statistics.terminal_evaluation += timer.elapsed();
+    trans.append_message(b"packed relation terminal values", &values);
+    let timer = Instant::now();
+    let roots: Vec<_> = public.iter().map(|s| s.commitment).collect();
+    let values_per_root: Vec<Vec<Vec<F>>> = values.iter().map(|v| vec![v.clone()]).collect();
+    let opening = pp0
+        .open_multi_root(trans, &roots, &states, &[subclaim.query], &values_per_root)
+        .map_err(convert)?;
+    statistics.openings += timer.elapsed();
+    Ok(BatchedCanonicalRelationProof {
+        zero,
+        values,
+        opening,
+    })
+}
+
+/// Verify a committed polynomial relation with one multi-root batched PCS opening.
+pub fn verify_batched_canonical<F, H, P>(
+    trans: &mut Transcript<F>,
+    shape: &PackedShape<F>,
+    sources: &[crate::packed_oracle::CanonicalVerifierOracle<'_, H::Output, P>],
+    proof: &BatchedCanonicalRelationProof<F, P::MultiRootProof>,
+) -> Result<(), Error>
+where
+    F: PrimeField + Serialize,
+    H: Hash + Send + Sync,
+    P: CanonicalPcs<F, H>,
+{
+    if sources.is_empty() {
+        return Err(Error(
+            "incorrect factor commitment/opening dimensions".into(),
+        ));
+    }
+    let pp0 = sources[0].parameters;
+    let ctx0 = pp0.context().map_err(convert)?;
+    let normalized = canonical_shape::<F, H, P>(shape, pp0);
+    normalized.validate().map_err(convert)?;
+    if sources.len() != normalized.num_factors
+        || proof.values.len() != normalized.num_factors
+        || proof.values.iter().any(|v| v.len() != normalized.width)
+    {
+        return Err(Error(
+            "incorrect factor commitment/opening dimensions".into(),
+        ));
+    }
+    for (source, value) in sources.iter().zip(&proof.values) {
+        if source.parameters.context().map_err(convert)? != ctx0 {
+            return Err(Error(
+                "batched relation requires uniform source parameters".into(),
+            ));
+        }
+        source.parameters.validate_values(value).map_err(convert)?;
+    }
+    bind_sources::<F, H, P>(trans, &normalized, sources, false)?;
+    let subclaim = packed_zero::verify(trans, &normalized, &proof.zero).map_err(convert)?;
+    subclaim.check(&normalized, &proof.values).map_err(convert)?;
+    trans.append_message(b"packed relation terminal values", &proof.values);
+    let roots: Vec<_> = sources.iter().map(|s| s.commitment).collect();
+    let values_per_root: Vec<Vec<Vec<F>>> = proof.values.iter().map(|v| vec![v.clone()]).collect();
+    pp0.verify_multi_root(trans, &roots, &[subclaim.query], &values_per_root, &proof.opening)
+        .map_err(convert)
 }
 
 fn convert(error: impl std::fmt::Display) -> Error {

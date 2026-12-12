@@ -206,17 +206,20 @@ where
 /// Dedicated complete wire/transcript version for LogUp-GKR classical-profile plumbing.
 pub const PROTOCOL_VERSION_GKR: u32 = 13;
 
-/// Complete proof using zero-helper-commitment LogUp-GKR (`refs/2023-1284.pdf`).
+/// Complete proof using zero-helper-commitment LogUp-GKR (`refs/2023-1284.pdf`)
+/// and multi-root batched LiftWHIR openings.
 #[derive(Clone, Debug, Serialize, Deserialize)]
-pub struct GkrProof<F: Field, EF: Field, S, B> {
+pub struct GkrProof<F: Field, EF: Field, S, B, M> {
     pub(super) profile_id: Digest512,
     pub(super) payload: BackendProof<
         F,
         Digest512,
         S,
         B,
-        crate::packed_decomposition::canonical::gkr::Proof<F, EF, Digest512, S, B>,
-        crate::packed_key_switch::canonical::protocol::gkr::Proof<F, EF, Digest512, S, B>,
+        crate::packed_decomposition::canonical::gkr::Proof<F, EF, Digest512, M>,
+        crate::packed_key_switch::canonical::protocol::gkr::Proof<F, EF, Digest512, S, B, M>,
+        relation::BatchedCanonicalRelationProof<F, M>,
+        ntt::BatchedCanonicalProof<F, M>,
     >,
 }
 
@@ -228,7 +231,7 @@ pub fn prove_gkr_with_statistics<F, EF, P, R>(
     trace: &PBSTrace<F>,
     rng: &mut R,
     stats: &mut ProverStatistics,
-) -> Result<GkrProof<F, EF, P::SingleProof, P::BatchProof>, Error>
+) -> Result<GkrProof<F, EF, P::SingleProof, P::BatchProof, P::MultiRootProof>, Error>
 where
     F: NTTField + Serialize,
     EF: AbstractExtensionField<F> + Serialize,
@@ -264,7 +267,7 @@ pub fn verify_gkr<F, EF, P>(
     bundle: &ProfileParameters<P>,
     setup: &VerifierSetup,
     s: &Statement<'_, F>,
-    proof: &GkrProof<F, EF, P::SingleProof, P::BatchProof>,
+    proof: &GkrProof<F, EF, P::SingleProof, P::BatchProof, P::MultiRootProof>,
 ) -> Result<(), Error>
 where
     F: NTTField + Serialize,

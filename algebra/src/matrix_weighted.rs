@@ -91,10 +91,7 @@ impl<F: Field> PackedTable<F> {
             }
             return Self::new(self.num_vars - 1, self.width, values);
         }
-        for (index, out) in values.chunks_exact_mut(self.width).enumerate() {
-            pair.zero.add_mul(self.at(2 * index), out);
-            pair.one.add_mul(self.at(2 * index + 1), out);
-        }
+        fold_slice_into(self.width, &self.values, pair, &mut values);
         Self::new(self.num_vars - 1, self.width, values)
     }
 
@@ -118,29 +115,147 @@ impl<F: Field> PackedTable<F> {
             self.num_vars -= 1;
             return Ok(());
         }
-        let mut vector = vec![F::zero(); self.width];
-        for index in 0..remaining / self.width {
-            vector.fill(F::zero());
-            pair.zero.add_mul(self.at(2 * index), &mut vector);
-            pair.one.add_mul(self.at(2 * index + 1), &mut vector);
-            self.values[index * self.width..(index + 1) * self.width].copy_from_slice(&vector);
-        }
+        fold_slice_in_place(self.width, &mut self.values, remaining, pair);
         self.values.truncate(remaining);
         self.num_vars -= 1;
         Ok(())
     }
 
+    /// Evaluate an ordered query by folding a raw flattened slice without cloning it.
+    pub fn evaluate_slice(
+        num_vars: usize,
+        width: usize,
+        values: &[F],
+        query: &[MatrixPair<F>],
+    ) -> Result<Vec<F>, ShapeError> {
+        let cells = 1usize
+            .checked_shl(u32::try_from(num_vars).map_err(|_| ShapeError("variable count overflow"))?)
+            .ok_or(ShapeError("variable count overflow"))?;
+        if width == 0 || cells.checked_mul(width) != Some(values.len()) {
+            return Err(ShapeError("table length mismatch"));
+        }
+        if query.len() != num_vars {
+            return Err(ShapeError("query variable count"));
+        }
+        if num_vars == 0 {
+            return Ok(values.to_vec());
+        }
+        query[0].validate(width)?;
+        let first = &values[..width];
+        if values.chunks_exact(width).all(|v| v == first) {
+            let mut cur = first.to_vec();
+            let mut next = vec![F::zero(); width];
+            for pair in query {
+                pair.validate(width)?;
+                next.fill(F::zero());
+                pair.zero.add_mul(&cur, &mut next);
+                pair.one.add_mul(&cur, &mut next);
+                std::mem::swap(&mut cur, &mut next);
+            }
+            return Ok(cur);
+        }
+        let mut buf = vec![F::zero(); values.len() / 2];
+        fold_slice_into(width, values, &query[0], &mut buf);
+        let mut remaining = buf.len();
+        for pair in &query[1..] {
+            pair.validate(width)?;
+            remaining /= 2;
+            fold_slice_in_place(width, &mut buf, remaining, pair);
+        }
+        buf.truncate(width);
+        Ok(buf)
+    }
+
     /// Evaluate an ordered query by folding in variable order.
     pub fn evaluate(&self, query: &[MatrixPair<F>]) -> Result<Vec<F>, ShapeError> {
         self.validate()?;
-        if query.len() != self.num_vars {
-            return Err(ShapeError("query variable count"));
+        Self::evaluate_slice(self.num_vars, self.width, &self.values, query)
+    }
+}
+
+fn fold_slice_into<F: Field>(width: usize, src: &[F], pair: &MatrixPair<F>, dst: &mut [F]) {
+    if let (Some(s0), Some(s1)) = (pair.zero.scalar_multiple(), pair.one.scalar_multiple()) {
+        for (idx, out) in dst.chunks_exact_mut(width).enumerate() {
+            let a = &src[2 * idx * width..(2 * idx + 1) * width];
+            let b = &src[(2 * idx + 1) * width..(2 * idx + 2) * width];
+            for l in 0..width {
+                out[l] = s0 * a[l] + s1 * b[l];
+            }
         }
-        let mut table = self.clone();
-        for pair in query {
-            table.fold_in_place(pair)?;
+        return;
+    }
+    if width == 4 {
+        let m0 = pair.zero.values();
+        let m1 = pair.one.values();
+        for (idx, out) in dst.chunks_exact_mut(4).enumerate() {
+            let a = &src[idx * 8..idx * 8 + 4];
+            let b = &src[idx * 8 + 4..idx * 8 + 8];
+            let (a0, a1, a2, a3) = (a[0], a[1], a[2], a[3]);
+            let (b0, b1, b2, b3) = (b[0], b[1], b[2], b[3]);
+            out[0] = m0[0] * a0 + m0[1] * a1 + m0[2] * a2 + m0[3] * a3
+                + m1[0] * b0 + m1[1] * b1 + m1[2] * b2 + m1[3] * b3;
+            out[1] = m0[4] * a0 + m0[5] * a1 + m0[6] * a2 + m0[7] * a3
+                + m1[4] * b0 + m1[5] * b1 + m1[6] * b2 + m1[7] * b3;
+            out[2] = m0[8] * a0 + m0[9] * a1 + m0[10] * a2 + m0[11] * a3
+                + m1[8] * b0 + m1[9] * b1 + m1[10] * b2 + m1[11] * b3;
+            out[3] = m0[12] * a0 + m0[13] * a1 + m0[14] * a2 + m0[15] * a3
+                + m1[12] * b0 + m1[13] * b1 + m1[14] * b2 + m1[15] * b3;
         }
-        Ok(table.values)
+        return;
+    }
+    for (index, out) in dst.chunks_exact_mut(width).enumerate() {
+        let a = &src[2 * index * width..(2 * index + 1) * width];
+        let b = &src[(2 * index + 1) * width..(2 * index + 2) * width];
+        pair.zero.add_mul(a, out);
+        pair.one.add_mul(b, out);
+    }
+}
+
+fn fold_slice_in_place<F: Field>(
+    width: usize,
+    buf: &mut [F],
+    remaining: usize,
+    pair: &MatrixPair<F>,
+) {
+    let cells = remaining / width;
+    if let (Some(s0), Some(s1)) = (pair.zero.scalar_multiple(), pair.one.scalar_multiple()) {
+        for index in 0..cells {
+            let base0 = 2 * index * width;
+            let base1 = base0 + width;
+            let dst = index * width;
+            for l in 0..width {
+                buf[dst + l] = s0 * buf[base0 + l] + s1 * buf[base1 + l];
+            }
+        }
+        return;
+    }
+    if width == 4 {
+        let m0 = pair.zero.values();
+        let m1 = pair.one.values();
+        for index in 0..cells {
+            let base = index * 8;
+            let (a0, a1, a2, a3) = (buf[base], buf[base + 1], buf[base + 2], buf[base + 3]);
+            let (b0, b1, b2, b3) = (buf[base + 4], buf[base + 5], buf[base + 6], buf[base + 7]);
+            let dst = index * 4;
+            buf[dst] = m0[0] * a0 + m0[1] * a1 + m0[2] * a2 + m0[3] * a3
+                + m1[0] * b0 + m1[1] * b1 + m1[2] * b2 + m1[3] * b3;
+            buf[dst + 1] = m0[4] * a0 + m0[5] * a1 + m0[6] * a2 + m0[7] * a3
+                + m1[4] * b0 + m1[5] * b1 + m1[6] * b2 + m1[7] * b3;
+            buf[dst + 2] = m0[8] * a0 + m0[9] * a1 + m0[10] * a2 + m0[11] * a3
+                + m1[8] * b0 + m1[9] * b1 + m1[10] * b2 + m1[11] * b3;
+            buf[dst + 3] = m0[12] * a0 + m0[13] * a1 + m0[14] * a2 + m0[15] * a3
+                + m1[12] * b0 + m1[13] * b1 + m1[14] * b2 + m1[15] * b3;
+        }
+        return;
+    }
+    let mut vector = vec![F::zero(); width];
+    for index in 0..cells {
+        vector.fill(F::zero());
+        let base0 = 2 * index * width;
+        let base1 = base0 + width;
+        pair.zero.add_mul(&buf[base0..base1], &mut vector);
+        pair.one.add_mul(&buf[base1..base1 + width], &mut vector);
+        buf[index * width..(index + 1) * width].copy_from_slice(&vector);
     }
 }
 
@@ -184,6 +299,29 @@ impl<F: Field> Matrix<F> {
     /// Row-major coefficients.
     pub fn values(&self) -> &[F] {
         &self.values
+    }
+    /// Return `Some(s)` if this matrix equals `s * I`, else `None`.
+    #[inline]
+    pub fn scalar_multiple(&self) -> Option<F> {
+        let w = self.width;
+        if w == 0 || self.values.len() != w * w {
+            return None;
+        }
+        let s = self.values[0];
+        let zero = F::zero();
+        for r in 0..w {
+            let row = &self.values[r * w..(r + 1) * w];
+            for (c, &v) in row.iter().enumerate() {
+                if r == c {
+                    if v != s {
+                        return None;
+                    }
+                } else if v != zero {
+                    return None;
+                }
+            }
+        }
+        Some(s)
     }
     /// Add a matrix-vector product to `out` (dimensions must match).
     pub fn add_mul(&self, vector: &[F], out: &mut [F]) {

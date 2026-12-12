@@ -166,8 +166,7 @@ where
         F,
         EF,
         H::Output,
-        P::SingleProof,
-        P::BatchProof,
+        P::MultiRootProof,
     >;
     fn bind(trans: &mut Transcript<F>) {
         trans.append_message(b"canonical gkr-comparison final key switch v1", &());

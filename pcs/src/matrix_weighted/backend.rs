@@ -20,6 +20,8 @@ pub trait CanonicalPcs<F: PrimeField, H: Hash + Send + Sync> {
     type BatchProof: Serialize;
     /// Public authentication of one ordered query.
     type SingleProof: Serialize;
+    /// Public authentication of one shared ordered query list across multiple commitments.
+    type MultiRootProof: Serialize;
     /// Domain binding a complete trusted linear relation before fresh queries.
     const LINEAR_DOMAIN: &'static [u8];
     /// Domain binding ordered coefficient/evaluation roots and trusted NTT shape.
@@ -113,6 +115,24 @@ pub trait CanonicalPcs<F: PrimeField, H: Hash + Send + Sync> {
         values: &[Vec<F>],
         proof: &Self::BatchProof,
     ) -> Result<(), Self::Error>;
+    /// Authenticate the same ordered query list across multiple commitments sharing `self`.
+    fn open_multi_root(
+        &self,
+        t: &mut Transcript<F>,
+        roots: &[&Commitment<H::Output>],
+        states: &[&Self::State],
+        queries: &[Vec<MatrixPair<F>>],
+        values_per_root: &[Vec<Vec<F>>],
+    ) -> Result<Self::MultiRootProof, Self::Error>;
+    /// Verify the same ordered query list across multiple commitments sharing `self`.
+    fn verify_multi_root(
+        &self,
+        t: &mut Transcript<F>,
+        roots: &[&Commitment<H::Output>],
+        queries: &[Vec<MatrixPair<F>>],
+        values_per_root: &[Vec<Vec<F>>],
+        proof: &Self::MultiRootProof,
+    ) -> Result<(), Self::Error>;
 }
 impl<F, H, C> CanonicalPcs<F, H> for Parameters<C>
 where
@@ -123,6 +143,7 @@ where
     type State = State<F, H>;
     type BatchProof = BatchOpening<F, H::Output>;
     type SingleProof = Opening<F, H::Output>;
+    type MultiRootProof = Vec<BatchOpening<F, H::Output>>;
     const LINEAR_DOMAIN: &'static [u8] = b"packed canonical linear relations v1";
     const ACCUMULATOR_DOMAIN: &'static [u8] = b"packed accumulator canonical linkage v1";
     const NTT_DOMAIN: &'static [u8] = b"packed tensor NTT v2";
@@ -190,6 +211,37 @@ where
     ) -> Result<(), Self::Error> {
         Parameters::verify_many::<F, H>(self, t, root, queries, values, proof)
     }
+    fn open_multi_root(
+        &self,
+        t: &mut Transcript<F>,
+        roots: &[&Commitment<H::Output>],
+        states: &[&Self::State],
+        queries: &[Vec<MatrixPair<F>>],
+        values_per_root: &[Vec<Vec<F>>],
+    ) -> Result<Self::MultiRootProof, Self::Error> {
+        roots
+            .iter()
+            .zip(states)
+            .zip(values_per_root)
+            .map(|((r, s), v)| Parameters::open_many::<F, H>(self, t, r, s, queries, v))
+            .collect()
+    }
+    fn verify_multi_root(
+        &self,
+        t: &mut Transcript<F>,
+        roots: &[&Commitment<H::Output>],
+        queries: &[Vec<MatrixPair<F>>],
+        values_per_root: &[Vec<Vec<F>>],
+        proof: &Self::MultiRootProof,
+    ) -> Result<(), Self::Error> {
+        if proof.len() != roots.len() || values_per_root.len() != roots.len() {
+            return Err(super::Error("multi-root proof count mismatch"));
+        }
+        for ((r, v), p) in roots.iter().zip(values_per_root).zip(proof) {
+            Parameters::verify_many::<F, H>(self, t, r, queries, v, p)?;
+        }
+        Ok(())
+    }
 }
 impl<F, EF, H> CanonicalPcs<F, H> for masked_polyfrim::Parameters<F, EF>
 where
@@ -200,6 +252,7 @@ where
     type State = masked_polyfrim::State<F, EF, H>;
     type BatchProof = masked_polyfrim::Proof<EF, H::Output>;
     type SingleProof = masked_polyfrim::Proof<EF, H::Output>;
+    type MultiRootProof = Vec<masked_polyfrim::Proof<EF, H::Output>>;
     const LINEAR_DOMAIN: &'static [u8] = b"masked packed canonical linear relations v2";
     const ACCUMULATOR_DOMAIN: &'static [u8] = b"masked packed accumulator canonical linkage v2";
     const NTT_DOMAIN: &'static [u8] = b"masked packed tensor NTT v2";
@@ -293,6 +346,37 @@ where
     ) -> Result<(), Self::Error> {
         self.verify_many::<H>(t, root, queries, values, proof)
     }
+    fn open_multi_root(
+        &self,
+        t: &mut Transcript<F>,
+        roots: &[&Commitment<H::Output>],
+        states: &[&Self::State],
+        queries: &[Vec<MatrixPair<F>>],
+        values_per_root: &[Vec<Vec<F>>],
+    ) -> Result<Self::MultiRootProof, Self::Error> {
+        roots
+            .iter()
+            .zip(states)
+            .zip(values_per_root)
+            .map(|((r, s), v)| self.open_many::<H>(t, r, s, queries, v))
+            .collect()
+    }
+    fn verify_multi_root(
+        &self,
+        t: &mut Transcript<F>,
+        roots: &[&Commitment<H::Output>],
+        queries: &[Vec<MatrixPair<F>>],
+        values_per_root: &[Vec<Vec<F>>],
+        proof: &Self::MultiRootProof,
+    ) -> Result<(), Self::Error> {
+        if proof.len() != roots.len() || values_per_root.len() != roots.len() {
+            return Err(masked_polyfrim::Error("multi-root proof count mismatch"));
+        }
+        for ((r, v), p) in roots.iter().zip(values_per_root).zip(proof) {
+            self.verify_many::<H>(t, r, queries, v, p)?;
+        }
+        Ok(())
+    }
 }
 
 impl<F, EF, H> CanonicalPcs<F, H> for masked_polyfrim::joint::Parameters<F, EF>
@@ -304,6 +388,7 @@ where
     type State = masked_polyfrim::State<F, EF, H>;
     type BatchProof = masked_polyfrim::joint::Proof<EF, H::Output>;
     type SingleProof = masked_polyfrim::joint::Proof<EF, H::Output>;
+    type MultiRootProof = Vec<masked_polyfrim::joint::Proof<EF, H::Output>>;
     const LINEAR_DOMAIN: &'static [u8] =
         b"joint-source masked packed canonical linear relations v1";
     const ACCUMULATOR_DOMAIN: &'static [u8] =
@@ -399,6 +484,37 @@ where
     ) -> Result<(), Self::Error> {
         self.verify_many::<H>(t, root, queries, values, proof)
     }
+    fn open_multi_root(
+        &self,
+        t: &mut Transcript<F>,
+        roots: &[&Commitment<H::Output>],
+        states: &[&Self::State],
+        queries: &[Vec<MatrixPair<F>>],
+        values_per_root: &[Vec<Vec<F>>],
+    ) -> Result<Self::MultiRootProof, Self::Error> {
+        roots
+            .iter()
+            .zip(states)
+            .zip(values_per_root)
+            .map(|((r, s), v)| self.open_many::<H>(t, r, s, queries, v))
+            .collect()
+    }
+    fn verify_multi_root(
+        &self,
+        t: &mut Transcript<F>,
+        roots: &[&Commitment<H::Output>],
+        queries: &[Vec<MatrixPair<F>>],
+        values_per_root: &[Vec<Vec<F>>],
+        proof: &Self::MultiRootProof,
+    ) -> Result<(), Self::Error> {
+        if proof.len() != roots.len() || values_per_root.len() != roots.len() {
+            return Err(masked_polyfrim::Error("multi-root proof count mismatch"));
+        }
+        for ((r, v), p) in roots.iter().zip(values_per_root).zip(proof) {
+            self.verify_many::<H>(t, r, queries, v, p)?;
+        }
+        Ok(())
+    }
 }
 
 impl<F, EF, H> CanonicalPcs<F, H> for masked_polyfrim::aggregated::Parameters<F, EF>
@@ -410,6 +526,7 @@ where
     type State = masked_polyfrim::State<F, EF, H>;
     type BatchProof = masked_polyfrim::aggregated::Proof<EF, H::Output>;
     type SingleProof = masked_polyfrim::aggregated::Proof<EF, H::Output>;
+    type MultiRootProof = Vec<masked_polyfrim::aggregated::Proof<EF, H::Output>>;
     const LINEAR_DOMAIN: &'static [u8] =
         b"aggregated-query masked packed canonical linear relations v1";
     const ACCUMULATOR_DOMAIN: &'static [u8] =
@@ -505,6 +622,37 @@ where
     ) -> Result<(), Self::Error> {
         self.verify_many::<H>(t, root, queries, values, proof)
     }
+    fn open_multi_root(
+        &self,
+        t: &mut Transcript<F>,
+        roots: &[&Commitment<H::Output>],
+        states: &[&Self::State],
+        queries: &[Vec<MatrixPair<F>>],
+        values_per_root: &[Vec<Vec<F>>],
+    ) -> Result<Self::MultiRootProof, Self::Error> {
+        roots
+            .iter()
+            .zip(states)
+            .zip(values_per_root)
+            .map(|((r, s), v)| self.open_many::<H>(t, r, s, queries, v))
+            .collect()
+    }
+    fn verify_multi_root(
+        &self,
+        t: &mut Transcript<F>,
+        roots: &[&Commitment<H::Output>],
+        queries: &[Vec<MatrixPair<F>>],
+        values_per_root: &[Vec<Vec<F>>],
+        proof: &Self::MultiRootProof,
+    ) -> Result<(), Self::Error> {
+        if proof.len() != roots.len() || values_per_root.len() != roots.len() {
+            return Err(masked_polyfrim::Error("multi-root proof count mismatch"));
+        }
+        for ((r, v), p) in roots.iter().zip(values_per_root).zip(proof) {
+            self.verify_many::<H>(t, r, queries, v, p)?;
+        }
+        Ok(())
+    }
 }
 
 impl<F, EF, H> CanonicalPcs<F, H> for super::polyfrim::Parameters<F, EF>
@@ -516,6 +664,7 @@ where
     type State = super::polyfrim::State<F, EF, H>;
     type BatchProof = super::polyfrim::Proof<EF, H::Output>;
     type SingleProof = super::polyfrim::Proof<EF, H::Output>;
+    type MultiRootProof = Vec<super::polyfrim::Proof<EF, H::Output>>;
     const LINEAR_DOMAIN: &'static [u8] = b"unmasked packed canonical linear relations v1";
     const ACCUMULATOR_DOMAIN: &'static [u8] = b"unmasked packed accumulator canonical linkage v1";
     const NTT_DOMAIN: &'static [u8] = b"unmasked packed tensor NTT v1";
@@ -602,5 +751,36 @@ where
         proof: &Self::BatchProof,
     ) -> Result<(), Self::Error> {
         self.verify_many::<H>(t, root, queries, values, proof)
+    }
+    fn open_multi_root(
+        &self,
+        t: &mut Transcript<F>,
+        roots: &[&Commitment<H::Output>],
+        states: &[&Self::State],
+        queries: &[Vec<MatrixPair<F>>],
+        values_per_root: &[Vec<Vec<F>>],
+    ) -> Result<Self::MultiRootProof, Self::Error> {
+        roots
+            .iter()
+            .zip(states)
+            .zip(values_per_root)
+            .map(|((r, s), v)| self.open_many::<H>(t, r, s, queries, v))
+            .collect()
+    }
+    fn verify_multi_root(
+        &self,
+        t: &mut Transcript<F>,
+        roots: &[&Commitment<H::Output>],
+        queries: &[Vec<MatrixPair<F>>],
+        values_per_root: &[Vec<Vec<F>>],
+        proof: &Self::MultiRootProof,
+    ) -> Result<(), Self::Error> {
+        if proof.len() != roots.len() || values_per_root.len() != roots.len() {
+            return Err(super::polyfrim::Error("multi-root proof count mismatch"));
+        }
+        for ((r, v), p) in roots.iter().zip(values_per_root).zip(proof) {
+            self.verify_many::<H>(t, r, queries, v, p)?;
+        }
+        Ok(())
     }
 }
