@@ -561,3 +561,84 @@ fn goldilocks_ext6_pq128_nand_pbs_end_to_end() {
     assert_eq!(used, bytes.len());
     classical::verify_gkr::<F, E6, _>(&bundle, &expected, &statement, &decoded).unwrap();
 }
+
+/// End-to-end Adaptive Post-Quantum Zero-Knowledge (`--pq128 --zk`) NAND PBS test
+/// over `GoldilocksExtension6` (VEIL/CFW26 ZK-LiftWHIR + HyperPlonk masked LogUp-GKR).
+#[test]
+fn goldilocks_ext6_pq128_zk_nand_pbs_end_to_end() {
+    let width = 8usize;
+    let cfg = pbs::Config::new::<F>(32, 21, 8, 5, 1, 1).unwrap();
+    let dims = cfg.variables(width).unwrap();
+    let roles = dims.map(|num_vars| Role {
+        num_vars,
+        width,
+        queries: 320,
+        left_vars: None,
+        block_width: None,
+    });
+    let specification = Specification {
+        backend: Backend::Whir,
+        roles,
+        blowup: 4,
+        fragment_vars: None,
+    };
+    let profile = ClassicalProfile::new_atomic_columns::<F, E6>(specification).unwrap();
+    let bundle = profile.whir_parameters_zk::<F, E6>(8).unwrap();
+
+    let sk = fixture::secret::<F>(31);
+    let encryptor = Encryptor::new(sk.clone());
+    let decryptor = Decryptor::new(sk.clone());
+    let evaluator =
+        Evaluator::from_public_evaluation_key(Evaluator::new(&sk).public_evaluation_key());
+
+    let setup = classical::preprocess_gkr::<F, E6, _, _>(
+        &bundle,
+        cfg,
+        evaluator.binary_bootstrap_key().unwrap(),
+        evaluator.rlwe_key_switching_key().unwrap().as_slice(),
+        &mut StdRng::seed_from_u64(3941),
+    )
+    .unwrap();
+    let expected = setup.verifier();
+
+    let x = encryptor.encrypt(1usize.as_into());
+    let y = encryptor.encrypt(1usize.as_into());
+    let (out, trace) = evaluator.nand(&x, &y);
+    let expected_bit: <F as Field>::Value = 0usize.as_into();
+    assert_eq!(decryptor.decrypt_with_noise(&out).0, expected_bit);
+    let statement = pbs::Statement {
+        left_a: x.a(),
+        left_b: x.b(),
+        right_a: y.a(),
+        right_b: y.b(),
+        output_a: out.a(),
+        output_b: out.b(),
+    };
+
+    let mut stats = pbs::ProverStatistics::default();
+    let proof = classical::prove_gkr_zk_with_statistics::<F, E6, _, _>(
+        &bundle,
+        &setup,
+        &statement,
+        &trace,
+        &mut StdRng::seed_from_u64(3951),
+        &mut stats,
+    )
+    .unwrap();
+    classical::verify_gkr_zk::<F, E6, _>(&bundle, &expected, &statement, &proof)
+        .expect("verify end-to-end GoldilocksExtension6 PQ-128 TrueZK NAND PBS proof");
+
+    let bytes = bincode::serde::encode_to_vec(&proof, bincode::config::standard()).unwrap();
+    let (decoded, used): (
+        classical::GkrZkProof<
+            F,
+            E6,
+            pcs::matrix_weighted::whir::Proof<F, E6, pcs::utils::hash::Digest512>,
+            pcs::matrix_weighted::whir::Proof<F, E6, pcs::utils::hash::Digest512>,
+            pcs::matrix_weighted::whir::MultiRootProof<F, E6, pcs::utils::hash::Digest512>,
+        >,
+        usize,
+    ) = bincode::serde::decode_from_slice(&bytes, bincode::config::standard()).unwrap();
+    assert_eq!(used, bytes.len());
+    classical::verify_gkr_zk::<F, E6, _>(&bundle, &expected, &statement, &decoded).unwrap();
+}

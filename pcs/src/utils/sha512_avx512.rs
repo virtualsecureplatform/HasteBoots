@@ -125,11 +125,212 @@ unsafe fn compress_block_8x(state: &mut [__m512i; 8], w: &mut [__m512i; 16]) {
     state[7] = _mm512_add_epi64(state[7], h);
 }
 
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx512f,avx512bw")]
+#[inline]
+unsafe fn bswap64_mask() -> __m512i {
+    _mm512_set_epi8(
+        56, 57, 58, 59, 60, 61, 62, 63, 48, 49, 50, 51, 52, 53, 54, 55,
+        40, 41, 42, 43, 44, 45, 46, 47, 32, 33, 34, 35, 36, 37, 38, 39,
+        24, 25, 26, 27, 28, 29, 30, 31, 16, 17, 18, 19, 20, 21, 22, 23,
+        8, 9, 10, 11, 12, 13, 14, 15, 0, 1, 2, 3, 4, 5, 6, 7,
+    )
+}
+
+/// In-register 8x8 transpose of 64-bit words across 8 AVX-512 vectors (24 register instructions, zero stack traffic).
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx512f")]
+#[inline]
+unsafe fn transpose_8x8_u64(r: [__m512i; 8]) -> [__m512i; 8] {
+    let t0 = _mm512_unpacklo_epi64(r[0], r[1]);
+    let t1 = _mm512_unpackhi_epi64(r[0], r[1]);
+    let t2 = _mm512_unpacklo_epi64(r[2], r[3]);
+    let t3 = _mm512_unpackhi_epi64(r[2], r[3]);
+    let t4 = _mm512_unpacklo_epi64(r[4], r[5]);
+    let t5 = _mm512_unpackhi_epi64(r[4], r[5]);
+    let t6 = _mm512_unpacklo_epi64(r[6], r[7]);
+    let t7 = _mm512_unpackhi_epi64(r[6], r[7]);
+
+    let u0 = _mm512_shuffle_i64x2(t0, t2, 0x44);
+    let u2 = _mm512_shuffle_i64x2(t0, t2, 0xEE);
+    let u4 = _mm512_shuffle_i64x2(t4, t6, 0x44);
+    let u6 = _mm512_shuffle_i64x2(t4, t6, 0xEE);
+
+    let u1 = _mm512_shuffle_i64x2(t1, t3, 0x44);
+    let u3 = _mm512_shuffle_i64x2(t1, t3, 0xEE);
+    let u5 = _mm512_shuffle_i64x2(t5, t7, 0x44);
+    let u7 = _mm512_shuffle_i64x2(t5, t7, 0xEE);
+
+    [
+        _mm512_shuffle_i64x2(u0, u4, 0x88),
+        _mm512_shuffle_i64x2(u1, u5, 0x88),
+        _mm512_shuffle_i64x2(u0, u4, 0xDD),
+        _mm512_shuffle_i64x2(u1, u5, 0xDD),
+        _mm512_shuffle_i64x2(u2, u6, 0x88),
+        _mm512_shuffle_i64x2(u3, u7, 0x88),
+        _mm512_shuffle_i64x2(u2, u6, 0xDD),
+        _mm512_shuffle_i64x2(u3, u7, 0xDD),
+    ]
+}
+
+/// Compute 8 standard SHA-512 digests in parallel on AVX-512F+BW hardware using
+/// register-only 8x8 SIMD transpose and byte-swap.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx512f,avx512bw")]
+pub unsafe fn sha512_8x_bw(inputs: [&[u8]; 8]) -> [[u8; 64]; 8] {
+    let len = inputs[0].len();
+    debug_assert!(inputs.iter().all(|s| s.len() == len));
+    let bswap = bswap64_mask();
+
+    let mut state = [
+        _mm512_set1_epi64(IV[0] as i64),
+        _mm512_set1_epi64(IV[1] as i64),
+        _mm512_set1_epi64(IV[2] as i64),
+        _mm512_set1_epi64(IV[3] as i64),
+        _mm512_set1_epi64(IV[4] as i64),
+        _mm512_set1_epi64(IV[5] as i64),
+        _mm512_set1_epi64(IV[6] as i64),
+        _mm512_set1_epi64(IV[7] as i64),
+    ];
+
+    let full_blocks = len / 128;
+    let mut w = [_mm512_setzero_si512(); 16];
+
+    for blk in 0..full_blocks {
+        let off = blk * 128;
+        let lo_raw: [__m512i; 8] = std::array::from_fn(|lane| {
+            _mm512_shuffle_epi8(
+                _mm512_loadu_si512(inputs[lane].as_ptr().add(off) as *const __m512i),
+                bswap,
+            )
+        });
+        let hi_raw: [__m512i; 8] = std::array::from_fn(|lane| {
+            _mm512_shuffle_epi8(
+                _mm512_loadu_si512(inputs[lane].as_ptr().add(off + 64) as *const __m512i),
+                bswap,
+            )
+        });
+        let lo_t = transpose_8x8_u64(lo_raw);
+        let hi_t = transpose_8x8_u64(hi_raw);
+        w[..8].copy_from_slice(&lo_t);
+        w[8..16].copy_from_slice(&hi_t);
+        compress_block_8x(&mut state, &mut w);
+    }
+
+    let rem = len - full_blocks * 128;
+    let tail_off = full_blocks * 128;
+    let bit_len = (len as u128) * 8;
+    let bit_len_bytes = bit_len.to_be_bytes();
+    let two_tail_blocks = rem >= 112;
+
+    let mut pad0 = [[0u8; 128]; 8];
+    for lane in 0..8 {
+        if rem > 0 {
+            pad0[lane][..rem].copy_from_slice(&inputs[lane][tail_off..]);
+        }
+        pad0[lane][rem] = 0x80;
+        if !two_tail_blocks {
+            pad0[lane][112..128].copy_from_slice(&bit_len_bytes);
+        }
+    }
+    let lo_raw: [__m512i; 8] = std::array::from_fn(|lane| {
+        _mm512_shuffle_epi8(
+            _mm512_loadu_si512(pad0[lane].as_ptr() as *const __m512i),
+            bswap,
+        )
+    });
+    let hi_raw: [__m512i; 8] = std::array::from_fn(|lane| {
+        _mm512_shuffle_epi8(
+            _mm512_loadu_si512(pad0[lane].as_ptr().add(64) as *const __m512i),
+            bswap,
+        )
+    });
+    let lo_t = transpose_8x8_u64(lo_raw);
+    let hi_t = transpose_8x8_u64(hi_raw);
+    w[..8].copy_from_slice(&lo_t);
+    w[8..16].copy_from_slice(&hi_t);
+    compress_block_8x(&mut state, &mut w);
+
+    if two_tail_blocks {
+        for word_idx in 0..14 {
+            w[word_idx] = _mm512_setzero_si512();
+        }
+        let hi_len = (bit_len >> 64) as u64;
+        let lo_len = bit_len as u64;
+        w[14] = _mm512_set1_epi64(hi_len as i64);
+        w[15] = _mm512_set1_epi64(lo_len as i64);
+        compress_block_8x(&mut state, &mut w);
+    }
+
+    let out_vecs = transpose_8x8_u64(state);
+    let mut out = [[0u8; 64]; 8];
+    for lane in 0..8 {
+        let swapped = _mm512_shuffle_epi8(out_vecs[lane], bswap);
+        _mm512_storeu_si512(out[lane].as_mut_ptr() as *mut __m512i, swapped);
+    }
+    out
+}
+
+/// Fast specialized 8-way SHA-512 for 128-byte Merkle internal nodes (`left || right`)
+/// using register-only AVX-512F+BW transpose and byte-swap.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx512f,avx512bw")]
+pub unsafe fn sha512_merkle_node_8x_bw(pairs: &[([u8; 64], [u8; 64]); 8]) -> [[u8; 64]; 8] {
+    let bswap = bswap64_mask();
+    let mut state = [
+        _mm512_set1_epi64(IV[0] as i64),
+        _mm512_set1_epi64(IV[1] as i64),
+        _mm512_set1_epi64(IV[2] as i64),
+        _mm512_set1_epi64(IV[3] as i64),
+        _mm512_set1_epi64(IV[4] as i64),
+        _mm512_set1_epi64(IV[5] as i64),
+        _mm512_set1_epi64(IV[6] as i64),
+        _mm512_set1_epi64(IV[7] as i64),
+    ];
+
+    let lo_raw: [__m512i; 8] = std::array::from_fn(|lane| {
+        _mm512_shuffle_epi8(
+            _mm512_loadu_si512(pairs[lane].0.as_ptr() as *const __m512i),
+            bswap,
+        )
+    });
+    let hi_raw: [__m512i; 8] = std::array::from_fn(|lane| {
+        _mm512_shuffle_epi8(
+            _mm512_loadu_si512(pairs[lane].1.as_ptr() as *const __m512i),
+            bswap,
+        )
+    });
+    let lo_t = transpose_8x8_u64(lo_raw);
+    let hi_t = transpose_8x8_u64(hi_raw);
+    let mut w = [_mm512_setzero_si512(); 16];
+    w[..8].copy_from_slice(&lo_t);
+    w[8..16].copy_from_slice(&hi_t);
+    compress_block_8x(&mut state, &mut w);
+
+    w[0] = _mm512_set1_epi64(0x8000_0000_0000_0000u64 as i64);
+    for word_idx in 1..15 {
+        w[word_idx] = _mm512_setzero_si512();
+    }
+    w[15] = _mm512_set1_epi64(1024i64);
+    compress_block_8x(&mut state, &mut w);
+
+    let out_vecs = transpose_8x8_u64(state);
+    let mut out = [[0u8; 64]; 8];
+    for lane in 0..8 {
+        let swapped = _mm512_shuffle_epi8(out_vecs[lane], bswap);
+        _mm512_storeu_si512(out[lane].as_mut_ptr() as *mut __m512i, swapped);
+    }
+    out
+}
+
 /// Compute 8 standard SHA-512 digests in parallel on AVX-512F hardware.
 /// All 8 inputs MUST have the exact same byte length.
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx512f")]
 pub unsafe fn sha512_8x(inputs: [&[u8]; 8]) -> [[u8; 64]; 8] {
+    if std::arch::is_x86_feature_detected!("avx512bw") {
+        return sha512_8x_bw(inputs);
+    }
     let len = inputs[0].len();
     debug_assert!(inputs.iter().all(|s| s.len() == len));
 
@@ -214,6 +415,9 @@ pub unsafe fn sha512_8x(inputs: [&[u8]; 8]) -> [[u8; 64]; 8] {
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx512f")]
 pub unsafe fn sha512_merkle_node_8x(pairs: &[([u8; 64], [u8; 64]); 8]) -> [[u8; 64]; 8] {
+    if std::arch::is_x86_feature_detected!("avx512bw") {
+        return sha512_merkle_node_8x_bw(pairs);
+    }
     let mut state = [
         _mm512_set1_epi64(IV[0] as i64),
         _mm512_set1_epi64(IV[1] as i64),

@@ -47,6 +47,16 @@ pub struct LayerProof<EF: Field> {
     pub child_evals: Vec<[EF; 4]>,
 }
 
+/// Optional virtual affine column `constant + sum_m coeff_m * sources[slot_m]`
+/// evaluated directly from already-committed source tables with ZERO extra PCS commitment.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct VirtualLinear<F: Field> {
+    /// Constant offset `c_0`.
+    pub constant: F,
+    /// Linear terms `(coeff_m, source_slot_m)`.
+    pub terms: Vec<(F, usize)>,
+}
+
 /// Complete batched LogUp-GKR proof with zero helper commitments or helper openings.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Proof<F: Field, EF: Field, M> {
@@ -142,11 +152,23 @@ where
         .collect()
 }
 
-fn used_slots<F>(sources: usize, requests: &[Request<F>]) -> Vec<bool> {
+fn used_slots<F: Field>(
+    sources: usize,
+    requests: &[Request<F>],
+    virtual_linear: &[Option<VirtualLinear<F>>],
+) -> Vec<bool> {
     let mut used = vec![false; sources];
-    for r in requests {
-        for &slot in &r.source_slots {
-            used[slot] = true;
+    for (req_idx, r) in requests.iter().enumerate() {
+        if let Some(Some(vl)) = virtual_linear.get(req_idx) {
+            for &(_, slot) in &vl.terms {
+                if slot < sources {
+                    used[slot] = true;
+                }
+            }
+        } else {
+            for &slot in &r.source_slots {
+                used[slot] = true;
+            }
         }
     }
     used
@@ -268,8 +290,46 @@ where
     P: CanonicalPcs<F, H>,
     R: Rng + CryptoRng,
 {
-    let (proof, _) =
-        prove_inner::<F, EF, H, P, R>(parent, helper, sources, requests, statistics, rng, None)?;
+    let (proof, _) = prove_inner::<F, EF, H, P, R>(
+        parent,
+        helper,
+        sources,
+        requests,
+        &[],
+        statistics,
+        rng,
+        None,
+    )?;
+    Ok(proof)
+}
+
+/// Prove batched LogUp-GKR with optional virtual affine columns (zero extra commitments).
+pub fn prove_with_virtual_statistics<F, EF, H, P, R>(
+    parent: &mut Transcript<F>,
+    helper: &P,
+    sources: &[&CanonicalProverOracle<'_, F, H, P>],
+    requests: &[Request<F>],
+    virtual_linear: &[Option<VirtualLinear<F>>],
+    statistics: &mut ProverStatistics,
+    rng: &mut R,
+) -> Result<Proof<F, EF, P::MultiRootProof>, Error>
+where
+    F: PrimeField + Serialize,
+    EF: AbstractExtensionField<F> + Serialize,
+    H: Hash + Send + Sync,
+    P: CanonicalPcs<F, H>,
+    R: Rng + CryptoRng,
+{
+    let (proof, _) = prove_inner::<F, EF, H, P, R>(
+        parent,
+        helper,
+        sources,
+        requests,
+        virtual_linear,
+        statistics,
+        rng,
+        None,
+    )?;
     Ok(proof)
 }
 
@@ -280,6 +340,38 @@ pub fn prove_zk_masked_with_statistics<F, EF, H, P, R>(
     helper: &P,
     sources: &[&CanonicalProverOracle<'_, F, H, P>],
     requests: &[Request<F>],
+    blowup: usize,
+    initial_queries: usize,
+    statistics: &mut ProverStatistics,
+    rng: &mut R,
+) -> Result<ZkMaskedProof<F, EF, H::Output, P::MultiRootProof>, Error>
+where
+    F: algebra::NTTField + Serialize,
+    EF: AbstractExtensionField<F> + Serialize,
+    H: Hash + Send + Sync,
+    P: CanonicalPcs<F, H>,
+    R: Rng + CryptoRng,
+{
+    prove_zk_masked_with_virtual_statistics::<F, EF, H, P, R>(
+        parent,
+        helper,
+        sources,
+        requests,
+        &[],
+        blowup,
+        initial_queries,
+        statistics,
+        rng,
+    )
+}
+
+/// Prove batched LogUp-GKR with TRUE inline HyperPlonk masking and optional virtual affine columns.
+pub fn prove_zk_masked_with_virtual_statistics<F, EF, H, P, R>(
+    parent: &mut Transcript<F>,
+    helper: &P,
+    sources: &[&CanonicalProverOracle<'_, F, H, P>],
+    requests: &[Request<F>],
+    virtual_linear: &[Option<VirtualLinear<F>>],
     blowup: usize,
     initial_queries: usize,
     statistics: &mut ProverStatistics,
@@ -304,6 +396,7 @@ where
         helper,
         sources,
         requests,
+        virtual_linear,
         statistics,
         rng,
         Some((&masks, &layer_sums, mask_root)),
@@ -330,6 +423,7 @@ fn prove_inner<F, EF, H, P, R>(
     helper: &P,
     sources: &[&CanonicalProverOracle<'_, F, H, P>],
     requests: &[Request<F>],
+    virtual_linear: &[Option<VirtualLinear<F>>],
     statistics: &mut ProverStatistics,
     _rng: &mut R,
     zk_cfg: Option<(&[zk::ZkLayerMask<EF>], &[EF], H::Output)>,
@@ -352,8 +446,23 @@ where
             .parameters,
     )?;
     let requests = &requests[..];
+    if !virtual_linear.is_empty() {
+        if virtual_linear.len() != requests.len() {
+            return Err(error("gkr virtual linear request count mismatch"));
+        }
+        for (req, vl_opt) in requests.iter().zip(virtual_linear) {
+            if let Some(vl) = vl_opt {
+                if req.config.num_columns() != 1
+                    || vl.terms.iter().any(|&(_, slot)| slot >= sources.len())
+                {
+                    return Err(error("gkr virtual linear column shape"));
+                }
+            }
+        }
+        parent.append_message(b"canonical gkr virtual linear v1", &virtual_linear);
+    }
     let (n, k, count) = preflight::<F, EF, H, P>(parent, helper, &public, requests)?;
-    let used = used_slots(sources.len(), requests);
+    let used = used_slots(sources.len(), requests, virtual_linear);
 
     for (table, source) in witness.iter().zip(sources) {
         table.validate().map_err(convert)?;
@@ -367,11 +476,70 @@ where
     //    instead of millions of HashMap lookups.
     let raw_multiplicities: Vec<Vec<F>> = requests
         .par_iter()
-        .map(|request| {
+        .enumerate()
+        .map(|(req_idx, request)| {
             let table = request.config.table();
             let slots = &request.source_slots;
             let logical_len = request.config.logical_len();
             let mut counts_u64 = vec![0u64; table.len()];
+            if let Some(Some(vl)) = virtual_linear.get(req_idx) {
+                let slices: Vec<(F, &[F])> = vl
+                    .terms
+                    .iter()
+                    .map(|&(coeff, slot)| (coeff, witness[slot].values()))
+                    .collect();
+                let can_small_lut = table.len() <= 2048
+                    && table.iter().all(|row| {
+                        let v: u128 = row[0].value().as_into();
+                        v < 2048
+                    });
+                if can_small_lut {
+                    let mut lut = [u16::MAX; 2048];
+                    for (i, row) in table.iter().enumerate() {
+                        let v: u128 = row[0].value().as_into();
+                        lut[v as usize] = i as u16;
+                    }
+                    for row in 0..logical_len {
+                        let mut acc = vl.constant;
+                        for &(coeff, sl) in &slices {
+                            if coeff == F::one() {
+                                acc += sl[row];
+                            } else if coeff == -F::one() {
+                                acc -= sl[row];
+                            } else {
+                                acc += coeff * sl[row];
+                            }
+                        }
+                        let v: u128 = acc.canonicalized().value().as_into();
+                        let idx = if v < 2048 { lut[v as usize] } else { u16::MAX };
+                        if idx == u16::MAX {
+                            return Err(error("gkr virtual linear value outside public table"));
+                        }
+                        counts_u64[idx as usize] += 1;
+                    }
+                } else {
+                    let index: HashMap<F, usize> = table
+                        .iter()
+                        .enumerate()
+                        .map(|(i, t)| (t[0].canonicalized(), i))
+                        .collect();
+                    for row in 0..logical_len {
+                        let mut acc = vl.constant;
+                        for &(coeff, sl) in &slices {
+                            acc += coeff * sl[row];
+                        }
+                        let at = *index
+                            .get(&acc.canonicalized())
+                            .ok_or_else(|| error("gkr virtual linear value outside public table"))?;
+                        counts_u64[at] += 1;
+                    }
+                }
+                let counts: Vec<F> = counts_u64
+                    .into_iter()
+                    .map(|c| F::new((c as usize).as_into()))
+                    .collect();
+                return Ok(counts);
+            }
             let can_lut = !slots.is_empty()
                 && slots.len() <= 3
                 && table.len() <= 1024
@@ -483,11 +651,44 @@ where
     let mut leaf_q: Vec<Vec<EF>> = challenges
         .par_iter()
         .map(|(req_idx, c)| {
-            let slots = &requests[*req_idx].source_slots;
-            let slices: Vec<&[F]> = slots.iter().map(|&s| witness[s].values()).collect();
             let powers = &c.powers;
             let r = c.r;
             let mut q = vec![EF::zero(); size];
+            if let Some(Some(vl)) = virtual_linear.get(*req_idx) {
+                let p0 = powers[0];
+                let slices: Vec<(F, &[F])> = vl
+                    .terms
+                    .iter()
+                    .map(|&(coeff, slot)| (coeff, witness[slot].values()))
+                    .collect();
+                let mut z_lut = [EF::zero(); 2048];
+                let mut cur = r;
+                for slot in &mut z_lut {
+                    *slot = cur;
+                    cur += p0;
+                }
+                for j in 0..size {
+                    let mut acc = vl.constant;
+                    for &(coeff, sl) in &slices {
+                        if coeff == F::one() {
+                            acc += sl[j];
+                        } else if coeff == -F::one() {
+                            acc -= sl[j];
+                        } else {
+                            acc += coeff * sl[j];
+                        }
+                    }
+                    let v: u128 = acc.canonicalized().value().as_into();
+                    q[j] = if v < 2048 {
+                        z_lut[v as usize]
+                    } else {
+                        r + p0 * acc
+                    };
+                }
+                return q;
+            }
+            let slots = &requests[*req_idx].source_slots;
+            let slices: Vec<&[F]> = slots.iter().map(|&s| witness[s].values()).collect();
             if !slots.is_empty() && slots.len() <= 3 {
                 let p0 = powers[0];
                 let mut digit_lut = [EF::zero(); 256];
@@ -827,13 +1028,9 @@ where
                 let pc = &p_next[ci];
                 let qc = &q_next[ci];
                 let ap = alpha_p[ci];
-                let aq = alpha_q[ci];
-                let mut sp0 = EF::zero();
-                let mut sq0 = EF::zero();
-                let mut sp1 = EF::zero();
-                let mut sq1 = EF::zero();
-                let mut spinf = EF::zero();
-                let mut sqinf = EF::zero();
+                let mut s0 = EF::zero();
+                let mut s1 = EF::zero();
+                let mut sinf = EF::zero();
                 for b in start..end {
                     let w = tail_eq0[b];
                     let base = 4 * b;
@@ -849,19 +1046,20 @@ where
                     let dp1 = p1_1 - p1_0;
                     let dq0 = q0_1 - q0_0;
                     let dq1 = q1_1 - q1_0;
-                    sp0 += w * (p0_0 * q1_0 + p1_0 * q0_0);
-                    sq0 += w * (q0_0 * q1_0);
-                    spinf += w * (dp0 * dq1 + dp1 * dq0);
-                    sqinf += w * (dq0 * dq1);
+                    // Factor `batch_alpha = aq / ap`: cuts 10 -> 8 EF multiplications per `b`.
+                    let t0 = p0_0 * q1_0 + q0_0 * (p1_0 + batch_alpha * q1_0);
+                    let tinf = dp0 * dq1 + dq0 * (dp1 + batch_alpha * dq1);
+                    s0 += w * t0;
+                    sinf += w * tinf;
                     if need_g1_0 {
-                        sp1 += w * (p0_1 * q1_1 + p1_1 * q0_1);
-                        sq1 += w * (q0_1 * q1_1);
+                        let t1 = p0_1 * q1_1 + q0_1 * (p1_1 + batch_alpha * q1_1);
+                        s1 += w * t1;
                     }
                 }
                 (
-                    ap * sp0 + aq * sq0,
-                    if need_g1_0 { ap * sp1 + aq * sq1 } else { EF::zero() },
-                    ap * spinf + aq * sqinf,
+                    ap * s0,
+                    if need_g1_0 { ap * s1 } else { EF::zero() },
+                    ap * sinf,
                 )
             };
             if count * half0 >= 2048 {
@@ -1057,8 +1255,42 @@ where
             tree_q[layer + 1] = Vec::new();
         }
 
-        // Rounds 1 .. layer - 1 on the already-halved working buffers (Gruen s(1) elimination + a2,
-        // cache-tiled per-request streaming with `alpha_p`/`alpha_q` factored out of inner loops).
+        // Convert working buffers into projective `{0, ∞}` pairs `(v_0, v_1 - v_0)`
+        // (`refs/2026-762.pdf`) once before rounds `1..layer`, eliminating inner-loop
+        // subtractions during both round evaluation and binding!
+        if layer > 1 {
+            if half0 >= 2048 {
+                rayon::join(
+                    || {
+                        rayon::join(
+                            || p0_vecs.par_iter_mut().for_each(|v| to_projective_pairs(v)),
+                            || p1_vecs.par_iter_mut().for_each(|v| to_projective_pairs(v)),
+                        )
+                    },
+                    || {
+                        rayon::join(
+                            || q0_vecs.par_iter_mut().for_each(|v| to_projective_pairs(v)),
+                            || q1_vecs.par_iter_mut().for_each(|v| to_projective_pairs(v)),
+                        )
+                    },
+                );
+            } else {
+                for v in &mut p0_vecs {
+                    to_projective_pairs(v);
+                }
+                for v in &mut p1_vecs {
+                    to_projective_pairs(v);
+                }
+                for ci in 0..count {
+                    to_projective_pairs(&mut q0_vecs[ci]);
+                    to_projective_pairs(&mut q1_vecs[ci]);
+                }
+            }
+        }
+
+        // Rounds 1 .. layer - 1 on projective `{0, ∞}` working buffers (Gruen s(1) elimination,
+        // `2026/762` zero-subtraction binding, branchless `shared_leaf_p` range split,
+        // and `batch_alpha` factoring cutting 10 -> 8 EF muls/iter).
         for round in 1..layer {
             let half = 1usize << (layer - 1 - round);
             let tail_eq = &eq_tables[layer - 1 - round];
@@ -1068,92 +1300,129 @@ where
             let need_g1 = l1_at_1.is_zero();
             let chunk_b = 4096usize;
             let num_chunks = half.div_ceil(chunk_b);
-            let one = EF::one();
-            let zero = EF::zero();
+            let shared_bounds = if shared_leaf_p {
+                let llen = uniform_logical_len.unwrap();
+                let shift = round + 2;
+                let stride = 1usize << shift;
+                Some((llen / stride, llen.div_ceil(stride)))
+            } else {
+                None
+            };
             let eval_ci_chunk = |ci: usize, start: usize, end: usize| -> (EF, EF, EF) {
                 let ap = alpha_p[ci];
                 let aq = alpha_q[ci];
                 let q0v = &q0_vecs[ci];
                 let q1v = &q1_vecs[ci];
-                let p_idx = if shared_leaf_p { 0 } else { ci };
-                let p0v = &p0_vecs[p_idx];
-                let p1v = &p1_vecs[p_idx];
-                let mut sp0 = EF::zero();
-                let mut sq0 = EF::zero();
-                let mut sp1 = EF::zero();
-                let mut sq1 = EF::zero();
-                let mut spinf = EF::zero();
-                let mut sqinf = EF::zero();
-                if shared_leaf_p {
-                    for b in start..end {
-                        let w = tail_eq[b];
-                        let p0_0 = p0v[2 * b];
-                        let p0_1 = p0v[2 * b + 1];
-                        let p1_0 = p1v[2 * b];
-                        let p1_1 = p1v[2 * b + 1];
-                        let q0_0 = q0v[2 * b];
-                        let q0_1 = q0v[2 * b + 1];
-                        let q1_0 = q1v[2 * b];
-                        let q1_1 = q1v[2 * b + 1];
-                        let dq0 = q0_1 - q0_0;
-                        let dq1 = q1_1 - q1_0;
-                        if p0_0 == one && p0_1 == one && p1_0 == one && p1_1 == one {
+                if let Some((full_end, zero_start)) = shared_bounds {
+                    let p0v = &p0_vecs[0];
+                    let p1v = &p1_vecs[0];
+                    let mut sp0 = EF::zero();
+                    let mut sq0 = EF::zero();
+                    let mut sp1 = EF::zero();
+                    let mut sq1 = EF::zero();
+                    let mut spinf = EF::zero();
+                    let mut sqinf = EF::zero();
+                    let mid1 = end.min(full_end);
+                    if start < mid1 {
+                        for b in start..mid1 {
+                            let w = tail_eq[b];
+                            let q0_0 = q0v[2 * b];
+                            let dq0 = q0v[2 * b + 1];
+                            let q1_0 = q1v[2 * b];
+                            let dq1 = q1v[2 * b + 1];
                             sp0 += w * (q1_0 + q0_0);
                             sq0 += w * (q0_0 * q1_0);
                             sqinf += w * (dq0 * dq1);
                             if need_g1 {
+                                let q0_1 = q0_0 + dq0;
+                                let q1_1 = q1_0 + dq1;
                                 sp1 += w * (q1_1 + q0_1);
-                                sq1 += w * (q0_1 * q1_1);
-                            }
-                        } else if p0_0 == zero && p0_1 == zero && p1_0 == zero && p1_1 == zero {
-                            sq0 += w * (q0_0 * q1_0);
-                            sqinf += w * (dq0 * dq1);
-                            if need_g1 {
-                                sq1 += w * (q0_1 * q1_1);
-                            }
-                        } else {
-                            let dp0 = p0_1 - p0_0;
-                            let dp1 = p1_1 - p1_0;
-                            sp0 += w * (p0_0 * q1_0 + p1_0 * q0_0);
-                            sq0 += w * (q0_0 * q1_0);
-                            spinf += w * (dp0 * dq1 + dp1 * dq0);
-                            sqinf += w * (dq0 * dq1);
-                            if need_g1 {
-                                sp1 += w * (p0_1 * q1_1 + p1_1 * q0_1);
                                 sq1 += w * (q0_1 * q1_1);
                             }
                         }
                     }
-                } else {
-                    for b in start..end {
+                    let bnd_start = start.max(full_end);
+                    let bnd_end = end.min(zero_start);
+                    for b in bnd_start..bnd_end {
                         let w = tail_eq[b];
                         let p0_0 = p0v[2 * b];
-                        let p0_1 = p0v[2 * b + 1];
+                        let dp0 = p0v[2 * b + 1];
                         let p1_0 = p1v[2 * b];
-                        let p1_1 = p1v[2 * b + 1];
+                        let dp1 = p1v[2 * b + 1];
                         let q0_0 = q0v[2 * b];
-                        let q0_1 = q0v[2 * b + 1];
+                        let dq0 = q0v[2 * b + 1];
                         let q1_0 = q1v[2 * b];
-                        let q1_1 = q1v[2 * b + 1];
-                        let dp0 = p0_1 - p0_0;
-                        let dp1 = p1_1 - p1_0;
-                        let dq0 = q0_1 - q0_0;
-                        let dq1 = q1_1 - q1_0;
+                        let dq1 = q1v[2 * b + 1];
                         sp0 += w * (p0_0 * q1_0 + p1_0 * q0_0);
                         sq0 += w * (q0_0 * q1_0);
                         spinf += w * (dp0 * dq1 + dp1 * dq0);
                         sqinf += w * (dq0 * dq1);
                         if need_g1 {
+                            let p0_1 = p0_0 + dp0;
+                            let p1_1 = p1_0 + dp1;
+                            let q0_1 = q0_0 + dq0;
+                            let q1_1 = q1_0 + dq1;
                             sp1 += w * (p0_1 * q1_1 + p1_1 * q0_1);
                             sq1 += w * (q0_1 * q1_1);
                         }
                     }
+                    let z_start = start.max(zero_start);
+                    if z_start < end {
+                        for b in z_start..end {
+                            let w = tail_eq[b];
+                            let q0_0 = q0v[2 * b];
+                            let dq0 = q0v[2 * b + 1];
+                            let q1_0 = q1v[2 * b];
+                            let dq1 = q1v[2 * b + 1];
+                            sq0 += w * (q0_0 * q1_0);
+                            sqinf += w * (dq0 * dq1);
+                            if need_g1 {
+                                let q0_1 = q0_0 + dq0;
+                                let q1_1 = q1_0 + dq1;
+                                sq1 += w * (q0_1 * q1_1);
+                            }
+                        }
+                    }
+                    (
+                        ap * sp0 + aq * sq0,
+                        if need_g1 { ap * sp1 + aq * sq1 } else { EF::zero() },
+                        ap * spinf + aq * sqinf,
+                    )
+                } else {
+                    let p0v = &p0_vecs[ci];
+                    let p1v = &p1_vecs[ci];
+                    let mut s0 = EF::zero();
+                    let mut s1 = EF::zero();
+                    let mut sinf = EF::zero();
+                    for b in start..end {
+                        let w = tail_eq[b];
+                        let p0_0 = p0v[2 * b];
+                        let dp0 = p0v[2 * b + 1];
+                        let p1_0 = p1v[2 * b];
+                        let dp1 = p1v[2 * b + 1];
+                        let q0_0 = q0v[2 * b];
+                        let dq0 = q0v[2 * b + 1];
+                        let q1_0 = q1v[2 * b];
+                        let dq1 = q1v[2 * b + 1];
+                        let t0 = p0_0 * q1_0 + q0_0 * (p1_0 + batch_alpha * q1_0);
+                        let tinf = dp0 * dq1 + dq0 * (dp1 + batch_alpha * dq1);
+                        s0 += w * t0;
+                        sinf += w * tinf;
+                        if need_g1 {
+                            let p0_1 = p0_0 + dp0;
+                            let p1_1 = p1_0 + dp1;
+                            let q0_1 = q0_0 + dq0;
+                            let q1_1 = q1_0 + dq1;
+                            let t1 = p0_1 * q1_1 + q0_1 * (p1_1 + batch_alpha * q1_1);
+                            s1 += w * t1;
+                        }
+                    }
+                    (
+                        ap * s0,
+                        if need_g1 { ap * s1 } else { EF::zero() },
+                        ap * sinf,
+                    )
                 }
-                (
-                    ap * sp0 + aq * sq0,
-                    if need_g1 { ap * sp1 + aq * sq1 } else { EF::zero() },
-                    ap * spinf + aq * sqinf,
-                )
             };
             let (g0, g1_fallback, a2) = if count * half >= 2048 {
                 (0..count * num_chunks)
@@ -1226,27 +1495,43 @@ where
                 rayon::join(
                     || {
                         rayon::join(
-                            || p0_vecs.par_iter_mut().for_each(|v| fold_in_place(v, rho, half)),
-                            || p1_vecs.par_iter_mut().for_each(|v| fold_in_place(v, rho, half)),
+                            || {
+                                p0_vecs
+                                    .par_iter_mut()
+                                    .for_each(|v| fold_in_place_projective(v, rho, half))
+                            },
+                            || {
+                                p1_vecs
+                                    .par_iter_mut()
+                                    .for_each(|v| fold_in_place_projective(v, rho, half))
+                            },
                         )
                     },
                     || {
                         rayon::join(
-                            || q0_vecs.par_iter_mut().for_each(|v| fold_in_place(v, rho, half)),
-                            || q1_vecs.par_iter_mut().for_each(|v| fold_in_place(v, rho, half)),
+                            || {
+                                q0_vecs
+                                    .par_iter_mut()
+                                    .for_each(|v| fold_in_place_projective(v, rho, half))
+                            },
+                            || {
+                                q1_vecs
+                                    .par_iter_mut()
+                                    .for_each(|v| fold_in_place_projective(v, rho, half))
+                            },
                         )
                     },
                 );
             } else {
                 for v in &mut p0_vecs {
-                    fold_in_place(v, rho, half);
+                    fold_in_place_projective(v, rho, half);
                 }
                 for v in &mut p1_vecs {
-                    fold_in_place(v, rho, half);
+                    fold_in_place_projective(v, rho, half);
                 }
                 for ci in 0..count {
-                    fold_in_place(&mut q0_vecs[ci], rho, half);
-                    fold_in_place(&mut q1_vecs[ci], rho, half);
+                    fold_in_place_projective(&mut q0_vecs[ci], rho, half);
+                    fold_in_place_projective(&mut q1_vecs[ci], rho, half);
                 }
             }
         }
@@ -1319,9 +1604,18 @@ where
             return Err(error("gkr terminal mask claim mismatch"));
         }
         let mut g_val = EF::zero();
-        for (&slot, &w) in requests[*req_idx].source_slots.iter().zip(&c.powers) {
-            let applied = pulled.apply(&source_values[slot], k).map_err(convert)?;
-            g_val += w * bridge::element::<F, EF>(k, &applied).map_err(convert)?;
+        if let Some(Some(vl)) = virtual_linear.get(*req_idx) {
+            let mut lin = EF::from_base(vl.constant);
+            for &(coeff, slot) in &vl.terms {
+                let applied = pulled.apply(&source_values[slot], k).map_err(convert)?;
+                lin += EF::from_base(coeff) * bridge::element::<F, EF>(k, &applied).map_err(convert)?;
+            }
+            g_val = c.powers[0] * lin;
+        } else {
+            for (&slot, &w) in requests[*req_idx].source_slots.iter().zip(&c.powers) {
+                let applied = pulled.apply(&source_values[slot], k).map_err(convert)?;
+                g_val += w * bridge::element::<F, EF>(k, &applied).map_err(convert)?;
+            }
         }
         if cur_q_claims[ci] != c.r + g_val {
             return Err(error("gkr terminal denominator claim mismatch"));
@@ -1369,11 +1663,32 @@ where
     ))
 }
 
+/// Convert adjacent pairs `(v[2i], v[2i+1])` into projective `{0, ∞}` pairs
+/// `(v[2i], v[2i+1] - v[2i])` (`refs/2026-762.pdf`).
 #[inline]
-fn fold_in_place<EF: Field>(v: &mut Vec<EF>, r: EF, half: usize) {
-    for i in 0..half {
-        let left = v[2 * i];
-        v[i] = left + r * (v[2 * i + 1] - left);
+fn to_projective_pairs<EF: Field>(v: &mut [EF]) {
+    for pair in v.chunks_exact_mut(2) {
+        pair[1] -= pair[0];
+    }
+}
+
+/// Bind a projective `{0, ∞}` buffer by `r` without subtracting inside the binding formula
+/// (`v_0 + r * v_∞`, `refs/2026-762.pdf`), keeping pairs in `{0, ∞}` form when `half >= 2`.
+#[inline]
+fn fold_in_place_projective<EF: Field>(v: &mut Vec<EF>, r: EF, half: usize) {
+    if half == 1 {
+        let d = v[1];
+        v[0] += r * d;
+        v.truncate(1);
+        return;
+    }
+    let pairs = half / 2;
+    for j in 0..pairs {
+        let base = 4 * j;
+        let a = v[base] + r * v[base + 1];
+        let b = v[base + 2] + r * v[base + 3];
+        v[2 * j] = a;
+        v[2 * j + 1] = b - a;
     }
     v.truncate(half);
 }
@@ -1392,7 +1707,34 @@ where
     H: Hash + Send + Sync,
     P: CanonicalPcs<F, H>,
 {
-    let _ = verify_inner::<F, EF, H, P>(parent, helper, sources, requests, proof, None)?;
+    let _ = verify_inner::<F, EF, H, P>(parent, helper, sources, requests, &[], proof, None)?;
+    Ok(())
+}
+
+/// Verify a batched LogUp-GKR proof with optional virtual affine columns.
+pub fn verify_with_virtual<F, EF, H, P>(
+    parent: &mut Transcript<F>,
+    helper: &P,
+    sources: &[CanonicalVerifierOracle<'_, H::Output, P>],
+    requests: &[Request<F>],
+    virtual_linear: &[Option<VirtualLinear<F>>],
+    proof: &Proof<F, EF, P::MultiRootProof>,
+) -> Result<(), Error>
+where
+    F: PrimeField + Serialize,
+    EF: AbstractExtensionField<F> + Serialize,
+    H: Hash + Send + Sync,
+    P: CanonicalPcs<F, H>,
+{
+    let _ = verify_inner::<F, EF, H, P>(
+        parent,
+        helper,
+        sources,
+        requests,
+        virtual_linear,
+        proof,
+        None,
+    )?;
     Ok(())
 }
 
@@ -1412,11 +1754,41 @@ where
     H: Hash + Send + Sync,
     P: CanonicalPcs<F, H>,
 {
+    verify_zk_masked_with_virtual::<F, EF, H, P>(
+        parent,
+        helper,
+        sources,
+        requests,
+        &[],
+        blowup,
+        initial_queries,
+        proof,
+    )
+}
+
+/// Verify a TRUE HyperPlonk-masked Zero-Knowledge LogUp-GKR proof with virtual affine columns.
+pub fn verify_zk_masked_with_virtual<F, EF, H, P>(
+    parent: &mut Transcript<F>,
+    helper: &P,
+    sources: &[CanonicalVerifierOracle<'_, H::Output, P>],
+    requests: &[Request<F>],
+    virtual_linear: &[Option<VirtualLinear<F>>],
+    blowup: usize,
+    initial_queries: usize,
+    proof: &ZkMaskedProof<F, EF, H::Output, P::MultiRootProof>,
+) -> Result<(), Error>
+where
+    F: algebra::NTTField + Serialize,
+    EF: AbstractExtensionField<F> + Serialize,
+    H: Hash + Send + Sync,
+    P: CanonicalPcs<F, H>,
+{
     let all_rhos = verify_inner::<F, EF, H, P>(
         parent,
         helper,
         sources,
         requests,
+        virtual_linear,
         &proof.inner,
         Some((
             proof.mask_proof.mask_commitment,
@@ -1444,6 +1816,7 @@ fn verify_inner<F, EF, H, P>(
     helper: &P,
     sources: &[CanonicalVerifierOracle<'_, H::Output, P>],
     requests: &[Request<F>],
+    virtual_linear: &[Option<VirtualLinear<F>>],
     proof: &Proof<F, EF, P::MultiRootProof>,
     zk_cfg: Option<(H::Output, &[EF], &[EF])>,
 ) -> Result<Vec<Vec<EF>>, Error>
@@ -1461,8 +1834,23 @@ where
             .parameters,
     )?;
     let requests = &requests[..];
+    if !virtual_linear.is_empty() {
+        if virtual_linear.len() != requests.len() {
+            return Err(error("gkr virtual linear request count mismatch"));
+        }
+        for (req, vl_opt) in requests.iter().zip(virtual_linear) {
+            if let Some(vl) = vl_opt {
+                if req.config.num_columns() != 1
+                    || vl.terms.iter().any(|&(_, slot)| slot >= sources.len())
+                {
+                    return Err(error("gkr virtual linear column shape"));
+                }
+            }
+        }
+        parent.append_message(b"canonical gkr virtual linear v1", &virtual_linear);
+    }
     let (n, k, count) = preflight::<F, EF, H, P>(parent, helper, sources, requests)?;
-    let used = used_slots(sources.len(), requests);
+    let used = used_slots(sources.len(), requests, virtual_linear);
 
     if proof.multiplicities.len() != requests.len()
         || proof
@@ -1626,9 +2014,18 @@ where
             return Err(error("gkr terminal mask check failed"));
         }
         let mut g_val = EF::zero();
-        for (&slot, &w) in requests[*req_idx].source_slots.iter().zip(&c.powers) {
-            let applied = pulled.apply(&proof.source_values[slot], k).map_err(convert)?;
-            g_val += w * bridge::element::<F, EF>(k, &applied).map_err(convert)?;
+        if let Some(Some(vl)) = virtual_linear.get(*req_idx) {
+            let mut lin = EF::from_base(vl.constant);
+            for &(coeff, slot) in &vl.terms {
+                let applied = pulled.apply(&proof.source_values[slot], k).map_err(convert)?;
+                lin += EF::from_base(coeff) * bridge::element::<F, EF>(k, &applied).map_err(convert)?;
+            }
+            g_val = c.powers[0] * lin;
+        } else {
+            for (&slot, &w) in requests[*req_idx].source_slots.iter().zip(&c.powers) {
+                let applied = pulled.apply(&proof.source_values[slot], k).map_err(convert)?;
+                g_val += w * bridge::element::<F, EF>(k, &applied).map_err(convert)?;
+            }
         }
         if cur_q_claims[ci] != c.r + g_val {
             return Err(error("gkr terminal denominator check failed"));

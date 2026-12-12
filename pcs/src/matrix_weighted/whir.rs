@@ -43,8 +43,8 @@ pub struct LiftMultiMatrixProof<F, E, O> {
 /// Multi-root opening proof sharing one ordered query list across `R` commitments.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub enum MultiRootProof<F, E, O> {
-    /// Small-table fallback: one plain WHIR proof per commitment.
-    Plain(Vec<Proof<F, E, O>>),
+    /// Small-table batched plain WHIR proof across all `R` commitments (1 WHIR proof + PoW).
+    Plain(whir::SharedMultiRootProof<F, E, O>),
     /// Large-table batched LiftWHIR proof across all `R` commitments.
     Lifted(LiftMultiMatrixProof<F, E, O>),
 }
@@ -1074,14 +1074,79 @@ where
             return Err(Error("multi-root table count mismatch"));
         }
         match &self.inner {
-            InnerParams::Plain(_) => {
-                let proofs = roots
-                    .iter()
-                    .zip(states)
-                    .zip(values_per_root)
-                    .map(|((r, s), v)| self.open_many::<H>(parent, r, s, queries, v))
-                    .collect::<Result<Vec<_>, _>>()?;
-                Ok(MultiRootProof::Plain(proofs))
+            InnerParams::Plain(p) => {
+                let context = self.context_digest::<H>();
+                let mut canon_queries_opt: Option<Vec<Vec<MatrixPair<F>>>> = None;
+                let mut canon_values_per_root = Vec::with_capacity(num_tables);
+                let mut plain_states = Vec::with_capacity(num_tables);
+                let mut root_digests = Vec::with_capacity(num_tables);
+                for t in 0..num_tables {
+                    if states[t].context != context {
+                        return Err(Error("source context or root mismatch"));
+                    }
+                    let InnerState::Plain(st) = &states[t].inner else {
+                        return Err(Error("WHIR / LiftWHIR parameter-state mismatch"));
+                    };
+                    if st.tree.root != roots[t].root {
+                        return Err(Error("source context or root mismatch"));
+                    }
+                    let (cq, cv) = self.canonical_claims(queries, &values_per_root[t])?;
+                    for (q, expected_v) in cq.iter().zip(&cv) {
+                        let got = states[t]
+                            .table
+                            .evaluate(q)
+                            .map_err(|_| Error("plain multi-root evaluation"))?;
+                        let got_canon: Vec<F> = got.into_iter().map(|x| x.canonicalized()).collect();
+                        if got_canon != *expected_v {
+                            return Err(Error("false ordered source claim"));
+                        }
+                    }
+                    if canon_queries_opt.is_none() {
+                        canon_queries_opt = Some(cq);
+                    }
+                    canon_values_per_root.push(cv);
+                    plain_states.push(st);
+                    root_digests.push(roots[t].root);
+                }
+                let canon_queries = canon_queries_opt.unwrap();
+                let mut child = self.begin_multi_transcript::<H>(
+                    parent,
+                    &root_digests,
+                    &canon_queries,
+                    &canon_values_per_root,
+                    context,
+                );
+                let gamma: E = child.get_challenge(b"WHIR batch gamma v1");
+                let mut claims = Vec::with_capacity(num_tables);
+                for cv in &canon_values_per_root {
+                    let mut claim = E::zero();
+                    let mut gamma_pow = E::one();
+                    for value in cv {
+                        for &v in value {
+                            claim += gamma_pow * E::from_base(v);
+                            gamma_pow *= gamma;
+                        }
+                    }
+                    claims.push(claim);
+                }
+                let q_refs: Vec<&[MatrixPair<F>]> =
+                    canon_queries.iter().map(Vec::as_slice).collect();
+                let zero_vals = vec![vec![F::zero(); self.width]; canon_queries.len()];
+                let (weight_table, _) = self.build_batched_weights_for(
+                    self.logical_vars,
+                    p.num_vars,
+                    &q_refs,
+                    &zero_vals,
+                    gamma,
+                );
+                let inner_proof = whir::prove_shared_multi_root::<F, E, H>(
+                    p,
+                    &mut child,
+                    &plain_states,
+                    weight_table,
+                    &claims,
+                )?;
+                Ok(MultiRootProof::Plain(inner_proof))
             }
             InnerParams::Lifted(lp) => {
                 use rayon::prelude::*;
@@ -1262,14 +1327,61 @@ where
             return Err(Error("multi-root table count mismatch"));
         }
         match (&self.inner, proof) {
-            (InnerParams::Plain(_), MultiRootProof::Plain(proofs)) => {
-                if proofs.len() != num_tables {
-                    return Err(Error("multi-root plain proof count mismatch"));
+            (InnerParams::Plain(p), MultiRootProof::Plain(inner_proof)) => {
+                let context = self.context_digest::<H>();
+                let mut canon_queries_opt: Option<Vec<Vec<MatrixPair<F>>>> = None;
+                let mut canon_values_per_root = Vec::with_capacity(num_tables);
+                let mut root_digests = Vec::with_capacity(num_tables);
+                let mut whir_comms = Vec::with_capacity(num_tables);
+                for t in 0..num_tables {
+                    let (cq, cv) = self.canonical_claims(queries, &values_per_root[t])?;
+                    if canon_queries_opt.is_none() {
+                        canon_queries_opt = Some(cq);
+                    }
+                    canon_values_per_root.push(cv);
+                    root_digests.push(roots[t].root);
+                    whir_comms.push(whir::Commitment { root: roots[t].root });
                 }
-                for ((r, v), p) in roots.iter().zip(values_per_root).zip(proofs) {
-                    self.verify_many::<H>(parent, r, queries, v, p)?;
+                let canon_queries = canon_queries_opt.unwrap();
+                let mut child = self.begin_multi_transcript::<H>(
+                    parent,
+                    &root_digests,
+                    &canon_queries,
+                    &canon_values_per_root,
+                    context,
+                );
+                let gamma: E = child.get_challenge(b"WHIR batch gamma v1");
+                let mut claims = Vec::with_capacity(num_tables);
+                for cv in &canon_values_per_root {
+                    let mut claim = E::zero();
+                    let mut gamma_pow = E::one();
+                    for value in cv {
+                        for &v in value {
+                            claim += gamma_pow * E::from_base(v);
+                            gamma_pow *= gamma;
+                        }
+                    }
+                    claims.push(claim);
                 }
-                Ok(())
+                let q_refs: Vec<&[MatrixPair<F>]> =
+                    canon_queries.iter().map(Vec::as_slice).collect();
+                whir::verify_shared_multi_root::<F, E, H, _>(
+                    p,
+                    &mut child,
+                    &whir_comms,
+                    &claims,
+                    inner_proof,
+                    |all_alphas| {
+                        self.eval_batched_weights_on_final_cube_for(
+                            self.logical_vars,
+                            p.num_vars,
+                            p.final_vars,
+                            &q_refs,
+                            gamma,
+                            all_alphas,
+                        )
+                    },
+                )
             }
             (InnerParams::Lifted(lp), MultiRootProof::Lifted(lifted)) => {
                 let context = self.context_digest::<H>();

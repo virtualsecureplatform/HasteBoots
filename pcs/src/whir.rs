@@ -265,6 +265,25 @@ impl<F, H: Hash + Send + Sync> State<F, H> {
     }
 }
 
+/// Projective `{0, ∞}` multilinear binding step (`refs/2026-762.pdf`, Sec. 2):
+/// eliminates the subtraction `v_1 - v_0` when the table is maintained in `(v_0, v_∞)` form.
+#[inline]
+pub fn projective_bind_step<E: Field>(v0: E, v_inf: E, r: E) -> E {
+    v0 + r * v_inf
+}
+
+/// Recover the degree-2 WHIR sumcheck polynomial `c0 + c1*X + c2*X^2` directly from
+/// `(sigma, h0 = h(0), c2 = h(∞))` (`refs/2026-762.pdf`), saving 33% of multiplications
+/// and eliminating `h(1)` accumulation and `inv_two` scaling.
+#[inline]
+pub fn projective_sumcheck_poly<E: Field>(sigma: E, h0: E, c2: E) -> SumcheckPoly<E> {
+    SumcheckPoly {
+        c0: h0,
+        c1: sigma - h0 - h0 - c2,
+        c2,
+    }
+}
+
 /// Degree-2 univariate sumcheck polynomial `c0 + c1*X + c2*X^2`.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct SumcheckPoly<E> {
@@ -885,45 +904,43 @@ fn prove_sumcheck_rounds_from_base<F: Field, E: AbstractExtensionField<F> + Seri
         let f_evals = base_evals.par_iter().copied().map(E::from_base).collect();
         return (Vec::new(), Vec::new(), f_evals);
     }
-    let inv_two = E::one() / (E::one() + E::one());
     let half = base_evals.len() / 2;
-    let (h0, h1, h2) = if half >= 4096 {
-        (0..half)
+    let (h0, c2) = if half >= 4096 {
+        let chunk = 4096usize;
+        let num_chunks = half.div_ceil(chunk);
+        (0..num_chunks)
             .into_par_iter()
-            .map(|i| {
-                let f0 = base_evals[2 * i];
-                let f1 = base_evals[2 * i + 1];
-                let f2 = f1 + f1 - f0;
-                let w0 = w_evals[2 * i];
-                let w1 = w_evals[2 * i + 1];
-                let w2 = w1 + w1 - w0;
-                (w0 * f0, w1 * f1, w2 * f2)
+            .map(|ch| {
+                let start = ch * chunk;
+                let end = (start + chunk).min(half);
+                let mut s0 = E::zero();
+                let mut s2 = E::zero();
+                for i in start..end {
+                    let f0 = base_evals[2 * i];
+                    let df = base_evals[2 * i + 1] - f0;
+                    let w0 = w_evals[2 * i];
+                    let dw = w_evals[2 * i + 1] - w0;
+                    s0 += w0 * f0;
+                    s2 += dw * df;
+                }
+                (s0, s2)
             })
-            .reduce(
-                || (E::zero(), E::zero(), E::zero()),
-                |a, b| (a.0 + b.0, a.1 + b.1, a.2 + b.2),
-            )
+            .reduce(|| (E::zero(), E::zero()), |a, b| (a.0 + b.0, a.1 + b.1))
     } else {
         let mut s0 = E::zero();
-        let mut s1 = E::zero();
         let mut s2 = E::zero();
         for i in 0..half {
             let f0 = base_evals[2 * i];
-            let f1 = base_evals[2 * i + 1];
-            let f2 = f1 + f1 - f0;
+            let df = base_evals[2 * i + 1] - f0;
             let w0 = w_evals[2 * i];
-            let w1 = w_evals[2 * i + 1];
+            let dw = w_evals[2 * i + 1] - w0;
             s0 += w0 * f0;
-            s1 += w1 * f1;
-            s2 += (w1 + w1 - w0) * f2;
+            s2 += dw * df;
         }
-        (s0, s1, s2)
+        (s0, s2)
     };
 
-    let c0 = h0;
-    let c2 = (h2 - h1 - h1 + h0) * inv_two;
-    let c1 = h1 - c0 - c2;
-    let poly0 = SumcheckPoly { c0, c1, c2 };
+    let poly0 = projective_sumcheck_poly(*sigma, h0, c2);
     debug_assert_eq!(poly0.boolean_sum(), *sigma);
 
     transcript.append_message(b"WHIR sumcheck poly v1", &(whir_round as u64, 0u64, &poly0));
@@ -1000,47 +1017,46 @@ fn prove_sumcheck_rounds_with_offset<E: Field + Serialize>(
 ) -> (Vec<SumcheckPoly<E>>, Vec<E>) {
     let mut polys = Vec::with_capacity(rounds);
     let mut alphas = Vec::with_capacity(rounds);
-    let inv_two = E::one() / (E::one() + E::one());
 
     for local_step in 0..rounds {
         let step = step_offset + local_step;
         let half = f_evals.len() / 2;
-        let (h0, h1, h2) = if half >= 4096 {
-            (0..half)
+        let (h0, c2) = if half >= 4096 {
+            let chunk = 4096usize;
+            let num_chunks = half.div_ceil(chunk);
+            (0..num_chunks)
                 .into_par_iter()
-                .map(|i| {
-                    let f0 = f_evals[2 * i];
-                    let f1 = f_evals[2 * i + 1];
-                    let w0 = w_evals[2 * i];
-                    let w1 = w_evals[2 * i + 1];
-                    let f2 = f1 + f1 - f0;
-                    let w2 = w1 + w1 - w0;
-                    (f0 * w0, f1 * w1, f2 * w2)
+                .map(|ch| {
+                    let start = ch * chunk;
+                    let end = (start + chunk).min(half);
+                    let mut s0 = E::zero();
+                    let mut s2 = E::zero();
+                    for i in start..end {
+                        let f0 = f_evals[2 * i];
+                        let df = f_evals[2 * i + 1] - f0;
+                        let w0 = w_evals[2 * i];
+                        let dw = w_evals[2 * i + 1] - w0;
+                        s0 += f0 * w0;
+                        s2 += df * dw;
+                    }
+                    (s0, s2)
                 })
-                .reduce(
-                    || (E::zero(), E::zero(), E::zero()),
-                    |a, b| (a.0 + b.0, a.1 + b.1, a.2 + b.2),
-                )
+                .reduce(|| (E::zero(), E::zero()), |a, b| (a.0 + b.0, a.1 + b.1))
         } else {
             let mut s0 = E::zero();
-            let mut s1 = E::zero();
             let mut s2 = E::zero();
             for i in 0..half {
                 let f0 = f_evals[2 * i];
-                let f1 = f_evals[2 * i + 1];
+                let df = f_evals[2 * i + 1] - f0;
                 let w0 = w_evals[2 * i];
-                let w1 = w_evals[2 * i + 1];
+                let dw = w_evals[2 * i + 1] - w0;
                 s0 += f0 * w0;
-                s1 += f1 * w1;
-                s2 += (f1 + f1 - f0) * (w1 + w1 - w0);
+                s2 += df * dw;
             }
-            (s0, s1, s2)
+            (s0, s2)
         };
 
-        let c0 = h0;
-        let c2 = (h2 - h1 - h1 + h0) * inv_two;
-        let c1 = h1 - c0 - c2;
-        let poly = SumcheckPoly { c0, c1, c2 };
+        let poly = projective_sumcheck_poly(*sigma, h0, c2);
         debug_assert_eq!(poly.boolean_sum(), *sigma);
 
         transcript.append_message(
@@ -1583,6 +1599,78 @@ fn fft_bit_reversed_ntt_staged<F: NTTField>(
     a
 }
 
+/// Serial in-place fast Möbius transform (avoids nested rayon overhead inside parallel row loops).
+#[inline]
+fn evals_to_monomial_coeffs_serial<F: Field>(values: &mut [F]) {
+    let n = values.len();
+    debug_assert!(n.is_power_of_two());
+    let mut stride = 1usize;
+    while stride < n {
+        let step = stride << 1;
+        for chunk in values.chunks_exact_mut(step) {
+            let (lo, hi) = chunk.split_at_mut(stride);
+            for j in 0..stride {
+                hi[j] -= lo[j];
+            }
+        }
+        stride = step;
+    }
+}
+
+/// Zero-skipping serial cyclic DIF FFT from a possibly shorter coefficient slice (`coeffs.len() <= domain_len`),
+/// skipping butterfly additions/subtractions on zero-padded upper halves.
+fn fft_bit_reversed_ntt_serial_from_coeffs<F: NTTField>(
+    coeffs: &[F],
+    domain_len: usize,
+    mut omega: F,
+) -> Vec<F> {
+    use algebra::transformation::AbstractNTT;
+    debug_assert!(domain_len.is_power_of_two() && coeffs.len() <= domain_len);
+    if domain_len < 64 {
+        return fft_bit_reversed_base(coeffs, domain_len, omega);
+    }
+    let mut buf = vec![F::zero(); domain_len];
+    let mut active = coeffs.len();
+    buf[..active].copy_from_slice(coeffs);
+    let mut cur: &mut [F] = &mut buf;
+    while cur.len() >= 64 {
+        let len = cur.len();
+        let log_n = len.ilog2();
+        if log_n > 28 {
+            break;
+        }
+        let Ok(table) = F::get_ntt_table(log_n - 1) else {
+            break;
+        };
+        if table.root() != omega {
+            break;
+        }
+        let half = len >> 1;
+        let (left, right) = cur.split_at_mut(half);
+        if active <= half {
+            right[..active].copy_from_slice(&left[..active]);
+        } else {
+            let overlap = active - half;
+            for j in 0..overlap {
+                let c0 = left[j];
+                let c1 = right[j];
+                left[j] = c0 + c1;
+                right[j] = c0 - c1;
+            }
+            right[overlap..half].copy_from_slice(&left[overlap..half]);
+            active = half;
+        }
+        table.transform_slice(right);
+        cur = left;
+        omega *= omega;
+    }
+    if cur.len() > 1 {
+        let done = fft_bit_reversed_base(cur, cur.len(), omega);
+        cur.copy_from_slice(&done);
+    }
+    buf
+}
+
 /// Zero-allocation in-place cyclic DIF FFT using cached `concrete-ntt` negacyclic plans.
 fn fft_bit_reversed_ntt_serial_inplace<F: NTTField>(buf: &mut [F], mut omega: F) {
     use algebra::transformation::AbstractNTT;
@@ -2054,6 +2142,619 @@ where
         final_poly,
         final_ext_openings,
     })
+}
+
+/// Compact shared-weight multi-root WHIR proof across `R` base-field commitments,
+/// combining all `R` polynomials with one challenge `eta`, running ONE WHIR folding/PoW
+/// chain, and deduplicating Round-0 Merkle paths via `query_multi`.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct SharedMultiRootProof<F, E, O> {
+    /// Initial `k_0`-round sumcheck polynomials for `f_comb = sum_r eta^r f^{(r)}`.
+    pub initial_sumcheck: Vec<SumcheckPoly<E>>,
+    /// Per-root opened base-field coset blocks at the unique sorted Round-0 query indices.
+    pub base_blocks: Vec<Vec<Vec<F>>>,
+    /// Per-root deduplicated Merkle multi-proofs at the unique sorted Round-0 query indices.
+    pub base_multiproofs: Vec<MerkleMultiProof<O>>,
+    /// Shared intermediate WHIR rounds `i = 1..M-1`.
+    pub rounds: Vec<RoundProof<E, O>>,
+    /// Shared final multilinear polynomial `f_M`.
+    pub final_poly: Vec<E>,
+    /// Shared final extension coset openings from `f_{M-1}` (empty when `M == 1`).
+    pub final_ext_openings: Vec<ExtBlockOpening<E, O>>,
+    /// Final-round PoW grinding nonce.
+    pub pow_nonce: u64,
+}
+
+/// Prove `R` commitments sharing the SAME `weight_table` (`<f^{(r)}, weight_table> = claims[r]`)
+/// in ONE batched WHIR proof with per-round PoW grinding and deduplicated Merkle multiproofs.
+pub fn prove_shared_multi_root<F, E, H>(
+    params: &Parameters<F, E>,
+    transcript: &mut Transcript<E>,
+    states: &[&State<F, H>],
+    mut weight_table: Vec<E>,
+    claims: &[E],
+) -> Result<SharedMultiRootProof<F, E, H::Output>, Error>
+where
+    F: NTTField + Serialize,
+    E: AbstractExtensionField<F> + Serialize,
+    H: Hash + Send + Sync,
+{
+    let num_roots = states.len();
+    if num_roots == 0 || claims.len() != num_roots {
+        return Err(Error("shared multi-root count mismatch"));
+    }
+    let expected_len = 1usize << params.num_vars;
+    if weight_table.len() != expected_len {
+        return Err(Error("shared multi-root weight table length mismatch"));
+    }
+    let context = params.context::<H>();
+    let mut roots = Vec::with_capacity(num_roots);
+    for st in states {
+        if st.evals.len() != expected_len {
+            return Err(Error("shared multi-root table length mismatch"));
+        }
+        if st.context != context {
+            return Err(Error("shared multi-root state context mismatch"));
+        }
+        roots.push(st.tree.root);
+    }
+
+    transcript.append_message(
+        b"WHIR shared multi-root instance v1",
+        &(context, &roots, claims),
+    );
+    let eta: E = transcript.get_challenge(b"WHIR shared multi-root eta v1");
+    let mut eta_pows = Vec::with_capacity(num_roots);
+    let mut cur_eta = E::one();
+    let mut sigma = E::zero();
+    for &c in claims {
+        eta_pows.push(cur_eta);
+        sigma += cur_eta * c;
+        cur_eta *= eta;
+    }
+
+    let mut f_evals = vec![E::zero(); expected_len];
+    for (r, st) in states.iter().enumerate() {
+        let ep = eta_pows[r];
+        for (dst, &v) in f_evals.iter_mut().zip(&st.evals) {
+            *dst += ep * v;
+        }
+    }
+
+    let k0 = params.folding_factors[0];
+    let (initial_sumcheck, mut prev_alphas) = prove_sumcheck_rounds(
+        transcript,
+        &mut f_evals,
+        &mut weight_table,
+        &mut sigma,
+        k0,
+        0,
+    );
+
+    let num_rounds = params.num_rounds();
+    let mut base_blocks: Vec<Vec<Vec<F>>> = Vec::new();
+    let mut base_multiproofs: Vec<MerkleMultiProof<H::Output>> = Vec::new();
+    let mut rounds = Vec::with_capacity(num_rounds.saturating_sub(1));
+    let mut prev_ext_codeword: Option<Vec<E>> = None;
+    let mut prev_ext_tree: Option<MerkleTree<H>> = None;
+
+    for round in 1..num_rounds {
+        let m_i = params.round_vars(round);
+        let domain_len_i = params.domain_len(round);
+        let omega_i = params.domain_generator(round);
+        let k_i = params.folding_factors[round];
+        let block_size_i = 1usize << k_i;
+
+        let mut coeffs_i = f_evals.clone();
+        evals_to_monomial_coeffs(&mut coeffs_i);
+        let codeword_i = fft_bit_reversed_ext::<F, E>(&coeffs_i, domain_len_i, omega_i);
+        let leaves_i: Vec<H::Output> = codeword_i
+            .par_chunks_exact(block_size_i)
+            .enumerate()
+            .map(|(block_idx, block)| hash_ext_block::<E, H>(&context, round, block_idx, block))
+            .collect();
+        let mut tree_i = MerkleTree::<H>::new();
+        tree_i.generate(&leaves_i);
+        let root_i = tree_i.root;
+
+        transcript.append_message(b"WHIR round root v1", &(round as u64, root_i));
+        let z_ood = sample_ext_challenge::<F, E>(transcript, b"WHIR ood point v1");
+        let y_ood = eval_multilinear_at_pow(&f_evals, z_ood, m_i);
+        transcript.append_message(b"WHIR ood eval v1", &(round as u64, y_ood));
+
+        let round_pow_nonce = grind_pow::<H, E>(transcript, params.pow_bits);
+
+        let prev_k = params.folding_factors[round - 1];
+        let prev_domain_bits = params.domain_bits(round - 1);
+        let prev_num_blocks = 1usize << (prev_domain_bits - prev_k);
+        let t_prev = params.queries[round - 1];
+        let query_indices = sample_indices(transcript, prev_num_blocks, t_prev);
+        let gamma_i = sample_ext_challenge::<F, E>(transcript, b"WHIR shift gamma v1");
+
+        let prev_omega = params.domain_generator(round - 1);
+        let prev_block_size = 1usize << prev_k;
+        let mut folded_vals = Vec::with_capacity(t_prev);
+        let mut ext_openings = Vec::new();
+
+        if round == 1 {
+            let mut unique_indices = query_indices.clone();
+            unique_indices.sort_unstable();
+            unique_indices.dedup();
+
+            base_blocks = states
+                .iter()
+                .map(|st| {
+                    unique_indices
+                        .iter()
+                        .map(|&block_idx| {
+                            let start = block_idx * prev_block_size;
+                            st.codeword[start..start + prev_block_size].to_vec()
+                        })
+                        .collect()
+                })
+                .collect();
+            base_multiproofs = states
+                .iter()
+                .map(|st| st.tree.query_multi(&unique_indices))
+                .collect();
+
+            let unique_folded: Vec<E> = unique_indices
+                .iter()
+                .enumerate()
+                .map(|(u_pos, &block_idx)| {
+                    let mut combined = E::zero();
+                    for r in 0..num_roots {
+                        let folded = fold_block_base(
+                            &base_blocks[r][u_pos],
+                            block_idx,
+                            prev_domain_bits,
+                            prev_omega,
+                            &prev_alphas,
+                        );
+                        combined += eta_pows[r] * folded;
+                    }
+                    combined
+                })
+                .collect();
+            for &block_idx in &query_indices {
+                let u_pos = unique_indices.binary_search(&block_idx).unwrap();
+                folded_vals.push(unique_folded[u_pos]);
+            }
+        } else {
+            let prev_cw = prev_ext_codeword.as_ref().expect("prev codeword");
+            let prev_t = prev_ext_tree.as_ref().expect("prev tree");
+            ext_openings.reserve(t_prev);
+            for &block_idx in &query_indices {
+                let start = block_idx * prev_block_size;
+                let block = prev_cw[start..start + prev_block_size].to_vec();
+                let folded = fold_block_ext(
+                    &block,
+                    block_idx,
+                    prev_domain_bits,
+                    prev_omega,
+                    &prev_alphas,
+                );
+                folded_vals.push(folded);
+                ext_openings.push(ExtBlockOpening {
+                    values: block,
+                    path: prev_t.query(block_idx),
+                });
+            }
+        }
+
+        let mut gamma_pow = gamma_i;
+        sigma += gamma_pow * y_ood;
+        add_pow_eq_table(&mut weight_table, z_ood, m_i, gamma_pow);
+
+        let mut base_pts_and_scales = Vec::with_capacity(t_prev);
+        let prev_folded_omega = pow_u64(prev_omega, 1u64 << prev_k);
+        let prev_folded_bits = prev_domain_bits - prev_k;
+        for (&block_idx, &folded_val) in query_indices.iter().zip(&folded_vals) {
+            gamma_pow *= gamma_i;
+            sigma += gamma_pow * folded_val;
+            let z_j = pow_u64(
+                prev_folded_omega,
+                bit_reverse_index(block_idx, prev_folded_bits) as u64,
+            );
+            base_pts_and_scales.push((z_j, gamma_pow));
+        }
+        add_many_pow_eq_tables_base::<F, E>(&mut weight_table, &base_pts_and_scales, m_i);
+
+        let (sumcheck_i, alphas_i) = prove_sumcheck_rounds(
+            transcript,
+            &mut f_evals,
+            &mut weight_table,
+            &mut sigma,
+            k_i,
+            round,
+        );
+
+        rounds.push(RoundProof {
+            root: root_i,
+            ood_eval: y_ood,
+            ext_openings,
+            sumcheck: sumcheck_i,
+            pow_nonce: round_pow_nonce,
+        });
+
+        prev_alphas = alphas_i;
+        prev_ext_codeword = Some(codeword_i);
+        prev_ext_tree = Some(tree_i);
+    }
+
+    let final_poly = f_evals;
+    transcript.append_message(b"WHIR final poly v1", &final_poly);
+    let pow_nonce = grind_pow::<H, E>(transcript, params.pow_bits);
+
+    let last_round = num_rounds - 1;
+    let last_k = params.folding_factors[last_round];
+    let last_domain_bits = params.domain_bits(last_round);
+    let last_num_blocks = 1usize << (last_domain_bits - last_k);
+    let last_block_size = 1usize << last_k;
+    let t_last = params.queries[last_round];
+    let final_indices = sample_indices(transcript, last_num_blocks, t_last);
+
+    let mut final_ext_openings = Vec::new();
+    if num_rounds == 1 {
+        let mut unique_indices = final_indices.clone();
+        unique_indices.sort_unstable();
+        unique_indices.dedup();
+        base_blocks = states
+            .iter()
+            .map(|st| {
+                unique_indices
+                    .iter()
+                    .map(|&block_idx| {
+                        let start = block_idx * last_block_size;
+                        st.codeword[start..start + last_block_size].to_vec()
+                    })
+                    .collect()
+            })
+            .collect();
+        base_multiproofs = states
+            .iter()
+            .map(|st| st.tree.query_multi(&unique_indices))
+            .collect();
+    } else {
+        let prev_cw = prev_ext_codeword.as_ref().expect("last codeword");
+        let prev_t = prev_ext_tree.as_ref().expect("last tree");
+        final_ext_openings.reserve(t_last);
+        for &block_idx in &final_indices {
+            let start = block_idx * last_block_size;
+            let block = prev_cw[start..start + last_block_size].to_vec();
+            final_ext_openings.push(ExtBlockOpening {
+                values: block,
+                path: prev_t.query(block_idx),
+            });
+        }
+    }
+
+    Ok(SharedMultiRootProof {
+        initial_sumcheck,
+        base_blocks,
+        base_multiproofs,
+        rounds,
+        final_poly,
+        final_ext_openings,
+        pow_nonce,
+    })
+}
+
+/// Verify a shared-weight multi-root WHIR proof across `R` commitments.
+pub fn verify_shared_multi_root<F, E, H, W>(
+    params: &Parameters<F, E>,
+    transcript: &mut Transcript<E>,
+    commitments: &[Commitment<H::Output>],
+    claims: &[E],
+    proof: &SharedMultiRootProof<F, E, H::Output>,
+    eval_w0_on_final_cube: W,
+) -> Result<(), Error>
+where
+    F: NTTField + Serialize,
+    E: AbstractExtensionField<F> + Serialize,
+    H: Hash + Send + Sync,
+    W: FnOnce(&[E]) -> Result<Vec<E>, Error>,
+{
+    let num_roots = commitments.len();
+    if num_roots == 0 || claims.len() != num_roots {
+        return Err(Error("shared multi-root count mismatch"));
+    }
+    let context = params.context::<H>();
+    let num_rounds = params.num_rounds();
+    if proof.rounds.len() + 1 != num_rounds {
+        return Err(Error("unexpected shared multi-root WHIR round count"));
+    }
+    let final_len = 1usize << params.final_vars;
+    if proof.final_poly.len() != final_len {
+        return Err(Error("unexpected shared multi-root final polynomial length"));
+    }
+    if proof.base_blocks.len() != num_roots || proof.base_multiproofs.len() != num_roots {
+        return Err(Error("unexpected shared multi-root base opening table count"));
+    }
+
+    let roots: Vec<H::Output> = commitments.iter().map(|c| c.root).collect();
+    transcript.append_message(
+        b"WHIR shared multi-root instance v1",
+        &(context, &roots, claims),
+    );
+    let eta: E = transcript.get_challenge(b"WHIR shared multi-root eta v1");
+    let mut eta_pows = Vec::with_capacity(num_roots);
+    let mut cur_eta = E::one();
+    let mut sigma = E::zero();
+    for &c in claims {
+        eta_pows.push(cur_eta);
+        sigma += cur_eta * c;
+        cur_eta *= eta;
+    }
+
+    let k0 = params.folding_factors[0];
+    let mut all_alphas = Vec::with_capacity(params.num_vars - params.final_vars);
+    let mut prev_alphas = verify_sumcheck_rounds(
+        transcript,
+        &proof.initial_sumcheck,
+        &mut sigma,
+        k0,
+        0,
+    )?;
+    all_alphas.extend_from_slice(&prev_alphas);
+
+    let mut prev_root = roots[0];
+    let mut constraints: Vec<ShiftConstraint<E>> = Vec::with_capacity(num_rounds.saturating_sub(1));
+
+    for (idx, rp) in proof.rounds.iter().enumerate() {
+        let round = idx + 1;
+        let m_i = params.round_vars(round);
+        let k_i = params.folding_factors[round];
+
+        transcript.append_message(b"WHIR round root v1", &(round as u64, rp.root));
+        let z_ood = sample_ext_challenge::<F, E>(transcript, b"WHIR ood point v1");
+        transcript.append_message(b"WHIR ood eval v1", &(round as u64, rp.ood_eval));
+
+        verify_pow::<H, E>(transcript, params.pow_bits, rp.pow_nonce)?;
+
+        let prev_k = params.folding_factors[round - 1];
+        let prev_domain_bits = params.domain_bits(round - 1);
+        let prev_folded_bits = prev_domain_bits - prev_k;
+        let prev_num_blocks = 1usize << prev_folded_bits;
+        let prev_block_size = 1usize << prev_k;
+        let prev_omega = params.domain_generator(round - 1);
+        let t_prev = params.queries[round - 1];
+        let query_indices = sample_indices(transcript, prev_num_blocks, t_prev);
+        let gamma_i = sample_ext_challenge::<F, E>(transcript, b"WHIR shift gamma v1");
+
+        let mut folded_vals = Vec::with_capacity(t_prev);
+        if round == 1 {
+            if !rp.ext_openings.is_empty() {
+                return Err(Error("unexpected extension openings in round 1"));
+            }
+            let mut unique_indices = query_indices.clone();
+            unique_indices.sort_unstable();
+            unique_indices.dedup();
+            for r in 0..num_roots {
+                if proof.base_blocks[r].len() != unique_indices.len() {
+                    return Err(Error("unexpected shared multi-root base block count"));
+                }
+                let mut leaf_hashes = Vec::with_capacity(unique_indices.len());
+                for (&block_idx, block) in unique_indices.iter().zip(&proof.base_blocks[r]) {
+                    if block.len() != prev_block_size {
+                        return Err(Error("unexpected shared multi-root base block size"));
+                    }
+                    leaf_hashes.push(hash_base_block::<F, H>(&context, 0, block_idx, block));
+                }
+                if !MerkleTree::<H>::check_multi(
+                    &roots[r],
+                    prev_folded_bits,
+                    &unique_indices,
+                    &leaf_hashes,
+                    &proof.base_multiproofs[r],
+                ) {
+                    return Err(Error("invalid shared multi-root round-0 Merkle multiproof"));
+                }
+            }
+            let unique_folded: Vec<E> = unique_indices
+                .iter()
+                .enumerate()
+                .map(|(u_pos, &block_idx)| {
+                    let mut combined = E::zero();
+                    for r in 0..num_roots {
+                        let folded = fold_block_base(
+                            &proof.base_blocks[r][u_pos],
+                            block_idx,
+                            prev_domain_bits,
+                            prev_omega,
+                            &prev_alphas,
+                        );
+                        combined += eta_pows[r] * folded;
+                    }
+                    combined
+                })
+                .collect();
+            for &block_idx in &query_indices {
+                let u_pos = unique_indices.binary_search(&block_idx).unwrap();
+                folded_vals.push(unique_folded[u_pos]);
+            }
+        } else {
+            if rp.ext_openings.len() != t_prev {
+                return Err(Error("unexpected extension opening count"));
+            }
+            for (&block_idx, opening) in query_indices.iter().zip(&rp.ext_openings) {
+                if opening.values.len() != prev_block_size {
+                    return Err(Error("unexpected extension block size"));
+                }
+                let leaf = hash_ext_block::<E, H>(&context, round - 1, block_idx, &opening.values);
+                if opening.path.is_empty()
+                    || opening.path[0] != leaf
+                    || opening.path.len() != prev_folded_bits + 1
+                    || !MerkleTree::<H>::check(&prev_root, block_idx, &opening.path)
+                {
+                    return Err(Error("invalid intermediate Merkle opening"));
+                }
+                folded_vals.push(fold_block_ext(
+                    &opening.values,
+                    block_idx,
+                    prev_domain_bits,
+                    prev_omega,
+                    &prev_alphas,
+                ));
+            }
+        }
+
+        let mut points = Vec::with_capacity(1 + t_prev);
+        points.push(z_ood);
+        let mut gamma_pow = gamma_i;
+        sigma += gamma_pow * rp.ood_eval;
+
+        let prev_folded_omega = pow_u64(prev_omega, 1u64 << prev_k);
+        for (&block_idx, &folded_val) in query_indices.iter().zip(&folded_vals) {
+            gamma_pow *= gamma_i;
+            sigma += gamma_pow * folded_val;
+            let z_j = E::from_base(pow_u64(
+                prev_folded_omega,
+                bit_reverse_index(block_idx, prev_folded_bits) as u64,
+            ));
+            points.push(z_j);
+        }
+
+        constraints.push(ShiftConstraint {
+            var_offset: params.num_vars - m_i,
+            m_i,
+            points,
+            gamma: gamma_i,
+        });
+
+        let alphas_i = verify_sumcheck_rounds(transcript, &rp.sumcheck, &mut sigma, k_i, round)?;
+        all_alphas.extend_from_slice(&alphas_i);
+        prev_alphas = alphas_i;
+        prev_root = rp.root;
+    }
+
+    transcript.append_message(b"WHIR final poly v1", &proof.final_poly);
+    verify_pow::<H, E>(transcript, params.pow_bits, proof.pow_nonce)?;
+
+    let last_round = num_rounds - 1;
+    let last_k = params.folding_factors[last_round];
+    let last_domain_bits = params.domain_bits(last_round);
+    let last_folded_bits = last_domain_bits - last_k;
+    let last_num_blocks = 1usize << last_folded_bits;
+    let last_block_size = 1usize << last_k;
+    let last_omega = params.domain_generator(last_round);
+    let last_folded_omega = pow_u64(last_omega, 1u64 << last_k);
+    let t_last = params.queries[last_round];
+    let final_indices = sample_indices(transcript, last_num_blocks, t_last);
+
+    if num_rounds == 1 {
+        if !proof.final_ext_openings.is_empty() {
+            return Err(Error("unexpected final extension openings"));
+        }
+        let mut unique_indices = final_indices.clone();
+        unique_indices.sort_unstable();
+        unique_indices.dedup();
+        for r in 0..num_roots {
+            if proof.base_blocks[r].len() != unique_indices.len() {
+                return Err(Error("unexpected shared multi-root final base block count"));
+            }
+            let mut leaf_hashes = Vec::with_capacity(unique_indices.len());
+            for (&block_idx, block) in unique_indices.iter().zip(&proof.base_blocks[r]) {
+                if block.len() != last_block_size {
+                    return Err(Error("unexpected shared multi-root final base block size"));
+                }
+                leaf_hashes.push(hash_base_block::<F, H>(&context, 0, block_idx, block));
+            }
+            if !MerkleTree::<H>::check_multi(
+                &roots[r],
+                last_folded_bits,
+                &unique_indices,
+                &leaf_hashes,
+                &proof.base_multiproofs[r],
+            ) {
+                return Err(Error("invalid shared multi-root final Merkle multiproof"));
+            }
+        }
+        for (u_pos, &block_idx) in unique_indices.iter().enumerate() {
+            let mut combined = E::zero();
+            for r in 0..num_roots {
+                let folded = fold_block_base(
+                    &proof.base_blocks[r][u_pos],
+                    block_idx,
+                    last_domain_bits,
+                    last_omega,
+                    &prev_alphas,
+                );
+                combined += eta_pows[r] * folded;
+            }
+            let z_j = E::from_base(pow_u64(
+                last_folded_omega,
+                bit_reverse_index(block_idx, last_folded_bits) as u64,
+            ));
+            let expected = eval_multilinear_at_pow(&proof.final_poly, z_j, params.final_vars);
+            if combined != expected {
+                return Err(Error("shared multi-root final coset consistency check failed"));
+            }
+        }
+    } else {
+        if proof.final_ext_openings.len() != t_last {
+            return Err(Error("unexpected final extension opening count"));
+        }
+        for (&block_idx, opening) in final_indices.iter().zip(&proof.final_ext_openings) {
+            if opening.values.len() != last_block_size {
+                return Err(Error("unexpected final extension block size"));
+            }
+            let leaf = hash_ext_block::<E, H>(&context, last_round, block_idx, &opening.values);
+            if opening.path.is_empty()
+                || opening.path[0] != leaf
+                || opening.path.len() != last_folded_bits + 1
+                || !MerkleTree::<H>::check(&prev_root, block_idx, &opening.path)
+            {
+                return Err(Error("invalid final extension Merkle opening"));
+            }
+            let folded = fold_block_ext(
+                &opening.values,
+                block_idx,
+                last_domain_bits,
+                last_omega,
+                &prev_alphas,
+            );
+            let z_j = E::from_base(pow_u64(
+                last_folded_omega,
+                bit_reverse_index(block_idx, last_folded_bits) as u64,
+            ));
+            let expected = eval_multilinear_at_pow(&proof.final_poly, z_j, params.final_vars);
+            if folded != expected {
+                return Err(Error("shared multi-root final coset consistency check failed"));
+            }
+        }
+    }
+
+    let mut w_final = eval_w0_on_final_cube(&all_alphas)?;
+    if w_final.len() != proof.final_poly.len() {
+        return Err(Error("final weight cube length mismatch"));
+    }
+    let m_final = params.final_vars;
+    for c in &constraints {
+        let prefix_alphas = &all_alphas[c.var_offset..];
+        let mut gamma_pow = c.gamma;
+        for &z in &c.points {
+            let prefix_len = c.m_i - m_final;
+            debug_assert_eq!(prefix_alphas.len(), prefix_len);
+            let mut z_pow = z;
+            let mut prefix_factor = gamma_pow;
+            for &a in prefix_alphas {
+                prefix_factor *= eq_term(z_pow, a);
+                z_pow *= z_pow;
+            }
+            add_pow_eq_table(&mut w_final, z_pow, m_final, prefix_factor);
+            gamma_pow *= c.gamma;
+        }
+    }
+
+    let mut lhs = E::zero();
+    for (&fv, &wv) in proof.final_poly.iter().zip(&w_final) {
+        lhs += fv * wv;
+    }
+    if lhs != sigma {
+        return Err(Error("shared multi-root final WHIR sumcheck check failed"));
+    }
+    Ok(())
 }
 
 /// Verify a multi-root batched WHIR proof given a callback `eval_weights_at_point(z_star)`
@@ -3715,6 +4416,148 @@ pub struct LiftProof<F, E, O> {
     pub pow_nonce: u64,
 }
 
+/// Check at runtime whether `bincode` fixed-int encoding of `&[F]` is bit-for-bit
+/// identical to `[len_u64_le, raw_bytes_of_slice]`. True for `Goldilocks(u64)`.
+fn can_raw_copy_fixed_bincode<F: Field + Serialize>() -> bool {
+    let cfg = bincode::config::standard().with_fixed_int_encoding();
+    let sample = [F::one(), -F::one()];
+    let Ok(encoded) = bincode::serde::encode_to_vec(sample.as_slice(), cfg) else {
+        return false;
+    };
+    let elem_bytes = std::mem::size_of::<F>();
+    if encoded.len() != 8 + 2 * elem_bytes || &encoded[..8] != &2u64.to_le_bytes() {
+        return false;
+    }
+    let raw = unsafe { std::slice::from_raw_parts(sample.as_ptr() as *const u8, 2 * elem_bytes) };
+    &encoded[8..] == raw
+}
+
+/// Hash all `num_blocks` column-major LiftWHIR coset leaves in parallel using 8-way
+/// AVX-512 SHA-512 and zero-copy direct byte serialization when `F`'s in-memory layout
+/// matches fixed-int bincode (eliminating intermediate `flat` copies and per-element serde).
+fn hash_lift_column_leaves_8x<F: NTTField + Serialize, H: Hash + Send + Sync>(
+    context: &H::Output,
+    codewords: &[Vec<F>],
+    block_size: usize,
+    num_blocks: usize,
+) -> Vec<H::Output> {
+    let total_rows = codewords.len();
+    let flat_elems = total_rows * block_size;
+    if num_blocks >= 8 && num_blocks % 8 == 0 {
+        let cfg = bincode::config::standard().with_fixed_int_encoding();
+        if can_raw_copy_fixed_bincode::<F>() {
+            let elem_bytes = std::mem::size_of::<F>();
+            let block_bytes = block_size * elem_bytes;
+            let header_template = bincode::serde::encode_to_vec(
+                &(b"LWH1", context, 0u64, flat_elems as u64),
+                cfg,
+            )
+            .expect("LiftWHIR leaf header serialization");
+            let header_len = header_template.len();
+            let block_idx_off = header_len - 16;
+            let total_bytes = header_len + flat_elems * elem_bytes;
+            let mut out = vec![H::Output::default(); num_blocks];
+            out.par_chunks_exact_mut(8)
+                .enumerate()
+                .for_each_init(
+                    || {
+                        std::array::from_fn::<Vec<u8>, 8, _>(|_| {
+                            let mut v = vec![0u8; total_bytes];
+                            v[..header_len].copy_from_slice(&header_template);
+                            v
+                        })
+                    },
+                    |bufs, (group_idx, dst)| {
+                        for lane in 0..8 {
+                            let block_idx = group_idx * 8 + lane;
+                            let start = block_idx * block_size;
+                            let buf = &mut bufs[lane];
+                            buf[block_idx_off..block_idx_off + 8]
+                                .copy_from_slice(&(block_idx as u64).to_le_bytes());
+                            let mut pos = header_len;
+                            for cw in codewords {
+                                let src = unsafe {
+                                    std::slice::from_raw_parts(
+                                        cw.as_ptr().add(start) as *const u8,
+                                        block_bytes,
+                                    )
+                                };
+                                buf[pos..pos + block_bytes].copy_from_slice(src);
+                                pos += block_bytes;
+                            }
+                        }
+                        let refs: [&[u8]; 8] =
+                            std::array::from_fn(|lane| &bufs[lane][..total_bytes]);
+                        let digests = H::hash_8x(refs);
+                        dst.copy_from_slice(&digests);
+                    },
+                );
+            return out;
+        }
+        let est_bytes = 128 + flat_elems * 16;
+        let mut out = vec![H::Output::default(); num_blocks];
+        out.par_chunks_exact_mut(8)
+            .enumerate()
+            .for_each_init(
+                || {
+                    (
+                        Vec::<F>::with_capacity(flat_elems),
+                        std::array::from_fn::<Vec<u8>, 8, _>(|_| vec![0u8; est_bytes]),
+                    )
+                },
+                |(flat, bufs), (group_idx, dst)| {
+                    let mut used_lens = [0usize; 8];
+                    for lane in 0..8 {
+                        let block_idx = group_idx * 8 + lane;
+                        let start = block_idx * block_size;
+                        flat.clear();
+                        for cw in codewords {
+                            flat.extend_from_slice(&cw[start..start + block_size]);
+                        }
+                        let payload = (b"LWH1", context, block_idx as u64, flat.as_slice());
+                        match bincode::serde::encode_into_slice(&payload, &mut bufs[lane], cfg) {
+                            Ok(n) => used_lens[lane] = n,
+                            Err(_) => {
+                                bufs[lane] = bincode::serde::encode_to_vec(&payload, cfg)
+                                    .expect("LiftWHIR leaf serialization");
+                                used_lens[lane] = bufs[lane].len();
+                            }
+                        }
+                    }
+                    let common_len = used_lens[0];
+                    if used_lens.iter().all(|&l| l == common_len) {
+                        let refs: [&[u8]; 8] =
+                            std::array::from_fn(|lane| &bufs[lane][..common_len]);
+                        let digests = H::hash_8x(refs);
+                        dst.copy_from_slice(&digests);
+                    } else {
+                        for lane in 0..8 {
+                            let mut h = H::new();
+                            h.update_hash_value(&bufs[lane][..used_lens[lane]]);
+                            dst[lane] = h.output_reset();
+                        }
+                    }
+                },
+            );
+        out
+    } else {
+        (0..num_blocks)
+            .into_par_iter()
+            .map_init(
+                || Vec::with_capacity(flat_elems),
+                |flat, block_idx| {
+                    let start = block_idx * block_size;
+                    flat.clear();
+                    for cw in codewords {
+                        flat.extend_from_slice(&cw[start..start + block_size]);
+                    }
+                    hash_lift_column_leaf::<F, H>(context, block_idx, flat)
+                },
+            )
+            .collect()
+    }
+}
+
 fn hash_lift_column_leaf<F: Serialize, H: Hash>(
     context: &H::Output,
     block_idx: usize,
@@ -3852,14 +4695,14 @@ where
         None
     };
 
-    // Encode all `m = num_rows` rows in parallel using L3-resident in-place `concrete-ntt`.
+    // Encode all `m = num_rows` rows in parallel (serial inner Möbius + zero-skipping concrete-ntt).
     let encoded: Vec<(Vec<F>, Vec<F>)> = evals
         .par_chunks_exact(row_len)
         .enumerate()
         .map(|(row_idx, row)| {
             let mut coeffs = Vec::with_capacity(row_len + q);
             coeffs.extend_from_slice(row);
-            evals_to_monomial_coeffs(&mut coeffs);
+            evals_to_monomial_coeffs_serial(&mut coeffs);
             let mut tail = Vec::new();
             if let Some(seed) = base_seed {
                 let mut row_seed = seed;
@@ -3876,7 +4719,7 @@ where
                     coeffs.push(fv);
                 }
             }
-            let cw = fft_bit_reversed_ntt_staged(&coeffs, row_domain_len, row_root, 0);
+            let cw = fft_bit_reversed_ntt_serial_from_coeffs(&coeffs, row_domain_len, row_root);
             (cw, tail)
         })
         .collect();
@@ -3889,74 +4732,9 @@ where
     let k0 = params.inner.folding_factors[0];
     let block_size = 1usize << k0;
     let num_blocks = row_domain_len / block_size;
-    let num_rows = params.num_rows;
 
-    // Hash column-major coset leaves in parallel using 8-way AVX-512 SHA-512 when available.
-    let leaves: Vec<H::Output> = if num_blocks >= 8 && num_blocks % 8 == 0 {
-        let cfg = bincode::config::standard().with_fixed_int_encoding();
-        let flat_elems = num_rows * block_size;
-        let est_bytes = 128 + flat_elems * 16;
-        let mut out = vec![H::Output::default(); num_blocks];
-        out.par_chunks_exact_mut(8)
-            .enumerate()
-            .for_each_init(
-                || {
-                    (
-                        Vec::<F>::with_capacity(flat_elems),
-                        std::array::from_fn::<Vec<u8>, 8, _>(|_| vec![0u8; est_bytes]),
-                    )
-                },
-                |(flat, bufs), (group_idx, dst)| {
-                    let mut used_lens = [0usize; 8];
-                    for lane in 0..8 {
-                        let block_idx = group_idx * 8 + lane;
-                        let start = block_idx * block_size;
-                        flat.clear();
-                        for cw in &row_codewords {
-                            flat.extend_from_slice(&cw[start..start + block_size]);
-                        }
-                        let payload = (b"LWH1", &context, block_idx as u64, flat.as_slice());
-                        match bincode::serde::encode_into_slice(&payload, &mut bufs[lane], cfg) {
-                            Ok(n) => used_lens[lane] = n,
-                            Err(_) => {
-                                bufs[lane] = bincode::serde::encode_to_vec(&payload, cfg)
-                                    .expect("LiftWHIR leaf serialization");
-                                used_lens[lane] = bufs[lane].len();
-                            }
-                        }
-                    }
-                    let common_len = used_lens[0];
-                    if used_lens.iter().all(|&l| l == common_len) {
-                        let refs: [&[u8]; 8] =
-                            std::array::from_fn(|lane| &bufs[lane][..common_len]);
-                        let digests = H::hash_8x(refs);
-                        dst.copy_from_slice(&digests);
-                    } else {
-                        for lane in 0..8 {
-                            let mut h = H::new();
-                            h.update_hash_value(&bufs[lane][..used_lens[lane]]);
-                            dst[lane] = h.output_reset();
-                        }
-                    }
-                },
-            );
-        out
-    } else {
-        (0..num_blocks)
-            .into_par_iter()
-            .map_init(
-                || Vec::with_capacity(num_rows * block_size),
-                |flat, block_idx| {
-                    let start = block_idx * block_size;
-                    flat.clear();
-                    for cw in &row_codewords {
-                        flat.extend_from_slice(&cw[start..start + block_size]);
-                    }
-                    hash_lift_column_leaf::<F, H>(&context, block_idx, flat)
-                },
-            )
-            .collect()
-    };
+    let leaves =
+        hash_lift_column_leaves_8x::<F, H>(&context, &row_codewords, block_size, num_blocks);
 
     let mut tree = MerkleTree::<H>::new();
     tree.generate(&leaves);
@@ -4056,7 +4834,7 @@ where
         None
     };
 
-    // Encode all `G * m` rows in parallel using L3-resident in-place `concrete-ntt`.
+    // Encode all `G * m` rows in parallel (serial inner Möbius + zero-skipping concrete-ntt).
     let encoded: Vec<(Vec<F>, Vec<F>)> = (0..total_rows)
         .into_par_iter()
         .map(|idx| {
@@ -4064,7 +4842,7 @@ where
             let r = idx % num_rows;
             let mut coeffs = Vec::with_capacity(row_len + q);
             coeffs.extend_from_slice(&evals_list[g][r * row_len..(r + 1) * row_len]);
-            evals_to_monomial_coeffs(&mut coeffs);
+            evals_to_monomial_coeffs_serial(&mut coeffs);
             let mut tail = Vec::new();
             if let Some(seed) = base_seed {
                 let mut row_seed = seed;
@@ -4081,7 +4859,7 @@ where
                     coeffs.push(fv);
                 }
             }
-            let cw = fft_bit_reversed_ntt_staged(&coeffs, row_domain_len, row_root, 0);
+            let cw = fft_bit_reversed_ntt_serial_from_coeffs(&coeffs, row_domain_len, row_root);
             (cw, tail)
         })
         .collect();
@@ -4095,72 +4873,8 @@ where
     let block_size = 1usize << k0;
     let num_blocks = row_domain_len / block_size;
 
-    // Hash all `G * m * block_size` elements per coset column into ONE joint leaf using 8-way AVX-512 SHA-512.
-    let leaves: Vec<H::Output> = if num_blocks >= 8 && num_blocks % 8 == 0 {
-        let cfg = bincode::config::standard().with_fixed_int_encoding();
-        let flat_elems = total_rows * block_size;
-        let est_bytes = 128 + flat_elems * 16;
-        let mut out = vec![H::Output::default(); num_blocks];
-        out.par_chunks_exact_mut(8)
-            .enumerate()
-            .for_each_init(
-                || {
-                    (
-                        Vec::<F>::with_capacity(flat_elems),
-                        std::array::from_fn::<Vec<u8>, 8, _>(|_| vec![0u8; est_bytes]),
-                    )
-                },
-                |(flat, bufs), (group_idx, dst)| {
-                    let mut used_lens = [0usize; 8];
-                    for lane in 0..8 {
-                        let block_idx = group_idx * 8 + lane;
-                        let start = block_idx * block_size;
-                        flat.clear();
-                        for cw in &flat_codewords {
-                            flat.extend_from_slice(&cw[start..start + block_size]);
-                        }
-                        let payload = (b"LWH1", &context, block_idx as u64, flat.as_slice());
-                        match bincode::serde::encode_into_slice(&payload, &mut bufs[lane], cfg) {
-                            Ok(n) => used_lens[lane] = n,
-                            Err(_) => {
-                                bufs[lane] = bincode::serde::encode_to_vec(&payload, cfg)
-                                    .expect("LiftWHIR group leaf serialization");
-                                used_lens[lane] = bufs[lane].len();
-                            }
-                        }
-                    }
-                    let common_len = used_lens[0];
-                    if used_lens.iter().all(|&l| l == common_len) {
-                        let refs: [&[u8]; 8] =
-                            std::array::from_fn(|lane| &bufs[lane][..common_len]);
-                        let digests = H::hash_8x(refs);
-                        dst.copy_from_slice(&digests);
-                    } else {
-                        for lane in 0..8 {
-                            let mut h = H::new();
-                            h.update_hash_value(&bufs[lane][..used_lens[lane]]);
-                            dst[lane] = h.output_reset();
-                        }
-                    }
-                },
-            );
-        out
-    } else {
-        (0..num_blocks)
-            .into_par_iter()
-            .map_init(
-                || Vec::with_capacity(total_rows * block_size),
-                |flat, block_idx| {
-                    let start = block_idx * block_size;
-                    flat.clear();
-                    for cw in &flat_codewords {
-                        flat.extend_from_slice(&cw[start..start + block_size]);
-                    }
-                    hash_lift_column_leaf::<F, H>(&context, block_idx, flat)
-                },
-            )
-            .collect()
-    };
+    let leaves =
+        hash_lift_column_leaves_8x::<F, H>(&context, &flat_codewords, block_size, num_blocks);
 
     let mut tree = MerkleTree::<H>::new();
     tree.generate(&leaves);

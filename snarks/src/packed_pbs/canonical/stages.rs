@@ -365,7 +365,7 @@ where
     type Accumulator = acc::BatchedCanonicalProof<F, P::MultiRootProof>;
     type Monomial = mono::canonical::BatchedProof<F, H::Output, P::MultiRootProof>;
     type KeySwitch =
-        gkr_key::Proof<F, EF, H::Output, P::SingleProof, P::BatchProof, P::MultiRootProof>;
+        gkr_key::BatchedProof<F, EF, H::Output, P::SingleProof, P::MultiRootProof>;
     fn hadamard(
         trans: &mut Transcript<F>,
         shape: &sumcheck::packed::PackedShape<F>,
@@ -524,7 +524,7 @@ where
         coefficients: &[PackedTable<F>],
         rng: &mut R,
     ) -> Result<Self::KeySwitch, Error> {
-        gkr_key::prove::<F, EF, H, P, R>(trans, pp, key, acc, a, b, coefficients, rng)
+        gkr_key::prove_batched::<F, EF, H, P, R>(trans, pp, key, acc, a, b, coefficients, rng)
             .map_err(convert)
     }
     fn verify_key_switch(
@@ -536,7 +536,7 @@ where
         b: F,
         proof: &Self::KeySwitch,
     ) -> Result<(), Error> {
-        gkr_key::verify::<F, EF, H, P>(trans, pp, key, acc, a, b, proof).map_err(convert)
+        gkr_key::verify_batched::<F, EF, H, P>(trans, pp, key, acc, a, b, proof).map_err(convert)
     }
 }
 
@@ -560,7 +560,7 @@ where
     type Accumulator = acc::BatchedCanonicalProof<F, P::MultiRootProof>;
     type Monomial = mono::canonical::BatchedProof<F, H::Output, P::MultiRootProof>;
     type KeySwitch =
-        gkr_key::ZkProof<F, EF, H::Output, P::SingleProof, P::BatchProof, P::MultiRootProof>;
+        gkr_key::BatchedZkProof<F, EF, H::Output, P::SingleProof, P::MultiRootProof>;
     fn hadamard(
         trans: &mut Transcript<F>,
         shape: &sumcheck::packed::PackedShape<F>,
@@ -723,7 +723,7 @@ where
         coefficients: &[PackedTable<F>],
         rng: &mut R,
     ) -> Result<Self::KeySwitch, Error> {
-        gkr_key::prove_zk::<F, EF, H, P, R>(trans, pp, key, acc, a, b, coefficients, rng)
+        gkr_key::prove_batched_zk::<F, EF, H, P, R>(trans, pp, key, acc, a, b, coefficients, rng)
             .map_err(convert)
     }
     fn verify_key_switch(
@@ -735,6 +735,6 @@ where
         b: F,
         proof: &Self::KeySwitch,
     ) -> Result<(), Error> {
-        gkr_key::verify_zk::<F, EF, H, P>(trans, pp, key, acc, a, b, proof).map_err(convert)
+        gkr_key::verify_batched_zk::<F, EF, H, P>(trans, pp, key, acc, a, b, proof).map_err(convert)
     }
 }
