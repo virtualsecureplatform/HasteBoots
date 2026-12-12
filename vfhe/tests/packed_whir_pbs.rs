@@ -1,4 +1,6 @@
-use algebra::{AsInto, Field, Goldilocks, GoldilocksExtension3, GoldilocksExtension4};
+use algebra::{
+    AsInto, Field, Goldilocks, GoldilocksExtension3, GoldilocksExtension4, GoldilocksExtension6,
+};
 use pcs::classical_profile::{Backend, ClassicalProfile, Role, Specification};
 use rand::{SeedableRng, rngs::StdRng};
 use snarks::packed_pbs::{self as pbs, canonical::classical};
@@ -11,6 +13,7 @@ mod fixture;
 type F = Goldilocks;
 type E = GoldilocksExtension3;
 type E4 = GoldilocksExtension4;
+type E6 = GoldilocksExtension6;
 
 fn run_whir_nand_pbs<Ext>(label: &str, blowup: usize, queries: usize)
 where
@@ -425,7 +428,8 @@ fn goldilocks_ext4_protocol14_zk_nand_pbs_end_to_end() {
         fragment_vars: None,
     };
     let profile = ClassicalProfile::new_atomic_columns::<F, E4>(specification).unwrap();
-    let bundle = profile.whir_parameters_with_pow_bits::<F, E4>(12).unwrap();
+    // TRUE Witness-Hiding Zero-Knowledge: Shamir-blinded LiftWHIR + inline HyperPlonk A.3 masked GKR.
+    let bundle = profile.whir_parameters_zk::<F, E4>(12).unwrap();
 
     let sk = fixture::secret::<F>(19);
     let encryptor = Encryptor::new(sk.clone());
@@ -474,4 +478,86 @@ fn goldilocks_ext4_protocol14_zk_nand_pbs_end_to_end() {
     let mut bad = proof.clone();
     bad.zk_salt[0] ^= 1;
     assert!(classical::verify_gkr_zk::<F, E4, _>(&bundle, &expected, &statement, &bad).is_err());
+}
+
+#[test]
+fn goldilocks_ext6_pq128_nand_pbs_end_to_end() {
+    let width = 8usize;
+    let blowup = 4usize;
+    let queries = 332usize;
+    let cfg = pbs::Config::new::<F>(32, 21, 8, 5, 1, 1).unwrap();
+    let dims = cfg.variables(width).unwrap();
+    let roles = dims.map(|num_vars| Role {
+        num_vars,
+        width,
+        queries,
+        left_vars: None,
+        block_width: None,
+    });
+    let specification = Specification {
+        backend: Backend::Whir,
+        roles,
+        blowup,
+        fragment_vars: None,
+    };
+    let profile = ClassicalProfile::new_atomic_columns::<F, E6>(specification).unwrap();
+    let bundle = profile.whir_parameters::<F, E6>().unwrap();
+
+    let sk = fixture::secret::<F>(29);
+    let encryptor = Encryptor::new(sk.clone());
+    let decryptor = Decryptor::new(sk.clone());
+    let evaluator =
+        Evaluator::from_public_evaluation_key(Evaluator::new(&sk).public_evaluation_key());
+
+    let setup = classical::preprocess_gkr::<F, E6, _, _>(
+        &bundle,
+        cfg,
+        evaluator.binary_bootstrap_key().unwrap(),
+        evaluator.rlwe_key_switching_key().unwrap().as_slice(),
+        &mut StdRng::seed_from_u64(2941),
+    )
+    .unwrap();
+    let expected = setup.verifier();
+
+    let x = encryptor.encrypt(1usize.as_into());
+    let y = encryptor.encrypt(0usize.as_into());
+    let (out, trace) = evaluator.nand(&x, &y);
+    let expected_bit: <F as Field>::Value = 1usize.as_into();
+    assert_eq!(decryptor.decrypt_with_noise(&out).0, expected_bit);
+    let statement = pbs::Statement {
+        left_a: x.a(),
+        left_b: x.b(),
+        right_a: y.a(),
+        right_b: y.b(),
+        output_a: out.a(),
+        output_b: out.b(),
+    };
+
+    let mut stats = pbs::ProverStatistics::default();
+    let proof = classical::prove_gkr_with_statistics::<F, E6, _, _>(
+        &bundle,
+        &setup,
+        &statement,
+        &trace,
+        &mut StdRng::seed_from_u64(2951),
+        &mut stats,
+    )
+    .unwrap();
+    classical::verify_gkr::<F, E6, _>(&bundle, &expected, &statement, &proof)
+        .expect("verify end-to-end GoldilocksExtension6 PQ-128 NAND PBS proof");
+
+    // Roundtrip serialization check.
+    let bytes = bincode::serde::encode_to_vec(&proof, bincode::config::standard()).unwrap();
+    let (decoded, used): (
+        classical::GkrProof<
+            F,
+            E6,
+            pcs::matrix_weighted::whir::Proof<F, E6, pcs::utils::hash::Digest512>,
+            pcs::matrix_weighted::whir::Proof<F, E6, pcs::utils::hash::Digest512>,
+            pcs::matrix_weighted::whir::MultiRootProof<F, E6, pcs::utils::hash::Digest512>,
+        >,
+        usize,
+    ) = bincode::serde::decode_from_slice(&bytes, bincode::config::standard()).unwrap();
+    assert_eq!(used, bytes.len());
+    classical::verify_gkr::<F, E6, _>(&bundle, &expected, &statement, &decoded).unwrap();
 }

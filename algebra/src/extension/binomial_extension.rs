@@ -905,6 +905,40 @@ mod wire_shape_tests {
         exact_degree::<crate::Goldilocks, crate::GoldilocksExtension3>();
         exact_degree::<crate::Goldilocks, crate::GoldilocksExtension4>();
         exact_degree::<crate::Goldilocks, crate::GoldilocksExtension5>();
+        exact_degree::<crate::Goldilocks, crate::GoldilocksExtension6>();
+    }
+
+    #[test]
+    fn goldilocks_ext6_mul_inv_and_frobenius() {
+        use crate::{Goldilocks, GoldilocksExtension6, HasFrobenius};
+        use rand::{RngCore, SeedableRng, rngs::StdRng};
+
+        let mut rng = StdRng::seed_from_u64(666666);
+        for _ in 0..32 {
+            let a = GoldilocksExtension6 {
+                value: std::array::from_fn(|_| Goldilocks::new(rng.next_u64())),
+            };
+            let b = GoldilocksExtension6 {
+                value: std::array::from_fn(|_| Goldilocks::new(rng.next_u64())),
+            };
+            // Check sextic_mul against schoolbook mod X^6 - 7
+            let w = Goldilocks::new(7);
+            let mut sb = [Goldilocks::zero(); 6];
+            for i in 0..6 {
+                for j in 0..6 {
+                    if i + j >= 6 {
+                        sb[i + j - 6] += a.value[i] * w * b.value[j];
+                    } else {
+                        sb[i + j] += a.value[i] * b.value[j];
+                    }
+                }
+            }
+            assert_eq!(a * b, GoldilocksExtension6 { value: sb });
+            if !a.is_zero() {
+                assert_eq!(a * a.inv(), GoldilocksExtension6::one());
+                assert_eq!(a.repeated_frobenius(6), a);
+            }
+        }
     }
 
     #[test]

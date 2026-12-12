@@ -143,3 +143,17 @@ impl crate::BinomialExtensionParameters<3> for Goldilocks {
 /// Degree-3 polynomial-basis extension defined by X^3-7.
 /// No primitive-generator capability or composed security level is asserted.
 pub type GoldilocksExtension3 = BinomialExtensionField<Goldilocks, 3>;
+
+impl crate::BinomialExtensionParameters<6> for Goldilocks {
+    // Verified: 7^((p-1)/2) != 1 and 7^((p-1)/3) != 1 mod p, so X^6 - 7 is irreducible over GF(p).
+    fn binomial_w() -> Self {
+        Self::new(7)
+    }
+    // 7^((p - 1) / 6) mod p (primitive 6th root of unity in Goldilocks).
+    fn binomial_dth_root() -> Self {
+        Self::new(18446744065119617026)
+    }
+}
+/// Degree-6 polynomial-basis extension defined by X^6-7 (`|E| = p^6 ≈ 2^384`),
+/// enabling full 128-bit adaptive post-quantum QROM security under `refs/2025-2166.pdf`.
+pub type GoldilocksExtension6 = BinomialExtensionField<Goldilocks, 6>;

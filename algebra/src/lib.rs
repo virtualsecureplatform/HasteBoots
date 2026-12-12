@@ -29,7 +29,7 @@ pub use baby_bear::{BabyBear, BabyBearExetension, BabyBearExtension5, BabyBearEx
 #[cfg(feature = "concrete-ntt")]
 pub use goldilocks::{
     Goldilocks, GoldilocksExtension, GoldilocksExtension3, GoldilocksExtension4,
-    GoldilocksExtension5,
+    GoldilocksExtension5, GoldilocksExtension6,
 };
 
 pub use decompose_basis::Basis;

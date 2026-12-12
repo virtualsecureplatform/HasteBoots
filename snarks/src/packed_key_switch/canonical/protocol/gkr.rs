@@ -53,3 +53,56 @@ where
 {
     super::verify_inner::<F, EF, H, P, comparison::Gkr>(trans, pp, key, acc, a, b, proof)
 }
+
+/// Final key-switch proof with TRUE inline HyperPlonk-masked LogUp-GKR comparisons.
+pub type ZkProof<F, EF, O, S, B, M> =
+    BackendProof<F, O, S, B, packed_decomposition::canonical::gkr::ZkProof<F, EF, O, M>>;
+
+/// Prove key-switch stage with TRUE inline HyperPlonk-masked LogUp-GKR.
+pub fn prove_zk<F, EF, H, P, R>(
+    trans: &mut Transcript<F>,
+    pp: &Parameters<'_, P>,
+    key: &ProverKey<F, H, P>,
+    acc: &[F],
+    a: &[F],
+    b: F,
+    coefficients: &[PackedTable<F>],
+    rng: &mut R,
+) -> Result<ZkProof<F, EF, H::Output, P::SingleProof, P::BatchProof, P::MultiRootProof>, Error>
+where
+    F: NTTField + Serialize,
+    EF: AbstractExtensionField<F> + Serialize,
+    H: Hash + Send + Sync,
+    P: CanonicalPcs<F, H>,
+    R: Rng + CryptoRng,
+{
+    super::prove_inner::<F, EF, H, P, R, comparison::GkrZk>(
+        trans,
+        pp,
+        key,
+        acc,
+        a,
+        b,
+        coefficients,
+        rng,
+    )
+}
+
+/// Verify key-switch stage with TRUE inline HyperPlonk-masked LogUp-GKR.
+pub fn verify_zk<F, EF, H, P>(
+    trans: &mut Transcript<F>,
+    pp: &Parameters<'_, P>,
+    key: &ExpectedKey<H::Output>,
+    acc: &[F],
+    a: &[F],
+    b: F,
+    proof: &ZkProof<F, EF, H::Output, P::SingleProof, P::BatchProof, P::MultiRootProof>,
+) -> Result<(), Error>
+where
+    F: NTTField + Serialize,
+    EF: AbstractExtensionField<F> + Serialize,
+    H: Hash + Send + Sync,
+    P: CanonicalPcs<F, H>,
+{
+    super::verify_inner::<F, EF, H, P, comparison::GkrZk>(trans, pp, key, acc, a, b, proof)
+}

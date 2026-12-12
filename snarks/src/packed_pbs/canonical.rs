@@ -416,16 +416,10 @@ where
     let (coefficients, co_states) = if D::USE_JOINT_GROUPS {
         let (mut c0, mut s0) = pp
             .coefficients
-            .commit_group(&co_tables[..d], rng)
-            .map_err(convert)?;
-        let (c1, s1) = pp
-            .coefficients
-            .commit_group(&co_tables[d..2 * d], rng)
+            .commit_group(&co_tables[..2 * d], rng)
             .map_err(convert)?;
         let (c_last, s_last) = pp.coefficients.commit(&co_tables[2 * d], rng).map_err(convert)?;
-        c0.extend(c1);
         c0.push(c_last);
-        s0.extend(s1);
         s0.push(s_last);
         (c0, s0)
     } else {
@@ -510,20 +504,18 @@ where
     stats.ntt += timer.elapsed();
     let timer = Instant::now();
     let config = cfg.decomposition::<F>()?;
-    let decomposition = (0..2)
-        .map(|half| {
-            D::decompose(
-                &mut trans,
-                &config,
-                &input[half],
-                pp.borrows,
-                pp.helper,
-                &co[half * d..(half + 1) * d].iter().collect::<Vec<_>>(),
-                &mut stats.canonical_lookup,
-                rng,
-            )
-        })
-        .collect::<Result<Vec<_>, _>>()?;
+    let d0_refs: Vec<_> = co[..d].iter().collect();
+    let d1_refs: Vec<_> = co[d..2 * d].iter().collect();
+    let decomposition = D::decompose_pair(
+        &mut trans,
+        &config,
+        [&input[0], &input[1]],
+        pp.borrows,
+        pp.helper,
+        [&d0_refs, &d1_refs],
+        &mut stats.canonical_lookup,
+        rng,
+    )?;
     stats.decomposition += timer.elapsed();
     let timer = Instant::now();
     let sources = [
@@ -654,9 +646,6 @@ where
         &proof.accumulators,
         &proof.final_accumulator,
     )?;
-    if proof.decomposition.len() != 2 {
-        return Err(error("child proof counts"));
-    }
     let co = public(pp.coefficients, &proof.coefficients);
     let ev = public(pp.evaluations, &proof.evaluations);
     let input = public(pp.inputs, &proof.decomposition_inputs);
@@ -678,23 +667,29 @@ where
     let ntt_shape =
         ntt::Shape::new_canonical::<F, H, P>(pp.coefficients, cfg.n).map_err(convert)?;
     D::verify_ntt(&mut trans, &ntt_shape, &co, &ev, &proof.ntt)?;
-    for half in 0..2 {
-        D::verify_decomposition(
-            &mut trans,
-            &cfg.decomposition::<F>()?,
-            &input[half],
-            pp.borrows,
-            pp.helper,
-            &co[half * d..(half + 1) * d]
-                .iter()
-                .map(|s| CanonicalVerifierOracle {
-                    parameters: s.parameters,
-                    commitment: s.commitment,
-                })
-                .collect::<Vec<_>>(),
-            &proof.decomposition[half],
-        )?;
-    }
+    let d0_pub: Vec<_> = co[..d]
+        .iter()
+        .map(|s| CanonicalVerifierOracle {
+            parameters: s.parameters,
+            commitment: s.commitment,
+        })
+        .collect();
+    let d1_pub: Vec<_> = co[d..2 * d]
+        .iter()
+        .map(|s| CanonicalVerifierOracle {
+            parameters: s.parameters,
+            commitment: s.commitment,
+        })
+        .collect();
+    D::verify_decomposition_pair(
+        &mut trans,
+        &cfg.decomposition::<F>()?,
+        [&input[0], &input[1]],
+        pp.borrows,
+        pp.helper,
+        [&d0_pub, &d1_pub],
+        &proof.decomposition,
+    )?;
     let ac: Vec<_> = proof
         .accumulators
         .iter()

@@ -64,6 +64,36 @@ where
         digits: &[CanonicalVerifierOracle<'_, H::Output, P>],
         proof: &Self::Decomposition,
     ) -> Result<(), Error>;
+    fn decompose_pair<R: Rng + CryptoRng>(
+        trans: &mut Transcript<F>,
+        cfg: &decomp::Config,
+        sources: [&CanonicalProverOracle<'_, F, H, P>; 2],
+        borrow: &P,
+        helper: &P,
+        digits: [&[&CanonicalProverOracle<'_, F, H, P>]; 2],
+        statistics: &mut crate::packed_extension_lookup::ProverStatistics,
+        rng: &mut R,
+    ) -> Result<Vec<Self::Decomposition>, Error> {
+        Ok(vec![
+            Self::decompose(trans, cfg, sources[0], borrow, helper, digits[0], statistics, rng)?,
+            Self::decompose(trans, cfg, sources[1], borrow, helper, digits[1], statistics, rng)?,
+        ])
+    }
+    fn verify_decomposition_pair(
+        trans: &mut Transcript<F>,
+        cfg: &decomp::Config,
+        sources: [&CanonicalVerifierOracle<'_, H::Output, P>; 2],
+        borrow: &P,
+        helper: &P,
+        digits: [&[CanonicalVerifierOracle<'_, H::Output, P>]; 2],
+        proofs: &[Self::Decomposition],
+    ) -> Result<(), Error> {
+        if proofs.len() != 2 {
+            return Err(error("child proof counts"));
+        }
+        Self::verify_decomposition(trans, cfg, sources[0], borrow, helper, digits[0], &proofs[0])?;
+        Self::verify_decomposition(trans, cfg, sources[1], borrow, helper, digits[1], &proofs[1])
+    }
     fn key_switch<R: Rng + CryptoRng>(
         trans: &mut Transcript<F>,
         pp: &final_stage::Parameters<'_, P>,
@@ -313,6 +343,36 @@ where
         gkr_radix::verify::<F, EF, H, P>(trans, cfg, source, borrow, helper, digits, proof)
             .map_err(convert)
     }
+    fn decompose_pair<R: Rng + CryptoRng>(
+        trans: &mut Transcript<F>,
+        cfg: &decomp::Config,
+        sources: [&CanonicalProverOracle<'_, F, H, P>; 2],
+        borrow: &P,
+        helper: &P,
+        digits: [&[&CanonicalProverOracle<'_, F, H, P>]; 2],
+        statistics: &mut crate::packed_extension_lookup::ProverStatistics,
+        rng: &mut R,
+    ) -> Result<Vec<Self::Decomposition>, Error> {
+        Ok(vec![gkr_radix::prove_pair_with_statistics::<F, EF, H, P, R>(
+            trans, cfg, sources, borrow, helper, digits, statistics, rng,
+        )
+        .map_err(convert)?])
+    }
+    fn verify_decomposition_pair(
+        trans: &mut Transcript<F>,
+        cfg: &decomp::Config,
+        sources: [&CanonicalVerifierOracle<'_, H::Output, P>; 2],
+        borrow: &P,
+        helper: &P,
+        digits: [&[CanonicalVerifierOracle<'_, H::Output, P>]; 2],
+        proofs: &[Self::Decomposition],
+    ) -> Result<(), Error> {
+        if proofs.len() != 1 {
+            return Err(error("merged decomposition proof count"));
+        }
+        gkr_radix::verify_pair::<F, EF, H, P>(trans, cfg, sources, borrow, helper, digits, &proofs[0])
+            .map_err(convert)
+    }
     fn key_switch<R: Rng + CryptoRng>(
         trans: &mut Transcript<F>,
         pp: &final_stage::Parameters<'_, P>,
@@ -336,5 +396,149 @@ where
         proof: &Self::KeySwitch,
     ) -> Result<(), Error> {
         gkr_key::verify::<F, EF, H, P>(trans, pp, key, acc, a, b, proof).map_err(convert)
+    }
+}
+
+pub(super) struct ClassicalGkrZk;
+impl Mode for ClassicalGkrZk {
+    const VERSION: u32 = 14;
+    const DOMAIN: &'static [u8] =
+        b"HasteBoots complete classical-profile binary NAND PBS v14 TrueZK LogUp-GKR";
+    const USE_JOINT_GROUPS: bool = true;
+}
+impl<F, EF, H, P> Stages<F, EF, H, P> for ClassicalGkrZk
+where
+    F: NTTField + Serialize,
+    EF: AbstractExtensionField<F> + Serialize,
+    H: Hash + Send + Sync,
+    P: CanonicalPcs<F, H>,
+{
+    type Hadamard = relation::BatchedCanonicalRelationProof<F, P::MultiRootProof>;
+    type Ntt = ntt::BatchedCanonicalProof<F, P::MultiRootProof>;
+    type Decomposition = gkr_radix::ZkProof<F, EF, H::Output, P::MultiRootProof>;
+    type KeySwitch =
+        gkr_key::ZkProof<F, EF, H::Output, P::SingleProof, P::BatchProof, P::MultiRootProof>;
+    fn hadamard(
+        trans: &mut Transcript<F>,
+        shape: &sumcheck::packed::PackedShape<F>,
+        factors: &[&CanonicalProverOracle<'_, F, H, P>],
+    ) -> Result<Self::Hadamard, Error> {
+        relation::prove_batched_canonical::<F, H, P>(
+            trans,
+            shape,
+            factors,
+            &mut relation::ProverStatistics::default(),
+        )
+        .map_err(convert)
+    }
+    fn verify_hadamard(
+        trans: &mut Transcript<F>,
+        shape: &sumcheck::packed::PackedShape<F>,
+        factors: &[CanonicalVerifierOracle<'_, H::Output, P>],
+        proof: &Self::Hadamard,
+    ) -> Result<(), Error> {
+        relation::verify_batched_canonical::<F, H, P>(trans, shape, factors, proof).map_err(convert)
+    }
+    fn ntt(
+        trans: &mut Transcript<F>,
+        shape: &ntt::Shape,
+        co: &[CanonicalProverOracle<'_, F, H, P>],
+        ev: &[CanonicalProverOracle<'_, F, H, P>],
+    ) -> Result<Self::Ntt, Error> {
+        ntt::prove_batched_canonical::<F, H, P>(trans, shape, co, ev).map_err(convert)
+    }
+    fn verify_ntt(
+        trans: &mut Transcript<F>,
+        shape: &ntt::Shape,
+        co: &[CanonicalVerifierOracle<'_, H::Output, P>],
+        ev: &[CanonicalVerifierOracle<'_, H::Output, P>],
+        proof: &Self::Ntt,
+    ) -> Result<(), Error> {
+        ntt::verify_batched_canonical::<F, H, P>(trans, shape, co, ev, proof).map_err(convert)
+    }
+    fn decompose<R: Rng + CryptoRng>(
+        trans: &mut Transcript<F>,
+        cfg: &decomp::Config,
+        source: &CanonicalProverOracle<'_, F, H, P>,
+        borrow: &P,
+        helper: &P,
+        digits: &[&CanonicalProverOracle<'_, F, H, P>],
+        statistics: &mut crate::packed_extension_lookup::ProverStatistics,
+        rng: &mut R,
+    ) -> Result<Self::Decomposition, Error> {
+        gkr_radix::prove_zk_with_statistics::<F, EF, H, P, R>(
+            trans, cfg, source, borrow, helper, digits, statistics, rng,
+        )
+        .map_err(convert)
+    }
+    fn verify_decomposition(
+        trans: &mut Transcript<F>,
+        cfg: &decomp::Config,
+        source: &CanonicalVerifierOracle<'_, H::Output, P>,
+        borrow: &P,
+        helper: &P,
+        digits: &[CanonicalVerifierOracle<'_, H::Output, P>],
+        proof: &Self::Decomposition,
+    ) -> Result<(), Error> {
+        gkr_radix::verify_zk::<F, EF, H, P>(trans, cfg, source, borrow, helper, digits, proof)
+            .map_err(convert)
+    }
+    fn decompose_pair<R: Rng + CryptoRng>(
+        trans: &mut Transcript<F>,
+        cfg: &decomp::Config,
+        sources: [&CanonicalProverOracle<'_, F, H, P>; 2],
+        borrow: &P,
+        helper: &P,
+        digits: [&[&CanonicalProverOracle<'_, F, H, P>]; 2],
+        statistics: &mut crate::packed_extension_lookup::ProverStatistics,
+        rng: &mut R,
+    ) -> Result<Vec<Self::Decomposition>, Error> {
+        Ok(vec![
+            gkr_radix::prove_pair_zk_with_statistics::<F, EF, H, P, R>(
+                trans, cfg, sources, borrow, helper, digits, statistics, rng,
+            )
+            .map_err(convert)?,
+        ])
+    }
+    fn verify_decomposition_pair(
+        trans: &mut Transcript<F>,
+        cfg: &decomp::Config,
+        sources: [&CanonicalVerifierOracle<'_, H::Output, P>; 2],
+        borrow: &P,
+        helper: &P,
+        digits: [&[CanonicalVerifierOracle<'_, H::Output, P>]; 2],
+        proofs: &[Self::Decomposition],
+    ) -> Result<(), Error> {
+        if proofs.len() != 1 {
+            return Err(error("merged zk decomposition proof count"));
+        }
+        gkr_radix::verify_pair_zk::<F, EF, H, P>(
+            trans, cfg, sources, borrow, helper, digits, &proofs[0],
+        )
+        .map_err(convert)
+    }
+    fn key_switch<R: Rng + CryptoRng>(
+        trans: &mut Transcript<F>,
+        pp: &final_stage::Parameters<'_, P>,
+        key: &ks::canonical::ProverKey<F, H, P>,
+        acc: &[F],
+        a: &[F],
+        b: F,
+        coefficients: &[PackedTable<F>],
+        rng: &mut R,
+    ) -> Result<Self::KeySwitch, Error> {
+        gkr_key::prove_zk::<F, EF, H, P, R>(trans, pp, key, acc, a, b, coefficients, rng)
+            .map_err(convert)
+    }
+    fn verify_key_switch(
+        trans: &mut Transcript<F>,
+        pp: &final_stage::Parameters<'_, P>,
+        key: &ks::ExpectedKey<H::Output>,
+        acc: &[F],
+        a: &[F],
+        b: F,
+        proof: &Self::KeySwitch,
+    ) -> Result<(), Error> {
+        gkr_key::verify_zk::<F, EF, H, P>(trans, pp, key, acc, a, b, proof).map_err(convert)
     }
 }

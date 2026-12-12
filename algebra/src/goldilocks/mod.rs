@@ -3,6 +3,7 @@ mod goldilocks_ntt;
 
 pub use extension::{
     GoldilocksExtension, GoldilocksExtension3, GoldilocksExtension4, GoldilocksExtension5,
+    GoldilocksExtension6,
 };
 use serde::{Deserialize, Serialize};
 

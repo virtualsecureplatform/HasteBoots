@@ -364,6 +364,41 @@ impl ClassicalProfile {
             roles: roles.try_into().map_err(|_| "role count")?,
         })
     }
+    /// Construct all four WHIR canonical PCS parameter sets with BOTH per-round SHA-512 PoW grinding
+    /// and per-row Shamir-degree half-space zero-knowledge blinding (`row || rand_row`).
+    pub fn whir_parameters_zk<F, E>(
+        &self,
+        pow_bits: usize,
+    ) -> Result<ProfileParameters<crate::matrix_weighted::whir::Parameters<F, E>>, &'static str>
+    where
+        F: NTTField + Serialize,
+        E: AbstractExtensionField<F> + Serialize,
+    {
+        self.validate_field::<F, E>()?;
+        if self.specification.backend != Backend::Whir {
+            return Err("profile backend mismatch");
+        }
+        let roles = self
+            .specification
+            .roles
+            .iter()
+            .map(|role| {
+                crate::matrix_weighted::whir::Parameters::<F, E>::new(
+                    role.num_vars,
+                    role.width,
+                    self.specification.blowup,
+                    role.queries,
+                )
+                .and_then(|p| p.with_pow_bits(pow_bits))
+                .and_then(|p| p.with_zk_blinding(true))
+                .map_err(|_| "unsupported ZK WHIR geometry, domain, or pow_bits")
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(ProfileParameters {
+            profile: self.clone(),
+            roles: roles.try_into().map_err(|_| "role count")?,
+        })
+    }
     /// Validate descriptor structure and bind the trusted field representation.
     /// Native-domain availability and actual PCS-context equality are checked
     /// by backend setup; this descriptor cannot stand in for those checks.

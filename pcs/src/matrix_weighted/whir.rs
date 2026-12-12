@@ -73,6 +73,9 @@ pub struct Parameters<F, E> {
     base_modulus: String,
     extension_degree: usize,
     basis_products: Vec<F>,
+    /// When true, every committed polynomial (and every LiftWHIR row) is padded with an
+    /// independent uniformly random half-space of equal length for Shamir-degree ZK blinding.
+    zk_blinding: bool,
     inner: InnerParams<F, E>,
 }
 
@@ -159,8 +162,59 @@ where
             base_modulus: F::MODULUS_VALUE.to_string(),
             extension_degree: E::D,
             basis_products,
+            zk_blinding: false,
             inner,
         })
+    }
+
+    /// Enable per-row Shamir-degree half-space zero-knowledge blinding (`row || rand_row`).
+    pub fn with_zk_blinding(mut self, enabled: bool) -> Result<Self, Error> {
+        if self.zk_blinding == enabled {
+            return Ok(self);
+        }
+        let pow_bits = self.whir().pow_bits;
+        let blowup = self.whir().blowup;
+        let initial_queries = self.whir().queries[0];
+        let base_total_vars = self
+            .logical_vars
+            .checked_add(self.lane_vars)
+            .ok_or(Error("variable count overflow"))?
+            .max(1);
+        let target_total_vars = if enabled {
+            base_total_vars
+                .checked_add(1)
+                .ok_or(Error("zk variable count overflow"))?
+        } else {
+            base_total_vars
+        };
+        let mut inner = if self.logical_vars >= LIFT_MIN_LOGICAL_VARS {
+            InnerParams::Lifted(whir::LiftParameters::<F, E>::new(
+                target_total_vars,
+                DEFAULT_LIFT_VARS,
+                blowup,
+                initial_queries,
+            )?)
+        } else {
+            InnerParams::Plain(whir::Parameters::<F, E>::new(
+                target_total_vars,
+                blowup,
+                initial_queries,
+            )?)
+        };
+        if pow_bits > 0 {
+            inner = match inner {
+                InnerParams::Plain(p) => InnerParams::Plain(p.with_pow_bits(pow_bits)?),
+                InnerParams::Lifted(lp) => InnerParams::Lifted(lp.with_pow_bits(pow_bits)?),
+            };
+        }
+        self.zk_blinding = enabled;
+        self.inner = inner;
+        Ok(self)
+    }
+
+    /// Whether per-row half-space zero-knowledge blinding is active.
+    pub fn zk_blinding(&self) -> bool {
+        self.zk_blinding
     }
 
     /// Enable per-round Fiat-Shamir PoW grinding (`pow_bits` leading zero bits on SHA-512).
@@ -210,10 +264,91 @@ where
         hasher.output_reset()
     }
 
-    /// Commit a `PackedTable<F>` into a base-field WHIR or LiftWHIR RS oracle.
+    /// Build the physical evaluation vector for `table`, adding per-row uniform random
+    /// half-space blinding when `self.zk_blinding` is enabled.
+    fn encode_table_evals<R: Rng + CryptoRng>(
+        &self,
+        canon_vals: &[F],
+        rng: Option<&mut R>,
+    ) -> Result<Vec<F>, Error> {
+        use rand::{SeedableRng, rngs::StdRng};
+        use rayon::prelude::*;
+
+        let padded_lanes = 1usize << self.lane_vars;
+        let num_cells = 1usize << self.logical_vars;
+        let raw_len = num_cells * padded_lanes;
+        let raw_evals = if self.width == padded_lanes && canon_vals.len() == raw_len {
+            canon_vals.to_vec()
+        } else {
+            let mut evals = vec![F::zero(); raw_len];
+            for cell in 0..num_cells {
+                let src = &canon_vals[cell * self.width..(cell + 1) * self.width];
+                let dst = &mut evals[cell * padded_lanes..cell * padded_lanes + self.width];
+                dst.copy_from_slice(src);
+            }
+            evals
+        };
+        if !self.zk_blinding {
+            return Ok(raw_evals);
+        }
+        let rng = rng.ok_or(Error("zk_blinding requires a cryptographic RNG"))?;
+        let mut base_seed = [0u8; 32];
+        rng.fill_bytes(&mut base_seed);
+        match &self.inner {
+            InnerParams::Plain(_) => {
+                let mut out = Vec::with_capacity(raw_len * 2);
+                out.extend_from_slice(&raw_evals);
+                let mut local_rng = StdRng::from_seed(base_seed);
+                for _ in 0..raw_len {
+                    let r: u64 = local_rng.random();
+                    out.push(F::from(r as usize));
+                }
+                Ok(out)
+            }
+            InnerParams::Lifted(lp) => {
+                let num_rows = lp.num_rows;
+                let raw_row_len = raw_len / num_rows;
+                let blinded_rows: Vec<Vec<F>> = (0..num_rows)
+                    .into_par_iter()
+                    .map(|row_idx| {
+                        let mut row_seed = base_seed;
+                        let tag = (row_idx as u64).to_le_bytes();
+                        for i in 0..8 {
+                            row_seed[i] ^= tag[i];
+                        }
+                        let mut row_rng = StdRng::from_seed(row_seed);
+                        let mut row = Vec::with_capacity(raw_row_len * 2);
+                        let start = row_idx * raw_row_len;
+                        row.extend_from_slice(&raw_evals[start..start + raw_row_len]);
+                        for _ in 0..raw_row_len {
+                            let r: u64 = row_rng.random();
+                            row.push(F::from(r as usize));
+                        }
+                        row
+                    })
+                    .collect();
+                let mut out = Vec::with_capacity(raw_len * 2);
+                for row in blinded_rows {
+                    out.extend_from_slice(&row);
+                }
+                Ok(out)
+            }
+        }
+    }
+
+    /// Commit a `PackedTable<F>` into a base-field WHIR or LiftWHIR RS oracle (non-blinded).
     pub fn commit<H: Hash + Send + Sync>(
         &self,
         table: &PackedTable<F>,
+    ) -> Result<(Commitment<H::Output>, State<F, E, H>), Error> {
+        self.commit_with_rng::<H, rand::rngs::StdRng>(table, None)
+    }
+
+    /// Commit a `PackedTable<F>` with optional cryptographic RNG for ZK half-space blinding.
+    pub fn commit_with_rng<H: Hash + Send + Sync, R: Rng + CryptoRng>(
+        &self,
+        table: &PackedTable<F>,
+        rng: Option<&mut R>,
     ) -> Result<(Commitment<H::Output>, State<F, E, H>), Error> {
         table.validate().map_err(|_| Error("source table shape"))?;
         if table.num_vars() != self.logical_vars || table.width() != self.width {
@@ -227,23 +362,9 @@ where
                 table.values().iter().map(|v| v.canonicalized()).collect()
             }
         };
+        let evals = self.encode_table_evals(&canon_vals, rng)?;
         let table = PackedTable::new(self.logical_vars, self.width, canon_vals)
             .map_err(|_| Error("source table canonicalization"))?;
-
-        let total_len = 1usize << self.total_vars();
-        let padded_lanes = 1usize << self.lane_vars;
-        let num_cells = 1usize << self.logical_vars;
-        let evals = if self.width == padded_lanes && table.values().len() == total_len {
-            table.values().to_vec()
-        } else {
-            let mut evals = vec![F::zero(); total_len];
-            for cell in 0..num_cells {
-                let src = &table.values()[cell * self.width..(cell + 1) * self.width];
-                let dst = &mut evals[cell * padded_lanes..cell * padded_lanes + self.width];
-                dst.copy_from_slice(src);
-            }
-            evals
-        };
 
         let (comm, inner) = match &self.inner {
             InnerParams::Plain(p) => {
@@ -271,6 +392,15 @@ where
         &self,
         tables: &[PackedTable<F>],
     ) -> Result<(Vec<Commitment<H::Output>>, Vec<State<F, E, H>>), Error> {
+        self.commit_group_with_rng::<H, rand::rngs::StdRng>(tables, None)
+    }
+
+    /// Commit a group of `PackedTable<F>` with optional cryptographic RNG for ZK half-space blinding.
+    pub fn commit_group_with_rng<H: Hash + Send + Sync, R: Rng + CryptoRng>(
+        &self,
+        tables: &[PackedTable<F>],
+        mut rng: Option<&mut R>,
+    ) -> Result<(Vec<Commitment<H::Output>>, Vec<State<F, E, H>>), Error> {
         if tables.is_empty() {
             return Err(Error("empty group commit"));
         }
@@ -279,7 +409,7 @@ where
                 let mut comms = Vec::with_capacity(tables.len());
                 let mut states = Vec::with_capacity(tables.len());
                 for t in tables {
-                    let (c, s) = self.commit::<H>(t)?;
+                    let (c, s) = self.commit_with_rng::<H, R>(t, rng.as_deref_mut())?;
                     comms.push(c);
                     states.push(s);
                 }
@@ -287,9 +417,6 @@ where
             }
             InnerParams::Lifted(lp) => {
                 use rayon::prelude::*;
-                let total_len = 1usize << self.total_vars();
-                let padded_lanes = 1usize << self.lane_vars;
-                let num_cells = 1usize << self.logical_vars;
                 let mut canon_tables = Vec::with_capacity(tables.len());
                 let mut evals_list = Vec::with_capacity(tables.len());
                 for table in tables {
@@ -302,18 +429,7 @@ where
                     } else {
                         table.values().iter().map(|v| v.canonicalized()).collect()
                     };
-                    let evals = if self.width == padded_lanes && canon_vals.len() == total_len {
-                        canon_vals.clone()
-                    } else {
-                        let mut evals = vec![F::zero(); total_len];
-                        for cell in 0..num_cells {
-                            let src = &canon_vals[cell * self.width..(cell + 1) * self.width];
-                            let dst =
-                                &mut evals[cell * padded_lanes..cell * padded_lanes + self.width];
-                            dst.copy_from_slice(src);
-                        }
-                        evals
-                    };
+                    let evals = self.encode_table_evals(&canon_vals, rng.as_deref_mut())?;
                     let ct = PackedTable::new(self.logical_vars, self.width, canon_vals)
                         .map_err(|_| Error("source table canonicalization"))?;
                     canon_tables.push(ct);
@@ -534,8 +650,9 @@ where
             if single_unpadded {
                 return (buf_a, total_claim);
             }
+            let active_len = num_cells * padded_lanes;
             if num_cells >= 4096 {
-                weight_table
+                weight_table[..active_len]
                     .par_chunks_exact_mut(padded_lanes)
                     .zip(buf_a.par_chunks_exact(w))
                     .for_each(|(dst, row)| {
@@ -544,7 +661,7 @@ where
                         }
                     });
             } else {
-                for (dst, row) in weight_table
+                for (dst, row) in weight_table[..active_len]
                     .chunks_exact_mut(padded_lanes)
                     .zip(buf_a.chunks_exact(w))
                 {
@@ -608,6 +725,12 @@ where
                         }
                         out[b] += dot;
                     }
+                }
+            }
+            if self.zk_blinding && cell_prefix_alphas.len() > target_logical_vars {
+                let scale = E::one() - cell_prefix_alphas[target_logical_vars];
+                for v in &mut out {
+                    *v *= scale;
                 }
             }
         } else {
@@ -1311,17 +1434,17 @@ where
     fn commit<R: Rng + CryptoRng>(
         &self,
         table: &PackedTable<F>,
-        _rng: &mut R,
+        rng: &mut R,
     ) -> Result<(Commitment<H::Output>, Self::State), Self::Error> {
-        Parameters::commit::<H>(self, table)
+        Parameters::commit_with_rng::<H, R>(self, table, Some(rng))
     }
 
     fn commit_group<R: Rng + CryptoRng>(
         &self,
         tables: &[PackedTable<F>],
-        _rng: &mut R,
+        rng: &mut R,
     ) -> Result<(Vec<Commitment<H::Output>>, Vec<Self::State>), Self::Error> {
-        Parameters::commit_group::<H>(self, tables)
+        Parameters::commit_group_with_rng::<H, R>(self, tables, Some(rng))
     }
 
     fn table(state: &Self::State) -> &PackedTable<F> {

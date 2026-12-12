@@ -9,6 +9,7 @@
 use super::*;
 pub use crate::packed_extension_lookup::deferred::Request;
 use crate::packed_extension_lookup::shared::{all_challenges, child_shared};
+use algebra::AsInto;
 use rayon::prelude::*;
 
 /// Degree-3 univariate sumcheck polynomial `c0 + c1*X + c2*X^2 + c3*X^3`.
@@ -59,6 +60,17 @@ pub struct Proof<F: Field, EF: Field, M> {
     pub source_values: Vec<Vec<F>>,
     /// All used source obligations authenticated in one multi-root opening at `r_n`.
     pub source_opening: M,
+}
+
+/// Zero-Knowledge LogUp-GKR proof where EVERY `CubicPoly` in `inner.layers` is genuinely
+/// masked by `zk_rho * mask.round_poly(...)` (`refs/2022-1355.pdf`, Appendix A.3) and
+/// authenticated by a batched ZK-WHIR opening (`mask_proof`).
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct ZkMaskedProof<F: Field, EF: Field, O, M> {
+    /// LogUp-GKR proof whose `layers[k].sumcheck` polynomials are HyperPlonk-masked.
+    pub inner: Proof<F, EF, M>,
+    /// Batched ZK-WHIR opening proof authenticating the separable degree-3 layer masks.
+    pub mask_proof: zk::ZkLayerMaskProof<F, EF, O>,
 }
 
 fn preflight<F, EF, H, P>(
@@ -247,8 +259,81 @@ pub fn prove_with_statistics<F, EF, H, P, R>(
     sources: &[&CanonicalProverOracle<'_, F, H, P>],
     requests: &[Request<F>],
     statistics: &mut ProverStatistics,
-    _rng: &mut R,
+    rng: &mut R,
 ) -> Result<Proof<F, EF, P::MultiRootProof>, Error>
+where
+    F: PrimeField + Serialize,
+    EF: AbstractExtensionField<F> + Serialize,
+    H: Hash + Send + Sync,
+    P: CanonicalPcs<F, H>,
+    R: Rng + CryptoRng,
+{
+    let (proof, _) =
+        prove_inner::<F, EF, H, P, R>(parent, helper, sources, requests, statistics, rng, None)?;
+    Ok(proof)
+}
+
+/// Prove batched LogUp-GKR with TRUE inline HyperPlonk Appendix A.3 (`refs/2022-1355.pdf`)
+/// degree-3 masking on EVERY emitted GKR sumcheck polynomial, authenticated by ZK-WHIR.
+pub fn prove_zk_masked_with_statistics<F, EF, H, P, R>(
+    parent: &mut Transcript<F>,
+    helper: &P,
+    sources: &[&CanonicalProverOracle<'_, F, H, P>],
+    requests: &[Request<F>],
+    blowup: usize,
+    initial_queries: usize,
+    statistics: &mut ProverStatistics,
+    rng: &mut R,
+) -> Result<ZkMaskedProof<F, EF, H::Output, P::MultiRootProof>, Error>
+where
+    F: algebra::NTTField + Serialize,
+    EF: AbstractExtensionField<F> + Serialize,
+    H: Hash + Send + Sync,
+    P: CanonicalPcs<F, H>,
+    R: Rng + CryptoRng,
+{
+    let n = helper.num_vars();
+    let masks: Vec<zk::ZkLayerMask<EF>> = (1..n)
+        .map(|k| zk::ZkLayerMask::<EF>::random::<F, _>(k, rng))
+        .collect();
+    let (mask_root, mask_state, layer_sums, m_vars, params_zk) =
+        zk::commit_zk_layer_masks::<F, EF, H, R>(&masks, blowup, initial_queries, rng)
+            .map_err(|e| error(&e))?;
+    let (inner, all_rhos) = prove_inner::<F, EF, H, P, R>(
+        parent,
+        helper,
+        sources,
+        requests,
+        statistics,
+        rng,
+        Some((&masks, &layer_sums, mask_root)),
+    )?;
+    let mut zk_t = Transcript::<EF>::new_direct_extension::<F>();
+    zk_t.append_message(b"LogUp-GKR HyperPlonk ZK mask open v1", &mask_root);
+    let mask_proof = zk::open_zk_layer_masks::<F, EF, H, R>(
+        &mut zk_t,
+        &masks,
+        &all_rhos,
+        mask_root,
+        &mask_state,
+        layer_sums,
+        m_vars,
+        &params_zk,
+        rng,
+    )
+    .map_err(|e| error(&e))?;
+    Ok(ZkMaskedProof { inner, mask_proof })
+}
+
+fn prove_inner<F, EF, H, P, R>(
+    parent: &mut Transcript<F>,
+    helper: &P,
+    sources: &[&CanonicalProverOracle<'_, F, H, P>],
+    requests: &[Request<F>],
+    statistics: &mut ProverStatistics,
+    _rng: &mut R,
+    zk_cfg: Option<(&[zk::ZkLayerMask<EF>], &[EF], H::Output)>,
+) -> Result<(Proof<F, EF, P::MultiRootProof>, Vec<Vec<EF>>), Error>
 where
     F: PrimeField + Serialize,
     EF: AbstractExtensionField<F> + Serialize,
@@ -278,29 +363,109 @@ where
     }
 
     // 1. Compute multiplicities in parallel across all requests.
+    //    Use a direct L1-resident LUT for small decomposition tables (digit < 256, borrows in {0,1})
+    //    instead of millions of HashMap lookups.
     let raw_multiplicities: Vec<Vec<F>> = requests
         .par_iter()
         .map(|request| {
-            let index: HashMap<_, _> = request
-                .config
-                .table()
-                .iter()
-                .cloned()
-                .enumerate()
-                .map(|(i, t)| (t, i))
-                .collect();
-            let mut counts = vec![F::zero(); request.config.table().len()];
-            let mut tuple = vec![F::zero(); request.source_slots.len()];
-            for row in 0..request.config.logical_len() {
-                for (value, &slot) in tuple.iter_mut().zip(&request.source_slots) {
-                    *value = witness[slot].values()[row];
+            let table = request.config.table();
+            let slots = &request.source_slots;
+            let logical_len = request.config.logical_len();
+            let mut counts_u64 = vec![0u64; table.len()];
+            let can_lut = !slots.is_empty()
+                && slots.len() <= 3
+                && table.len() <= 1024
+                && table.iter().all(|row| {
+                    let d0: u128 = row[0].value().as_into();
+                    d0 < 256
+                        && row[1..].iter().all(|&b| {
+                            let bv: u128 = b.value().as_into();
+                            bv < 2
+                        })
+                });
+            if can_lut {
+                let mut lut = [u16::MAX; 1024];
+                for (i, row) in table.iter().enumerate() {
+                    let d0: u128 = row[0].value().as_into();
+                    let b1: u128 = if slots.len() >= 2 { row[1].value().as_into() } else { 0 };
+                    let b2: u128 = if slots.len() >= 3 { row[2].value().as_into() } else { 0 };
+                    let key = ((d0 as usize) << 2) | ((b1 as usize) << 1) | (b2 as usize);
+                    lut[key] = i as u16;
                 }
-                let at = *index
-                    .get(tuple.as_slice())
-                    .ok_or_else(|| error("gkr lookup tuple outside public table"))?;
-                counts[at] += F::one();
+                match slots.len() {
+                    1 => {
+                        let s0 = witness[slots[0]].values();
+                        for &v0 in &s0[..logical_len] {
+                            let d0: u128 = v0.value().as_into();
+                            let idx = if d0 < 256 { lut[(d0 as usize) << 2] } else { u16::MAX };
+                            if idx == u16::MAX {
+                                return Err(error("gkr lookup tuple outside public table"));
+                            }
+                            counts_u64[idx as usize] += 1;
+                        }
+                    }
+                    2 => {
+                        let s0 = witness[slots[0]].values();
+                        let s1 = witness[slots[1]].values();
+                        for row in 0..logical_len {
+                            let d0: u128 = s0[row].value().as_into();
+                            let b1: u128 = s1[row].value().as_into();
+                            let idx = if d0 < 256 && b1 < 2 {
+                                lut[((d0 as usize) << 2) | ((b1 as usize) << 1)]
+                            } else {
+                                u16::MAX
+                            };
+                            if idx == u16::MAX {
+                                return Err(error("gkr lookup tuple outside public table"));
+                            }
+                            counts_u64[idx as usize] += 1;
+                        }
+                    }
+                    _ => {
+                        let s0 = witness[slots[0]].values();
+                        let s1 = witness[slots[1]].values();
+                        let s2 = witness[slots[2]].values();
+                        for row in 0..logical_len {
+                            let d0: u128 = s0[row].value().as_into();
+                            let b1: u128 = s1[row].value().as_into();
+                            let b2: u128 = s2[row].value().as_into();
+                            let idx = if d0 < 256 && b1 < 2 && b2 < 2 {
+                                lut[((d0 as usize) << 2) | ((b1 as usize) << 1) | (b2 as usize)]
+                            } else {
+                                u16::MAX
+                            };
+                            if idx == u16::MAX {
+                                return Err(error("gkr lookup tuple outside public table"));
+                            }
+                            counts_u64[idx as usize] += 1;
+                        }
+                    }
+                }
+                let counts: Vec<F> = counts_u64
+                    .into_iter()
+                    .map(|c| F::new((c as usize).as_into()))
+                    .collect();
+                Ok(counts)
+            } else {
+                let index: HashMap<_, _> = table
+                    .iter()
+                    .cloned()
+                    .enumerate()
+                    .map(|(i, t)| (t, i))
+                    .collect();
+                let mut counts = vec![F::zero(); table.len()];
+                let mut tuple = vec![F::zero(); slots.len()];
+                for row in 0..logical_len {
+                    for (value, &slot) in tuple.iter_mut().zip(slots) {
+                        *value = witness[slot].values()[row];
+                    }
+                    let at = *index
+                        .get(tuple.as_slice())
+                        .ok_or_else(|| error("gkr lookup tuple outside public table"))?;
+                    counts[at] += F::one();
+                }
+                Ok(counts)
             }
-            Ok(counts)
         })
         .collect::<Result<Vec<_>, Error>>()?;
     let multiplicities: Vec<Vec<F>> = raw_multiplicities
@@ -314,9 +479,8 @@ where
 
     // 2. Build the projective fraction binary trees bottom-up (layers 1..=n) in parallel
     //    across all `count` requests (ZERO helper polynomial commitments!).
-    //    Leaf layer `n`: p_n[j] = 1_{j < logical_len}, q_n[j] = r + g(j).
-    //    Fuse all source slots into a single memory pass per request (3x less RAM traffic).
-    let leaf_q: Vec<Vec<EF>> = challenges
+    //    Zero-multiplication L1 LUT for `leaf_q` when digit < 256 and borrows in {0,1}.
+    let mut leaf_q: Vec<Vec<EF>> = challenges
         .par_iter()
         .map(|(req_idx, c)| {
             let slots = &requests[*req_idx].source_slots;
@@ -324,12 +488,83 @@ where
             let powers = &c.powers;
             let r = c.r;
             let mut q = vec![EF::zero(); size];
-            for j in 0..size {
-                let mut acc = r;
-                for (sl, &pw) in slices.iter().zip(powers) {
-                    acc += pw * sl[j];
+            if !slots.is_empty() && slots.len() <= 3 {
+                let p0 = powers[0];
+                let mut digit_lut = [EF::zero(); 256];
+                let mut cur = r;
+                for slot in &mut digit_lut {
+                    *slot = cur;
+                    cur += p0;
                 }
-                q[j] = acc;
+                match slots.len() {
+                    1 => {
+                        let s0 = slices[0];
+                        for j in 0..size {
+                            let d0: u128 = s0[j].value().as_into();
+                            q[j] = if d0 < 256 {
+                                digit_lut[d0 as usize]
+                            } else {
+                                r + p0 * s0[j]
+                            };
+                        }
+                    }
+                    2 => {
+                        let s0 = slices[0];
+                        let s1 = slices[1];
+                        let p1 = powers[1];
+                        for j in 0..size {
+                            let d0: u128 = s0[j].value().as_into();
+                            let b1: u128 = s1[j].value().as_into();
+                            let mut acc = if d0 < 256 {
+                                digit_lut[d0 as usize]
+                            } else {
+                                r + p0 * s0[j]
+                            };
+                            if b1 == 1 {
+                                acc += p1;
+                            } else if b1 != 0 {
+                                acc += p1 * s1[j];
+                            }
+                            q[j] = acc;
+                        }
+                    }
+                    _ => {
+                        let s0 = slices[0];
+                        let s1 = slices[1];
+                        let s2 = slices[2];
+                        let p1 = powers[1];
+                        let p2 = powers[2];
+                        for j in 0..size {
+                            let d0: u128 = s0[j].value().as_into();
+                            let b1: u128 = s1[j].value().as_into();
+                            let b2: u128 = s2[j].value().as_into();
+                            let mut acc = if d0 < 256 {
+                                digit_lut[d0 as usize]
+                            } else {
+                                r + p0 * s0[j]
+                            };
+                            if b1 == 1 {
+                                acc += p1;
+                            } else if b1 != 0 {
+                                acc += p1 * s1[j];
+                            }
+                            if b2 == 1 {
+                                acc += p2;
+                            } else if b2 != 0 {
+                                acc += p2 * s2[j];
+                            }
+                            q[j] = acc;
+                        }
+                    }
+                }
+            } else {
+                for j in 0..size {
+                    let mut acc = r;
+                    for (sl, &pw) in slices.iter().zip(powers) {
+                        acc += pw * sl[j];
+                    }
+                    q[j] = acc;
+                }
             }
             q
         })
@@ -437,6 +672,13 @@ where
         .collect();
 
     let mut layers = Vec::with_capacity(n.saturating_sub(1));
+    let mut all_rhos: Vec<Vec<EF>> = Vec::with_capacity(n.saturating_sub(1));
+    let zk_rho: Option<EF> = if let Some((_, mask_sums, mask_root)) = zk_cfg {
+        child.append_message(b"LogUp-GKR HyperPlonk ZK mask root v1", &(mask_root, mask_sums));
+        Some(child.get_challenge(b"LogUp-GKR HyperPlonk ZK mask rho"))
+    } else {
+        None
+    };
 
     // 4. Layers k = 1 .. n - 1: batched `eq`-tensor factored degree-3 sumchecks
     //    with zero-copy round-0 reading and small-value {0,1} leaf specialization
@@ -470,9 +712,26 @@ where
         let mut sumcheck = Vec::with_capacity(layer);
         let mut rhos = Vec::with_capacity(layer);
 
+        // Optional inline HyperPlonk Appendix A.3 mask state for this layer.
+        let (mut mask_prefix, mut mask_suffix) = if let Some((masks, _, _)) = zk_cfg {
+            let mk = &masks[layer - 1];
+            let s = mk
+                .terms
+                .iter()
+                .fold(EF::zero(), |acc, &[a, b, d]| acc + a + b + d);
+            (mk.c0, s)
+        } else {
+            (EF::zero(), EF::zero())
+        };
+        let mut masked_claim = if let (Some((_, mask_sums, _)), Some(zrho)) = (zk_cfg, zk_rho) {
+            claim + zrho * mask_sums[layer - 1]
+        } else {
+            claim
+        };
+
         // Round 0: Gruen s(1) elimination (`refs/2026-587.pdf`, Sec. 4.1) + leading-coeff a2,
-        // reading directly from `leaf_q` (if `layer + 1 == n`) or `tree_p/tree_q[layer + 1]`
-        // without allocating or copying full `2^layer` vectors first.
+        // streaming sequentially per request `ci` with `alpha_p[ci]`/`alpha_q[ci]` factored
+        // OUTSIDE the inner `b` loop (eliminates TLB thrashing and 2*count*half0 EF muls!).
         let half0 = 1usize << (layer - 1);
         let tail_eq0 = &eq_tables[layer - 1];
         let r_j0 = cur_r[0];
@@ -480,43 +739,41 @@ where
         let l1_at_1_0 = eq_prefix * r_j0;
         let need_g1_0 = l1_at_1_0.is_zero();
         let (g0_0, g1_fallback_0, a2_0) = if layer + 1 == n {
-            let compute_b = |b: usize| -> (EF, EF, EF) {
-                let w = tail_eq0[b];
-                let base = 4 * b;
-                let mut s0 = EF::zero();
-                let mut s1 = EF::zero();
-                let mut sinf = EF::zero();
-                if let Some(llen) = uniform_logical_len {
+            let chunk_b = 4096usize;
+            let num_chunks = half0.div_ceil(chunk_b);
+            let eval_ci_chunk = |ci: usize, start: usize, end: usize| -> (EF, EF, EF) {
+                let qn = &leaf_q[ci];
+                let llen = req_logical_lens[ci];
+                let ap = alpha_p[ci];
+                let aq = alpha_q[ci];
+                let mut sp0 = EF::zero();
+                let mut sq0 = EF::zero();
+                let mut sp1 = EF::zero();
+                let mut sq1 = EF::zero();
+                let mut spinf = EF::zero();
+                let mut sqinf = EF::zero();
+                for b in start..end {
+                    let w = tail_eq0[b];
+                    let base = 4 * b;
+                    let q0_0 = qn[base];
+                    let q1_0 = qn[base + 1];
+                    let q0_1 = qn[base + 2];
+                    let q1_1 = qn[base + 3];
+                    let dq0 = q0_1 - q0_0;
+                    let dq1 = q1_1 - q1_0;
                     if base + 3 < llen {
-                        // Fast path (all 4 leaf mask bits = 1): zero p-muls, zero ap in sinf!
-                        for ci in 0..count {
-                            let ap = alpha_p[ci];
-                            let aq = alpha_q[ci];
-                            let qn = &leaf_q[ci];
-                            let q0_0 = qn[base];
-                            let q1_0 = qn[base + 1];
-                            let q0_1 = qn[base + 2];
-                            let q1_1 = qn[base + 3];
-                            s0 += ap * (q1_0 + q0_0) + aq * (q0_0 * q1_0);
-                            sinf += aq * ((q0_1 - q0_0) * (q1_1 - q1_0));
-                            if need_g1_0 {
-                                s1 += ap * (q1_1 + q0_1) + aq * (q0_1 * q1_1);
-                            }
+                        sp0 += w * (q1_0 + q0_0);
+                        sq0 += w * (q0_0 * q1_0);
+                        sqinf += w * (dq0 * dq1);
+                        if need_g1_0 {
+                            sp1 += w * (q1_1 + q0_1);
+                            sq1 += w * (q0_1 * q1_1);
                         }
                     } else if base >= llen {
-                        // Fast path (all 4 leaf mask bits = 0): zero ap and zero p-muls!
-                        for ci in 0..count {
-                            let aq = alpha_q[ci];
-                            let qn = &leaf_q[ci];
-                            let q0_0 = qn[base];
-                            let q1_0 = qn[base + 1];
-                            let q0_1 = qn[base + 2];
-                            let q1_1 = qn[base + 3];
-                            s0 += aq * (q0_0 * q1_0);
-                            sinf += aq * ((q0_1 - q0_0) * (q1_1 - q1_0));
-                            if need_g1_0 {
-                                s1 += aq * (q0_1 * q1_1);
-                            }
+                        sq0 += w * (q0_0 * q1_0);
+                        sqinf += w * (dq0 * dq1);
+                        if need_g1_0 {
+                            sq1 += w * (q0_1 * q1_1);
                         }
                     } else {
                         let p0_0 = if base < llen { EF::one() } else { EF::zero() };
@@ -525,96 +782,61 @@ where
                         let p1_1 = if base + 3 < llen { EF::one() } else { EF::zero() };
                         let dp0 = p0_1 - p0_0;
                         let dp1 = p1_1 - p1_0;
-                        for ci in 0..count {
-                            let ap = alpha_p[ci];
-                            let aq = alpha_q[ci];
-                            let qn = &leaf_q[ci];
-                            let q0_0 = qn[base];
-                            let q1_0 = qn[base + 1];
-                            let q0_1 = qn[base + 2];
-                            let q1_1 = qn[base + 3];
-                            let dq0 = q0_1 - q0_0;
-                            let dq1 = q1_1 - q1_0;
-                            s0 += ap * (p0_0 * q1_0 + p1_0 * q0_0) + aq * (q0_0 * q1_0);
-                            sinf += ap * (dp0 * dq1 + dp1 * dq0) + aq * (dq0 * dq1);
-                            if need_g1_0 {
-                                s1 += ap * (p0_1 * q1_1 + p1_1 * q0_1) + aq * (q0_1 * q1_1);
-                            }
-                        }
-                    }
-                } else {
-                    for ci in 0..count {
-                        let llen = req_logical_lens[ci];
-                        let ap = alpha_p[ci];
-                        let aq = alpha_q[ci];
-                        let qn = &leaf_q[ci];
-                        let q0_0 = qn[base];
-                        let q1_0 = qn[base + 1];
-                        let q0_1 = qn[base + 2];
-                        let q1_1 = qn[base + 3];
-                        let dq0 = q0_1 - q0_0;
-                        let dq1 = q1_1 - q1_0;
-                        if base + 3 < llen {
-                            s0 += ap * (q1_0 + q0_0) + aq * (q0_0 * q1_0);
-                            sinf += aq * (dq0 * dq1);
-                            if need_g1_0 {
-                                s1 += ap * (q1_1 + q0_1) + aq * (q0_1 * q1_1);
-                            }
-                        } else if base >= llen {
-                            s0 += aq * (q0_0 * q1_0);
-                            sinf += aq * (dq0 * dq1);
-                            if need_g1_0 {
-                                s1 += aq * (q0_1 * q1_1);
-                            }
-                        } else {
-                            let p0_0 = if base < llen { EF::one() } else { EF::zero() };
-                            let p1_0 = if base + 1 < llen { EF::one() } else { EF::zero() };
-                            let p0_1 = if base + 2 < llen { EF::one() } else { EF::zero() };
-                            let p1_1 = if base + 3 < llen { EF::one() } else { EF::zero() };
-                            let dp0 = p0_1 - p0_0;
-                            let dp1 = p1_1 - p1_0;
-                            s0 += ap * (p0_0 * q1_0 + p1_0 * q0_0) + aq * (q0_0 * q1_0);
-                            sinf += ap * (dp0 * dq1 + dp1 * dq0) + aq * (dq0 * dq1);
-                            if need_g1_0 {
-                                s1 += ap * (p0_1 * q1_1 + p1_1 * q0_1) + aq * (q0_1 * q1_1);
-                            }
+                        sp0 += w * (p0_0 * q1_0 + p1_0 * q0_0);
+                        sq0 += w * (q0_0 * q1_0);
+                        spinf += w * (dp0 * dq1 + dp1 * dq0);
+                        sqinf += w * (dq0 * dq1);
+                        if need_g1_0 {
+                            sp1 += w * (p0_1 * q1_1 + p1_1 * q0_1);
+                            sq1 += w * (q0_1 * q1_1);
                         }
                     }
                 }
-                if need_g1_0 {
-                    (w * s0, w * s1, w * sinf)
-                } else {
-                    (w * s0, EF::zero(), w * sinf)
-                }
+                (
+                    ap * sp0 + aq * sq0,
+                    if need_g1_0 { ap * sp1 + aq * sq1 } else { EF::zero() },
+                    ap * spinf + aq * sqinf,
+                )
             };
-            if half0 >= 1024 {
-                (0..half0)
+            if count * half0 >= 2048 {
+                (0..count * num_chunks)
                     .into_par_iter()
-                    .map(compute_b)
+                    .map(|task| {
+                        let ci = task / num_chunks;
+                        let ch = task % num_chunks;
+                        let start = ch * chunk_b;
+                        let end = (start + chunk_b).min(half0);
+                        eval_ci_chunk(ci, start, end)
+                    })
                     .reduce(
                         || (EF::zero(), EF::zero(), EF::zero()),
                         |a, b| (a.0 + b.0, a.1 + b.1, a.2 + b.2),
                     )
             } else {
-                (0..half0).fold((EF::zero(), EF::zero(), EF::zero()), |acc, b| {
-                    let v = compute_b(b);
+                (0..count).fold((EF::zero(), EF::zero(), EF::zero()), |acc, ci| {
+                    let v = eval_ci_chunk(ci, 0, half0);
                     (acc.0 + v.0, acc.1 + v.1, acc.2 + v.2)
                 })
             }
         } else {
             let p_next = &tree_p[layer + 1];
             let q_next = &tree_q[layer + 1];
-            let compute_b = |b: usize| -> (EF, EF, EF) {
-                let w = tail_eq0[b];
-                let base = 4 * b;
-                let mut s0 = EF::zero();
-                let mut s1 = EF::zero();
-                let mut sinf = EF::zero();
-                for ci in 0..count {
-                    let ap = alpha_p[ci];
-                    let aq = alpha_q[ci];
-                    let pc = &p_next[ci];
-                    let qc = &q_next[ci];
+            let chunk_b = 4096usize;
+            let num_chunks = half0.div_ceil(chunk_b);
+            let eval_ci_chunk = |ci: usize, start: usize, end: usize| -> (EF, EF, EF) {
+                let pc = &p_next[ci];
+                let qc = &q_next[ci];
+                let ap = alpha_p[ci];
+                let aq = alpha_q[ci];
+                let mut sp0 = EF::zero();
+                let mut sq0 = EF::zero();
+                let mut sp1 = EF::zero();
+                let mut sq1 = EF::zero();
+                let mut spinf = EF::zero();
+                let mut sqinf = EF::zero();
+                for b in start..end {
+                    let w = tail_eq0[b];
+                    let base = 4 * b;
                     let p0_0 = pc[base];
                     let p1_0 = pc[base + 1];
                     let p0_1 = pc[base + 2];
@@ -627,29 +849,38 @@ where
                     let dp1 = p1_1 - p1_0;
                     let dq0 = q0_1 - q0_0;
                     let dq1 = q1_1 - q1_0;
-                    s0 += ap * (p0_0 * q1_0 + p1_0 * q0_0) + aq * (q0_0 * q1_0);
-                    sinf += ap * (dp0 * dq1 + dp1 * dq0) + aq * (dq0 * dq1);
+                    sp0 += w * (p0_0 * q1_0 + p1_0 * q0_0);
+                    sq0 += w * (q0_0 * q1_0);
+                    spinf += w * (dp0 * dq1 + dp1 * dq0);
+                    sqinf += w * (dq0 * dq1);
                     if need_g1_0 {
-                        s1 += ap * (p0_1 * q1_1 + p1_1 * q0_1) + aq * (q0_1 * q1_1);
+                        sp1 += w * (p0_1 * q1_1 + p1_1 * q0_1);
+                        sq1 += w * (q0_1 * q1_1);
                     }
                 }
-                if need_g1_0 {
-                    (w * s0, w * s1, w * sinf)
-                } else {
-                    (w * s0, EF::zero(), w * sinf)
-                }
+                (
+                    ap * sp0 + aq * sq0,
+                    if need_g1_0 { ap * sp1 + aq * sq1 } else { EF::zero() },
+                    ap * spinf + aq * sqinf,
+                )
             };
-            if half0 >= 1024 {
-                (0..half0)
+            if count * half0 >= 2048 {
+                (0..count * num_chunks)
                     .into_par_iter()
-                    .map(compute_b)
+                    .map(|task| {
+                        let ci = task / num_chunks;
+                        let ch = task % num_chunks;
+                        let start = ch * chunk_b;
+                        let end = (start + chunk_b).min(half0);
+                        eval_ci_chunk(ci, start, end)
+                    })
                     .reduce(
                         || (EF::zero(), EF::zero(), EF::zero()),
                         |a, b| (a.0 + b.0, a.1 + b.1, a.2 + b.2),
                     )
             } else {
-                (0..half0).fold((EF::zero(), EF::zero(), EF::zero()), |acc, b| {
-                    let v = compute_b(b);
+                (0..count).fold((EF::zero(), EF::zero(), EF::zero()), |acc, ci| {
+                    let v = eval_ci_chunk(ci, 0, half0);
                     (acc.0 + v.0, acc.1 + v.1, acc.2 + v.2)
                 })
             }
@@ -674,11 +905,31 @@ where
             }
         };
         debug_assert_eq!(poly0.boolean_sum(), claim);
-        child.append_message(b"LogUp-GKR sumcheck poly v1", &(layer as u64, 0u64, &poly0));
+        let emitted0 = if let (Some((masks, _, _)), Some(zrho)) = (zk_cfg, zk_rho) {
+            let mk = &masks[layer - 1];
+            let [ma, mb, md] = mk.terms[0];
+            mask_suffix -= ma + mb + md;
+            let mp = mk.round_poly(0, mask_prefix, mask_suffix);
+            CubicPoly {
+                c0: poly0.c0 + zrho * mp.c0,
+                c1: poly0.c1 + zrho * mp.c1,
+                c2: poly0.c2 + zrho * mp.c2,
+                c3: poly0.c3 + zrho * mp.c3,
+            }
+        } else {
+            poly0.clone()
+        };
+        debug_assert_eq!(emitted0.boolean_sum(), masked_claim);
+        child.append_message(b"LogUp-GKR sumcheck poly v1", &(layer as u64, 0u64, &emitted0));
         let rho0: EF = child.get_challenge(b"LogUp-GKR sumcheck rho");
         claim = poly0.eval(rho0);
+        masked_claim = emitted0.eval(rho0);
+        if let Some((masks, _, _)) = zk_cfg {
+            let [ma, mb, md] = masks[layer - 1].terms[0];
+            mask_prefix += rho0 * (ma + rho0 * (mb + rho0 * md));
+        }
         eq_prefix *= eq_scalar(cur_r[0], rho0);
-        sumcheck.push(poly0);
+        sumcheck.push(emitted0);
         rhos.push(rho0);
 
         // Fold round 0 directly into `half0`-sized working buffers.
@@ -797,8 +1048,17 @@ where
                 q1_vecs.push(q1);
             }
         }
+        // Eagerly release completed layer buffers (~1.5 GiB peak RSS reduction).
+        if layer + 1 == n {
+            leaf_q.clear();
+            leaf_q.shrink_to_fit();
+        } else {
+            tree_p[layer + 1] = Vec::new();
+            tree_q[layer + 1] = Vec::new();
+        }
 
-        // Rounds 1 .. layer - 1 on the already-halved working buffers (Gruen s(1) elimination + a2).
+        // Rounds 1 .. layer - 1 on the already-halved working buffers (Gruen s(1) elimination + a2,
+        // cache-tiled per-request streaming with `alpha_p`/`alpha_q` factored out of inner loops).
         for round in 1..layer {
             let half = 1usize << (layer - 1 - round);
             let tail_eq = &eq_tables[layer - 1 - round];
@@ -806,104 +1066,112 @@ where
             let l0 = eq_prefix * (EF::one() - r_j);
             let l1_at_1 = eq_prefix * r_j;
             let need_g1 = l1_at_1.is_zero();
-            let compute_b = |b: usize| -> (EF, EF, EF) {
-                let w = tail_eq[b];
-                let mut s0 = EF::zero();
-                let mut s1 = EF::zero();
-                let mut sinf = EF::zero();
+            let chunk_b = 4096usize;
+            let num_chunks = half.div_ceil(chunk_b);
+            let one = EF::one();
+            let zero = EF::zero();
+            let eval_ci_chunk = |ci: usize, start: usize, end: usize| -> (EF, EF, EF) {
+                let ap = alpha_p[ci];
+                let aq = alpha_q[ci];
+                let q0v = &q0_vecs[ci];
+                let q1v = &q1_vecs[ci];
+                let p_idx = if shared_leaf_p { 0 } else { ci };
+                let p0v = &p0_vecs[p_idx];
+                let p1v = &p1_vecs[p_idx];
+                let mut sp0 = EF::zero();
+                let mut sq0 = EF::zero();
+                let mut sp1 = EF::zero();
+                let mut sq1 = EF::zero();
+                let mut spinf = EF::zero();
+                let mut sqinf = EF::zero();
                 if shared_leaf_p {
-                    let p0_0 = p0_vecs[0][2 * b];
-                    let p0_1 = p0_vecs[0][2 * b + 1];
-                    let p1_0 = p1_vecs[0][2 * b];
-                    let p1_1 = p1_vecs[0][2 * b + 1];
-                    let one = EF::one();
-                    let zero = EF::zero();
-                    if p0_0 == one && p0_1 == one && p1_0 == one && p1_1 == one {
-                        for ci in 0..count {
-                            let ap = alpha_p[ci];
-                            let aq = alpha_q[ci];
-                            let q0_0 = q0_vecs[ci][2 * b];
-                            let q0_1 = q0_vecs[ci][2 * b + 1];
-                            let q1_0 = q1_vecs[ci][2 * b];
-                            let q1_1 = q1_vecs[ci][2 * b + 1];
-                            s0 += ap * (q1_0 + q0_0) + aq * (q0_0 * q1_0);
-                            sinf += aq * ((q0_1 - q0_0) * (q1_1 - q1_0));
+                    for b in start..end {
+                        let w = tail_eq[b];
+                        let p0_0 = p0v[2 * b];
+                        let p0_1 = p0v[2 * b + 1];
+                        let p1_0 = p1v[2 * b];
+                        let p1_1 = p1v[2 * b + 1];
+                        let q0_0 = q0v[2 * b];
+                        let q0_1 = q0v[2 * b + 1];
+                        let q1_0 = q1v[2 * b];
+                        let q1_1 = q1v[2 * b + 1];
+                        let dq0 = q0_1 - q0_0;
+                        let dq1 = q1_1 - q1_0;
+                        if p0_0 == one && p0_1 == one && p1_0 == one && p1_1 == one {
+                            sp0 += w * (q1_0 + q0_0);
+                            sq0 += w * (q0_0 * q1_0);
+                            sqinf += w * (dq0 * dq1);
                             if need_g1 {
-                                s1 += ap * (q1_1 + q0_1) + aq * (q0_1 * q1_1);
+                                sp1 += w * (q1_1 + q0_1);
+                                sq1 += w * (q0_1 * q1_1);
                             }
-                        }
-                    } else if p0_0 == zero && p0_1 == zero && p1_0 == zero && p1_1 == zero {
-                        for ci in 0..count {
-                            let aq = alpha_q[ci];
-                            let q0_0 = q0_vecs[ci][2 * b];
-                            let q0_1 = q0_vecs[ci][2 * b + 1];
-                            let q1_0 = q1_vecs[ci][2 * b];
-                            let q1_1 = q1_vecs[ci][2 * b + 1];
-                            s0 += aq * (q0_0 * q1_0);
-                            sinf += aq * ((q0_1 - q0_0) * (q1_1 - q1_0));
+                        } else if p0_0 == zero && p0_1 == zero && p1_0 == zero && p1_1 == zero {
+                            sq0 += w * (q0_0 * q1_0);
+                            sqinf += w * (dq0 * dq1);
                             if need_g1 {
-                                s1 += aq * (q0_1 * q1_1);
+                                sq1 += w * (q0_1 * q1_1);
                             }
-                        }
-                    } else {
-                        let dp0 = p0_1 - p0_0;
-                        let dp1 = p1_1 - p1_0;
-                        for ci in 0..count {
-                            let ap = alpha_p[ci];
-                            let aq = alpha_q[ci];
-                            let q0_0 = q0_vecs[ci][2 * b];
-                            let q0_1 = q0_vecs[ci][2 * b + 1];
-                            let q1_0 = q1_vecs[ci][2 * b];
-                            let q1_1 = q1_vecs[ci][2 * b + 1];
-                            let dq0 = q0_1 - q0_0;
-                            let dq1 = q1_1 - q1_0;
-                            s0 += ap * (p0_0 * q1_0 + p1_0 * q0_0) + aq * (q0_0 * q1_0);
-                            sinf += ap * (dp0 * dq1 + dp1 * dq0) + aq * (dq0 * dq1);
+                        } else {
+                            let dp0 = p0_1 - p0_0;
+                            let dp1 = p1_1 - p1_0;
+                            sp0 += w * (p0_0 * q1_0 + p1_0 * q0_0);
+                            sq0 += w * (q0_0 * q1_0);
+                            spinf += w * (dp0 * dq1 + dp1 * dq0);
+                            sqinf += w * (dq0 * dq1);
                             if need_g1 {
-                                s1 += ap * (p0_1 * q1_1 + p1_1 * q0_1) + aq * (q0_1 * q1_1);
+                                sp1 += w * (p0_1 * q1_1 + p1_1 * q0_1);
+                                sq1 += w * (q0_1 * q1_1);
                             }
                         }
                     }
                 } else {
-                    for ci in 0..count {
-                        let ap = alpha_p[ci];
-                        let aq = alpha_q[ci];
-                        let p0_0 = p0_vecs[ci][2 * b];
-                        let p0_1 = p0_vecs[ci][2 * b + 1];
-                        let p1_0 = p1_vecs[ci][2 * b];
-                        let p1_1 = p1_vecs[ci][2 * b + 1];
-                        let q0_0 = q0_vecs[ci][2 * b];
-                        let q0_1 = q0_vecs[ci][2 * b + 1];
-                        let q1_0 = q1_vecs[ci][2 * b];
-                        let q1_1 = q1_vecs[ci][2 * b + 1];
+                    for b in start..end {
+                        let w = tail_eq[b];
+                        let p0_0 = p0v[2 * b];
+                        let p0_1 = p0v[2 * b + 1];
+                        let p1_0 = p1v[2 * b];
+                        let p1_1 = p1v[2 * b + 1];
+                        let q0_0 = q0v[2 * b];
+                        let q0_1 = q0v[2 * b + 1];
+                        let q1_0 = q1v[2 * b];
+                        let q1_1 = q1v[2 * b + 1];
                         let dp0 = p0_1 - p0_0;
                         let dp1 = p1_1 - p1_0;
                         let dq0 = q0_1 - q0_0;
                         let dq1 = q1_1 - q1_0;
-                        s0 += ap * (p0_0 * q1_0 + p1_0 * q0_0) + aq * (q0_0 * q1_0);
-                        sinf += ap * (dp0 * dq1 + dp1 * dq0) + aq * (dq0 * dq1);
+                        sp0 += w * (p0_0 * q1_0 + p1_0 * q0_0);
+                        sq0 += w * (q0_0 * q1_0);
+                        spinf += w * (dp0 * dq1 + dp1 * dq0);
+                        sqinf += w * (dq0 * dq1);
                         if need_g1 {
-                            s1 += ap * (p0_1 * q1_1 + p1_1 * q0_1) + aq * (q0_1 * q1_1);
+                            sp1 += w * (p0_1 * q1_1 + p1_1 * q0_1);
+                            sq1 += w * (q0_1 * q1_1);
                         }
                     }
                 }
-                if need_g1 {
-                    (w * s0, w * s1, w * sinf)
-                } else {
-                    (w * s0, EF::zero(), w * sinf)
-                }
+                (
+                    ap * sp0 + aq * sq0,
+                    if need_g1 { ap * sp1 + aq * sq1 } else { EF::zero() },
+                    ap * spinf + aq * sqinf,
+                )
             };
-            let (g0, g1_fallback, a2) = if half >= 1024 {
-                (0..half)
+            let (g0, g1_fallback, a2) = if count * half >= 2048 {
+                (0..count * num_chunks)
                     .into_par_iter()
-                    .map(compute_b)
+                    .map(|task| {
+                        let ci = task / num_chunks;
+                        let ch = task % num_chunks;
+                        let start = ch * chunk_b;
+                        let end = (start + chunk_b).min(half);
+                        eval_ci_chunk(ci, start, end)
+                    })
                     .reduce(
                         || (EF::zero(), EF::zero(), EF::zero()),
                         |a, b| (a.0 + b.0, a.1 + b.1, a.2 + b.2),
                     )
             } else {
-                (0..half).fold((EF::zero(), EF::zero(), EF::zero()), |acc, b| {
-                    let v = compute_b(b);
+                (0..count).fold((EF::zero(), EF::zero(), EF::zero()), |acc, ci| {
+                    let v = eval_ci_chunk(ci, 0, half);
                     (acc.0 + v.0, acc.1 + v.1, acc.2 + v.2)
                 })
             };
@@ -923,15 +1191,35 @@ where
                 c3: l1 * a2,
             };
             debug_assert_eq!(poly.boolean_sum(), claim);
+            let emitted = if let (Some((masks, _, _)), Some(zrho)) = (zk_cfg, zk_rho) {
+                let mk = &masks[layer - 1];
+                let [ma, mb, md] = mk.terms[round];
+                mask_suffix -= ma + mb + md;
+                let mp = mk.round_poly(round, mask_prefix, mask_suffix);
+                CubicPoly {
+                    c0: poly.c0 + zrho * mp.c0,
+                    c1: poly.c1 + zrho * mp.c1,
+                    c2: poly.c2 + zrho * mp.c2,
+                    c3: poly.c3 + zrho * mp.c3,
+                }
+            } else {
+                poly.clone()
+            };
+            debug_assert_eq!(emitted.boolean_sum(), masked_claim);
 
             child.append_message(
                 b"LogUp-GKR sumcheck poly v1",
-                &(layer as u64, round as u64, &poly),
+                &(layer as u64, round as u64, &emitted),
             );
             let rho: EF = child.get_challenge(b"LogUp-GKR sumcheck rho");
             claim = poly.eval(rho);
+            masked_claim = emitted.eval(rho);
+            if let Some((masks, _, _)) = zk_cfg {
+                let [ma, mb, md] = masks[layer - 1].terms[round];
+                mask_prefix += rho * (ma + rho * (mb + rho * md));
+            }
             eq_prefix *= eq_scalar(r_j, rho);
-            sumcheck.push(poly);
+            sumcheck.push(emitted);
             rhos.push(rho);
 
             if half >= 1024 {
@@ -990,6 +1278,7 @@ where
             sumcheck,
             child_evals,
         });
+        all_rhos.push(rhos);
     }
     drop(tree_p);
     drop(tree_q);
@@ -1068,13 +1357,16 @@ where
         .map_err(convert)?;
     statistics.openings += timer.elapsed();
 
-    Ok(Proof {
-        multiplicities,
-        top_evals,
-        layers,
-        source_values,
-        source_opening,
-    })
+    Ok((
+        Proof {
+            multiplicities,
+            top_evals,
+            layers,
+            source_values,
+            source_opening,
+        },
+        all_rhos,
+    ))
 }
 
 #[inline]
@@ -1094,6 +1386,67 @@ pub fn verify<F, EF, H, P>(
     requests: &[Request<F>],
     proof: &Proof<F, EF, P::MultiRootProof>,
 ) -> Result<(), Error>
+where
+    F: PrimeField + Serialize,
+    EF: AbstractExtensionField<F> + Serialize,
+    H: Hash + Send + Sync,
+    P: CanonicalPcs<F, H>,
+{
+    let _ = verify_inner::<F, EF, H, P>(parent, helper, sources, requests, proof, None)?;
+    Ok(())
+}
+
+/// Verify a TRUE HyperPlonk-masked Zero-Knowledge LogUp-GKR proof.
+pub fn verify_zk_masked<F, EF, H, P>(
+    parent: &mut Transcript<F>,
+    helper: &P,
+    sources: &[CanonicalVerifierOracle<'_, H::Output, P>],
+    requests: &[Request<F>],
+    blowup: usize,
+    initial_queries: usize,
+    proof: &ZkMaskedProof<F, EF, H::Output, P::MultiRootProof>,
+) -> Result<(), Error>
+where
+    F: algebra::NTTField + Serialize,
+    EF: AbstractExtensionField<F> + Serialize,
+    H: Hash + Send + Sync,
+    P: CanonicalPcs<F, H>,
+{
+    let all_rhos = verify_inner::<F, EF, H, P>(
+        parent,
+        helper,
+        sources,
+        requests,
+        &proof.inner,
+        Some((
+            proof.mask_proof.mask_commitment,
+            &proof.mask_proof.layer_sums,
+            &proof.mask_proof.layer_evals,
+        )),
+    )?;
+    let mut zk_t = Transcript::<EF>::new_direct_extension::<F>();
+    zk_t.append_message(
+        b"LogUp-GKR HyperPlonk ZK mask open v1",
+        &proof.mask_proof.mask_commitment,
+    );
+    zk::verify_zk_layer_masks::<F, EF, H>(
+        &mut zk_t,
+        &all_rhos,
+        blowup,
+        initial_queries,
+        &proof.mask_proof,
+    )
+    .map_err(|e| error(&e))
+}
+
+fn verify_inner<F, EF, H, P>(
+    parent: &mut Transcript<F>,
+    helper: &P,
+    sources: &[CanonicalVerifierOracle<'_, H::Output, P>],
+    requests: &[Request<F>],
+    proof: &Proof<F, EF, P::MultiRootProof>,
+    zk_cfg: Option<(H::Output, &[EF], &[EF])>,
+) -> Result<Vec<Vec<EF>>, Error>
 where
     F: PrimeField + Serialize,
     EF: AbstractExtensionField<F> + Serialize,
@@ -1170,6 +1523,16 @@ where
         .collect();
 
     // 2. Verify layers k = 1 .. n - 1.
+    let mut all_rhos: Vec<Vec<EF>> = Vec::with_capacity(proof.layers.len());
+    let zk_rho: Option<EF> = if let Some((mask_root, mask_sums, mask_evals)) = zk_cfg {
+        if mask_sums.len() != proof.layers.len() || mask_evals.len() != proof.layers.len() {
+            return Err(error("gkr zk mask count mismatch"));
+        }
+        child.append_message(b"LogUp-GKR HyperPlonk ZK mask root v1", &(mask_root, mask_sums));
+        Some(child.get_challenge(b"LogUp-GKR HyperPlonk ZK mask rho"))
+    } else {
+        None
+    };
     for (layer_idx, lp) in proof.layers.iter().enumerate() {
         let layer = layer_idx + 1;
         if lp.sumcheck.len() != layer || lp.child_evals.len() != count {
@@ -1188,6 +1551,9 @@ where
             claim += cur_a * cur_q_claims[ci];
             cur_a *= batch_alpha;
         }
+        if let (Some((_, mask_sums, _)), Some(zrho)) = (zk_cfg, zk_rho) {
+            claim += zrho * mask_sums[layer_idx];
+        }
 
         let mut rhos = Vec::with_capacity(layer);
         for (round, poly) in lp.sumcheck.iter().enumerate() {
@@ -1203,7 +1569,7 @@ where
             rhos.push(rho);
         }
 
-        // Check final sumcheck evaluation against `child_evals`.
+        // Check final sumcheck evaluation against `child_evals` (+ optional HyperPlonk mask eval).
         let eq_val = cur_r
             .iter()
             .zip(&rhos)
@@ -1213,9 +1579,15 @@ where
             let [p0, p1, q0, q1] = lp.child_evals[ci];
             inner_val += alpha_p[ci] * (p0 * q1 + p1 * q0) + alpha_q[ci] * (q0 * q1);
         }
-        if eq_val * inner_val != claim {
+        let expected_final = if let (Some((_, _, mask_evals)), Some(zrho)) = (zk_cfg, zk_rho) {
+            eq_val * inner_val + zrho * mask_evals[layer_idx]
+        } else {
+            eq_val * inner_val
+        };
+        if expected_final != claim {
             return Err(error("gkr layer terminal sumcheck check failed"));
         }
+        all_rhos.push(rhos.clone());
 
         child.append_message(b"LogUp-GKR child evals v1", &(layer as u64, &lp.child_evals));
         let mu: EF = child.get_challenge(b"LogUp-GKR layer fold mu");
@@ -1288,7 +1660,8 @@ where
         &values_per_root,
         &proof.source_opening,
     )
-    .map_err(convert)
+    .map_err(convert)?;
+    Ok(all_rhos)
 }
 
 /// HyperPlonk-style zero-knowledge separable sumcheck masking (`refs/2022-1355.pdf`,
@@ -1477,6 +1850,81 @@ pub mod zk {
             g_pow *= gamma;
         }
         weights
+    }
+
+    /// Commit a batch of separable degree-3 layer masks BEFORE running GKR sumchecks.
+    pub fn commit_zk_layer_masks<F, EF, H, R>(
+        masks: &[ZkLayerMask<EF>],
+        blowup: usize,
+        initial_queries: usize,
+        rng: &mut R,
+    ) -> Result<(H::Output, whir::ZkState<F, H>, Vec<EF>, usize, WhirParams<F, EF>), String>
+    where
+        F: NTTField + Serialize,
+        EF: AbstractExtensionField<F> + Serialize,
+        H: Hash + Send + Sync,
+        R: Rng + CryptoRng,
+    {
+        if masks.is_empty() {
+            return Err("empty zk masks".into());
+        }
+        let (base_evals, m_vars) = flatten_masks_base::<F, EF>(masks);
+        let params_zk = WhirParams::<F, EF>::new(m_vars + 1, blowup, initial_queries)
+            .map_err(|e| e.to_string())?;
+        let (comm, state) =
+            whir::commit_zk::<F, EF, H, R>(&params_zk, &base_evals, rng).map_err(|e| e.to_string())?;
+        let layer_sums: Vec<EF> = masks.iter().map(|m| m.hypercube_sum()).collect();
+        Ok((comm.root, state, layer_sums, m_vars, params_zk))
+    }
+
+    /// Open pre-committed ZK layer masks at the actual sumcheck challenge points `points`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn open_zk_layer_masks<F, EF, H, R>(
+        transcript: &mut Transcript<EF>,
+        masks: &[ZkLayerMask<EF>],
+        points: &[Vec<EF>],
+        mask_commitment: H::Output,
+        state: &whir::ZkState<F, H>,
+        layer_sums: Vec<EF>,
+        m_vars: usize,
+        params_zk: &WhirParams<F, EF>,
+        rng: &mut R,
+    ) -> Result<ZkLayerMaskProof<F, EF, H::Output>, String>
+    where
+        F: NTTField + Serialize,
+        EF: AbstractExtensionField<F> + Serialize,
+        H: Hash + Send + Sync,
+        R: Rng + CryptoRng,
+    {
+        if masks.len() != points.len() || masks.is_empty() {
+            return Err("mask/point count mismatch".into());
+        }
+        let layer_evals: Vec<EF> = masks
+            .iter()
+            .zip(points)
+            .map(|(m, pt)| m.eval(pt))
+            .collect();
+        transcript.append_message(
+            b"HyperPlonk ZK LogUp-GKR masks v1",
+            &(mask_commitment, &layer_sums, &layer_evals),
+        );
+        let gamma: EF = transcript.get_challenge(b"HyperPlonk ZK mask batch gamma");
+        let weights = batched_mask_weights::<F, EF>(points, gamma, m_vars);
+        let mut claim = EF::zero();
+        let mut g_pow = EF::one();
+        for &ev in &layer_evals {
+            claim += g_pow * ev;
+            g_pow *= gamma;
+        }
+        let whir_zk_proof =
+            whir::prove_zk::<F, EF, H, R>(params_zk, transcript, state, &weights, claim, rng)
+                .map_err(|e| e.to_string())?;
+        Ok(ZkLayerMaskProof {
+            mask_commitment,
+            layer_sums,
+            layer_evals,
+            whir_zk_proof,
+        })
     }
 
     /// Prove a batch of layer masks against their evaluation points using ZK-WHIR.

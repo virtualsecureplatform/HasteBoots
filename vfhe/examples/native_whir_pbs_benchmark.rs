@@ -5,12 +5,13 @@
 //!      at full native TFHE role dimensions (`m_0 = 21, 23, 11, 13`).
 
 use algebra::{
-    AsInto, Field, Goldilocks, GoldilocksExtension4,
+    AbstractExtensionField, AsInto, Field, Goldilocks, GoldilocksExtension4, GoldilocksExtension6,
     utils::{Block, Prg},
 };
 use fhe_core::SecretKeyPack;
 use pcs::classical_profile::{Backend, ClassicalProfile, Role, Specification};
 use rand::{SeedableRng, rngs::StdRng};
+use serde::{Serialize, de::DeserializeOwned};
 use snarks::packed_pbs::{self as pbs, canonical::classical};
 use std::time::Instant;
 use vfhe::{
@@ -20,6 +21,7 @@ use vfhe::{
 
 type F = Goldilocks;
 type E4 = GoldilocksExtension4;
+type E6 = GoldilocksExtension6;
 
 fn peak_rss_mib() -> f64 {
     if let Ok(status) = std::fs::read_to_string("/proc/self/status") {
@@ -36,28 +38,22 @@ fn peak_rss_mib() -> f64 {
     0.0
 }
 
-fn main() {
-    let width = 4usize;
-    let blowup = 4usize;
-    let use_johnson = std::env::args().any(|a| a == "--johnson");
-    let no_pow = std::env::args().any(|a| a == "--no-pow");
-    let use_zk = std::env::args().any(|a| a == "--zk");
-    // Lean-certified unconditional 128-bit schedules:
-    // - Default: Beyond-Johnson (`2026-2056.pdf`, Prop. C.2) + 18-bit per-round SHA-512 PoW (`t0=108`)
-    // - --no-pow: Beyond-Johnson without PoW (`t0=124`)
-    // - --johnson: Johnson bound without PoW (`t0=146`)
-    let (queries, pow_bits) = if use_johnson {
-        (146usize, 0usize)
-    } else if no_pow {
-        (124usize, 0usize)
-    } else {
-        (108usize, 18usize)
-    };
+fn run_benchmark<Ext>(
+    ext_label: &str,
+    width: usize,
+    blowup: usize,
+    queries: usize,
+    pow_bits: usize,
+    use_zk: bool,
+    use_v12: bool,
+) where
+    Ext: AbstractExtensionField<F> + Serialize + DeserializeOwned,
+{
     let cfg = pbs::Config::new::<F>(1024, 728, 8, 5, 1, 1).unwrap();
     let dims = cfg.variables(width).unwrap();
     println!(
-        "=== Native 128-bit Goldilocks TFHE PBS (N=1024, lwe=728, width={}, dims={:?}, B={}, t0={}, pow_bits={}, zk={}) ===",
-        width, dims, blowup, queries, pow_bits, use_zk
+        "=== Native 128-bit Goldilocks TFHE PBS ({}, N=1024, lwe=728, width={}, dims={:?}, B={}, t0={}, pow_bits={}, zk={}) ===",
+        ext_label, width, dims, blowup, queries, pow_bits, use_zk
     );
 
     let roles = dims.map(|num_vars| Role {
@@ -73,13 +69,15 @@ fn main() {
         blowup,
         fragment_vars: None,
     };
-    let profile = ClassicalProfile::new_atomic_columns::<F, E4>(specification).unwrap();
-    let bundle = if pow_bits > 0 {
+    let profile = ClassicalProfile::new_atomic_columns::<F, Ext>(specification).unwrap();
+    let bundle = if use_zk {
+        profile.whir_parameters_zk::<F, Ext>(pow_bits).unwrap()
+    } else if pow_bits > 0 {
         profile
-            .whir_parameters_with_pow_bits::<F, E4>(pow_bits)
+            .whir_parameters_with_pow_bits::<F, Ext>(pow_bits)
             .unwrap()
     } else {
-        profile.whir_parameters::<F, E4>().unwrap()
+        profile.whir_parameters::<F, Ext>().unwrap()
     };
 
     let native_params = *GOLDILOCKS_BINARY_128_BITS_PARAMETERS;
@@ -89,10 +87,9 @@ fn main() {
     let evaluator =
         Evaluator::from_public_evaluation_key(Evaluator::new(&sk).public_evaluation_key());
 
-    let use_v12 = std::env::args().any(|a| a == "--v12");
     let t_pre = Instant::now();
     let setup = if use_v12 {
-        classical::preprocess::<F, E4, _, _>(
+        classical::preprocess::<F, Ext, _, _>(
             &bundle,
             cfg,
             evaluator.binary_bootstrap_key().unwrap(),
@@ -101,7 +98,7 @@ fn main() {
         )
         .unwrap()
     } else {
-        classical::preprocess_gkr::<F, E4, _, _>(
+        classical::preprocess_gkr::<F, Ext, _, _>(
             &bundle,
             cfg,
             evaluator.binary_bootstrap_key().unwrap(),
@@ -138,7 +135,7 @@ fn main() {
     let mut stats = pbs::ProverStatistics::default();
     let (prove_s, bytes, verify_s, mode_label) = if use_v12 {
         let t_prove = Instant::now();
-        let proof = classical::prove_with_statistics::<F, E4, _, _>(
+        let proof = classical::prove_with_statistics::<F, Ext, _, _>(
             &bundle,
             &setup,
             &statement,
@@ -153,19 +150,19 @@ fn main() {
         let (decoded, used): (
             classical::Proof<
                 F,
-                E4,
-                pcs::matrix_weighted::whir::Proof<F, E4, pcs::utils::hash::Digest512>,
-                pcs::matrix_weighted::whir::Proof<F, E4, pcs::utils::hash::Digest512>,
+                Ext,
+                pcs::matrix_weighted::whir::Proof<F, Ext, pcs::utils::hash::Digest512>,
+                pcs::matrix_weighted::whir::Proof<F, Ext, pcs::utils::hash::Digest512>,
             >,
             usize,
         ) = bincode::serde::decode_from_slice(&bytes, bincode::config::standard()).unwrap();
         assert_eq!(used, bytes.len());
         let t_verify = Instant::now();
-        classical::verify::<F, E4, _>(&bundle, &expected, &statement, &decoded).unwrap();
+        classical::verify::<F, Ext, _>(&bundle, &expected, &statement, &decoded).unwrap();
         (prove_s, bytes, t_verify.elapsed().as_secs_f64(), "v12 LiftWHIR")
     } else if use_zk {
         let t_prove = Instant::now();
-        let proof = classical::prove_gkr_zk_with_statistics::<F, E4, _, _>(
+        let proof = classical::prove_gkr_zk_with_statistics::<F, Ext, _, _>(
             &bundle,
             &setup,
             &statement,
@@ -180,25 +177,25 @@ fn main() {
         let (decoded, used): (
             classical::GkrZkProof<
                 F,
-                E4,
-                pcs::matrix_weighted::whir::Proof<F, E4, pcs::utils::hash::Digest512>,
-                pcs::matrix_weighted::whir::Proof<F, E4, pcs::utils::hash::Digest512>,
-                pcs::matrix_weighted::whir::MultiRootProof<F, E4, pcs::utils::hash::Digest512>,
+                Ext,
+                pcs::matrix_weighted::whir::Proof<F, Ext, pcs::utils::hash::Digest512>,
+                pcs::matrix_weighted::whir::Proof<F, Ext, pcs::utils::hash::Digest512>,
+                pcs::matrix_weighted::whir::MultiRootProof<F, Ext, pcs::utils::hash::Digest512>,
             >,
             usize,
         ) = bincode::serde::decode_from_slice(&bytes, bincode::config::standard()).unwrap();
         assert_eq!(used, bytes.len());
         let t_verify = Instant::now();
-        classical::verify_gkr_zk::<F, E4, _>(&bundle, &expected, &statement, &decoded).unwrap();
+        classical::verify_gkr_zk::<F, Ext, _>(&bundle, &expected, &statement, &decoded).unwrap();
         (
             prove_s,
             bytes,
             t_verify.elapsed().as_secs_f64(),
-            "v14 LiftWHIR+LogUp-GKR+ZK",
+            "v14 LiftWHIR+LogUp-GKR+TrueZK",
         )
     } else {
         let t_prove = Instant::now();
-        let proof = classical::prove_gkr_with_statistics::<F, E4, _, _>(
+        let proof = classical::prove_gkr_with_statistics::<F, Ext, _, _>(
             &bundle,
             &setup,
             &statement,
@@ -213,16 +210,16 @@ fn main() {
         let (decoded, used): (
             classical::GkrProof<
                 F,
-                E4,
-                pcs::matrix_weighted::whir::Proof<F, E4, pcs::utils::hash::Digest512>,
-                pcs::matrix_weighted::whir::Proof<F, E4, pcs::utils::hash::Digest512>,
-                pcs::matrix_weighted::whir::MultiRootProof<F, E4, pcs::utils::hash::Digest512>,
+                Ext,
+                pcs::matrix_weighted::whir::Proof<F, Ext, pcs::utils::hash::Digest512>,
+                pcs::matrix_weighted::whir::Proof<F, Ext, pcs::utils::hash::Digest512>,
+                pcs::matrix_weighted::whir::MultiRootProof<F, Ext, pcs::utils::hash::Digest512>,
             >,
             usize,
         ) = bincode::serde::decode_from_slice(&bytes, bincode::config::standard()).unwrap();
         assert_eq!(used, bytes.len());
         let t_verify = Instant::now();
-        classical::verify_gkr::<F, E4, _>(&bundle, &expected, &statement, &decoded).unwrap();
+        classical::verify_gkr::<F, Ext, _>(&bundle, &expected, &statement, &decoded).unwrap();
         (
             prove_s,
             bytes,
@@ -248,8 +245,9 @@ fn main() {
     );
 
     println!(
-        "[Native WHIR PBS ({}, GoldilocksExtension4, B={}, t0={}, pow_bits={})] preprocess={:.2}s, prove={:.2}s, verify={:.2}s, proof_size={} bytes ({:.2} MiB), peak_rss={:.1} MiB",
+        "[Native WHIR PBS ({}, {}, B={}, t0={}, pow_bits={})] preprocess={:.2}s, prove={:.2}s, verify={:.2}s, proof_size={} bytes ({:.2} MiB), peak_rss={:.1} MiB",
         mode_label,
+        ext_label,
         blowup,
         queries,
         pow_bits,
@@ -260,4 +258,41 @@ fn main() {
         bytes.len() as f64 / (1024.0 * 1024.0),
         peak_rss_mib()
     );
+}
+
+fn main() {
+    let blowup = 4usize;
+    let use_johnson = std::env::args().any(|a| a == "--johnson");
+    let no_pow = std::env::args().any(|a| a == "--no-pow");
+    let use_zk = std::env::args().any(|a| a == "--zk");
+    let use_v12 = std::env::args().any(|a| a == "--v12");
+    let use_pq128 = std::env::args().any(|a| a == "--pq128");
+
+    if use_pq128 {
+        // Full 128-bit adaptive straight-line QROM (`refs/2025-2166.pdf`, Theorems 6.10 & 8.3):
+        // GoldilocksExtension6 (q = p^6 ~ 2^384), SHA-512, B=4, t0=332 => RBR <= 2^-271
+        // (Lean-verified `pq128Ext6_adaptive_pq_bcs_128` for t, w_FS, w_VC <= 2^128!).
+        run_benchmark::<E6>("GoldilocksExtension6-PQ128", 8, blowup, 332, 0, use_zk, use_v12);
+    } else {
+        // Lean-certified unconditional 128-bit classical ROM schedules:
+        // - Default: Beyond-Johnson (`2026-2056.pdf`, Prop. C.2) + 18-bit per-round SHA-512 PoW (`t0=108`)
+        // - --no-pow: Beyond-Johnson without PoW (`t0=124`)
+        // - --johnson: Johnson bound without PoW (`t0=146`)
+        let (queries, pow_bits) = if use_johnson {
+            (146usize, 0usize)
+        } else if no_pow {
+            (124usize, 0usize)
+        } else {
+            (108usize, 18usize)
+        };
+        run_benchmark::<E4>(
+            "GoldilocksExtension4",
+            4,
+            blowup,
+            queries,
+            pow_bits,
+            use_zk,
+            use_v12,
+        );
+    }
 }
