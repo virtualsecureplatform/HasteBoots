@@ -20,6 +20,8 @@ where
     type Hadamard;
     type Ntt;
     type Decomposition;
+    type Accumulator;
+    type Monomial;
     type KeySwitch;
     fn hadamard(
         trans: &mut Transcript<F>,
@@ -94,6 +96,35 @@ where
         Self::verify_decomposition(trans, cfg, sources[0], borrow, helper, digits[0], &proofs[0])?;
         Self::verify_decomposition(trans, cfg, sources[1], borrow, helper, digits[1], &proofs[1])
     }
+    fn accumulator(
+        trans: &mut Transcript<F>,
+        shape: &acc::Shape,
+        initial: &[F],
+        final_acc: &[F],
+        sources: &[&CanonicalProverOracle<'_, F, H, P>],
+    ) -> Result<Self::Accumulator, Error>;
+    fn verify_accumulator(
+        trans: &mut Transcript<F>,
+        shape: &acc::Shape,
+        initial: &[F],
+        final_acc: &[F],
+        sources: &[CanonicalVerifierOracle<'_, H::Output, P>],
+        proof: &Self::Accumulator,
+    ) -> Result<(), Error>;
+    fn monomial<R: Rng + CryptoRng>(
+        trans: &mut Transcript<F>,
+        plan: &mono::Plan,
+        evaluation_parameters: &P,
+        coefficients: &[&CanonicalProverOracle<'_, F, H, P>],
+        rng: &mut R,
+    ) -> Result<Self::Monomial, Error>;
+    fn verify_monomial(
+        trans: &mut Transcript<F>,
+        plan: &mono::Plan,
+        evaluation_parameters: &P,
+        coefficients: &[CanonicalVerifierOracle<'_, H::Output, P>],
+        proof: &Self::Monomial,
+    ) -> Result<(), Error>;
     fn key_switch<R: Rng + CryptoRng>(
         trans: &mut Transcript<F>,
         pp: &final_stage::Parameters<'_, P>,
@@ -131,6 +162,8 @@ macro_rules! backend {
             type Hadamard = relation::CanonicalRelationProof<F, P::SingleProof>;
             type Ntt = Vec<ntt::CanonicalProof<F, P::BatchProof>>;
             type Decomposition = $radix::Proof<F, EF, H::Output, P::SingleProof, P::BatchProof>;
+            type Accumulator = acc::CanonicalProof<F, P::BatchProof>;
+            type Monomial = mono::canonical::Proof<F, H::Output, P::BatchProof, P::SingleProof>;
             type KeySwitch = $key::Proof<F, EF, H::Output, P::SingleProof, P::BatchProof>;
             fn hadamard(
                 trans: &mut Transcript<F>,
@@ -210,6 +243,59 @@ macro_rules! backend {
                 $radix::verify::<F, EF, H, P>(trans, cfg, source, borrow, helper, digits, proof)
                     .map_err(convert)
             }
+            fn accumulator(
+                trans: &mut Transcript<F>,
+                shape: &acc::Shape,
+                initial: &[F],
+                final_acc: &[F],
+                sources: &[&CanonicalProverOracle<'_, F, H, P>],
+            ) -> Result<Self::Accumulator, Error> {
+                acc::prove_canonical::<F, H, P>(trans, shape, initial, final_acc, sources)
+                    .map_err(convert)
+            }
+            fn verify_accumulator(
+                trans: &mut Transcript<F>,
+                shape: &acc::Shape,
+                initial: &[F],
+                final_acc: &[F],
+                sources: &[CanonicalVerifierOracle<'_, H::Output, P>],
+                proof: &Self::Accumulator,
+            ) -> Result<(), Error> {
+                acc::verify_canonical::<F, H, P>(trans, shape, initial, final_acc, sources, proof)
+                    .map_err(convert)
+            }
+            fn monomial<R: Rng + CryptoRng>(
+                trans: &mut Transcript<F>,
+                plan: &mono::Plan,
+                evaluation_parameters: &P,
+                coefficients: &[&CanonicalProverOracle<'_, F, H, P>],
+                rng: &mut R,
+            ) -> Result<Self::Monomial, Error> {
+                mono::canonical::prove::<F, H, P, R>(
+                    trans,
+                    plan,
+                    evaluation_parameters,
+                    coefficients,
+                    rng,
+                )
+                .map_err(convert)
+            }
+            fn verify_monomial(
+                trans: &mut Transcript<F>,
+                plan: &mono::Plan,
+                evaluation_parameters: &P,
+                coefficients: &[CanonicalVerifierOracle<'_, H::Output, P>],
+                proof: &Self::Monomial,
+            ) -> Result<(), Error> {
+                mono::canonical::verify::<F, H, P>(
+                    trans,
+                    plan,
+                    evaluation_parameters,
+                    coefficients,
+                    proof,
+                )
+                .map_err(convert)
+            }
             fn key_switch<R: Rng + CryptoRng>(
                 trans: &mut Transcript<F>,
                 pp: &final_stage::Parameters<'_, P>,
@@ -276,6 +362,8 @@ where
     type Hadamard = relation::BatchedCanonicalRelationProof<F, P::MultiRootProof>;
     type Ntt = ntt::BatchedCanonicalProof<F, P::MultiRootProof>;
     type Decomposition = gkr_radix::Proof<F, EF, H::Output, P::MultiRootProof>;
+    type Accumulator = acc::BatchedCanonicalProof<F, P::MultiRootProof>;
+    type Monomial = mono::canonical::BatchedProof<F, H::Output, P::MultiRootProof>;
     type KeySwitch =
         gkr_key::Proof<F, EF, H::Output, P::SingleProof, P::BatchProof, P::MultiRootProof>;
     fn hadamard(
@@ -373,6 +461,59 @@ where
         gkr_radix::verify_pair::<F, EF, H, P>(trans, cfg, sources, borrow, helper, digits, &proofs[0])
             .map_err(convert)
     }
+    fn accumulator(
+        trans: &mut Transcript<F>,
+        shape: &acc::Shape,
+        initial: &[F],
+        final_acc: &[F],
+        sources: &[&CanonicalProverOracle<'_, F, H, P>],
+    ) -> Result<Self::Accumulator, Error> {
+        acc::prove_batched_canonical::<F, H, P>(trans, shape, initial, final_acc, sources)
+            .map_err(convert)
+    }
+    fn verify_accumulator(
+        trans: &mut Transcript<F>,
+        shape: &acc::Shape,
+        initial: &[F],
+        final_acc: &[F],
+        sources: &[CanonicalVerifierOracle<'_, H::Output, P>],
+        proof: &Self::Accumulator,
+    ) -> Result<(), Error> {
+        acc::verify_batched_canonical::<F, H, P>(trans, shape, initial, final_acc, sources, proof)
+            .map_err(convert)
+    }
+    fn monomial<R: Rng + CryptoRng>(
+        trans: &mut Transcript<F>,
+        plan: &mono::Plan,
+        evaluation_parameters: &P,
+        coefficients: &[&CanonicalProverOracle<'_, F, H, P>],
+        rng: &mut R,
+    ) -> Result<Self::Monomial, Error> {
+        mono::canonical::prove_batched::<F, H, P, R>(
+            trans,
+            plan,
+            evaluation_parameters,
+            coefficients,
+            rng,
+        )
+        .map_err(convert)
+    }
+    fn verify_monomial(
+        trans: &mut Transcript<F>,
+        plan: &mono::Plan,
+        evaluation_parameters: &P,
+        coefficients: &[CanonicalVerifierOracle<'_, H::Output, P>],
+        proof: &Self::Monomial,
+    ) -> Result<(), Error> {
+        mono::canonical::verify_batched::<F, H, P>(
+            trans,
+            plan,
+            evaluation_parameters,
+            coefficients,
+            proof,
+        )
+        .map_err(convert)
+    }
     fn key_switch<R: Rng + CryptoRng>(
         trans: &mut Transcript<F>,
         pp: &final_stage::Parameters<'_, P>,
@@ -416,6 +557,8 @@ where
     type Hadamard = relation::BatchedCanonicalRelationProof<F, P::MultiRootProof>;
     type Ntt = ntt::BatchedCanonicalProof<F, P::MultiRootProof>;
     type Decomposition = gkr_radix::ZkProof<F, EF, H::Output, P::MultiRootProof>;
+    type Accumulator = acc::BatchedCanonicalProof<F, P::MultiRootProof>;
+    type Monomial = mono::canonical::BatchedProof<F, H::Output, P::MultiRootProof>;
     type KeySwitch =
         gkr_key::ZkProof<F, EF, H::Output, P::SingleProof, P::BatchProof, P::MultiRootProof>;
     fn hadamard(
@@ -514,6 +657,59 @@ where
         }
         gkr_radix::verify_pair_zk::<F, EF, H, P>(
             trans, cfg, sources, borrow, helper, digits, &proofs[0],
+        )
+        .map_err(convert)
+    }
+    fn accumulator(
+        trans: &mut Transcript<F>,
+        shape: &acc::Shape,
+        initial: &[F],
+        final_acc: &[F],
+        sources: &[&CanonicalProverOracle<'_, F, H, P>],
+    ) -> Result<Self::Accumulator, Error> {
+        acc::prove_batched_canonical::<F, H, P>(trans, shape, initial, final_acc, sources)
+            .map_err(convert)
+    }
+    fn verify_accumulator(
+        trans: &mut Transcript<F>,
+        shape: &acc::Shape,
+        initial: &[F],
+        final_acc: &[F],
+        sources: &[CanonicalVerifierOracle<'_, H::Output, P>],
+        proof: &Self::Accumulator,
+    ) -> Result<(), Error> {
+        acc::verify_batched_canonical::<F, H, P>(trans, shape, initial, final_acc, sources, proof)
+            .map_err(convert)
+    }
+    fn monomial<R: Rng + CryptoRng>(
+        trans: &mut Transcript<F>,
+        plan: &mono::Plan,
+        evaluation_parameters: &P,
+        coefficients: &[&CanonicalProverOracle<'_, F, H, P>],
+        rng: &mut R,
+    ) -> Result<Self::Monomial, Error> {
+        mono::canonical::prove_batched::<F, H, P, R>(
+            trans,
+            plan,
+            evaluation_parameters,
+            coefficients,
+            rng,
+        )
+        .map_err(convert)
+    }
+    fn verify_monomial(
+        trans: &mut Transcript<F>,
+        plan: &mono::Plan,
+        evaluation_parameters: &P,
+        coefficients: &[CanonicalVerifierOracle<'_, H::Output, P>],
+        proof: &Self::Monomial,
+    ) -> Result<(), Error> {
+        mono::canonical::verify_batched::<F, H, P>(
+            trans,
+            plan,
+            evaluation_parameters,
+            coefficients,
+            proof,
         )
         .map_err(convert)
     }

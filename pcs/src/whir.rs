@@ -11,6 +11,7 @@ use crate::utils::{
 };
 use algebra::{AbstractExtensionField, Field, NTTField};
 use helper::{FiatShamirTranscript, Transcript};
+use rand::{CryptoRng, Rng, SeedableRng};
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 use std::marker::PhantomData;
@@ -3580,6 +3581,10 @@ pub struct LiftParameters<F, E> {
     pub num_rows: usize,
     /// Inner WHIR parameters for each `2^{row_vars}` row (`k_0 = 3`, `k_{i>=1} = 5`).
     pub inner: Parameters<F, E>,
+    /// Number of uniform random high-degree RS blinding coefficients `X^{2^{row_vars}} * R_i(X)`
+    /// per row (`refs/2026-391.pdf` Lemma 3.29 + `refs/2026-683.pdf` VEIL Sec. 1.2).
+    /// `0` disables ZK blinding; nonzero keeps the exact same RS domain size with 0% doubling.
+    pub zk_tail_len: usize,
 }
 
 impl<F, E> LiftParameters<F, E>
@@ -3613,7 +3618,20 @@ where
             lift_vars,
             num_rows,
             inner,
+            zk_tail_len: 0,
         })
+    }
+
+    /// Enable VEIL/CFW26 zero-overhead `q`-query ZK-RS blinding (`X^{2^{row_vars}} * R_i(X)`
+    /// with `deg(R_i) < zk_tail_len`) inside the existing RS codeword domain.
+    pub fn with_zk_tail(mut self, zk_tail_len: usize) -> Result<Self, Error> {
+        let row_len = 1usize << self.inner.num_vars;
+        let domain_len = self.inner.domain_len(0);
+        if row_len + zk_tail_len > domain_len {
+            return Err(Error("LiftWHIR zk_tail_len exceeds RS domain"));
+        }
+        self.zk_tail_len = zk_tail_len;
+        Ok(self)
     }
 
     /// Enable per-round Fiat-Shamir PoW grinding (`pow_bits` leading zero bits on SHA-512).
@@ -3654,6 +3672,8 @@ pub struct LiftState<F, E, H: Hash + Send + Sync> {
     pub bound_root: H::Output,
     /// Parameter digest bound at commit time.
     pub context: H::Output,
+    /// Per-row random blinding tail coefficients `R_i[0..zk_tail_len]` (empty when non-ZK).
+    pub zk_tails: Vec<Vec<F>>,
 }
 
 impl<F, E, H: Hash + Send + Sync> LiftState<F, E, H> {
@@ -3701,6 +3721,46 @@ fn hash_lift_column_leaf<F: Serialize, H: Hash>(
     flat_values: &[F],
 ) -> H::Output {
     hash_value_fixed::<H, _>(&(b"LWH1", context, block_idx as u64, flat_values))
+}
+
+#[inline]
+fn pow_ext<F: Field, E: AbstractExtensionField<F>>(mut base: E, mut exp: usize) -> E {
+    let mut acc = E::one();
+    while exp > 0 {
+        if exp & 1 == 1 {
+            acc *= base;
+        }
+        base *= base;
+        exp >>= 1;
+    }
+    acc
+}
+
+#[inline]
+fn eval_poly_base_at_ext<F: Field, E: AbstractExtensionField<F>>(coeffs: &[F], x: E) -> E {
+    let mut acc = E::zero();
+    for &c in coeffs.iter().rev() {
+        acc = acc * x + c;
+    }
+    acc
+}
+
+#[inline]
+fn eval_poly_ext_at_ext<F: Field, E: AbstractExtensionField<F>>(coeffs: &[E], x: E) -> E {
+    let mut acc = E::zero();
+    for &c in coeffs.iter().rev() {
+        acc = acc * x + c;
+    }
+    acc
+}
+
+#[inline]
+fn eval_poly_ext_at_base<F: Field, E: AbstractExtensionField<F>>(coeffs: &[E], x: F) -> E {
+    let mut acc = E::zero();
+    for &c in coeffs.iter().rev() {
+        acc = acc * x + c;
+    }
+    acc
 }
 
 fn derive_lift_deep_alpha<F, E, H>(context: &H::Output, tree_root: &H::Output) -> E
@@ -3758,6 +3818,22 @@ where
     E: AbstractExtensionField<F> + Serialize,
     H: Hash + Send + Sync,
 {
+    lift_commit_with_rng::<F, E, H, rand::rngs::StdRng>(params, evals, None)
+}
+
+/// Commit a `2^{total_vars}` base-field polynomial using LiftWHIR with optional VEIL/CFW26
+/// `q`-query ZK-RS blinding (`params.zk_tail_len > 0`).
+pub fn lift_commit_with_rng<F, E, H, R>(
+    params: &LiftParameters<F, E>,
+    evals: Vec<F>,
+    rng: Option<&mut R>,
+) -> Result<(Commitment<H::Output>, LiftState<F, E, H>), Error>
+where
+    F: NTTField + Serialize,
+    E: AbstractExtensionField<F> + Serialize,
+    H: Hash + Send + Sync,
+    R: Rng + CryptoRng,
+{
     let expected_len = 1usize << params.total_vars;
     if evals.len() != expected_len {
         return Err(Error("LiftWHIR evaluation length mismatch"));
@@ -3766,16 +3842,49 @@ where
     let row_len = 1usize << params.inner.num_vars;
     let row_domain_len = params.inner.domain_len(0);
     let row_root = params.inner.domain_root;
+    let q = params.zk_tail_len;
+    let base_seed: Option<[u8; 32]> = if q > 0 {
+        let rng = rng.ok_or(Error("LiftWHIR zk_tail_len > 0 requires cryptographic RNG"))?;
+        let mut s = [0u8; 32];
+        rng.fill_bytes(&mut s);
+        Some(s)
+    } else {
+        None
+    };
 
     // Encode all `m = num_rows` rows in parallel using L3-resident in-place `concrete-ntt`.
-    let row_codewords: Vec<Vec<F>> = evals
+    let encoded: Vec<(Vec<F>, Vec<F>)> = evals
         .par_chunks_exact(row_len)
-        .map(|row| {
-            let mut coeffs = row.to_vec();
+        .enumerate()
+        .map(|(row_idx, row)| {
+            let mut coeffs = Vec::with_capacity(row_len + q);
+            coeffs.extend_from_slice(row);
             evals_to_monomial_coeffs(&mut coeffs);
-            fft_bit_reversed_ntt_staged(&coeffs, row_domain_len, row_root, 0)
+            let mut tail = Vec::new();
+            if let Some(seed) = base_seed {
+                let mut row_seed = seed;
+                let tag = (row_idx as u64).to_le_bytes();
+                for i in 0..8 {
+                    row_seed[i] ^= tag[i];
+                }
+                let mut row_rng = rand::rngs::StdRng::from_seed(row_seed);
+                tail = Vec::with_capacity(q);
+                for _ in 0..q {
+                    let rv: u64 = row_rng.random();
+                    let fv = F::from(rv as usize);
+                    tail.push(fv);
+                    coeffs.push(fv);
+                }
+            }
+            let cw = fft_bit_reversed_ntt_staged(&coeffs, row_domain_len, row_root, 0);
+            (cw, tail)
         })
         .collect();
+    let (row_codewords, zk_tails): (Vec<Vec<F>>, Vec<Vec<F>>) = if q > 0 {
+        encoded.into_iter().unzip()
+    } else {
+        (encoded.into_iter().map(|(cw, _)| cw).collect(), Vec::new())
+    };
 
     let k0 = params.inner.folding_factors[0];
     let block_size = 1usize << k0;
@@ -3853,9 +3962,21 @@ where
     tree.generate(&leaves);
 
     let deep_alpha = derive_lift_deep_alpha::<F, E, H>(&context, &tree.root);
+    let alpha_row_pow = if q > 0 {
+        pow_ext::<F, E>(deep_alpha, row_len)
+    } else {
+        E::zero()
+    };
     let deep_evals: Vec<E> = evals
         .par_chunks_exact(row_len)
-        .map(|row| eval_multilinear_at_pow_base::<F, E>(row, deep_alpha, params.inner.num_vars))
+        .enumerate()
+        .map(|(r, row)| {
+            let mut v = eval_multilinear_at_pow_base::<F, E>(row, deep_alpha, params.inner.num_vars);
+            if q > 0 {
+                v += alpha_row_pow * eval_poly_base_at_ext::<F, E>(&zk_tails[r], deep_alpha);
+            }
+            v
+        })
         .collect();
     let bound_root = compute_lift_bound_root::<E, H>(&context, &tree.root, &deep_evals);
 
@@ -3871,6 +3992,7 @@ where
             deep_evals,
             bound_root,
             context,
+            zk_tails,
         },
     ))
 }
@@ -3887,13 +4009,29 @@ where
     E: AbstractExtensionField<F> + Serialize,
     H: Hash + Send + Sync,
 {
+    lift_commit_group_with_rng::<F, E, H, rand::rngs::StdRng>(params, evals_list, None)
+}
+
+/// Commit `G` polynomials into ONE joint LiftWHIR SHA-512 Merkle tree with optional VEIL/CFW26
+/// `q`-query ZK-RS blinding (`params.zk_tail_len > 0`).
+pub fn lift_commit_group_with_rng<F, E, H, R>(
+    params: &LiftParameters<F, E>,
+    evals_list: Vec<Vec<F>>,
+    rng: Option<&mut R>,
+) -> Result<(Vec<Commitment<H::Output>>, Vec<LiftState<F, E, H>>), Error>
+where
+    F: NTTField + Serialize,
+    E: AbstractExtensionField<F> + Serialize,
+    H: Hash + Send + Sync,
+    R: Rng + CryptoRng,
+{
     let group_size = evals_list.len();
     if group_size == 0 {
         return Err(Error("empty LiftWHIR group commit"));
     }
     if group_size == 1 {
         let evals = evals_list.into_iter().next().unwrap();
-        let (c, s) = lift_commit::<F, E, H>(params, evals)?;
+        let (c, s) = lift_commit_with_rng::<F, E, H, R>(params, evals, rng)?;
         return Ok((vec![c], vec![s]));
     }
     let expected_len = 1usize << params.total_vars;
@@ -3908,18 +4046,50 @@ where
     let row_root = params.inner.domain_root;
     let num_rows = params.num_rows;
     let total_rows = group_size * num_rows;
+    let q = params.zk_tail_len;
+    let base_seed: Option<[u8; 32]> = if q > 0 {
+        let rng = rng.ok_or(Error("LiftWHIR group zk_tail_len > 0 requires cryptographic RNG"))?;
+        let mut s = [0u8; 32];
+        rng.fill_bytes(&mut s);
+        Some(s)
+    } else {
+        None
+    };
 
     // Encode all `G * m` rows in parallel using L3-resident in-place `concrete-ntt`.
-    let flat_codewords: Vec<Vec<F>> = (0..total_rows)
+    let encoded: Vec<(Vec<F>, Vec<F>)> = (0..total_rows)
         .into_par_iter()
         .map(|idx| {
             let g = idx / num_rows;
             let r = idx % num_rows;
-            let mut coeffs = evals_list[g][r * row_len..(r + 1) * row_len].to_vec();
+            let mut coeffs = Vec::with_capacity(row_len + q);
+            coeffs.extend_from_slice(&evals_list[g][r * row_len..(r + 1) * row_len]);
             evals_to_monomial_coeffs(&mut coeffs);
-            fft_bit_reversed_ntt_staged(&coeffs, row_domain_len, row_root, 0)
+            let mut tail = Vec::new();
+            if let Some(seed) = base_seed {
+                let mut row_seed = seed;
+                let tag = (idx as u64).to_le_bytes();
+                for i in 0..8 {
+                    row_seed[i] ^= tag[i];
+                }
+                let mut row_rng = rand::rngs::StdRng::from_seed(row_seed);
+                tail = Vec::with_capacity(q);
+                for _ in 0..q {
+                    let rv: u64 = row_rng.random();
+                    let fv = F::from(rv as usize);
+                    tail.push(fv);
+                    coeffs.push(fv);
+                }
+            }
+            let cw = fft_bit_reversed_ntt_staged(&coeffs, row_domain_len, row_root, 0);
+            (cw, tail)
         })
         .collect();
+    let (flat_codewords, flat_tails): (Vec<Vec<F>>, Vec<Vec<F>>) = if q > 0 {
+        encoded.into_iter().unzip()
+    } else {
+        (encoded.into_iter().map(|(cw, _)| cw).collect(), Vec::new())
+    };
 
     let k0 = params.inner.folding_factors[0];
     let block_size = 1usize << k0;
@@ -3998,21 +4168,36 @@ where
     let shared_tree = Arc::new(tree);
 
     let deep_alpha = derive_lift_deep_alpha::<F, E, H>(&context, &tree_root);
+    let alpha_row_pow = if q > 0 {
+        pow_ext::<F, E>(deep_alpha, row_len)
+    } else {
+        E::zero()
+    };
     let flat_deep: Vec<E> = (0..total_rows)
         .into_par_iter()
         .map(|idx| {
             let g = idx / num_rows;
             let r = idx % num_rows;
             let row = &evals_list[g][r * row_len..(r + 1) * row_len];
-            eval_multilinear_at_pow_base::<F, E>(row, deep_alpha, params.inner.num_vars)
+            let mut v = eval_multilinear_at_pow_base::<F, E>(row, deep_alpha, params.inner.num_vars);
+            if q > 0 {
+                v += alpha_row_pow * eval_poly_base_at_ext::<F, E>(&flat_tails[idx], deep_alpha);
+            }
+            v
         })
         .collect();
 
     let mut cw_iter = flat_codewords.into_iter();
+    let mut tail_iter = flat_tails.into_iter();
     let mut comms = Vec::with_capacity(group_size);
     let mut states = Vec::with_capacity(group_size);
     for (g, evals) in evals_list.into_iter().enumerate() {
         let row_codewords: Vec<Vec<F>> = (0..num_rows).map(|_| cw_iter.next().unwrap()).collect();
+        let zk_tails: Vec<Vec<F>> = if q > 0 {
+            (0..num_rows).map(|_| tail_iter.next().unwrap()).collect()
+        } else {
+            Vec::new()
+        };
         let deep_evals = flat_deep[g * num_rows..(g + 1) * num_rows].to_vec();
         let bound_root = compute_lift_bound_root_for::<E, H>(
             &context,
@@ -4032,6 +4217,7 @@ where
             deep_evals,
             bound_root,
             context,
+            zk_tails,
         });
     }
     Ok((comms, states))
@@ -4598,6 +4784,25 @@ where
 /// Multi-root batched LiftWHIR opening proof sharing one inner WHIR folding chain
 /// across `R` LiftWHIR tables (`R * m` total base-field rows), automatically collapsing
 /// shared joint-tree groups to ONE deduplicated Merkle multiproof per shared tree.
+/// VEIL (`refs/2026-683.pdf` Sec. 1.2) + CFW26 (`refs/2026-391.pdf` Lemma 3.29) opening mask
+/// attached to `LiftMultiRootProof` when `params.zk_tail_len > 0` (0% NTT / Merkle doubling).
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct LiftZkOpening<F, E, O> {
+    /// Merkle root of the fresh 1-row random VEIL mask (`M_mask + X^{row_len} * R_mask`).
+    pub mask_tree_root: O,
+    /// Linear claim `<M_mask, row_weights>` bound before `row_challenges`.
+    pub mask_eval_claim: E,
+    /// Blinded DEEP evaluation `M_mask(alpha) + alpha^{row_len} * R_mask(alpha)` bound before `row_challenges`.
+    pub mask_deep_eval: E,
+    /// Blinded combined tail `R_mask + sum_{t,i} r_{t,i} * R_{t,i}` (degree `< zk_tail_len`).
+    pub combined_tail: Vec<E>,
+    /// Opened 1-row mask coset blocks at Round-0 `unique_indices`.
+    pub mask_column_values: Vec<Vec<F>>,
+    /// Merkle multiproof for `mask_column_values` against `mask_tree_root`.
+    pub mask_multiproof: MerkleMultiProof<O>,
+}
+
+/// Multi-root batched LiftWHIR proof across `R` tables sharing one `row_weights` vector.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct LiftMultiRootProof<F, E, O> {
     /// Raw Merkle tree roots for each committed LiftWHIR table.
@@ -4624,6 +4829,8 @@ pub struct LiftMultiRootProof<F, E, O> {
     pub final_ext_openings: Vec<ExtBlockOpening<E, O>>,
     /// Proof-of-work nonce binding Round 0.
     pub pow_nonce: u64,
+    /// Optional VEIL/CFW26 zero-overhead ZK opening mask (`Some` iff `params.zk_tail_len > 0`).
+    pub zk_opening: Option<LiftZkOpening<F, E, O>>,
 }
 
 /// Group tables by shared `(tree_root, group_size)` in deterministic first-seen order,
@@ -4722,6 +4929,12 @@ where
         ),
     );
     let batch_deep_alpha = sample_ext_challenge::<F, E>(transcript, b"LiftWHIR batch DEEP alpha");
+    let q = params.zk_tail_len;
+    let batch_alpha_row_pow = if q > 0 {
+        pow_ext::<F, E>(batch_deep_alpha, row_len)
+    } else {
+        E::zero()
+    };
 
     let flat_deep: Vec<E> = (0..num_tables * num_rows)
         .into_par_iter()
@@ -4729,7 +4942,13 @@ where
             let t = idx / num_rows;
             let i = idx % num_rows;
             let row = &states[t].evals[i * row_len..(i + 1) * row_len];
-            eval_multilinear_at_pow_base::<F, E>(row, batch_deep_alpha, params.inner.num_vars)
+            let mut v =
+                eval_multilinear_at_pow_base::<F, E>(row, batch_deep_alpha, params.inner.num_vars);
+            if q > 0 {
+                v += batch_alpha_row_pow
+                    * eval_poly_base_at_ext::<F, E>(&states[t].zk_tails[i], batch_deep_alpha);
+            }
+            v
         })
         .collect();
     let batch_deep_evals: Vec<Vec<E>> = flat_deep
@@ -4738,20 +4957,134 @@ where
         .collect();
 
     transcript.append_message(b"LiftWHIR batch DEEP evals", &batch_deep_evals);
+
+    // Optional VEIL/CFW26 1-row random mask (`M_mask + X^{row_len} * R_mask`) committed BEFORE
+    // `row_challenges` so the combined polynomial and combined tail are 100% uniform.
+    let zk_mask_state = if q > 0 {
+        if states.iter().any(|s| s.zk_tails.len() != num_rows) {
+            return Err(Error("LiftWHIR state missing zk_tails"));
+        }
+        let mut mask_rng = rand::rng();
+        let mut mask_msg = Vec::with_capacity(row_len);
+        for _ in 0..row_len {
+            let rv: u64 = mask_rng.random();
+            mask_msg.push(F::from(rv as usize));
+        }
+        let mut mask_tail = Vec::with_capacity(q);
+        for _ in 0..q {
+            let rv: u64 = mask_rng.random();
+            mask_tail.push(F::from(rv as usize));
+        }
+        let mut coeffs = Vec::with_capacity(row_len + q);
+        coeffs.extend_from_slice(&mask_msg);
+        evals_to_monomial_coeffs(&mut coeffs);
+        coeffs.extend_from_slice(&mask_tail);
+        let row_domain_len = params.inner.domain_len(0);
+        let mask_cw =
+            fft_bit_reversed_ntt_staged(&coeffs, row_domain_len, params.inner.domain_root, 0);
+        let k0 = params.inner.folding_factors[0];
+        let block_size = 1usize << k0;
+        let num_blocks = row_domain_len / block_size;
+        let mask_leaves: Vec<H::Output> = if num_blocks >= 8 && num_blocks % 8 == 0 {
+            let cfg = bincode::config::standard().with_fixed_int_encoding();
+            let est_bytes = 128 + block_size * 16;
+            let mut out = vec![H::Output::default(); num_blocks];
+            out.par_chunks_exact_mut(8).enumerate().for_each_init(
+                || std::array::from_fn::<Vec<u8>, 8, _>(|_| vec![0u8; est_bytes]),
+                |bufs, (group_idx, dst)| {
+                    let mut used_lens = [0usize; 8];
+                    for lane in 0..8 {
+                        let block_idx = group_idx * 8 + lane;
+                        let start = block_idx * block_size;
+                        let payload = (
+                            b"LWH1",
+                            &context,
+                            block_idx as u64,
+                            &mask_cw[start..start + block_size],
+                        );
+                        match bincode::serde::encode_into_slice(&payload, &mut bufs[lane], cfg) {
+                            Ok(n) => used_lens[lane] = n,
+                            Err(_) => {
+                                bufs[lane] = bincode::serde::encode_to_vec(&payload, cfg)
+                                    .expect("LiftWHIR mask leaf serialization");
+                                used_lens[lane] = bufs[lane].len();
+                            }
+                        }
+                    }
+                    let common_len = used_lens[0];
+                    if used_lens.iter().all(|&l| l == common_len) {
+                        let refs: [&[u8]; 8] =
+                            std::array::from_fn(|lane| &bufs[lane][..common_len]);
+                        dst.copy_from_slice(&H::hash_8x(refs));
+                    } else {
+                        for lane in 0..8 {
+                            let mut h = H::new();
+                            h.update_hash_value(&bufs[lane][..used_lens[lane]]);
+                            dst[lane] = h.output_reset();
+                        }
+                    }
+                },
+            );
+            out
+        } else {
+            (0..num_blocks)
+                .into_par_iter()
+                .map(|block_idx| {
+                    let start = block_idx * block_size;
+                    hash_lift_column_leaf::<F, H>(
+                        &context,
+                        block_idx,
+                        &mask_cw[start..start + block_size],
+                    )
+                })
+                .collect()
+        };
+        let mut mask_tree = MerkleTree::<H>::new();
+        mask_tree.generate(&mask_leaves);
+        let mask_eval_claim: E = mask_msg
+            .par_iter()
+            .zip(row_weights.par_iter())
+            .map(|(&m, &w)| w * m)
+            .reduce(E::zero, |a, b| a + b);
+        let mask_deep_eval =
+            eval_multilinear_at_pow_base::<F, E>(&mask_msg, batch_deep_alpha, params.inner.num_vars)
+                + batch_alpha_row_pow * eval_poly_base_at_ext::<F, E>(&mask_tail, batch_deep_alpha);
+        transcript.append_message(
+            b"LiftWHIR VEIL ZK mask commit v1",
+            &(mask_tree.root, mask_eval_claim, mask_deep_eval),
+        );
+        Some((
+            mask_msg,
+            mask_tail,
+            mask_cw,
+            mask_tree,
+            mask_eval_claim,
+            mask_deep_eval,
+        ))
+    } else {
+        None
+    };
+
     let row_challenges: Vec<E> = (0..num_tables * num_rows)
         .map(|_| transcript.get_challenge(b"LiftWHIR multi-root row fold r"))
         .collect();
     let deep_gamma: E = transcript.get_challenge(b"LiftWHIR DEEP batch gamma");
 
-    // Cache-friendly tiled folding of all `R * m` base-field rows into one extension polynomial.
+    // Cache-friendly tiled folding of all `R * m` base-field rows (+ optional VEIL mask row).
     let mut f_evals = vec![E::zero(); row_len];
     let tile = 256usize.min(row_len).max(1);
+    let mask_msg_ref = zk_mask_state.as_ref().map(|s| s.0.as_slice());
     f_evals
         .par_chunks_mut(tile)
         .enumerate()
         .for_each(|(tile_idx, out)| {
             let j_start = tile_idx * tile;
             let len = out.len();
+            if let Some(m) = mask_msg_ref {
+                for (dst, &val) in out.iter_mut().zip(&m[j_start..j_start + len]) {
+                    *dst = E::from_base(val);
+                }
+            }
             for (t, st) in states.iter().enumerate() {
                 for i in 0..num_rows {
                     let r = row_challenges[t * num_rows + i];
@@ -4763,20 +5096,43 @@ where
             }
         });
 
+    let combined_tail: Vec<E> = if let Some((_, mask_tail, _, _, _, _)) = &zk_mask_state {
+        let tail: Vec<E> = (0..q)
+            .into_par_iter()
+            .map(|k| {
+                let mut acc = E::from_base(mask_tail[k]);
+                for (t, st) in states.iter().enumerate() {
+                    for i in 0..num_rows {
+                        acc += row_challenges[t * num_rows + i] * st.zk_tails[i][k];
+                    }
+                }
+                acc
+            })
+            .collect();
+        transcript.append_message(b"LiftWHIR VEIL ZK combined tail v1", &tail);
+        tail
+    } else {
+        Vec::new()
+    };
+
     add_pow_eq_table(
         &mut row_weights,
         batch_deep_alpha,
         params.inner.num_vars,
         deep_gamma,
     );
-    let mut y_eval = E::zero();
-    let mut y_deep = E::zero();
+    let mut y_eval = zk_mask_state.as_ref().map_or(E::zero(), |s| s.4);
+    let mut y_deep = zk_mask_state.as_ref().map_or(E::zero(), |s| s.5);
     for t in 0..num_tables {
         for i in 0..num_rows {
             let r = row_challenges[t * num_rows + i];
             y_eval += r * row_eval_claims[t][i];
             y_deep += r * batch_deep_evals[t][i];
         }
+    }
+    if q > 0 {
+        y_deep -=
+            batch_alpha_row_pow * eval_poly_ext_at_ext::<F, E>(&combined_tail, batch_deep_alpha);
     }
     let mut sigma = y_eval + deep_gamma * y_deep;
 
@@ -4789,6 +5145,8 @@ where
     let num_rounds = inner.num_rounds();
     let mut column_values: Vec<Vec<Vec<F>>> = Vec::new();
     let mut column_multiproofs: Vec<MerkleMultiProof<H::Output>> = Vec::new();
+    let mut zk_mask_col_values: Vec<Vec<F>> = Vec::new();
+    let mut zk_mask_multiproof: Option<MerkleMultiProof<H::Output>> = None;
     let mut rounds = Vec::with_capacity(num_rounds.saturating_sub(1));
     let mut prev_ext_codeword: Option<Vec<E>> = None;
     let mut prev_ext_tree: Option<MerkleTree<H>> = None;
@@ -4854,11 +5212,27 @@ where
                 .par_iter()
                 .map(|(_, members)| states[members[0]].tree.query_multi(&unique_indices))
                 .collect();
+            if let Some((_, _, mask_cw, mask_tree, _, _)) = &zk_mask_state {
+                zk_mask_col_values = unique_indices
+                    .iter()
+                    .map(|&block_idx| {
+                        let start = block_idx * prev_block_size;
+                        mask_cw[start..start + prev_block_size].to_vec()
+                    })
+                    .collect();
+                zk_mask_multiproof = Some(mask_tree.query_multi(&unique_indices));
+            }
+            let prev_domain_mask = (1usize << prev_domain_bits) - 1;
             let folded_unique: Vec<E> = unique_indices
                 .par_iter()
                 .enumerate()
                 .map(|(u_pos, &block_idx)| {
                     let mut combined = vec![E::zero(); prev_block_size];
+                    if q > 0 {
+                        for (dst, &mv) in combined.iter_mut().zip(&zk_mask_col_values[u_pos]) {
+                            *dst = E::from_base(mv);
+                        }
+                    }
                     for t in 0..num_tables {
                         let flat = &column_values[t][u_pos];
                         for i in 0..num_rows {
@@ -4867,6 +5241,19 @@ where
                             for (dst, &val) in combined.iter_mut().zip(slice) {
                                 *dst += r * val;
                             }
+                        }
+                    }
+                    if q > 0 {
+                        for j in 0..prev_block_size {
+                            let global_idx = (block_idx << prev_k) | j;
+                            let exp = bit_reverse_index(global_idx, prev_domain_bits);
+                            let x = pow_u64(prev_omega, exp as u64);
+                            let x_pow = pow_u64(
+                                prev_omega,
+                                ((exp * row_len) & prev_domain_mask) as u64,
+                            );
+                            let tail_val = eval_poly_ext_at_base::<F, E>(&combined_tail, x);
+                            combined[j] -= tail_val * x_pow;
                         }
                     }
                     fold_block_ext(
@@ -4995,6 +5382,19 @@ where
         }
     }
 
+    let zk_opening = zk_mask_state.map(|(_, _, _, mask_tree, mask_eval_claim, mask_deep_eval)| {
+        LiftZkOpening {
+            mask_tree_root: mask_tree.root,
+            mask_eval_claim,
+            mask_deep_eval,
+            combined_tail,
+            mask_column_values: zk_mask_col_values,
+            mask_multiproof: zk_mask_multiproof.unwrap_or(MerkleMultiProof {
+                aux_hashes: Vec::new(),
+            }),
+        }
+    });
+
     Ok(LiftMultiRootProof {
         tree_roots,
         group_indices,
@@ -5008,6 +5408,7 @@ where
         final_poly,
         final_ext_openings,
         pow_nonce,
+        zk_opening,
     })
 }
 
@@ -5082,19 +5483,50 @@ where
     );
     let batch_deep_alpha = sample_ext_challenge::<F, E>(transcript, b"LiftWHIR batch DEEP alpha");
     transcript.append_message(b"LiftWHIR batch DEEP evals", &proof.batch_deep_evals);
+
+    let q = params.zk_tail_len;
+    let row_len = 1usize << inner.num_vars;
+    let zk_opt = if q > 0 {
+        let zko = proof
+            .zk_opening
+            .as_ref()
+            .ok_or(Error("missing LiftWHIR VEIL ZK opening"))?;
+        if zko.combined_tail.len() != q {
+            return Err(Error("unexpected LiftWHIR VEIL ZK combined_tail length"));
+        }
+        transcript.append_message(
+            b"LiftWHIR VEIL ZK mask commit v1",
+            &(zko.mask_tree_root, zko.mask_eval_claim, zko.mask_deep_eval),
+        );
+        Some(zko)
+    } else {
+        if proof.zk_opening.is_some() {
+            return Err(Error("unexpected LiftWHIR VEIL ZK opening in non-ZK mode"));
+        }
+        None
+    };
+
     let row_challenges: Vec<E> = (0..num_tables * num_rows)
         .map(|_| transcript.get_challenge(b"LiftWHIR multi-root row fold r"))
         .collect();
     let deep_gamma: E = transcript.get_challenge(b"LiftWHIR DEEP batch gamma");
 
-    let mut y_eval = E::zero();
-    let mut y_deep = E::zero();
+    if let Some(zko) = zk_opt {
+        transcript.append_message(b"LiftWHIR VEIL ZK combined tail v1", &zko.combined_tail);
+    }
+
+    let mut y_eval = zk_opt.map_or(E::zero(), |z| z.mask_eval_claim);
+    let mut y_deep = zk_opt.map_or(E::zero(), |z| z.mask_deep_eval);
     for t in 0..num_tables {
         for i in 0..num_rows {
             let r = row_challenges[t * num_rows + i];
             y_eval += r * row_eval_claims[t][i];
             y_deep += r * proof.batch_deep_evals[t][i];
         }
+    }
+    if let Some(zko) = zk_opt {
+        let alpha_row_pow = pow_ext::<F, E>(batch_deep_alpha, row_len);
+        y_deep -= alpha_row_pow * eval_poly_ext_at_ext::<F, E>(&zko.combined_tail, batch_deep_alpha);
     }
     let mut sigma = y_eval + deep_gamma * y_deep;
 
@@ -5191,11 +5623,41 @@ where
                     Ok(())
                 })?;
 
+            if let Some(zko) = zk_opt {
+                if zko.mask_column_values.len() != unique_indices.len() {
+                    return Err(Error("unexpected LiftWHIR VEIL ZK mask column count"));
+                }
+                let mut mask_leaf_hashes = Vec::with_capacity(unique_indices.len());
+                for (&block_idx, vals) in unique_indices.iter().zip(&zko.mask_column_values) {
+                    if vals.len() != prev_block_size {
+                        return Err(Error("unexpected LiftWHIR VEIL ZK mask block size"));
+                    }
+                    mask_leaf_hashes.push(hash_lift_column_leaf::<F, H>(
+                        &context, block_idx, vals,
+                    ));
+                }
+                if !MerkleTree::<H>::check_multi(
+                    &zko.mask_tree_root,
+                    prev_folded_bits,
+                    &unique_indices,
+                    &mask_leaf_hashes,
+                    &zko.mask_multiproof,
+                ) {
+                    return Err(Error("invalid LiftWHIR VEIL ZK mask Merkle multiproof"));
+                }
+            }
+
+            let prev_domain_mask = (1usize << prev_domain_bits) - 1;
             let folded_unique: Vec<E> = unique_indices
                 .par_iter()
                 .enumerate()
                 .map(|(u_pos, &block_idx)| {
                     let mut combined = vec![E::zero(); prev_block_size];
+                    if let Some(zko) = zk_opt {
+                        for (dst, &mv) in combined.iter_mut().zip(&zko.mask_column_values[u_pos]) {
+                            *dst = E::from_base(mv);
+                        }
+                    }
                     for t in 0..num_tables {
                         let flat = &proof.column_values[t][u_pos];
                         for i in 0..num_rows {
@@ -5204,6 +5666,19 @@ where
                             for (dst, &val) in combined.iter_mut().zip(slice) {
                                 *dst += r * val;
                             }
+                        }
+                    }
+                    if let Some(zko) = zk_opt {
+                        for j in 0..prev_block_size {
+                            let global_idx = (block_idx << prev_k) | j;
+                            let exp = bit_reverse_index(global_idx, prev_domain_bits);
+                            let x = pow_u64(prev_omega, exp as u64);
+                            let x_pow = pow_u64(
+                                prev_omega,
+                                ((exp * row_len) & prev_domain_mask) as u64,
+                            );
+                            let tail_val = eval_poly_ext_at_base::<F, E>(&zko.combined_tail, x);
+                            combined[j] -= tail_val * x_pow;
                         }
                     }
                     fold_block_ext(
@@ -6199,6 +6674,89 @@ mod tests {
                 &bad_zk_claims,
                 &zk_proof,
                 eval_zk_w0,
+            )
+            .is_err()
+        );
+
+        // 3. VEIL (`2026-683.pdf`) + CFW26 (`2026-391.pdf`) zero-overhead ZK-LiftWHIR
+        //    (compact q-query RS tail blinding + fresh 1-row VEIL mask, 0% domain doubling!)
+        let params_veil = LiftParameters::<F, E4>::new(14, 4, 4, 24)
+            .expect("veil lift params")
+            .with_zk_tail(64)
+            .expect("veil zk_tail");
+        let veil_len = 1usize << 14;
+        let veil_row_len = 1usize << params_veil.inner.num_vars;
+        let make_veil_evals = |seed: usize| -> Vec<F> {
+            (0..veil_len)
+                .map(|i| F::new(((i * (13 + seed) + seed * 7 + 1) % 997) as u64))
+                .collect()
+        };
+        let mut vrng = StdRng::seed_from_u64(888);
+        let (vcomms, vstates) = lift_commit_group_with_rng::<F, E4, Sha512, _>(
+            &params_veil,
+            vec![make_veil_evals(1), make_veil_evals(2), make_veil_evals(3)],
+            Some(&mut vrng),
+        )
+        .expect("veil commit group");
+        let vw: Vec<E4> = (0..veil_row_len)
+            .map(|i| E4::from_base(F::new((i as u64 * 17 + 5) % 991)))
+            .collect();
+        let vclaims: Vec<Vec<E4>> = vstates
+            .iter()
+            .map(|st| {
+                (0..params_veil.num_rows)
+                    .map(|r| {
+                        st.evals[r * veil_row_len..(r + 1) * veil_row_len]
+                            .iter()
+                            .zip(&vw)
+                            .fold(E4::zero(), |acc, (&a, &w)| acc + w * a)
+                    })
+                    .collect()
+            })
+            .collect();
+        let vrefs: Vec<&LiftState<F, E4, Sha512>> = vstates.iter().collect();
+        let mut vpt = Transcript::<E4>::new_direct_extension::<F>();
+        let vproof = lift_prove_multi_root::<F, E4, Sha512>(
+            &params_veil,
+            &mut vpt,
+            &vrefs,
+            vw.clone(),
+            &vclaims,
+        )
+        .expect("veil multi-root prove");
+        let eval_vw = |alphas: &[E4]| -> Result<Vec<E4>, Error> {
+            let mut cur = vw.clone();
+            for &a in alphas {
+                let h = cur.len() / 2;
+                for i in 0..h {
+                    cur[i] = cur[2 * i] + a * (cur[2 * i + 1] - cur[2 * i]);
+                }
+                cur.truncate(h);
+            }
+            Ok(cur)
+        };
+        let mut vvt = Transcript::<E4>::new_direct_extension::<F>();
+        lift_verify_multi_root::<F, E4, Sha512, _>(
+            &params_veil,
+            &mut vvt,
+            &vcomms,
+            &vclaims,
+            &vproof,
+            eval_vw,
+        )
+        .expect("veil multi-root verify");
+        // Tamper combined_tail -> reject
+        let mut bad_vproof = vproof.clone();
+        bad_vproof.zk_opening.as_mut().unwrap().combined_tail[0] += E4::one();
+        let mut vvt_bad = Transcript::<E4>::new_direct_extension::<F>();
+        assert!(
+            lift_verify_multi_root::<F, E4, Sha512, _>(
+                &params_veil,
+                &mut vvt_bad,
+                &vcomms,
+                &vclaims,
+                &bad_vproof,
+                eval_vw,
             )
             .is_err()
         );

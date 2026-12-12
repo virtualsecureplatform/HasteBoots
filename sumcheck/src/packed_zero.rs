@@ -207,27 +207,43 @@ fn first_evaluations<F: PrimeField>(
                 )
             },
             |(mut total, mut at, mut scratch), b| {
+                let one = F::one();
+                let neg_one = -one;
                 for (i, (table, out)) in factors.iter().zip(&mut at).enumerate() {
                     let table = table.borrow();
                     if cached[i].is_some() {
                         continue;
                     }
                     out.clear();
+                    let row0 = table.at(2 * b);
+                    let row1 = table.at(2 * b + 1);
                     for lane in 0..k {
-                        out.push(table.at(2 * b)[lane]);
-                        out.push(table.at(2 * b + 1)[lane]);
+                        out.push(row0[lane]);
+                        out.push(row1[lane]);
                     }
                     extrapolate(out, degree + 1, &mut scratch);
                 }
                 for node in 0..=degree {
                     let mut value = F::zero();
                     for (coefficient, indices) in &shape.terms {
-                        value += indices
-                            .iter()
-                            .fold(*coefficient, |value, &i| value * at[i][node]);
+                        let prod = match indices.as_slice() {
+                            [i0] => at[*i0][node],
+                            [i0, i1] => at[*i0][node] * at[*i1][node],
+                            [i0, i1, i2] => at[*i0][node] * at[*i1][node] * at[*i2][node],
+                            _ => indices.iter().fold(F::one(), |v, &i| v * at[i][node]),
+                        };
+                        if *coefficient == one {
+                            value += prod;
+                        } else if *coefficient == neg_one {
+                            value -= prod;
+                        } else {
+                            value += *coefficient * prod;
+                        }
                     }
-                    for lane in 0..k {
-                        total[lane * (degree + 1) + node] += equality[lane][b] * value;
+                    if !value.is_zero() {
+                        for lane in 0..k {
+                            total[lane * (degree + 1) + node] += equality[lane][b] * value;
+                        }
                     }
                 }
                 (total, at, scratch)

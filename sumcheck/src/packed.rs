@@ -388,6 +388,31 @@ pub(crate) fn extrapolate<F: Field>(
         }
         return;
     }
+    if values.len() == 16 {
+        let mut d = [
+            values[0], values[1], values[2], values[3], values[4], values[5], values[6], values[7],
+            values[8], values[9], values[10], values[11], values[12], values[13], values[14],
+            values[15],
+        ];
+        let mut diag = [F::zero(); 16];
+        diag[0] = d[15];
+        for order in 1..16 {
+            let end = 16 - order;
+            for i in 0..end {
+                d[i] = d[i + 1] - d[i];
+            }
+            diag[order] = d[end - 1];
+        }
+        let extra = output_len - 16;
+        values.reserve(extra);
+        for _ in 0..extra {
+            for i in (0..15).rev() {
+                diag[i] += diag[i + 1];
+            }
+            values.push(diag[0]);
+        }
+        return;
+    }
     let differences = &mut scratch.differences;
     let diagonal = &mut scratch.diagonal;
     differences.clear();
@@ -444,6 +469,19 @@ pub(crate) fn round_evaluations<F: PrimeField>(
     degree: usize,
 ) -> Vec<F> {
     let cached = constant_interpolations(tables, degree);
+    // Factor out any shared trailing factor (e.g. ZeroCheck's `eq` polynomial, which
+    // appears as the last factor of every term in `reduced_shape`) so we multiply by it
+    // ONCE per node instead of once per term.
+    let shared_last = shape.terms.first().and_then(|(_, idx)| {
+        let last = *idx.last()?;
+        if shape.terms.iter().all(|(_, t)| t.len() >= 2 && t.last() == Some(&last)) {
+            Some(last)
+        } else {
+            None
+        }
+    });
+    let one = F::one();
+    let neg_one = -one;
     (0..suffixes)
         .into_par_iter()
         .fold(
@@ -467,17 +505,67 @@ pub(crate) fn round_evaluations<F: PrimeField>(
                         continue;
                     }
                     values.clear();
+                    let row0 = table.at(2 * b);
+                    let row1 = table.at(2 * b + 1);
                     for lane in 0..shape.width {
-                        values.push(table.at(2 * b)[lane]);
-                        values.push(table.at(2 * b + 1)[lane]);
+                        values.push(row0[lane]);
+                        values.push(row1[lane]);
                     }
                     extrapolate(values, degree + 1, &mut scratch);
                 }
-                for (coefficient, indices) in &shape.terms {
+                if let Some(eq_idx) = shared_last {
+                    let eq_vals = &interpolated[eq_idx];
                     for (node, out) in total.iter_mut().enumerate() {
-                        *out += indices
-                            .iter()
-                            .fold(*coefficient, |value, &i| value * interpolated[i][node]);
+                        let mut acc = F::zero();
+                        for (coefficient, indices) in &shape.terms {
+                            let prefix = &indices[..indices.len() - 1];
+                            let prod = match prefix {
+                                [i0] => interpolated[*i0][node],
+                                [i0, i1] => interpolated[*i0][node] * interpolated[*i1][node],
+                                [i0, i1, i2] => {
+                                    interpolated[*i0][node]
+                                        * interpolated[*i1][node]
+                                        * interpolated[*i2][node]
+                                }
+                                _ => prefix
+                                    .iter()
+                                    .fold(F::one(), |v, &i| v * interpolated[i][node]),
+                            };
+                            if *coefficient == one {
+                                acc += prod;
+                            } else if *coefficient == neg_one {
+                                acc -= prod;
+                            } else {
+                                acc += *coefficient * prod;
+                            }
+                        }
+                        if !acc.is_zero() {
+                            *out += acc * eq_vals[node];
+                        }
+                    }
+                } else {
+                    for (coefficient, indices) in &shape.terms {
+                        for (node, out) in total.iter_mut().enumerate() {
+                            let prod = match indices.as_slice() {
+                                [i0] => interpolated[*i0][node],
+                                [i0, i1] => interpolated[*i0][node] * interpolated[*i1][node],
+                                [i0, i1, i2] => {
+                                    interpolated[*i0][node]
+                                        * interpolated[*i1][node]
+                                        * interpolated[*i2][node]
+                                }
+                                _ => indices
+                                    .iter()
+                                    .fold(F::one(), |v, &i| v * interpolated[i][node]),
+                            };
+                            if *coefficient == one {
+                                *out += prod;
+                            } else if *coefficient == neg_one {
+                                *out -= prod;
+                            } else {
+                                *out += *coefficient * prod;
+                            }
+                        }
                     }
                 }
                 (total, interpolated, scratch)

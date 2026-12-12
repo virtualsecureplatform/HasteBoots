@@ -171,15 +171,105 @@ impl<F: Field> PackedTable<F> {
         self.validate()?;
         Self::evaluate_slice(self.num_vars, self.width, &self.values, query)
     }
+
+    /// Evaluate multiple ordered queries against a raw packed slice, folding any
+    /// shared low-variable prefix only once.
+    pub fn evaluate_many_slices(
+        num_vars: usize,
+        width: usize,
+        values: &[F],
+        queries: &[&[MatrixPair<F>]],
+    ) -> Result<Vec<Vec<F>>, ShapeError> {
+        if queries.is_empty() {
+            return Ok(Vec::new());
+        }
+        if queries.len() == 1 {
+            return Ok(vec![Self::evaluate_slice(
+                num_vars, width, values, queries[0],
+            )?]);
+        }
+        let expected_cells = 1usize
+            .checked_shl(num_vars as u32)
+            .ok_or(ShapeError("too many variables"))?;
+        if width == 0 || values.len() != expected_cells.saturating_mul(width) {
+            return Err(ShapeError("invalid packed table length"));
+        }
+        for q in queries {
+            if q.len() != num_vars {
+                return Err(ShapeError("query variable count mismatch"));
+            }
+        }
+        let mut common = num_vars;
+        for q in &queries[1..] {
+            common = common.min(
+                queries[0]
+                    .iter()
+                    .zip(q.iter())
+                    .take_while(|(a, b)| a == b)
+                    .count(),
+            );
+        }
+        if common == 0 {
+            return queries
+                .iter()
+                .map(|q| Self::evaluate_slice(num_vars, width, values, q))
+                .collect();
+        }
+        queries[0][0].validate(width)?;
+        let mut buf = vec![F::zero(); values.len() / 2];
+        fold_slice_into(width, values, &queries[0][0], &mut buf);
+        let mut remaining = buf.len();
+        for pair in &queries[0][1..common] {
+            pair.validate(width)?;
+            remaining /= 2;
+            fold_slice_in_place(width, &mut buf, remaining, pair);
+        }
+        buf.truncate(remaining);
+        let rem_vars = num_vars - common;
+        queries
+            .iter()
+            .map(|q| Self::evaluate_slice(rem_vars, width, &buf, &q[common..]))
+            .collect()
+    }
 }
 
 fn fold_slice_into<F: Field>(width: usize, src: &[F], pair: &MatrixPair<F>, dst: &mut [F]) {
     if let (Some(s0), Some(s1)) = (pair.zero.scalar_multiple(), pair.one.scalar_multiple()) {
-        for (idx, out) in dst.chunks_exact_mut(width).enumerate() {
-            let a = &src[2 * idx * width..(2 * idx + 1) * width];
-            let b = &src[(2 * idx + 1) * width..(2 * idx + 2) * width];
-            for l in 0..width {
-                out[l] = s0 * a[l] + s1 * b[l];
+        if s0.is_zero() && s1.is_zero() {
+            dst.fill(F::zero());
+        } else if s0.is_zero() {
+            if s1 == F::one() {
+                for (idx, out) in dst.chunks_exact_mut(width).enumerate() {
+                    out.copy_from_slice(&src[(2 * idx + 1) * width..(2 * idx + 2) * width]);
+                }
+            } else {
+                for (idx, out) in dst.chunks_exact_mut(width).enumerate() {
+                    let b = &src[(2 * idx + 1) * width..(2 * idx + 2) * width];
+                    for l in 0..width {
+                        out[l] = s1 * b[l];
+                    }
+                }
+            }
+        } else if s1.is_zero() {
+            if s0 == F::one() {
+                for (idx, out) in dst.chunks_exact_mut(width).enumerate() {
+                    out.copy_from_slice(&src[2 * idx * width..(2 * idx + 1) * width]);
+                }
+            } else {
+                for (idx, out) in dst.chunks_exact_mut(width).enumerate() {
+                    let a = &src[2 * idx * width..(2 * idx + 1) * width];
+                    for l in 0..width {
+                        out[l] = s0 * a[l];
+                    }
+                }
+            }
+        } else {
+            for (idx, out) in dst.chunks_exact_mut(width).enumerate() {
+                let a = &src[2 * idx * width..(2 * idx + 1) * width];
+                let b = &src[(2 * idx + 1) * width..(2 * idx + 2) * width];
+                for l in 0..width {
+                    out[l] = s0 * a[l] + s1 * b[l];
+                }
             }
         }
         return;

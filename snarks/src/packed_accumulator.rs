@@ -259,6 +259,168 @@ where
     }
     Ok(())
 }
+
+/// Multi-root batched accumulator linkage proof opening all 7 Role-0 tables in ONE
+/// LiftWHIR multi-root proof (eliminating 6 redundant Role-0 WHIR proofs).
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct BatchedCanonicalProof<F, M> {
+    /// Per-source responses on the deduplicated union of accumulator queries (`[7][Q_union][width]`).
+    pub values_per_root: Vec<Vec<Vec<F>>>,
+    /// Single multi-root opening across all 7 canonical sources.
+    pub opening: M,
+}
+
+fn deduplicated_queries<F: PrimeField>(
+    per_source: &[Vec<Vec<MatrixPair<F>>>],
+) -> (Vec<Vec<MatrixPair<F>>>, Vec<Vec<usize>>) {
+    let mut unique: Vec<Vec<MatrixPair<F>>> = Vec::new();
+    let mut mapping: Vec<Vec<usize>> = Vec::with_capacity(per_source.len());
+    for qs in per_source {
+        let mut idx_list = Vec::with_capacity(qs.len());
+        for q in qs {
+            if let Some(pos) = unique.iter().position(|u| u == q) {
+                idx_list.push(pos);
+            } else {
+                let pos = unique.len();
+                unique.push(q.clone());
+                idx_list.push(pos);
+            }
+        }
+        mapping.push(idx_list);
+    }
+    (unique, mapping)
+}
+
+/// Prove all 7 accumulator linkage sources in ONE batched multi-root PCS opening.
+pub fn prove_batched_canonical<F, H, P>(
+    trans: &mut Transcript<F>,
+    shape: &Shape,
+    initial: &[F],
+    final_acc: &[F],
+    sources: &[&CanonicalProverOracle<'_, F, H, P>],
+) -> Result<BatchedCanonicalProof<F, P::MultiRootProof>, Error>
+where
+    F: PrimeField + Serialize,
+    H: Hash + Send + Sync,
+    P: CanonicalPcs<F, H>,
+{
+    use rayon::prelude::*;
+    if sources.len() != SOURCES {
+        return Err(error("source count"));
+    }
+    let public: Vec<_> = sources.iter().map(|s| s.verifier()).collect();
+    let tables: Vec<_> = sources.iter().map(|s| s.table()).collect();
+    let states: Vec<_> = sources.iter().map(|s| s.state).collect();
+    let pp0 = sources[0].parameters;
+    let initial = pp0.normalize_values(initial.to_vec());
+    let final_acc = pp0.normalize_values(final_acc.to_vec());
+    let (base, queries) =
+        bind_queries_backend::<F, H, P>(trans, shape, &initial, &final_acc, &public)?;
+    for (source, table) in public.iter().zip(&tables) {
+        table.validate().map_err(convert)?;
+        if table.width() != source.parameters.width()
+            || table.num_vars() != source.parameters.num_vars()
+        {
+            return Err(error("private source shape"));
+        }
+    }
+    let (unique_queries, mapping) = deduplicated_queries(&queries);
+    let q_refs: Vec<&[MatrixPair<F>]> = unique_queries.iter().map(Vec::as_slice).collect();
+    let per_source_vals: Vec<Vec<Vec<F>>> = (0..SOURCES)
+        .into_par_iter()
+        .map(|s| {
+            PackedTable::evaluate_many_slices(
+                tables[s].num_vars(),
+                tables[s].width(),
+                tables[s].values(),
+                &q_refs,
+            )
+            .map_err(convert)
+        })
+        .collect::<Result<Vec<_>, Error>>()?;
+    let mut values_per_root = Vec::with_capacity(SOURCES);
+    for (s, vals) in per_source_vals.into_iter().enumerate() {
+        let norm: Vec<_> = vals
+            .into_iter()
+            .map(|v| public[s].parameters.normalize_values(v))
+            .collect();
+        values_per_root.push(norm);
+    }
+    let checked_values: Vec<Vec<Vec<F>>> = (0..SOURCES)
+        .map(|s| {
+            mapping[s]
+                .iter()
+                .map(|&qi| values_per_root[s][qi].clone())
+                .collect()
+        })
+        .collect();
+    check(shape, &initial, &final_acc, &base, &checked_values)?;
+    let roots: Vec<_> = sources.iter().map(|s| s.commitment).collect();
+    let opening = pp0
+        .open_multi_root(trans, &roots, &states, &unique_queries, &values_per_root)
+        .map_err(convert)?;
+    Ok(BatchedCanonicalProof {
+        values_per_root,
+        opening,
+    })
+}
+
+/// Verify all 7 accumulator linkage sources from ONE batched multi-root PCS opening.
+pub fn verify_batched_canonical<F, H, P>(
+    trans: &mut Transcript<F>,
+    shape: &Shape,
+    initial: &[F],
+    final_acc: &[F],
+    sources: &[CanonicalVerifierOracle<'_, H::Output, P>],
+    proof: &BatchedCanonicalProof<F, P::MultiRootProof>,
+) -> Result<(), Error>
+where
+    F: PrimeField + Serialize,
+    H: Hash + Send + Sync,
+    P: CanonicalPcs<F, H>,
+{
+    if sources.len() != SOURCES {
+        return Err(error("source count"));
+    }
+    let pp0 = sources[0].parameters;
+    let initial = pp0.normalize_values(initial.to_vec());
+    let final_acc = pp0.normalize_values(final_acc.to_vec());
+    let (base, queries) =
+        bind_queries_backend::<F, H, P>(trans, shape, &initial, &final_acc, sources)?;
+    let (unique_queries, mapping) = deduplicated_queries(&queries);
+    let q_count = unique_queries.len();
+    if proof.values_per_root.len() != SOURCES
+        || proof
+            .values_per_root
+            .iter()
+            .any(|v| v.len() != q_count || v.iter().any(|x| x.len() != pp0.width()))
+    {
+        return Err(error("batched accumulator proof counts or widths"));
+    }
+    for (s, values) in sources.iter().zip(&proof.values_per_root) {
+        for value in values {
+            s.parameters.validate_values(value).map_err(convert)?;
+        }
+    }
+    let checked_values: Vec<Vec<Vec<F>>> = (0..SOURCES)
+        .map(|s| {
+            mapping[s]
+                .iter()
+                .map(|&qi| proof.values_per_root[s][qi].clone())
+                .collect()
+        })
+        .collect();
+    check(shape, &initial, &final_acc, &base, &checked_values)?;
+    let roots: Vec<_> = sources.iter().map(|s| s.commitment).collect();
+    pp0.verify_multi_root(
+        trans,
+        &roots,
+        &unique_queries,
+        &proof.values_per_root,
+        &proof.opening,
+    )
+    .map_err(convert)
+}
 #[cfg(test)]
 fn bind_queries<F, H, C>(
     trans: &mut Transcript<F>,

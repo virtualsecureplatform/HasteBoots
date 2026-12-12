@@ -261,6 +261,8 @@ pub struct GkrProof<F: Field, EF: Field, S, B, M> {
         crate::packed_key_switch::canonical::protocol::gkr::Proof<F, EF, Digest512, S, B, M>,
         relation::BatchedCanonicalRelationProof<F, M>,
         ntt::BatchedCanonicalProof<F, M>,
+        acc::BatchedCanonicalProof<F, M>,
+        mono::canonical::BatchedProof<F, Digest512, M>,
     >,
 }
 
@@ -360,6 +362,8 @@ pub struct GkrZkProof<F: Field, EF: Field, S, B, M> {
         crate::packed_key_switch::canonical::protocol::gkr::ZkProof<F, EF, Digest512, S, B, M>,
         relation::BatchedCanonicalRelationProof<F, M>,
         ntt::BatchedCanonicalProof<F, M>,
+        acc::BatchedCanonicalProof<F, M>,
+        mono::canonical::BatchedProof<F, Digest512, M>,
     >,
 }
 

@@ -270,9 +270,20 @@ fn main() {
 
     if use_pq128 {
         // Full 128-bit adaptive straight-line QROM (`refs/2025-2166.pdf`, Theorems 6.10 & 8.3):
-        // GoldilocksExtension6 (q = p^6 ~ 2^384), SHA-512, B=4, t0=332 => RBR <= 2^-271
-        // (Lean-verified `pq128Ext6_adaptive_pq_bcs_128` for t, w_FS, w_VC <= 2^128!).
-        run_benchmark::<E6>("GoldilocksExtension6-PQ128", 8, blowup, 332, 0, use_zk, use_v12);
+        // GoldilocksExtension6 (q = p^6 ~ 2^384), SHA-512, B=4:
+        // - Default PQ-128: Grover-safe 20-bit per-round SHA-512 PoW (10 bits/round QROM) + t0=320
+        //   (Lean-verified `pq128Ext6_pow20_adaptive_pq_bcs_128` for t, w_FS, w_VC <= 2^128!)
+        // - --no-pow --pq128: zero-PoW t0=332 (`pq128Ext6_adaptive_pq_bcs_128`)
+        let (pq_queries, pq_pow) = if no_pow { (332usize, 0usize) } else { (320usize, 20usize) };
+        run_benchmark::<E6>(
+            "GoldilocksExtension6-PQ128",
+            8,
+            blowup,
+            pq_queries,
+            pq_pow,
+            use_zk,
+            use_v12,
+        );
     } else {
         // Lean-certified unconditional 128-bit classical ROM schedules:
         // - Default: Beyond-Johnson (`2026-2056.pdf`, Prop. C.2) + 18-bit per-round SHA-512 PoW (`t0=108`)

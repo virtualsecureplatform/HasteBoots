@@ -167,7 +167,11 @@ where
         })
     }
 
-    /// Enable per-row Shamir-degree half-space zero-knowledge blinding (`row || rand_row`).
+    /// Enable zero-knowledge blinding:
+    /// - For large `Lifted` tables (`logical_vars >= 12`): VEIL (`2026-683.pdf` Sec. 1.2) +
+    ///   CFW26 (`2026-391.pdf` Lemma 3.29) `q`-query ZK-RS tail blinding (`q <= 4096`) + fresh
+    ///   1-row VEIL mask at opening time (**0% NTT/Merkle doubling!**).
+    /// - For small `Plain` tables (`logical_vars < 12`): Shamir-degree half-space blinding.
     pub fn with_zk_blinding(mut self, enabled: bool) -> Result<Self, Error> {
         if self.zk_blinding == enabled {
             return Ok(self);
@@ -180,21 +184,26 @@ where
             .checked_add(self.lane_vars)
             .ok_or(Error("variable count overflow"))?
             .max(1);
-        let target_total_vars = if enabled {
-            base_total_vars
-                .checked_add(1)
-                .ok_or(Error("zk variable count overflow"))?
-        } else {
-            base_total_vars
-        };
         let mut inner = if self.logical_vars >= LIFT_MIN_LOGICAL_VARS {
-            InnerParams::Lifted(whir::LiftParameters::<F, E>::new(
-                target_total_vars,
+            let mut lp = whir::LiftParameters::<F, E>::new(
+                base_total_vars,
                 DEFAULT_LIFT_VARS,
                 blowup,
                 initial_queries,
-            )?)
+            )?;
+            if enabled {
+                let q = (lp.inner.domain_len(0) / 128).clamp(32, 4096);
+                lp = lp.with_zk_tail(q)?;
+            }
+            InnerParams::Lifted(lp)
         } else {
+            let target_total_vars = if enabled {
+                base_total_vars
+                    .checked_add(1)
+                    .ok_or(Error("zk variable count overflow"))?
+            } else {
+                base_total_vars
+            };
             InnerParams::Plain(whir::Parameters::<F, E>::new(
                 target_total_vars,
                 blowup,
@@ -244,14 +253,6 @@ where
         }
     }
 
-    /// Total physical variables `m_0` of the committed polynomial.
-    fn total_vars(&self) -> usize {
-        match &self.inner {
-            InnerParams::Plain(p) => p.num_vars,
-            InnerParams::Lifted(lp) => lp.total_vars,
-        }
-    }
-
     /// Cryptographic digest binding backend, fields, basis, and WHIR schedule.
     pub fn context_digest<H: Hash>(&self) -> H::Output {
         let bytes = bincode::serde::encode_to_vec(
@@ -272,7 +273,6 @@ where
         rng: Option<&mut R>,
     ) -> Result<Vec<F>, Error> {
         use rand::{SeedableRng, rngs::StdRng};
-        use rayon::prelude::*;
 
         let padded_lanes = 1usize << self.lane_vars;
         let num_cells = 1usize << self.logical_vars;
@@ -291,11 +291,11 @@ where
         if !self.zk_blinding {
             return Ok(raw_evals);
         }
-        let rng = rng.ok_or(Error("zk_blinding requires a cryptographic RNG"))?;
-        let mut base_seed = [0u8; 32];
-        rng.fill_bytes(&mut base_seed);
         match &self.inner {
             InnerParams::Plain(_) => {
+                let rng = rng.ok_or(Error("zk_blinding requires a cryptographic RNG"))?;
+                let mut base_seed = [0u8; 32];
+                rng.fill_bytes(&mut base_seed);
                 let mut out = Vec::with_capacity(raw_len * 2);
                 out.extend_from_slice(&raw_evals);
                 let mut local_rng = StdRng::from_seed(base_seed);
@@ -305,33 +305,10 @@ where
                 }
                 Ok(out)
             }
-            InnerParams::Lifted(lp) => {
-                let num_rows = lp.num_rows;
-                let raw_row_len = raw_len / num_rows;
-                let blinded_rows: Vec<Vec<F>> = (0..num_rows)
-                    .into_par_iter()
-                    .map(|row_idx| {
-                        let mut row_seed = base_seed;
-                        let tag = (row_idx as u64).to_le_bytes();
-                        for i in 0..8 {
-                            row_seed[i] ^= tag[i];
-                        }
-                        let mut row_rng = StdRng::from_seed(row_seed);
-                        let mut row = Vec::with_capacity(raw_row_len * 2);
-                        let start = row_idx * raw_row_len;
-                        row.extend_from_slice(&raw_evals[start..start + raw_row_len]);
-                        for _ in 0..raw_row_len {
-                            let r: u64 = row_rng.random();
-                            row.push(F::from(r as usize));
-                        }
-                        row
-                    })
-                    .collect();
-                let mut out = Vec::with_capacity(raw_len * 2);
-                for row in blinded_rows {
-                    out.extend_from_slice(&row);
-                }
-                Ok(out)
+            InnerParams::Lifted(_) => {
+                // VEIL/CFW26 zero-overhead ZK-RS tail blinding happens inside `lift_commit_with_rng`
+                // / `lift_commit_group_with_rng` with 0% row doubling.
+                Ok(raw_evals)
             }
         }
     }
@@ -362,20 +339,20 @@ where
                 table.values().iter().map(|v| v.canonicalized()).collect()
             }
         };
-        let evals = self.encode_table_evals(&canon_vals, rng)?;
-        let table = PackedTable::new(self.logical_vars, self.width, canon_vals)
-            .map_err(|_| Error("source table canonicalization"))?;
-
         let (comm, inner) = match &self.inner {
             InnerParams::Plain(p) => {
+                let evals = self.encode_table_evals(&canon_vals, rng)?;
                 let (c, s) = whir::commit::<F, E, H>(p, evals)?;
                 (c, InnerState::Plain(s))
             }
             InnerParams::Lifted(lp) => {
-                let (c, s) = whir::lift_commit::<F, E, H>(lp, evals)?;
+                let evals = self.encode_table_evals::<R>(&canon_vals, None)?;
+                let (c, s) = whir::lift_commit_with_rng::<F, E, H, R>(lp, evals, rng)?;
                 (c, InnerState::Lifted(s))
             }
         };
+        let table = PackedTable::new(self.logical_vars, self.width, canon_vals)
+            .map_err(|_| Error("source table canonicalization"))?;
         Ok((
             Commitment { root: comm.root },
             State {
@@ -429,14 +406,14 @@ where
                     } else {
                         table.values().iter().map(|v| v.canonicalized()).collect()
                     };
-                    let evals = self.encode_table_evals(&canon_vals, rng.as_deref_mut())?;
+                    let evals = self.encode_table_evals::<R>(&canon_vals, None)?;
                     let ct = PackedTable::new(self.logical_vars, self.width, canon_vals)
                         .map_err(|_| Error("source table canonicalization"))?;
                     canon_tables.push(ct);
                     evals_list.push(evals);
                 }
                 let (whir_comms, whir_states) =
-                    whir::lift_commit_group::<F, E, H>(lp, evals_list)?;
+                    whir::lift_commit_group_with_rng::<F, E, H, R>(lp, evals_list, rng)?;
                 let context = self.context_digest::<H>();
                 let comms = whir_comms
                     .into_iter()
@@ -578,49 +555,68 @@ where
         let padded_lanes = 1usize << self.lane_vars;
         let num_cells = 1usize << target_logical_vars;
         let w = self.width;
-        let single_unpadded = queries.len() == 1 && w == padded_lanes && total_len == num_cells * w;
-        let mut weight_table = if single_unpadded {
-            Vec::new()
-        } else {
-            vec![E::zero(); total_len]
-        };
-        let mut total_claim = E::zero();
-        let mut gamma_pow = E::one();
+        if queries.is_empty() {
+            return (vec![E::zero(); total_len], E::zero());
+        }
+        let mut common_prefix = target_logical_vars;
+        for q in &queries[1..] {
+            common_prefix = common_prefix.min(
+                queries[0]
+                    .iter()
+                    .zip(q.iter())
+                    .take_while(|(a, b)| a == b)
+                    .count(),
+            );
+        }
 
-        let mut buf_a = vec![E::zero(); num_cells * w];
-        let mut buf_b = vec![E::zero(); num_cells * w];
-
-        for (query, value) in queries.iter().zip(values) {
-            for (l, &v) in value.iter().enumerate() {
-                buf_a[l] = gamma_pow;
-                total_claim += gamma_pow * E::from_base(v);
-                gamma_pow *= gamma;
-            }
-            let mut cur_cells = 1usize;
-            for pair in query.iter().rev() {
-                let m0 = pair.zero.values();
-                let m1 = pair.one.values();
-                let s0 = scalar_multiple(m0, w);
-                let s1 = scalar_multiple(m1, w);
-                let src = &buf_a[..cur_cells * w];
-                let dst = &mut buf_b[..cur_cells * 2 * w];
-                if let (Some(c0), Some(c1)) = (s0, s1) {
-                    // Fast path for scalar-multiple identity matrices (4x fewer muls).
-                    if cur_cells >= 2048 {
-                        dst.par_chunks_exact_mut(2 * w)
-                            .zip(src.par_chunks_exact(w))
-                            .for_each(|(out_pair, row)| {
-                                let (out0, out1) = out_pair.split_at_mut(w);
+        let expand_step = |pair: &MatrixPair<F>,
+                           cur_cells: usize,
+                           src: &[E],
+                           dst: &mut [E]| {
+            let m0 = pair.zero.values();
+            let m1 = pair.one.values();
+            let s0 = scalar_multiple(m0, w);
+            let s1 = scalar_multiple(m1, w);
+            if let (Some(c0), Some(c1)) = (s0, s1) {
+                if c0.is_zero() && c1.is_zero() {
+                    dst.fill(E::zero());
+                } else if cur_cells >= 2048 {
+                    dst.par_chunks_exact_mut(2 * w)
+                        .zip(src.par_chunks_exact(w))
+                        .for_each(|(out_pair, row)| {
+                            let (out0, out1) = out_pair.split_at_mut(w);
+                            if c0.is_zero() {
+                                out0.fill(E::zero());
+                                for j in 0..w {
+                                    out1[j] = row[j] * c1;
+                                }
+                            } else if c1.is_zero() {
+                                for j in 0..w {
+                                    out0[j] = row[j] * c0;
+                                }
+                                out1.fill(E::zero());
+                            } else {
                                 for j in 0..w {
                                     let r = row[j];
                                     out0[j] = r * c0;
                                     out1[j] = r * c1;
                                 }
-                            });
-                    } else {
-                        for (out_pair, row) in dst.chunks_exact_mut(2 * w).zip(src.chunks_exact(w))
-                        {
-                            let (out0, out1) = out_pair.split_at_mut(w);
+                            }
+                        });
+                } else {
+                    for (out_pair, row) in dst.chunks_exact_mut(2 * w).zip(src.chunks_exact(w)) {
+                        let (out0, out1) = out_pair.split_at_mut(w);
+                        if c0.is_zero() {
+                            out0.fill(E::zero());
+                            for j in 0..w {
+                                out1[j] = row[j] * c1;
+                            }
+                        } else if c1.is_zero() {
+                            for j in 0..w {
+                                out0[j] = row[j] * c0;
+                            }
+                            out1.fill(E::zero());
+                        } else {
                             for j in 0..w {
                                 let r = row[j];
                                 out0[j] = r * c0;
@@ -628,47 +624,106 @@ where
                             }
                         }
                     }
-                } else if cur_cells >= 1024 {
-                    dst.par_chunks_exact_mut(2 * w)
-                        .zip(src.par_chunks_exact(w))
-                        .for_each(|(out_pair, row)| {
-                            let (out0, out1) = out_pair.split_at_mut(w);
-                            row_mul_base_matrix_into(row, m0, w, out0);
-                            row_mul_base_matrix_into(row, m1, w, out1);
-                        });
-                } else {
-                    for (out_pair, row) in dst.chunks_exact_mut(2 * w).zip(src.chunks_exact(w)) {
+                }
+            } else if cur_cells >= 1024 {
+                dst.par_chunks_exact_mut(2 * w)
+                    .zip(src.par_chunks_exact(w))
+                    .for_each(|(out_pair, row)| {
                         let (out0, out1) = out_pair.split_at_mut(w);
                         row_mul_base_matrix_into(row, m0, w, out0);
                         row_mul_base_matrix_into(row, m1, w, out1);
-                    }
+                    });
+            } else {
+                for (out_pair, row) in dst.chunks_exact_mut(2 * w).zip(src.chunks_exact(w)) {
+                    let (out0, out1) = out_pair.split_at_mut(w);
+                    row_mul_base_matrix_into(row, m0, w, out0);
+                    row_mul_base_matrix_into(row, m1, w, out1);
                 }
+            }
+        };
+
+        let mut total_claim = E::zero();
+        let mut gamma_pow = E::one();
+        let suffix_cells = 1usize << (target_logical_vars - common_prefix);
+        let mut buf_a = vec![E::zero(); num_cells * w];
+        let mut buf_b = vec![E::zero(); num_cells * w];
+
+        // Expand each query over its unshared suffix and sum into `acc_buf` (size `suffix_cells * w`).
+        if queries.len() == 1 {
+            for (l, &v) in values[0].iter().enumerate() {
+                buf_a[l] = gamma_pow;
+                total_claim += gamma_pow * E::from_base(v);
+                gamma_pow *= gamma;
+            }
+            let mut cur_cells = 1usize;
+            for pair in queries[0].iter().rev() {
+                expand_step(
+                    pair,
+                    cur_cells,
+                    &buf_a[..cur_cells * w],
+                    &mut buf_b[..cur_cells * 2 * w],
+                );
                 std::mem::swap(&mut buf_a, &mut buf_b);
                 cur_cells *= 2;
             }
             debug_assert_eq!(cur_cells, num_cells);
-            if single_unpadded {
-                return (buf_a, total_claim);
-            }
-            let active_len = num_cells * padded_lanes;
-            if num_cells >= 4096 {
-                weight_table[..active_len]
-                    .par_chunks_exact_mut(padded_lanes)
-                    .zip(buf_a.par_chunks_exact(w))
-                    .for_each(|(dst, row)| {
-                        for l in 0..w {
-                            dst[l] += row[l];
-                        }
-                    });
-            } else {
-                for (dst, row) in weight_table[..active_len]
-                    .chunks_exact_mut(padded_lanes)
-                    .zip(buf_a.chunks_exact(w))
-                {
-                    for l in 0..w {
-                        dst[l] += row[l];
-                    }
+        } else {
+            let mut acc_buf = vec![E::zero(); suffix_cells * w];
+            for (query, value) in queries.iter().zip(values) {
+                for (l, &v) in value.iter().enumerate() {
+                    buf_a[l] = gamma_pow;
+                    total_claim += gamma_pow * E::from_base(v);
+                    gamma_pow *= gamma;
                 }
+                let mut cur_cells = 1usize;
+                for pair in query[common_prefix..].iter().rev() {
+                    expand_step(
+                        pair,
+                        cur_cells,
+                        &buf_a[..cur_cells * w],
+                        &mut buf_b[..cur_cells * 2 * w],
+                    );
+                    std::mem::swap(&mut buf_a, &mut buf_b);
+                    cur_cells *= 2;
+                }
+                debug_assert_eq!(cur_cells, suffix_cells);
+                for (dst, &src) in acc_buf.iter_mut().zip(&buf_a[..suffix_cells * w]) {
+                    *dst += src;
+                }
+            }
+            buf_a[..suffix_cells * w].copy_from_slice(&acc_buf);
+            let mut cur_cells = suffix_cells;
+            for pair in queries[0][..common_prefix].iter().rev() {
+                expand_step(
+                    pair,
+                    cur_cells,
+                    &buf_a[..cur_cells * w],
+                    &mut buf_b[..cur_cells * 2 * w],
+                );
+                std::mem::swap(&mut buf_a, &mut buf_b);
+                cur_cells *= 2;
+            }
+            debug_assert_eq!(cur_cells, num_cells);
+        }
+
+        if w == padded_lanes && total_len == num_cells * w {
+            return (buf_a, total_claim);
+        }
+        let mut weight_table = vec![E::zero(); total_len];
+        let active_len = num_cells * padded_lanes;
+        if num_cells >= 4096 {
+            weight_table[..active_len]
+                .par_chunks_exact_mut(padded_lanes)
+                .zip(buf_a.par_chunks_exact(w))
+                .for_each(|(dst, row)| {
+                    dst[..w].copy_from_slice(row);
+                });
+        } else {
+            for (dst, row) in weight_table[..active_len]
+                .chunks_exact_mut(padded_lanes)
+                .zip(buf_a.chunks_exact(w))
+            {
+                dst[..w].copy_from_slice(row);
             }
         }
         (weight_table, total_claim)
@@ -1061,26 +1116,66 @@ where
                 let w = self.width;
                 let q_count = canon_queries.len();
 
-                // Evaluate every `(table, query, row)` in parallel without cloning row slices.
+                // Evaluate every `(table, query, row)` in parallel, factoring any shared
+                // low-variable prefix once per `(table, row)` when present.
+                let low_q_refs: Vec<&[MatrixPair<F>]> =
+                    canon_queries.iter().map(|q| &q[..row_logical_vars]).collect();
+                let mut common_low = if q_count > 1 { row_logical_vars } else { 0 };
+                for q in low_q_refs.iter().skip(1) {
+                    common_low = common_low.min(
+                        low_q_refs[0]
+                            .iter()
+                            .zip(q.iter())
+                            .take_while(|(a, b)| a == b)
+                            .count(),
+                    );
+                }
                 let table_slices: Vec<&[F]> = states.iter().map(|s| s.table.values()).collect();
-                let all_per_row: Vec<Vec<F>> = (0..num_tables * q_count * num_rows)
-                    .into_par_iter()
-                    .map(|idx| {
-                        let t = idx / (q_count * num_rows);
-                        let rem = idx % (q_count * num_rows);
-                        let q_idx = rem / num_rows;
-                        let r = rem % num_rows;
-                        let low_q = &canon_queries[q_idx][..row_logical_vars];
-                        let start = r * row_cells * w;
-                        PackedTable::evaluate_slice(
-                            row_logical_vars,
-                            w,
-                            &table_slices[t][start..start + row_cells * w],
-                            low_q,
-                        )
-                        .map_err(|_| Error("lift multi-root row evaluation"))
-                    })
-                    .collect::<Result<Vec<_>, _>>()?;
+                let all_per_row: Vec<Vec<F>> = if q_count > 1 && common_low > 0 {
+                    let per_tr: Vec<Vec<Vec<F>>> = (0..num_tables * num_rows)
+                        .into_par_iter()
+                        .map(|tr| {
+                            let t = tr / num_rows;
+                            let r = tr % num_rows;
+                            let start = r * row_cells * w;
+                            PackedTable::evaluate_many_slices(
+                                row_logical_vars,
+                                w,
+                                &table_slices[t][start..start + row_cells * w],
+                                &low_q_refs,
+                            )
+                            .map_err(|_| Error("lift multi-root row evaluation"))
+                        })
+                        .collect::<Result<Vec<_>, _>>()?;
+                    let mut flat = vec![Vec::new(); num_tables * q_count * num_rows];
+                    for (tr, vals_for_q) in per_tr.into_iter().enumerate() {
+                        let t = tr / num_rows;
+                        let r = tr % num_rows;
+                        for (q_idx, v) in vals_for_q.into_iter().enumerate() {
+                            flat[(t * q_count + q_idx) * num_rows + r] = v;
+                        }
+                    }
+                    flat
+                } else {
+                    (0..num_tables * q_count * num_rows)
+                        .into_par_iter()
+                        .map(|idx| {
+                            let t = idx / (q_count * num_rows);
+                            let rem = idx % (q_count * num_rows);
+                            let q_idx = rem / num_rows;
+                            let r = rem % num_rows;
+                            let low_q = low_q_refs[q_idx];
+                            let start = r * row_cells * w;
+                            PackedTable::evaluate_slice(
+                                row_logical_vars,
+                                w,
+                                &table_slices[t][start..start + row_cells * w],
+                                low_q,
+                            )
+                            .map_err(|_| Error("lift multi-root row evaluation"))
+                        })
+                        .collect::<Result<Vec<_>, _>>()?
+                };
 
                 let mut row_evals: Vec<Vec<Vec<F>>> = Vec::with_capacity(num_tables);
                 for t in 0..num_tables {

@@ -245,6 +245,187 @@ where
     Ok(())
 }
 
+/// Multi-root batched monomial proof: 1 joint evaluation tree, 1 batched NTT proof,
+/// and 1 multi-root product opening (cutting 4 Role-0 WHIR proofs and 1 Merkle tree).
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct BatchedProof<F, O, M> {
+    pub evaluations: Vec<Commitment<O>>,
+    pub ntt: packed_ntt::BatchedCanonicalProof<F, M>,
+    pub product: ZeroProof<F>,
+    pub values: Vec<Vec<F>>,
+    pub opening: M,
+}
+
+/// Prove monomial rotations using joint-tree commit + batched NTT + multi-root opening.
+pub fn prove_batched<F, H, P, R>(
+    trans: &mut Transcript<F>,
+    plan: &Plan,
+    evaluation_parameters: &P,
+    coefficients: &[&CanonicalProverOracle<'_, F, H, P>],
+    rng: &mut R,
+) -> Result<BatchedProof<F, H::Output, P::MultiRootProof>, Error>
+where
+    F: NTTField + Serialize,
+    H: Hash + Send + Sync,
+    P: CanonicalPcs<F, H>,
+    R: Rng + CryptoRng,
+{
+    let public: Vec<_> = coefficients.iter().map(|s| s.verifier()).collect();
+    bind::<F, H, P>(trans, plan, evaluation_parameters, &public)?;
+    let tables = coefficients
+        .iter()
+        .map(|s| {
+            let table = s.table();
+            if table.num_vars() != evaluation_parameters.num_vars()
+                || table.width() != evaluation_parameters.width()
+            {
+                return Err(error("coefficient table shape"));
+            }
+            transform(plan, table)
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    let (evaluations, states) = evaluation_parameters
+        .commit_group(&tables, rng)
+        .map_err(convert)?;
+    drop(tables);
+    trans.append_message(b"public canonical monomial NTT roots", &evaluations);
+    let oracles: Vec<_> = evaluations
+        .iter()
+        .zip(&states)
+        .map(|(commitment, state)| CanonicalProverOracle::<F, H, P> {
+            parameters: evaluation_parameters,
+            commitment,
+            state,
+        })
+        .collect();
+    let co_oracles: Vec<_> = coefficients
+        .iter()
+        .map(|c| CanonicalProverOracle::<F, H, P> {
+            parameters: c.parameters,
+            commitment: c.commitment,
+            state: c.state,
+        })
+        .collect();
+    let ntt_shape =
+        packed_ntt::Shape::new_canonical::<F, H, P>(evaluation_parameters, plan.polynomial_size)
+            .map_err(convert)?;
+    let ntt =
+        packed_ntt::prove_batched_canonical::<F, H, P>(trans, &ntt_shape, &co_oracles, &oracles)
+            .map_err(convert)?;
+    let width = evaluation_parameters.width();
+    let shape = product_shape(evaluation_parameters.num_vars(), width);
+    let public_table = plan.table::<F>(width)?;
+    let factors = [oracles[0].table(), &public_table, oracles[1].table()];
+    let (product, subclaim, terminals) =
+        packed_zero::prove_with_borrowed_terminal_values(trans, &shape, &factors)
+            .map_err(convert)?;
+    let values = vec![
+        evaluation_parameters.normalize_values(terminals[0].clone()),
+        evaluation_parameters.normalize_values(terminals[2].clone()),
+    ];
+    subclaim
+        .check(
+            &shape,
+            &[
+                values[0].clone(),
+                evaluation_parameters.normalize_values(plan.evaluate(width, &subclaim.query)?),
+                values[1].clone(),
+            ],
+        )
+        .map_err(convert)?;
+    let roots = [oracles[0].commitment, oracles[1].commitment];
+    let st_refs = [oracles[0].state, oracles[1].state];
+    let values_per_root = vec![vec![values[0].clone()], vec![values[1].clone()]];
+    let opening = evaluation_parameters
+        .open_multi_root(trans, &roots, &st_refs, &[subclaim.query], &values_per_root)
+        .map_err(convert)?;
+    Ok(BatchedProof {
+        evaluations,
+        ntt,
+        product,
+        values,
+        opening,
+    })
+}
+
+/// Verify a multi-root batched monomial rotation proof.
+pub fn verify_batched<F, H, P>(
+    trans: &mut Transcript<F>,
+    plan: &Plan,
+    evaluation_parameters: &P,
+    coefficients: &[CanonicalVerifierOracle<'_, H::Output, P>],
+    proof: &BatchedProof<F, H::Output, P::MultiRootProof>,
+) -> Result<(), Error>
+where
+    F: NTTField + Serialize,
+    H: Hash + Send + Sync,
+    P: CanonicalPcs<F, H>,
+{
+    bind::<F, H, P>(trans, plan, evaluation_parameters, coefficients)?;
+    if proof.evaluations.len() != 2
+        || proof.values.len() != 2
+        || proof
+            .values
+            .iter()
+            .any(|v| v.len() != evaluation_parameters.width())
+    {
+        return Err(error("batched monomial proof counts"));
+    }
+    for value in &proof.values {
+        evaluation_parameters
+            .validate_values(value)
+            .map_err(convert)?;
+    }
+    trans.append_message(b"public canonical monomial NTT roots", &proof.evaluations);
+    let oracles: Vec<_> = proof
+        .evaluations
+        .iter()
+        .map(|commitment| CanonicalVerifierOracle {
+            parameters: evaluation_parameters,
+            commitment,
+        })
+        .collect();
+    let ntt_shape =
+        packed_ntt::Shape::new_canonical::<F, H, P>(evaluation_parameters, plan.polynomial_size)
+            .map_err(convert)?;
+    packed_ntt::verify_batched_canonical::<F, H, P>(
+        trans,
+        &ntt_shape,
+        coefficients,
+        &oracles,
+        &proof.ntt,
+    )
+    .map_err(convert)?;
+    let shape = product_shape(
+        evaluation_parameters.num_vars(),
+        evaluation_parameters.width(),
+    );
+    let subclaim = packed_zero::verify(trans, &shape, &proof.product).map_err(convert)?;
+    subclaim
+        .check(
+            &shape,
+            &[
+                proof.values[0].clone(),
+                evaluation_parameters.normalize_values(
+                    plan.evaluate(evaluation_parameters.width(), &subclaim.query)?,
+                ),
+                proof.values[1].clone(),
+            ],
+        )
+        .map_err(convert)?;
+    let roots = [oracles[0].commitment, oracles[1].commitment];
+    let values_per_root = vec![vec![proof.values[0].clone()], vec![proof.values[1].clone()]];
+    evaluation_parameters
+        .verify_multi_root(
+            trans,
+            &roots,
+            &[subclaim.query],
+            &values_per_root,
+            &proof.opening,
+        )
+        .map_err(convert)
+}
+
 #[cfg(test)]
 mod tests;
 

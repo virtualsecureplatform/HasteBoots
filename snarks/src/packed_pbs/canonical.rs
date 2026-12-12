@@ -32,6 +32,8 @@ pub struct BackendProof<
     K,
     Had = relation::CanonicalRelationProof<F, S>,
     NttP = Vec<ntt::CanonicalProof<F, B>>,
+    Acc = acc::CanonicalProof<F, B>,
+    Mono = mono::canonical::Proof<F, O, B, S>,
 > {
     pub protocol_version: u32,
     pub coefficients: Vec<Commitment<O>>,
@@ -42,9 +44,11 @@ pub struct BackendProof<
     pub hadamard: Had,
     pub ntt: NttP,
     pub decomposition: Vec<D>,
-    pub accumulator: acc::CanonicalProof<F, B>,
-    pub monomial: mono::canonical::Proof<F, O, B, S>,
+    pub accumulator: Acc,
+    pub monomial: Mono,
     pub key_switch: K,
+    #[serde(skip)]
+    _marker: std::marker::PhantomData<(S, B)>,
 }
 /// Existing complete version-10 spelling and serialized field order.
 pub type Proof<F, EF, O, S, B> = BackendProof<
@@ -370,6 +374,8 @@ fn prove_inner<F, EF, H, P, R, D>(
         D::KeySwitch,
         D::Hadamard,
         D::Ntt,
+        D::Accumulator,
+        D::Monomial,
     >,
     Error,
 >
@@ -448,14 +454,30 @@ where
         commit::<F, H, P, R>(pp.evaluations, &tables, rng)?
     };
     drop(tables);
-    let pairs = ac_tables
-        .iter()
-        .zip(pp.accumulators)
-        .map(|(t, p)| p.commit(t, rng).map_err(convert))
-        .collect::<Result<Vec<_>, _>>()?;
-    let (accumulators, ac_states): (Vec<_>, Vec<_>) = pairs.into_iter().unzip();
+    let (accumulators, ac_states) = if D::USE_JOINT_GROUPS {
+        let (mut c0, mut s0) = pp.accumulators[0]
+            .commit_group(&ac_tables[..2], rng)
+            .map_err(convert)?;
+        let (c1, s1) = pp.accumulators[2]
+            .commit_group(&ac_tables[2..4], rng)
+            .map_err(convert)?;
+        c0.extend(c1);
+        s0.extend(s1);
+        (c0, s0)
+    } else {
+        let pairs = ac_tables
+            .iter()
+            .zip(pp.accumulators)
+            .map(|(t, p)| p.commit(t, rng).map_err(convert))
+            .collect::<Result<Vec<_>, _>>()?;
+        pairs.into_iter().unzip()
+    };
     drop(ac_tables);
-    let (decomposition_inputs, in_states) = commit::<F, H, P, R>(pp.inputs, &in_tables, rng)?;
+    let (decomposition_inputs, in_states) = if D::USE_JOINT_GROUPS {
+        pp.inputs.commit_group(&in_tables, rng).map_err(convert)?
+    } else {
+        commit::<F, H, P, R>(pp.inputs, &in_tables, rng)?
+    };
     drop(in_tables);
     let mut trans = transcript.unwrap_or_else(Transcript::new_direct);
     bind_inner::<F, EF, H, P, D>(
@@ -527,24 +549,16 @@ where
         &input[0],
         &input[1],
     ];
-    let accumulator = acc::prove_canonical::<F, H, P>(
+    let accumulator = D::accumulator(
         &mut trans,
         &acc::Shape::new(cfg.n, cfg.lwe).map_err(convert)?,
         &initial,
         &final_acc,
         &sources,
-    )
-    .map_err(convert)?;
+    )?;
     stats.accumulator += timer.elapsed();
     let timer = Instant::now();
-    let monomial = mono::canonical::prove::<F, H, P, R>(
-        &mut trans,
-        &plan,
-        pp.monomial,
-        &[&ac[0], &ac[1]],
-        rng,
-    )
-    .map_err(convert)?;
+    let monomial = D::monomial(&mut trans, &plan, pp.monomial, &[&ac[0], &ac[1]], rng)?;
     stats.monomial += timer.elapsed();
     // Every blind-rotation relation now owns its proof messages. Only public
     // roots and final_acc cross into key switching; release the private witness
@@ -578,6 +592,7 @@ where
         accumulator,
         monomial,
         key_switch,
+        _marker: std::marker::PhantomData,
     })
 }
 /// Standalone complete verifier: no native trace, private state or endpoint inputs.
@@ -608,6 +623,8 @@ fn verify_inner<F, EF, H, P, D>(
         D::KeySwitch,
         D::Hadamard,
         D::Ntt,
+        D::Accumulator,
+        D::Monomial,
     >,
     transcript: Option<Transcript<F>>,
 ) -> Result<(), Error>
@@ -714,16 +731,15 @@ where
         commitment: s.commitment,
     })
     .collect::<Vec<_>>();
-    acc::verify_canonical::<F, H, P>(
+    D::verify_accumulator(
         &mut trans,
         &acc::Shape::new(cfg.n, cfg.lwe).map_err(convert)?,
         &initial,
         &proof.final_accumulator,
         &sources,
         &proof.accumulator,
-    )
-    .map_err(convert)?;
-    mono::canonical::verify::<F, H, P>(
+    )?;
+    D::verify_monomial(
         &mut trans,
         &plan,
         pp.monomial,
@@ -735,8 +751,7 @@ where
             })
             .collect::<Vec<_>>(),
         &proof.monomial,
-    )
-    .map_err(convert)?;
+    )?;
     D::verify_key_switch(
         &mut trans,
         &pp.final_stage,
