@@ -26,12 +26,12 @@ pub struct CubicPoly<EF: Field> {
 
 impl<EF: Field> CubicPoly<EF> {
     #[inline]
-    fn eval(&self, x: EF) -> EF {
+    pub fn eval(&self, x: EF) -> EF {
         self.c0 + x * (self.c1 + x * (self.c2 + x * self.c3))
     }
 
     #[inline]
-    fn boolean_sum(&self) -> EF {
+    pub fn boolean_sum(&self) -> EF {
         self.c0 + self.c0 + self.c1 + self.c2 + self.c3
     }
 }
@@ -1250,4 +1250,359 @@ where
         &proof.source_opening,
     )
     .map_err(convert)
+}
+
+/// HyperPlonk-style zero-knowledge separable sumcheck masking (`refs/2022-1355.pdf`,
+/// Appendix A.3) for LogUp-GKR degree-3 layer sumchecks.
+///
+/// Masks each `k`-variable degree-3 sumcheck `sum_{x in {0,1}^k} F_k(x) = C_k` with a
+/// uniform random separable polynomial `g_k(X_1, ..., X_k) = c0 + sum_j (a_j X_j + b_j X_j^2 + d_j X_j^3)`
+/// committed in base-field coordinates via `pcs::whir::commit_zk` and opened once at the
+/// batched evaluation point via `pcs::whir::prove_zk`.
+pub mod zk {
+    use super::CubicPoly;
+    use algebra::{AbstractExtensionField, Field, NTTField};
+    use helper::{FiatShamirTranscript, Transcript};
+    use pcs::{
+        utils::hash::Hash,
+        whir::{self, Commitment, Parameters as WhirParams, ZkProof},
+    };
+    use rand::{CryptoRng, Rng};
+    use serde::{Deserialize, Serialize};
+
+    /// Uniform random separable degree-3 masking polynomial for a `k`-variable sumcheck.
+    #[derive(Clone, Debug)]
+    pub struct ZkLayerMask<EF: Field> {
+        /// Constant term `c0`.
+        pub c0: EF,
+        /// Per-variable cubic coefficients `[a_j, b_j, d_j]` for `j in 0..k`.
+        pub terms: Vec<[EF; 3]>,
+    }
+
+    impl<EF: Field> ZkLayerMask<EF> {
+        /// Sample a fresh uniform random separable degree-3 mask over `EF`.
+        pub fn random<F: NTTField, R: Rng + CryptoRng>(num_vars: usize, rng: &mut R) -> Self
+        where
+            EF: AbstractExtensionField<F>,
+        {
+            let mut sample_ef = || -> EF {
+                EF::from_base_fn(|_| {
+                    let v: u64 = rng.random();
+                    F::from(v as usize)
+                })
+            };
+            let c0 = sample_ef();
+            let terms = (0..num_vars)
+                .map(|_| [sample_ef(), sample_ef(), sample_ef()])
+                .collect();
+            Self { c0, terms }
+        }
+
+        /// Number of extension-field coefficients `1 + 3 * k`.
+        pub fn num_coeffs(&self) -> usize {
+            1 + 3 * self.terms.len()
+        }
+
+        /// Closed-form Boolean hypercube sum `sum_{x in {0,1}^k} g(x)`.
+        pub fn hypercube_sum(&self) -> EF {
+            let k = self.terms.len();
+            let two_pow_k = pow2_ef::<EF>(k);
+            let two_pow_km1 = if k == 0 { EF::zero() } else { pow2_ef::<EF>(k - 1) };
+            let mut sum_terms = EF::zero();
+            for &[a, b, d] in &self.terms {
+                sum_terms += a + b + d;
+            }
+            two_pow_k * self.c0 + two_pow_km1 * sum_terms
+        }
+
+        /// Exact `O(1)` univariate cubic contribution of `g` at sumcheck round `round`,
+        /// given `prefix_eval = c0 + sum_{j < round} (a_j r_j + b_j r_j^2 + d_j r_j^3)`
+        /// and `suffix_sum = sum_{j > round} (a_j + b_j + d_j)`.
+        pub fn round_poly(&self, round: usize, prefix_eval: EF, suffix_sum: EF) -> CubicPoly<EF> {
+            let k = self.terms.len();
+            let rem = k - 1 - round;
+            let scale_full = pow2_ef::<EF>(rem);
+            let scale_half = if rem == 0 {
+                EF::zero()
+            } else {
+                pow2_ef::<EF>(rem - 1)
+            };
+            let [a, b, d] = self.terms[round];
+            CubicPoly {
+                c0: scale_full * prefix_eval + scale_half * suffix_sum,
+                c1: scale_full * a,
+                c2: scale_full * b,
+                c3: scale_full * d,
+            }
+        }
+
+        /// Evaluate `g(point)` in `O(k)` field operations.
+        pub fn eval(&self, point: &[EF]) -> EF {
+            assert_eq!(point.len(), self.terms.len());
+            let mut acc = self.c0;
+            for (&r, &[a, b, d]) in point.iter().zip(&self.terms) {
+                acc += r * (a + r * (b + r * d));
+            }
+            acc
+        }
+
+        /// Linear evaluation weights `[1, r_0, r_0^2, r_0^3, ...]` such that `<coeffs, weights> = g(point)`.
+        pub fn eval_weights(point: &[EF]) -> Vec<EF> {
+            let mut w = Vec::with_capacity(1 + 3 * point.len());
+            w.push(EF::one());
+            for &r in point {
+                let r2 = r * r;
+                let r3 = r2 * r;
+                w.push(r);
+                w.push(r2);
+                w.push(r3);
+            }
+            w
+        }
+    }
+
+    fn pow2_ef<EF: Field>(exp: usize) -> EF {
+        let mut acc = EF::one();
+        for _ in 0..exp {
+            acc += acc;
+        }
+        acc
+    }
+
+    /// Batched ZK opening proof authenticating `g_k(rho_k)` for all GKR layers `k = 1..n-1`
+    /// via a single zero-knowledge WHIR proof (`refs/2022-1355.pdf`, Appendix A.3).
+    #[derive(Clone, Debug, Serialize, Deserialize)]
+    pub struct ZkLayerMaskProof<F: Field, EF: Field, O> {
+        /// Hiding ZK-WHIR commitment root for all layer masks concatenated.
+        pub mask_commitment: O,
+        /// Claimed hypercube sums `S_{g,k}` for each layer.
+        pub layer_sums: Vec<EF>,
+        /// Claimed terminal evaluations `g_k(rho^{(k)})` for each layer.
+        pub layer_evals: Vec<EF>,
+        /// Single ZK-WHIR opening proving `sum_k gamma^k g_k(rho^{(k)})`.
+        pub whir_zk_proof: ZkProof<F, EF, O>,
+    }
+
+    /// Flatten all `ZkLayerMask<EF>` coefficients into a base-field vector of power-of-two length.
+    pub fn flatten_masks_base<F, EF>(masks: &[ZkLayerMask<EF>]) -> (Vec<F>, usize)
+    where
+        F: NTTField,
+        EF: AbstractExtensionField<F>,
+    {
+        let total_ef: usize = masks.iter().map(|m| m.num_coeffs()).sum();
+        let total_base = total_ef * EF::D;
+        let m_vars = total_base.next_power_of_two().ilog2().max(4) as usize;
+        let padded_len = 1usize << m_vars;
+        let mut out = vec![F::zero(); padded_len];
+        let mut pos = 0usize;
+        for m in masks {
+            for b in m.c0.as_base_slice() {
+                out[pos] = *b;
+                pos += 1;
+            }
+            for &[a, b, d] in &m.terms {
+                for val in [a, b, d] {
+                    for base in val.as_base_slice() {
+                        out[pos] = *base;
+                        pos += 1;
+                    }
+                }
+            }
+        }
+        (out, m_vars)
+    }
+
+    /// Build the batched extension-field linear weight table for `sum_k gamma^k g_k(points[k])`
+    /// over the base-field flattened coefficient vector.
+    pub fn batched_mask_weights<F, EF>(points: &[Vec<EF>], gamma: EF, m_vars: usize) -> Vec<EF>
+    where
+        F: NTTField,
+        EF: AbstractExtensionField<F>,
+    {
+        let len = 1usize << m_vars;
+        let mut weights = vec![EF::zero(); len];
+        let basis: Vec<EF> = (0..EF::D)
+            .map(|i| EF::from_base_fn(|j| if i == j { F::one() } else { F::zero() }))
+            .collect();
+        let mut pos = 0usize;
+        let mut g_pow = EF::one();
+        for pt in points {
+            let lw = ZkLayerMask::<EF>::eval_weights(pt);
+            for coeff_w in lw {
+                let scaled = g_pow * coeff_w;
+                for &b_i in &basis {
+                    weights[pos] = scaled * b_i;
+                    pos += 1;
+                }
+            }
+            g_pow *= gamma;
+        }
+        weights
+    }
+
+    /// Prove a batch of layer masks against their evaluation points using ZK-WHIR.
+    pub fn prove_zk_layer_masks<F, EF, H, R>(
+        transcript: &mut Transcript<EF>,
+        masks: &[ZkLayerMask<EF>],
+        points: &[Vec<EF>],
+        blowup: usize,
+        initial_queries: usize,
+        rng: &mut R,
+    ) -> Result<ZkLayerMaskProof<F, EF, H::Output>, String>
+    where
+        F: NTTField + Serialize,
+        EF: AbstractExtensionField<F> + Serialize,
+        H: Hash + Send + Sync,
+        R: Rng + CryptoRng,
+    {
+        if masks.len() != points.len() || masks.is_empty() {
+            return Err("mask/point count mismatch".into());
+        }
+        let (base_evals, m_vars) = flatten_masks_base::<F, EF>(masks);
+        let params_zk = WhirParams::<F, EF>::new(m_vars + 1, blowup, initial_queries)
+            .map_err(|e| e.to_string())?;
+        let (comm, state) =
+            whir::commit_zk::<F, EF, H, R>(&params_zk, &base_evals, rng).map_err(|e| e.to_string())?;
+        let layer_sums: Vec<EF> = masks.iter().map(|m| m.hypercube_sum()).collect();
+        let layer_evals: Vec<EF> = masks
+            .iter()
+            .zip(points)
+            .map(|(m, pt)| m.eval(pt))
+            .collect();
+        transcript.append_message(
+            b"HyperPlonk ZK LogUp-GKR masks v1",
+            &(comm.root, &layer_sums, &layer_evals),
+        );
+        let gamma: EF = transcript.get_challenge(b"HyperPlonk ZK mask batch gamma");
+        let weights = batched_mask_weights::<F, EF>(points, gamma, m_vars);
+        let mut claim = EF::zero();
+        let mut g_pow = EF::one();
+        for &ev in &layer_evals {
+            claim += g_pow * ev;
+            g_pow *= gamma;
+        }
+        let whir_zk_proof =
+            whir::prove_zk::<F, EF, H, R>(&params_zk, transcript, &state, &weights, claim, rng)
+                .map_err(|e| e.to_string())?;
+        Ok(ZkLayerMaskProof {
+            mask_commitment: comm.root,
+            layer_sums,
+            layer_evals,
+            whir_zk_proof,
+        })
+    }
+
+    /// Verify a batched ZK layer-mask opening proof.
+    pub fn verify_zk_layer_masks<F, EF, H>(
+        transcript: &mut Transcript<EF>,
+        points: &[Vec<EF>],
+        blowup: usize,
+        initial_queries: usize,
+        proof: &ZkLayerMaskProof<F, EF, H::Output>,
+    ) -> Result<(), String>
+    where
+        F: NTTField + Serialize,
+        EF: AbstractExtensionField<F> + Serialize,
+        H: Hash + Send + Sync,
+    {
+        if proof.layer_sums.len() != points.len()
+            || proof.layer_evals.len() != points.len()
+            || points.is_empty()
+        {
+            return Err("zk mask proof shape mismatch".into());
+        }
+        let total_ef: usize = points.iter().map(|pt| 1 + 3 * pt.len()).sum();
+        let m_vars = (total_ef * EF::D).next_power_of_two().ilog2().max(4) as usize;
+        let params_zk = WhirParams::<F, EF>::new(m_vars + 1, blowup, initial_queries)
+            .map_err(|e| e.to_string())?;
+        transcript.append_message(
+            b"HyperPlonk ZK LogUp-GKR masks v1",
+            &(proof.mask_commitment, &proof.layer_sums, &proof.layer_evals),
+        );
+        let gamma: EF = transcript.get_challenge(b"HyperPlonk ZK mask batch gamma");
+        let weights = batched_mask_weights::<F, EF>(points, gamma, m_vars);
+        let mut claim = EF::zero();
+        let mut g_pow = EF::one();
+        for &ev in &proof.layer_evals {
+            claim += g_pow * ev;
+            g_pow *= gamma;
+        }
+        let comm = Commitment {
+            root: proof.mask_commitment,
+        };
+        whir::verify_zk::<F, EF, H, _>(&params_zk, transcript, &comm, claim, &proof.whir_zk_proof, |z_prefix| {
+            let mut cur = weights.clone();
+            for &z in z_prefix {
+                let h = cur.len() / 2;
+                for i in 0..h {
+                    cur[i] = cur[2 * i] + z * (cur[2 * i + 1] - cur[2 * i]);
+                }
+                cur.truncate(h);
+            }
+            Ok(cur[0])
+        })
+        .map_err(|e| e.to_string())
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+        use algebra::{Goldilocks, GoldilocksExtension4};
+        use num_traits::{One, Zero};
+        use rand::{SeedableRng, rngs::StdRng};
+        use sha2::Sha512;
+
+        #[test]
+        fn hyperplonk_zk_separable_mask_sumcheck_and_whir_opening() {
+            type F = Goldilocks;
+            type E4 = GoldilocksExtension4;
+            let mut rng = StdRng::seed_from_u64(12345);
+            let masks: Vec<ZkLayerMask<E4>> = (1..=6)
+                .map(|k| ZkLayerMask::<E4>::random::<F, _>(k, &mut rng))
+                .collect();
+            let points: Vec<Vec<E4>> = (1..=6)
+                .map(|k| {
+                    (0..k)
+                        .map(|j| E4::from_base(F::new((k * 31 + j * 17 + 5) as u64)))
+                        .collect()
+                })
+                .collect();
+
+            // Verify every layer's closed-form O(1) round_poly satisfies exact sumcheck recurrence!
+            for (mask, pt) in masks.iter().zip(&points) {
+                let mut claim = mask.hypercube_sum();
+                let mut prefix_eval = mask.c0;
+                let mut suffix_sum = mask
+                    .terms
+                    .iter()
+                    .fold(E4::zero(), |acc, &[a, b, d]| acc + a + b + d);
+                for (round, &r) in pt.iter().enumerate() {
+                    let [a, b, d] = mask.terms[round];
+                    suffix_sum -= a + b + d;
+                    let poly = mask.round_poly(round, prefix_eval, suffix_sum);
+                    assert_eq!(poly.boolean_sum(), claim);
+                    claim = poly.eval(r);
+                    prefix_eval += r * (a + r * (b + r * d));
+                }
+                assert_eq!(claim, mask.eval(pt));
+            }
+
+            // Prove and verify the batched ZK-WHIR opening across all 6 layers.
+            let mut pt = Transcript::<E4>::new_direct_extension::<F>();
+            let proof =
+                prove_zk_layer_masks::<F, E4, Sha512, _>(&mut pt, &masks, &points, 4, 24, &mut rng)
+                    .expect("zk mask prove");
+            let mut vt = Transcript::<E4>::new_direct_extension::<F>();
+            verify_zk_layer_masks::<F, E4, Sha512>(&mut vt, &points, 4, 24, &proof)
+                .expect("zk mask verify");
+
+            // Tampered eval must reject.
+            let mut bad = proof.clone();
+            bad.layer_evals[2] += E4::one();
+            let mut vt_bad = Transcript::<E4>::new_direct_extension::<F>();
+            assert!(
+                verify_zk_layer_masks::<F, E4, Sha512>(&mut vt_bad, &points, 4, 24, &bad).is_err()
+            );
+        }
+    }
 }

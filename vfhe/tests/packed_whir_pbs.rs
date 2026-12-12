@@ -170,7 +170,7 @@ fn goldilocks_ext4_liftwhir_logup_gkr_128bit_nand_pbs_end_to_end() {
         Evaluator::from_public_evaluation_key(Evaluator::new(&sk).public_evaluation_key());
 
     let t_pre = Instant::now();
-    let setup = classical::preprocess::<F, E4, _, _>(
+    let setup = classical::preprocess_gkr::<F, E4, _, _>(
         &bundle,
         cfg,
         evaluator.binary_bootstrap_key().unwrap(),
@@ -344,4 +344,62 @@ fn goldilocks_ext4_whir_joint_batch_pbs_role_benchmark() {
         bytes.len(),
         bytes.len() as f64 / (1024.0 * 1024.0)
     );
+}
+
+#[test]
+fn goldilocks_ext4_protocol13_zk_mask_and_whir_opening() {
+    use algebra::AbstractExtensionField;
+    use helper::Transcript;
+    use rand::{SeedableRng, rngs::StdRng};
+    use sha2::Sha512;
+    use snarks::packed_extension_lookup::canonical::gkr::zk::{
+        ZkLayerMask, prove_zk_layer_masks, verify_zk_layer_masks,
+    };
+
+    let mut rng = StdRng::seed_from_u64(12345);
+    let masks: Vec<ZkLayerMask<E4>> = (1..=6)
+        .map(|k| ZkLayerMask::<E4>::random::<F, _>(k, &mut rng))
+        .collect();
+    let points: Vec<Vec<E4>> = (1..=6)
+        .map(|k| {
+            (0..k)
+                .map(|j| E4::from_base(F::new((k * 31 + j * 17 + 5) as u64)))
+                .collect()
+        })
+        .collect();
+
+    // Verify every layer's closed-form O(1) round_poly satisfies exact sumcheck recurrence.
+    for (mask, pt) in masks.iter().zip(&points) {
+        let mut claim = mask.hypercube_sum();
+        let mut prefix_eval = mask.c0;
+        let mut suffix_sum = mask
+            .terms
+            .iter()
+            .fold(E4::from_base(F::new(0)), |acc, &[a, b, d]| acc + a + b + d);
+        for (round, &r) in pt.iter().enumerate() {
+            let [a, b, d] = mask.terms[round];
+            suffix_sum -= a + b + d;
+            let poly = mask.round_poly(round, prefix_eval, suffix_sum);
+            assert_eq!(poly.boolean_sum(), claim);
+            claim = poly.eval(r);
+            prefix_eval += r * (a + r * (b + r * d));
+        }
+        assert_eq!(claim, mask.eval(pt));
+    }
+
+    // Prove and verify the batched ZK-WHIR opening across all 6 layers at Beyond-Johnson t0=124.
+    let mut pt = Transcript::<E4>::new_direct_extension::<F>();
+    let proof =
+        prove_zk_layer_masks::<F, E4, Sha512, _>(&mut pt, &masks, &points, 4, 124, &mut rng)
+            .expect("prove Protocol-13 HyperPlonk ZK layer masks");
+
+    let mut vt = Transcript::<E4>::new_direct_extension::<F>();
+    verify_zk_layer_masks::<F, E4, Sha512>(&mut vt, &points, 4, 124, &proof)
+        .expect("verify Protocol-13 HyperPlonk ZK layer masks");
+
+    // Tampered evaluation must be rejected.
+    let mut bad = proof.clone();
+    bad.layer_evals[2] += E4::from_base(F::new(1));
+    let mut vt_bad = Transcript::<E4>::new_direct_extension::<F>();
+    assert!(verify_zk_layer_masks::<F, E4, Sha512>(&mut vt_bad, &points, 4, 124, &bad).is_err());
 }

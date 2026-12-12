@@ -95,6 +95,22 @@ pub trait CanonicalPcs<F: PrimeField, H: Hash + Send + Sync> {
         table: &PackedTable<F>,
         rng: &mut R,
     ) -> Result<(Commitment<H::Output>, Self::State), Self::Error>;
+    /// Commit a group of logical tables sharing `self` (default commits each independently;
+    /// LiftWHIR commits the group into a single joint SHA-512 Merkle tree).
+    fn commit_group<R: Rng + CryptoRng>(
+        &self,
+        tables: &[PackedTable<F>],
+        rng: &mut R,
+    ) -> Result<(Vec<Commitment<H::Output>>, Vec<Self::State>), Self::Error> {
+        let mut comms = Vec::with_capacity(tables.len());
+        let mut states = Vec::with_capacity(tables.len());
+        for table in tables {
+            let (c, s) = self.commit(table, rng)?;
+            comms.push(c);
+            states.push(s);
+        }
+        Ok((comms, states))
+    }
     /// Borrow the retained logical table for prover-side algebra.
     fn table(state: &Self::State) -> &PackedTable<F>;
     /// Authenticate all expected ordered claims against this exact source root.

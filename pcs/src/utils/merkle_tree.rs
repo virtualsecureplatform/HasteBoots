@@ -84,16 +84,28 @@ impl<H: Hash + Send + Sync> MerkleTree<H> {
             let (inputs, outputs) =
                 self.tree[base..base + input_len + output_len].split_at_mut(input_len);
 
-            // Compute the output of the hash function given the input
-            inputs
-                .par_chunks_exact(2)
-                .zip(outputs.par_iter_mut())
-                .for_each(|(input, output)| {
-                    let mut hasher = H::new();
-                    hasher.update_hash_value(input[0].as_ref());
-                    hasher.update_hash_value(input[1].as_ref());
-                    *output = hasher.output_reset();
-                });
+            // Compute the output of the hash function given the input (8-way SIMD when possible)
+            if output_len >= 8 && output_len % 8 == 0 {
+                inputs
+                    .par_chunks_exact(16)
+                    .zip(outputs.par_chunks_exact_mut(8))
+                    .for_each(|(in_chunk, out_chunk)| {
+                        let pairs: [(H::Output, H::Output); 8] =
+                            std::array::from_fn(|i| (in_chunk[2 * i], in_chunk[2 * i + 1]));
+                        let digests = H::hash_pairs_8x(pairs);
+                        out_chunk.copy_from_slice(&digests);
+                    });
+            } else {
+                inputs
+                    .par_chunks_exact(2)
+                    .zip(outputs.par_iter_mut())
+                    .for_each(|(input, output)| {
+                        let mut hasher = H::new();
+                        hasher.update_hash_value(input[0].as_ref());
+                        hasher.update_hash_value(input[1].as_ref());
+                        *output = hasher.output_reset();
+                    });
+            }
             base += input_len;
         }
 

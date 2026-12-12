@@ -153,6 +153,86 @@ where
         .collect()
 }
 
+/// Build only the `d - 1` interior borrow tables `borrows[1..d]` (omitting the fixed-zero
+/// endpoint borrows `borrows[0] == 0` and `borrows[d] == 0`).
+pub(super) fn borrow_tables_interior<F, H, P>(
+    config: &Config,
+    source: &CanonicalProverOracle<'_, F, H, P>,
+    digits: &[&CanonicalProverOracle<'_, F, H, P>],
+) -> Result<Vec<PackedTable<F>>, Error>
+where
+    F: PrimeField,
+    H: Hash + Send + Sync,
+    P: CanonicalPcs<F, H>,
+{
+    let pp = source.parameters;
+    let d = config.num_digits::<F>()?;
+    for s in std::iter::once(source).chain(digits.iter().copied()) {
+        s.table().validate().map_err(convert)?;
+        if s.table().num_vars() != pp.num_vars() || s.table().width() != pp.width() {
+            return Err(error("source table shape"));
+        }
+    }
+    let total_len = source.table().values().len();
+    let logical_len = config.logical_len();
+    let radix = config.radix()?;
+    let bounds = (0..d)
+        .map(|i| config.modulus_digit::<F>(i))
+        .collect::<Result<Vec<_>, _>>()?;
+    let digit_slices: Vec<&[F]> = digits.iter().map(|dig| dig.table().values()).collect();
+    let interior = d.saturating_sub(1);
+    let zero_f = F::zero();
+    let one_f = F::one();
+    let chunk_size = 4096usize;
+    let num_chunks = logical_len.div_ceil(chunk_size);
+    let chunk_results: Vec<Vec<Vec<F>>> = (0..num_chunks)
+        .into_par_iter()
+        .map(|chunk_idx| {
+            let start = chunk_idx * chunk_size;
+            let end = (start + chunk_size).min(logical_len);
+            let len = end - start;
+            let mut local = vec![vec![zero_f; len]; interior];
+            for offset in 0..len {
+                let row = start + offset;
+                let mut carry = 0usize;
+                for i in 0..d {
+                    let digit: usize = digit_slices[i][row]
+                        .canonicalized()
+                        .value()
+                        .try_into()
+                        .map_err(|_| error("digit conversion"))?;
+                    if digit >= radix {
+                        return Err(error("out-of-range digit"));
+                    }
+                    carry = usize::from(digit + carry > bounds[i]);
+                    if i < interior && carry != 0 {
+                        local[i][offset] = one_f;
+                    }
+                }
+                if carry != 0 {
+                    return Err(error("digit string is not below the modulus"));
+                }
+            }
+            Ok(local)
+        })
+        .collect::<Result<Vec<_>, Error>>()?;
+    let mut borrows = vec![vec![zero_f; total_len]; interior];
+    borrows
+        .par_iter_mut()
+        .enumerate()
+        .for_each(|(i, dst)| {
+            for (chunk_idx, chunk) in chunk_results.iter().enumerate() {
+                let start = chunk_idx * chunk_size;
+                let src = &chunk[i];
+                dst[start..start + src.len()].copy_from_slice(src);
+            }
+        });
+    borrows
+        .into_iter()
+        .map(|v| PackedTable::new(pp.num_vars(), pp.width(), v).map_err(convert))
+        .collect()
+}
+
 /// Prove exact integer digits from original retained source states.
 /// Borrow parameters cover one linear opening and one/two adjacent comparisons;
 /// reciprocal helper parameters cover two openings per independently committed root.

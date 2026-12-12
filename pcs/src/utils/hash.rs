@@ -64,6 +64,25 @@ pub trait Hash: Debug + Clone + Default + Sized {
 
     /// Output a hash value and reset
     fn output_reset(&mut self) -> Self::Output;
+
+    /// Hash 8 equal-length messages in parallel using SIMD multi-buffer when supported.
+    fn hash_8x(inputs: [&[u8]; 8]) -> [Self::Output; 8] {
+        std::array::from_fn(|i| {
+            let mut h = <Self as Hash>::new();
+            h.update_hash_value(inputs[i]);
+            h.output_reset()
+        })
+    }
+
+    /// Hash 8 pairs of child digests `(left, right)` in parallel for Merkle tree internal nodes.
+    fn hash_pairs_8x(pairs: [(Self::Output, Self::Output); 8]) -> [Self::Output; 8] {
+        std::array::from_fn(|i| {
+            let mut h = <Self as Hash>::new();
+            h.update_hash_value(pairs[i].0.as_ref());
+            h.update_hash_value(pairs[i].1.as_ref());
+            h.output_reset()
+        })
+    }
 }
 
 impl Hash for Sha256 {
@@ -90,6 +109,39 @@ impl Hash for Sha512 {
         #[cfg(feature = "hash-audit")]
         audit::record(output);
         output
+    }
+
+    fn hash_8x(inputs: [&[u8]; 8]) -> [Self::Output; 8] {
+        #[cfg(all(target_arch = "x86_64", not(feature = "hash-audit")))]
+        {
+            if std::arch::is_x86_feature_detected!("avx512f") {
+                let raw = unsafe { crate::utils::sha512_avx512::sha512_8x(inputs) };
+                return std::array::from_fn(|i| Digest512(raw[i]));
+            }
+        }
+        std::array::from_fn(|i| {
+            let mut h = <Self as Hash>::new();
+            h.update_hash_value(inputs[i]);
+            h.output_reset()
+        })
+    }
+
+    fn hash_pairs_8x(pairs: [(Self::Output, Self::Output); 8]) -> [Self::Output; 8] {
+        #[cfg(all(target_arch = "x86_64", not(feature = "hash-audit")))]
+        {
+            if std::arch::is_x86_feature_detected!("avx512f") {
+                let raw_pairs: [([u8; 64], [u8; 64]); 8] =
+                    std::array::from_fn(|i| (pairs[i].0.0, pairs[i].1.0));
+                let raw = unsafe { crate::utils::sha512_avx512::sha512_merkle_node_8x(&raw_pairs) };
+                return std::array::from_fn(|i| Digest512(raw[i]));
+            }
+        }
+        std::array::from_fn(|i| {
+            let mut h = <Self as Hash>::new();
+            h.update_hash_value(pairs[i].0.as_ref());
+            h.update_hash_value(pairs[i].1.as_ref());
+            h.output_reset()
+        })
     }
 }
 
@@ -156,5 +208,37 @@ mod classical_hash_tests {
             )
             .is_err()
         );
+    }
+
+    #[test]
+    fn sha512_avx512_8x_matches_scalar_across_lengths() {
+        for len in [0usize, 1, 55, 64, 111, 112, 127, 128, 129, 255, 256, 1108, 2500] {
+            let msgs: Vec<Vec<u8>> = (0..8)
+                .map(|lane| {
+                    (0..len)
+                        .map(|j| ((lane * 131 + j * 17 + 5) & 0xff) as u8)
+                        .collect()
+                })
+                .collect();
+            let refs: [&[u8]; 8] = std::array::from_fn(|i| msgs[i].as_slice());
+            let simd = <Sha512 as Hash>::hash_8x(refs);
+            for lane in 0..8 {
+                let expected: [u8; 64] = Sha512::digest(&msgs[lane]).into();
+                assert_eq!(simd[lane].0, expected, "mismatch at len={len}, lane={lane}");
+            }
+        }
+        let pairs: [(Digest512, Digest512); 8] = std::array::from_fn(|i| {
+            let l = Digest512(Sha512::digest([i as u8]).into());
+            let r = Digest512(Sha512::digest([(i + 100) as u8]).into());
+            (l, r)
+        });
+        let simd_nodes = <Sha512 as Hash>::hash_pairs_8x(pairs);
+        for i in 0..8 {
+            let mut h = <Sha512 as Digest>::new();
+            h.update(&pairs[i].0.0);
+            h.update(&pairs[i].1.0);
+            let expected: [u8; 64] = h.finalize().into();
+            assert_eq!(simd_nodes[i].0, expected, "merkle node mismatch at lane={i}");
+        }
     }
 }

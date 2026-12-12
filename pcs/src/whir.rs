@@ -14,6 +14,7 @@ use helper::{FiatShamirTranscript, Transcript};
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 use std::marker::PhantomData;
+use std::sync::Arc;
 
 /// Invalid WHIR parameters, prover witness, or rejected proof.
 #[derive(Debug, thiserror::Error)]
@@ -3570,13 +3571,18 @@ pub struct LiftState<F, E, H: Hash + Send + Sync> {
     pub evals: Vec<F>,
     /// Per-row bit-reversed RS codewords (`m` vectors of length `N_row = 2^{row_vars} * blowup`).
     pub row_codewords: Vec<Vec<F>>,
-    /// Single column-major Merkle tree over `N_row / 2^{k_0}` interleaved coset leaves.
-    pub tree: MerkleTree<H>,
+    /// Single column-major Merkle tree over `N_row / 2^{k_0}` interleaved coset leaves
+    /// (shared across all tables in a joint-tree group when `group_size > 1`).
+    pub tree: Arc<MerkleTree<H>>,
+    /// Index of this table inside its joint-tree group (`0` for standalone tables).
+    pub group_index: u32,
+    /// Number of tables sharing `tree` (`1` for standalone tables).
+    pub group_size: u32,
     /// Out-of-domain DEEP point derived from `(context, tree.root)`.
     pub deep_alpha: E,
     /// Committed row evaluations `c_i = P_i(deep_alpha)` for `i in 0..m`.
     pub deep_evals: Vec<E>,
-    /// Public bound commitment root `H(context, tree.root, deep_evals)`.
+    /// Public bound commitment root binding `(context, tree.root, group slot, deep_evals)`.
     pub bound_root: H::Output,
     /// Parameter digest bound at commit time.
     pub context: H::Output,
@@ -3653,6 +3659,27 @@ fn compute_lift_bound_root<E: Serialize, H: Hash>(
     ))
 }
 
+fn compute_lift_bound_root_for<E: Serialize, H: Hash>(
+    context: &H::Output,
+    tree_root: &H::Output,
+    group_index: u32,
+    group_size: u32,
+    deep_evals: &[E],
+) -> H::Output {
+    if group_size == 1 && group_index == 0 {
+        compute_lift_bound_root::<E, H>(context, tree_root, deep_evals)
+    } else {
+        hash_value_fixed::<H, _>(&(
+            b"HasteBoots LiftWHIR group bound root v1".as_slice(),
+            context,
+            tree_root,
+            group_index,
+            group_size,
+            deep_evals,
+        ))
+    }
+}
+
 /// Commit a `2^{total_vars}` base-field polynomial using LiftWHIR (`refs/2026-1561.pdf`).
 pub fn lift_commit<F, E, H>(
     params: &LiftParameters<F, E>,
@@ -3687,21 +3714,72 @@ where
     let num_blocks = row_domain_len / block_size;
     let num_rows = params.num_rows;
 
-    // Hash column-major coset leaves in parallel using thread-local reusable scratch buffers.
-    let leaves: Vec<H::Output> = (0..num_blocks)
-        .into_par_iter()
-        .map_init(
-            || Vec::with_capacity(num_rows * block_size),
-            |flat, block_idx| {
-                let start = block_idx * block_size;
-                flat.clear();
-                for cw in &row_codewords {
-                    flat.extend_from_slice(&cw[start..start + block_size]);
-                }
-                hash_lift_column_leaf::<F, H>(&context, block_idx, flat)
-            },
-        )
-        .collect();
+    // Hash column-major coset leaves in parallel using 8-way AVX-512 SHA-512 when available.
+    let leaves: Vec<H::Output> = if num_blocks >= 8 && num_blocks % 8 == 0 {
+        let cfg = bincode::config::standard().with_fixed_int_encoding();
+        let flat_elems = num_rows * block_size;
+        let est_bytes = 128 + flat_elems * 16;
+        let mut out = vec![H::Output::default(); num_blocks];
+        out.par_chunks_exact_mut(8)
+            .enumerate()
+            .for_each_init(
+                || {
+                    (
+                        Vec::<F>::with_capacity(flat_elems),
+                        std::array::from_fn::<Vec<u8>, 8, _>(|_| vec![0u8; est_bytes]),
+                    )
+                },
+                |(flat, bufs), (group_idx, dst)| {
+                    let mut used_lens = [0usize; 8];
+                    for lane in 0..8 {
+                        let block_idx = group_idx * 8 + lane;
+                        let start = block_idx * block_size;
+                        flat.clear();
+                        for cw in &row_codewords {
+                            flat.extend_from_slice(&cw[start..start + block_size]);
+                        }
+                        let payload = (b"LWH1", &context, block_idx as u64, flat.as_slice());
+                        match bincode::serde::encode_into_slice(&payload, &mut bufs[lane], cfg) {
+                            Ok(n) => used_lens[lane] = n,
+                            Err(_) => {
+                                bufs[lane] = bincode::serde::encode_to_vec(&payload, cfg)
+                                    .expect("LiftWHIR leaf serialization");
+                                used_lens[lane] = bufs[lane].len();
+                            }
+                        }
+                    }
+                    let common_len = used_lens[0];
+                    if used_lens.iter().all(|&l| l == common_len) {
+                        let refs: [&[u8]; 8] =
+                            std::array::from_fn(|lane| &bufs[lane][..common_len]);
+                        let digests = H::hash_8x(refs);
+                        dst.copy_from_slice(&digests);
+                    } else {
+                        for lane in 0..8 {
+                            let mut h = H::new();
+                            h.update_hash_value(&bufs[lane][..used_lens[lane]]);
+                            dst[lane] = h.output_reset();
+                        }
+                    }
+                },
+            );
+        out
+    } else {
+        (0..num_blocks)
+            .into_par_iter()
+            .map_init(
+                || Vec::with_capacity(num_rows * block_size),
+                |flat, block_idx| {
+                    let start = block_idx * block_size;
+                    flat.clear();
+                    for cw in &row_codewords {
+                        flat.extend_from_slice(&cw[start..start + block_size]);
+                    }
+                    hash_lift_column_leaf::<F, H>(&context, block_idx, flat)
+                },
+            )
+            .collect()
+    };
 
     let mut tree = MerkleTree::<H>::new();
     tree.generate(&leaves);
@@ -3718,13 +3796,177 @@ where
         LiftState {
             evals,
             row_codewords,
-            tree,
+            tree: Arc::new(tree),
+            group_index: 0,
+            group_size: 1,
             deep_alpha,
             deep_evals,
             bound_root,
             context,
         },
     ))
+}
+
+/// Commit `G` polynomials of identical `LiftParameters` into ONE joint SHA-512 Merkle tree
+/// (`G * m` interleaved base-field rows per coset column leaf, hashed via 8-way AVX-512 SHA-512).
+/// Returns one individually-bound `(Commitment, LiftState)` per table sharing the joint `Arc<MerkleTree>`.
+pub fn lift_commit_group<F, E, H>(
+    params: &LiftParameters<F, E>,
+    evals_list: Vec<Vec<F>>,
+) -> Result<(Vec<Commitment<H::Output>>, Vec<LiftState<F, E, H>>), Error>
+where
+    F: NTTField + Serialize,
+    E: AbstractExtensionField<F> + Serialize,
+    H: Hash + Send + Sync,
+{
+    let group_size = evals_list.len();
+    if group_size == 0 {
+        return Err(Error("empty LiftWHIR group commit"));
+    }
+    if group_size == 1 {
+        let evals = evals_list.into_iter().next().unwrap();
+        let (c, s) = lift_commit::<F, E, H>(params, evals)?;
+        return Ok((vec![c], vec![s]));
+    }
+    let expected_len = 1usize << params.total_vars;
+    for evals in &evals_list {
+        if evals.len() != expected_len {
+            return Err(Error("LiftWHIR group evaluation length mismatch"));
+        }
+    }
+    let context = params.context::<H>();
+    let row_len = 1usize << params.inner.num_vars;
+    let row_domain_len = params.inner.domain_len(0);
+    let row_root = params.inner.domain_root;
+    let num_rows = params.num_rows;
+    let total_rows = group_size * num_rows;
+
+    // Encode all `G * m` rows in parallel using L3-resident in-place `concrete-ntt`.
+    let flat_codewords: Vec<Vec<F>> = (0..total_rows)
+        .into_par_iter()
+        .map(|idx| {
+            let g = idx / num_rows;
+            let r = idx % num_rows;
+            let mut coeffs = evals_list[g][r * row_len..(r + 1) * row_len].to_vec();
+            evals_to_monomial_coeffs(&mut coeffs);
+            fft_bit_reversed_ntt_staged(&coeffs, row_domain_len, row_root, 0)
+        })
+        .collect();
+
+    let k0 = params.inner.folding_factors[0];
+    let block_size = 1usize << k0;
+    let num_blocks = row_domain_len / block_size;
+
+    // Hash all `G * m * block_size` elements per coset column into ONE joint leaf using 8-way AVX-512 SHA-512.
+    let leaves: Vec<H::Output> = if num_blocks >= 8 && num_blocks % 8 == 0 {
+        let cfg = bincode::config::standard().with_fixed_int_encoding();
+        let flat_elems = total_rows * block_size;
+        let est_bytes = 128 + flat_elems * 16;
+        let mut out = vec![H::Output::default(); num_blocks];
+        out.par_chunks_exact_mut(8)
+            .enumerate()
+            .for_each_init(
+                || {
+                    (
+                        Vec::<F>::with_capacity(flat_elems),
+                        std::array::from_fn::<Vec<u8>, 8, _>(|_| vec![0u8; est_bytes]),
+                    )
+                },
+                |(flat, bufs), (group_idx, dst)| {
+                    let mut used_lens = [0usize; 8];
+                    for lane in 0..8 {
+                        let block_idx = group_idx * 8 + lane;
+                        let start = block_idx * block_size;
+                        flat.clear();
+                        for cw in &flat_codewords {
+                            flat.extend_from_slice(&cw[start..start + block_size]);
+                        }
+                        let payload = (b"LWH1", &context, block_idx as u64, flat.as_slice());
+                        match bincode::serde::encode_into_slice(&payload, &mut bufs[lane], cfg) {
+                            Ok(n) => used_lens[lane] = n,
+                            Err(_) => {
+                                bufs[lane] = bincode::serde::encode_to_vec(&payload, cfg)
+                                    .expect("LiftWHIR group leaf serialization");
+                                used_lens[lane] = bufs[lane].len();
+                            }
+                        }
+                    }
+                    let common_len = used_lens[0];
+                    if used_lens.iter().all(|&l| l == common_len) {
+                        let refs: [&[u8]; 8] =
+                            std::array::from_fn(|lane| &bufs[lane][..common_len]);
+                        let digests = H::hash_8x(refs);
+                        dst.copy_from_slice(&digests);
+                    } else {
+                        for lane in 0..8 {
+                            let mut h = H::new();
+                            h.update_hash_value(&bufs[lane][..used_lens[lane]]);
+                            dst[lane] = h.output_reset();
+                        }
+                    }
+                },
+            );
+        out
+    } else {
+        (0..num_blocks)
+            .into_par_iter()
+            .map_init(
+                || Vec::with_capacity(total_rows * block_size),
+                |flat, block_idx| {
+                    let start = block_idx * block_size;
+                    flat.clear();
+                    for cw in &flat_codewords {
+                        flat.extend_from_slice(&cw[start..start + block_size]);
+                    }
+                    hash_lift_column_leaf::<F, H>(&context, block_idx, flat)
+                },
+            )
+            .collect()
+    };
+
+    let mut tree = MerkleTree::<H>::new();
+    tree.generate(&leaves);
+    let tree_root = tree.root;
+    let shared_tree = Arc::new(tree);
+
+    let deep_alpha = derive_lift_deep_alpha::<F, E, H>(&context, &tree_root);
+    let flat_deep: Vec<E> = (0..total_rows)
+        .into_par_iter()
+        .map(|idx| {
+            let g = idx / num_rows;
+            let r = idx % num_rows;
+            let row = &evals_list[g][r * row_len..(r + 1) * row_len];
+            eval_multilinear_at_pow_base::<F, E>(row, deep_alpha, params.inner.num_vars)
+        })
+        .collect();
+
+    let mut cw_iter = flat_codewords.into_iter();
+    let mut comms = Vec::with_capacity(group_size);
+    let mut states = Vec::with_capacity(group_size);
+    for (g, evals) in evals_list.into_iter().enumerate() {
+        let row_codewords: Vec<Vec<F>> = (0..num_rows).map(|_| cw_iter.next().unwrap()).collect();
+        let deep_evals = flat_deep[g * num_rows..(g + 1) * num_rows].to_vec();
+        let bound_root = compute_lift_bound_root_for::<E, H>(
+            &context,
+            &tree_root,
+            g as u32,
+            group_size as u32,
+            &deep_evals,
+        );
+        comms.push(Commitment { root: bound_root });
+        states.push(LiftState {
+            evals,
+            row_codewords,
+            tree: Arc::clone(&shared_tree),
+            group_index: g as u32,
+            group_size: group_size as u32,
+            deep_alpha,
+            deep_evals,
+            bound_root,
+            context,
+        });
+    }
+    Ok((comms, states))
 }
 
 /// Prove per-row weighted linear constraints `<U_i, row_weights> = row_eval_claims[i]`
@@ -3748,6 +3990,9 @@ where
     let context = params.context::<H>();
     if state.context != context {
         return Err(Error("LiftWHIR state parameter context mismatch"));
+    }
+    if state.group_size != 1 || state.group_index != 0 {
+        return Err(Error("joint-tree LiftWHIR state must be opened via multi-root"));
     }
 
     transcript.append_message(
@@ -4280,11 +4525,16 @@ where
 }
 
 /// Multi-root batched LiftWHIR opening proof sharing one inner WHIR folding chain
-/// across `R` independently committed LiftWHIR tables (`R * m` total base-field rows).
+/// across `R` LiftWHIR tables (`R * m` total base-field rows), automatically collapsing
+/// shared joint-tree groups to ONE deduplicated Merkle multiproof per shared tree.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct LiftMultiRootProof<F, E, O> {
     /// Raw Merkle tree roots for each committed LiftWHIR table.
     pub tree_roots: Vec<O>,
+    /// Joint-tree group slot index for each table (`0` for standalone tables).
+    pub group_indices: Vec<u32>,
+    /// Joint-tree group size for each table (`1` for standalone tables).
+    pub group_sizes: Vec<u32>,
     /// Per-table commitment-time DEEP evaluations binding `tree_roots[t]` to `commitments[t]`.
     pub commit_deep_evals: Vec<Vec<E>>,
     /// Per-table evaluations of every row at the single fresh batch DEEP point.
@@ -4293,7 +4543,7 @@ pub struct LiftMultiRootProof<F, E, O> {
     pub initial_sumcheck: Vec<SumcheckPoly<E>>,
     /// Per-table column values for each unique sorted round-0 query block index.
     pub column_values: Vec<Vec<Vec<F>>>,
-    /// Per-table deduplicated Merkle multiproof covering all unique round-0 query indices.
+    /// One deduplicated Merkle multiproof per unique shared Merkle tree group.
     pub column_multiproofs: Vec<MerkleMultiProof<O>>,
     /// Shared intermediate WHIR rounds `1..num_rounds`.
     pub rounds: Vec<RoundProof<E, O>>,
@@ -4303,6 +4553,50 @@ pub struct LiftMultiRootProof<F, E, O> {
     pub final_ext_openings: Vec<ExtBlockOpening<E, O>>,
     /// Proof-of-work nonce binding Round 0.
     pub pow_nonce: u64,
+}
+
+/// Group tables by shared `(tree_root, group_size)` in deterministic first-seen order,
+/// verifying every group of size `G` contains all slots `0..G` exactly once.
+fn resolve_lift_groups<O: Copy + PartialEq>(
+    tree_roots: &[O],
+    group_indices: &[u32],
+    group_sizes: &[u32],
+) -> Result<Vec<(O, Vec<usize>)>, Error> {
+    let n = tree_roots.len();
+    if group_indices.len() != n || group_sizes.len() != n {
+        return Err(Error("LiftWHIR group metadata length mismatch"));
+    }
+    let mut groups: Vec<(O, usize, Vec<Option<usize>>)> = Vec::new();
+    for t in 0..n {
+        let gsize = group_sizes[t] as usize;
+        let gidx = group_indices[t] as usize;
+        if gsize == 0 || gidx >= gsize {
+            return Err(Error("invalid LiftWHIR group slot"));
+        }
+        if gsize == 1 {
+            groups.push((tree_roots[t], 1, vec![Some(t)]));
+            continue;
+        }
+        if let Some((_, sz, slots)) = groups.iter_mut().find(|(r, sz, _)| *r == tree_roots[t] && *sz > 1) {
+            if *sz != gsize || slots[gidx].is_some() {
+                return Err(Error("inconsistent or duplicate LiftWHIR group slot"));
+            }
+            slots[gidx] = Some(t);
+        } else {
+            let mut slots = vec![None; gsize];
+            slots[gidx] = Some(t);
+            groups.push((tree_roots[t], gsize, slots));
+        }
+    }
+    let mut out = Vec::with_capacity(groups.len());
+    for (root, _, slots) in groups {
+        let members: Vec<usize> = slots
+            .into_iter()
+            .map(|s| s.ok_or(Error("incomplete LiftWHIR joint-tree group in multi-root opening")))
+            .collect::<Result<_, _>>()?;
+        out.push((root, members));
+    }
+    Ok(out)
 }
 
 /// Prove per-row weighted linear constraints `<U_{t,i}, row_weights> = row_eval_claims[t][i]`
@@ -4339,14 +4633,19 @@ where
 
     let bound_roots: Vec<H::Output> = states.iter().map(|s| s.bound_root).collect();
     let tree_roots: Vec<H::Output> = states.iter().map(|s| s.tree.root).collect();
+    let group_indices: Vec<u32> = states.iter().map(|s| s.group_index).collect();
+    let group_sizes: Vec<u32> = states.iter().map(|s| s.group_size).collect();
+    let groups = resolve_lift_groups(&tree_roots, &group_indices, &group_sizes)?;
     let commit_deep_evals: Vec<Vec<E>> = states.iter().map(|s| s.deep_evals.clone()).collect();
 
     transcript.append_message(
-        b"HasteBoots LiftWHIR multi-root v1",
+        b"HasteBoots LiftWHIR multi-root v2",
         &(
             context,
             &bound_roots,
             &tree_roots,
+            &group_indices,
+            &group_sizes,
             &commit_deep_evals,
             row_eval_claims,
         ),
@@ -4418,8 +4717,8 @@ where
     let pow_nonce = grind_pow::<H, E>(transcript, inner.pow_bits);
 
     let num_rounds = inner.num_rounds();
-    let mut column_values = Vec::new();
-    let mut column_multiproofs = Vec::new();
+    let mut column_values: Vec<Vec<Vec<F>>> = Vec::new();
+    let mut column_multiproofs: Vec<MerkleMultiProof<H::Output>> = Vec::new();
     let mut rounds = Vec::with_capacity(num_rounds.saturating_sub(1));
     let mut prev_ext_codeword: Option<Vec<E>> = None;
     let mut prev_ext_tree: Option<MerkleTree<H>> = None;
@@ -4464,10 +4763,10 @@ where
             let mut unique_indices = query_indices.clone();
             unique_indices.sort_unstable();
             unique_indices.dedup();
-            let opened: Vec<(Vec<Vec<F>>, MerkleMultiProof<H::Output>)> = states
+            column_values = states
                 .par_iter()
                 .map(|st| {
-                    let cols: Vec<Vec<F>> = unique_indices
+                    unique_indices
                         .iter()
                         .map(|&block_idx| {
                             let start = block_idx * prev_block_size;
@@ -4477,17 +4776,13 @@ where
                             }
                             flat
                         })
-                        .collect();
-                    let mp = st.tree.query_multi(&unique_indices);
-                    (cols, mp)
+                        .collect()
                 })
                 .collect();
-            column_values = Vec::with_capacity(num_tables);
-            column_multiproofs = Vec::with_capacity(num_tables);
-            for (cols, mp) in opened {
-                column_values.push(cols);
-                column_multiproofs.push(mp);
-            }
+            column_multiproofs = groups
+                .par_iter()
+                .map(|(_, members)| states[members[0]].tree.query_multi(&unique_indices))
+                .collect();
             let folded_unique: Vec<E> = unique_indices
                 .par_iter()
                 .enumerate()
@@ -4593,10 +4888,10 @@ where
         let mut unique_indices = final_indices.clone();
         unique_indices.sort_unstable();
         unique_indices.dedup();
-        let opened: Vec<(Vec<Vec<F>>, MerkleMultiProof<H::Output>)> = states
+        column_values = states
             .par_iter()
             .map(|st| {
-                let cols: Vec<Vec<F>> = unique_indices
+                unique_indices
                     .iter()
                     .map(|&block_idx| {
                         let start = block_idx * last_block_size;
@@ -4606,17 +4901,13 @@ where
                         }
                         flat
                     })
-                    .collect();
-                let mp = st.tree.query_multi(&unique_indices);
-                (cols, mp)
+                    .collect()
             })
             .collect();
-        column_values = Vec::with_capacity(num_tables);
-        column_multiproofs = Vec::with_capacity(num_tables);
-        for (cols, mp) in opened {
-            column_values.push(cols);
-            column_multiproofs.push(mp);
-        }
+        column_multiproofs = groups
+            .par_iter()
+            .map(|(_, members)| states[members[0]].tree.query_multi(&unique_indices))
+            .collect();
     } else {
         let prev_cw = prev_ext_codeword.as_ref().expect("last codeword");
         let prev_t = prev_ext_tree.as_ref().expect("last tree");
@@ -4633,6 +4924,8 @@ where
 
     Ok(LiftMultiRootProof {
         tree_roots,
+        group_indices,
+        group_sizes,
         commit_deep_evals,
         batch_deep_evals,
         initial_sumcheck,
@@ -4668,10 +4961,11 @@ where
     if num_tables == 0
         || row_eval_claims.len() != num_tables
         || proof.tree_roots.len() != num_tables
+        || proof.group_indices.len() != num_tables
+        || proof.group_sizes.len() != num_tables
         || proof.commit_deep_evals.len() != num_tables
         || proof.batch_deep_evals.len() != num_tables
         || proof.column_values.len() != num_tables
-        || proof.column_multiproofs.len() != num_tables
         || row_eval_claims.iter().any(|c| c.len() != num_rows)
         || proof.commit_deep_evals.iter().any(|c| c.len() != num_rows)
         || proof.batch_deep_evals.iter().any(|c| c.len() != num_rows)
@@ -4681,12 +4975,19 @@ where
         return Err(Error("unexpected LiftWHIR multi-root proof shape"));
     }
 
+    let groups = resolve_lift_groups(&proof.tree_roots, &proof.group_indices, &proof.group_sizes)?;
+    if proof.column_multiproofs.len() != groups.len() {
+        return Err(Error("unexpected LiftWHIR multi-root group multiproof count"));
+    }
+
     let context = params.context::<H>();
     let bound_roots: Vec<H::Output> = commitments.iter().map(|c| c.root).collect();
     for t in 0..num_tables {
-        let expected_bound_root = compute_lift_bound_root::<E, H>(
+        let expected_bound_root = compute_lift_bound_root_for::<E, H>(
             &context,
             &proof.tree_roots[t],
+            proof.group_indices[t],
+            proof.group_sizes[t],
             &proof.commit_deep_evals[t],
         );
         if expected_bound_root != commitments[t].root {
@@ -4695,11 +4996,13 @@ where
     }
 
     transcript.append_message(
-        b"HasteBoots LiftWHIR multi-root v1",
+        b"HasteBoots LiftWHIR multi-root v2",
         &(
             context,
             &bound_roots,
             &proof.tree_roots,
+            &proof.group_indices,
+            &proof.group_sizes,
             &proof.commit_deep_evals,
             row_eval_claims,
         ),
@@ -4761,29 +5064,59 @@ where
             unique_indices.dedup();
             let expected_flat_len = num_rows * prev_block_size;
 
-            (0..num_tables).into_par_iter().try_for_each(|t| {
-                let cols = &proof.column_values[t];
-                if cols.len() != unique_indices.len() {
-                    return Err(Error("unexpected LiftWHIR multi-root column count"));
-                }
-                let mut leaf_hashes = Vec::with_capacity(unique_indices.len());
-                for (&block_idx, flat_vals) in unique_indices.iter().zip(cols) {
-                    if flat_vals.len() != expected_flat_len {
-                        return Err(Error("unexpected LiftWHIR multi-root column block size"));
+            groups
+                .par_iter()
+                .enumerate()
+                .try_for_each(|(g_idx, (tree_root, members))| {
+                    for &t in members {
+                        if proof.column_values[t].len() != unique_indices.len() {
+                            return Err(Error("unexpected LiftWHIR multi-root column count"));
+                        }
                     }
-                    leaf_hashes.push(hash_lift_column_leaf::<F, H>(&context, block_idx, flat_vals));
-                }
-                if !MerkleTree::<H>::check_multi(
-                    &proof.tree_roots[t],
-                    prev_folded_bits,
-                    &unique_indices,
-                    &leaf_hashes,
-                    &proof.column_multiproofs[t],
-                ) {
-                    return Err(Error("invalid LiftWHIR multi-root Merkle multiproof"));
-                }
-                Ok(())
-            })?;
+                    let mut leaf_hashes = Vec::with_capacity(unique_indices.len());
+                    if members.len() == 1 {
+                        let t = members[0];
+                        for (&block_idx, flat_vals) in
+                            unique_indices.iter().zip(&proof.column_values[t])
+                        {
+                            if flat_vals.len() != expected_flat_len {
+                                return Err(Error(
+                                    "unexpected LiftWHIR multi-root column block size",
+                                ));
+                            }
+                            leaf_hashes.push(hash_lift_column_leaf::<F, H>(
+                                &context, block_idx, flat_vals,
+                            ));
+                        }
+                    } else {
+                        let mut concat = Vec::with_capacity(members.len() * expected_flat_len);
+                        for (u_pos, &block_idx) in unique_indices.iter().enumerate() {
+                            concat.clear();
+                            for &t in members {
+                                let flat_vals = &proof.column_values[t][u_pos];
+                                if flat_vals.len() != expected_flat_len {
+                                    return Err(Error(
+                                        "unexpected LiftWHIR multi-root column block size",
+                                    ));
+                                }
+                                concat.extend_from_slice(flat_vals);
+                            }
+                            leaf_hashes.push(hash_lift_column_leaf::<F, H>(
+                                &context, block_idx, &concat,
+                            ));
+                        }
+                    }
+                    if !MerkleTree::<H>::check_multi(
+                        tree_root,
+                        prev_folded_bits,
+                        &unique_indices,
+                        &leaf_hashes,
+                        &proof.column_multiproofs[g_idx],
+                    ) {
+                        return Err(Error("invalid LiftWHIR multi-root Merkle multiproof"));
+                    }
+                    Ok(())
+                })?;
 
             let folded_unique: Vec<E> = unique_indices
                 .par_iter()
@@ -4891,29 +5224,59 @@ where
         unique_indices.dedup();
         let expected_flat_len = num_rows * last_block_size;
 
-        (0..num_tables).into_par_iter().try_for_each(|t| {
-            let cols = &proof.column_values[t];
-            if cols.len() != unique_indices.len() {
-                return Err(Error("unexpected final LiftWHIR multi-root column count"));
-            }
-            let mut leaf_hashes = Vec::with_capacity(unique_indices.len());
-            for (&block_idx, flat_vals) in unique_indices.iter().zip(cols) {
-                if flat_vals.len() != expected_flat_len {
-                    return Err(Error("unexpected final LiftWHIR multi-root column block size"));
+        groups
+            .par_iter()
+            .enumerate()
+            .try_for_each(|(g_idx, (tree_root, members))| {
+                for &t in members {
+                    if proof.column_values[t].len() != unique_indices.len() {
+                        return Err(Error("unexpected final LiftWHIR multi-root column count"));
+                    }
                 }
-                leaf_hashes.push(hash_lift_column_leaf::<F, H>(&context, block_idx, flat_vals));
-            }
-            if !MerkleTree::<H>::check_multi(
-                &proof.tree_roots[t],
-                last_folded_bits,
-                &unique_indices,
-                &leaf_hashes,
-                &proof.column_multiproofs[t],
-            ) {
-                return Err(Error("invalid final LiftWHIR multi-root Merkle multiproof"));
-            }
-            Ok(())
-        })?;
+                let mut leaf_hashes = Vec::with_capacity(unique_indices.len());
+                if members.len() == 1 {
+                    let t = members[0];
+                    for (&block_idx, flat_vals) in
+                        unique_indices.iter().zip(&proof.column_values[t])
+                    {
+                        if flat_vals.len() != expected_flat_len {
+                            return Err(Error(
+                                "unexpected final LiftWHIR multi-root column block size",
+                            ));
+                        }
+                        leaf_hashes.push(hash_lift_column_leaf::<F, H>(
+                            &context, block_idx, flat_vals,
+                        ));
+                    }
+                } else {
+                    let mut concat = Vec::with_capacity(members.len() * expected_flat_len);
+                    for (u_pos, &block_idx) in unique_indices.iter().enumerate() {
+                        concat.clear();
+                        for &t in members {
+                            let flat_vals = &proof.column_values[t][u_pos];
+                            if flat_vals.len() != expected_flat_len {
+                                return Err(Error(
+                                    "unexpected final LiftWHIR multi-root column block size",
+                                ));
+                            }
+                            concat.extend_from_slice(flat_vals);
+                        }
+                        leaf_hashes.push(hash_lift_column_leaf::<F, H>(
+                            &context, block_idx, &concat,
+                        ));
+                    }
+                }
+                if !MerkleTree::<H>::check_multi(
+                    tree_root,
+                    last_folded_bits,
+                    &unique_indices,
+                    &leaf_hashes,
+                    &proof.column_multiproofs[g_idx],
+                ) {
+                    return Err(Error("invalid final LiftWHIR multi-root Merkle multiproof"));
+                }
+                Ok(())
+            })?;
 
         for (u_pos, &block_idx) in unique_indices.iter().enumerate() {
             let mut combined = vec![E::zero(); last_block_size];
@@ -5019,6 +5382,163 @@ where
         return Err(Error("final LiftWHIR multi-root sumcheck evaluation failed"));
     }
     Ok(())
+}
+
+/// Zero-knowledge LiftWHIR prover state: commits each witness row padded with a uniform
+/// random second half (`row_vars + 1` variables per row, `total_vars + 1` total) so
+/// coset queries hide the witness evaluations, paired with a fresh blinding LiftWHIR
+/// commitment during opening (`refs/2026-1561.pdf` + `refs/2022-1355.pdf` Appendix A).
+pub struct LiftZkState<F, E, H: Hash + Send + Sync> {
+    /// Underlying `(total_vars + 1)`-variable LiftWHIR state (`row_vars + 1` per row).
+    pub inner: LiftState<F, E, H>,
+}
+
+impl<F, E, H: Hash + Send + Sync> LiftZkState<F, E, H> {
+    /// Public hiding LiftWHIR commitment root.
+    pub fn commitment(&self) -> Commitment<H::Output> {
+        self.inner.commitment()
+    }
+}
+
+/// Zero-knowledge LiftWHIR opening proof hiding both oracle queries and sumcheck messages.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct LiftZkProof<F, E, O> {
+    /// Bound commitment root of the fresh uniform random blinding LiftWHIR oracle `g`.
+    pub mask_root: O,
+    /// Per-row blinding evaluations `<g_i, (row_weights, 0)>` for `i in 0..m`.
+    pub mask_row_eval_claims: Vec<E>,
+    /// Single multi-root LiftWHIR proof over `[witness, mask]`.
+    pub multi_proof: LiftMultiRootProof<F, E, O>,
+}
+
+/// Commit a `2^{total_vars}` witness polynomial with per-row uniform random hiding
+/// padding (`params_zk.total_vars == total_vars + 1`, `params_zk.lift_vars == lift_vars`).
+pub fn lift_commit_zk<F, E, H, R>(
+    params_zk: &LiftParameters<F, E>,
+    evals: &[F],
+    rng: &mut R,
+) -> Result<(Commitment<H::Output>, LiftZkState<F, E, H>), Error>
+where
+    F: NTTField + Serialize,
+    E: AbstractExtensionField<F> + Serialize,
+    H: Hash + Send + Sync,
+    R: rand::Rng + rand::CryptoRng,
+{
+    if params_zk.inner.num_vars == 0 {
+        return Err(Error("ZK LiftWHIR requires at least 1 row variable"));
+    }
+    let half_row = 1usize << (params_zk.inner.num_vars - 1);
+    let expected_witness_len = params_zk.num_rows * half_row;
+    if evals.len() != expected_witness_len {
+        return Err(Error("ZK LiftWHIR witness length mismatch"));
+    }
+    let mut padded = Vec::with_capacity(expected_witness_len * 2);
+    for r in 0..params_zk.num_rows {
+        padded.extend_from_slice(&evals[r * half_row..(r + 1) * half_row]);
+        for _ in 0..half_row {
+            let v: u64 = rng.random();
+            padded.push(F::from(v as usize));
+        }
+    }
+    let (comm, inner) = lift_commit::<F, E, H>(params_zk, padded)?;
+    Ok((comm, LiftZkState { inner }))
+}
+
+/// Prove per-row weighted linear constraints `<U_i, row_weights> = row_eval_claims[i]`
+/// with zero-knowledge blinding (`refs/2026-1561.pdf` + `refs/2022-1355.pdf` Appendix A).
+pub fn lift_prove_zk<F, E, H, R>(
+    params_zk: &LiftParameters<F, E>,
+    transcript: &mut Transcript<E>,
+    state: &LiftZkState<F, E, H>,
+    row_weights: &[E],
+    row_eval_claims: &[E],
+    rng: &mut R,
+) -> Result<LiftZkProof<F, E, H::Output>, Error>
+where
+    F: NTTField + Serialize,
+    E: AbstractExtensionField<F> + Serialize,
+    H: Hash + Send + Sync,
+    R: rand::Rng + rand::CryptoRng,
+{
+    let full_row = 1usize << params_zk.inner.num_vars;
+    let half_row = full_row / 2;
+    if row_weights.len() != half_row || row_eval_claims.len() != params_zk.num_rows {
+        return Err(Error("ZK LiftWHIR prover input shape mismatch"));
+    }
+    let total_len = 1usize << params_zk.total_vars;
+    let mut mask_evals = Vec::with_capacity(total_len);
+    for _ in 0..total_len {
+        let v: u64 = rng.random();
+        mask_evals.push(F::from(v as usize));
+    }
+    let (mask_comm, mask_state) = lift_commit::<F, E, H>(params_zk, mask_evals)?;
+
+    let mut padded_w = vec![E::zero(); full_row];
+    padded_w[..half_row].copy_from_slice(row_weights);
+
+    let mask_row_eval_claims: Vec<E> = (0..params_zk.num_rows)
+        .map(|r| {
+            let row = &mask_state.evals[r * full_row..r * full_row + half_row];
+            row.iter()
+                .zip(row_weights)
+                .fold(E::zero(), |acc, (&m, &w)| acc + w * m)
+        })
+        .collect();
+
+    transcript.append_message(
+        b"HasteBoots LiftWHIR ZK mask v1",
+        &(mask_comm.root, &mask_row_eval_claims),
+    );
+    let multi_proof = lift_prove_multi_root::<F, E, H>(
+        params_zk,
+        transcript,
+        &[&state.inner, &mask_state],
+        padded_w,
+        &[row_eval_claims.to_vec(), mask_row_eval_claims.clone()],
+    )?;
+    Ok(LiftZkProof {
+        mask_root: mask_comm.root,
+        mask_row_eval_claims,
+        multi_proof,
+    })
+}
+
+/// Verify a zero-knowledge LiftWHIR proof given `eval_row_w0_on_final_cube(all_alphas)`
+/// evaluating the padded weight `(row_weights, 0)` on the final cube `{0,1}^{m_M}`.
+pub fn lift_verify_zk<F, E, H, W>(
+    params_zk: &LiftParameters<F, E>,
+    transcript: &mut Transcript<E>,
+    commitment: &Commitment<H::Output>,
+    row_eval_claims: &[E],
+    proof: &LiftZkProof<F, E, H::Output>,
+    eval_padded_row_w0_on_final_cube: W,
+) -> Result<(), Error>
+where
+    F: NTTField + Serialize,
+    E: AbstractExtensionField<F> + Serialize,
+    H: Hash + Send + Sync,
+    W: FnOnce(&[E]) -> Result<Vec<E>, Error>,
+{
+    if row_eval_claims.len() != params_zk.num_rows
+        || proof.mask_row_eval_claims.len() != params_zk.num_rows
+    {
+        return Err(Error("ZK LiftWHIR verifier claim length mismatch"));
+    }
+    transcript.append_message(
+        b"HasteBoots LiftWHIR ZK mask v1",
+        &(proof.mask_root, &proof.mask_row_eval_claims),
+    );
+    let mask_comm = Commitment {
+        root: proof.mask_root,
+    };
+    lift_verify_multi_root::<F, E, H, W>(
+        params_zk,
+        transcript,
+        &[commitment.clone(), mask_comm],
+        &[row_eval_claims.to_vec(), proof.mask_row_eval_claims.clone()],
+        &proof.multi_proof,
+        eval_padded_row_w0_on_final_cube,
+    )
 }
 
 #[cfg(test)]
@@ -5451,6 +5971,162 @@ mod tests {
         assert!(
             lift_verify::<F, E4, Sha512, _>(&params, &mut vt_bad2, &comm, &row_claims, &bad_proof, eval_row_w0)
                 .is_err()
+        );
+    }
+
+    #[test]
+    fn whir_lift_group_and_zk_prove_verify_and_tamper_rejection() {
+        use rand::{SeedableRng, rngs::StdRng};
+
+        // 1. Joint-tree group commit + multi-root opening across 2 groups (3 + 2 tables)
+        let params = LiftParameters::<F, E4>::new(12, 4, 4, 24).expect("lift params");
+        let len = 1usize << params.total_vars;
+        let row_len = 1usize << params.inner.num_vars;
+        let make_evals = |seed: u64| -> Vec<F> {
+            (0..len)
+                .map(|i| F::new((i as u64 * (seed * 17 + 3) + seed * 11 + 5) % 997))
+                .collect()
+        };
+        let g1_evals = vec![make_evals(1), make_evals(2), make_evals(3)];
+        let g2_evals = vec![make_evals(4), make_evals(5)];
+        let (c1, s1) = lift_commit_group::<F, E4, Sha512>(&params, g1_evals).expect("g1");
+        let (c2, s2) = lift_commit_group::<F, E4, Sha512>(&params, g2_evals).expect("g2");
+
+        let all_comms: Vec<_> = c1.into_iter().chain(c2).collect();
+        let all_states: Vec<&LiftState<F, E4, Sha512>> = s1.iter().chain(s2.iter()).collect();
+        let row_w: Vec<E4> = (0..row_len)
+            .map(|i| E4::from_base(F::new((i as u64 * 19 + 7) % 1009)))
+            .collect();
+        let row_claims: Vec<Vec<E4>> = all_states
+            .iter()
+            .map(|st| {
+                (0..params.num_rows)
+                    .map(|r| {
+                        st.evals[r * row_len..(r + 1) * row_len]
+                            .iter()
+                            .zip(&row_w)
+                            .fold(E4::zero(), |acc, (&a, &w)| acc + w * a)
+                    })
+                    .collect()
+            })
+            .collect();
+
+        let mut pt = Transcript::<E4>::new_direct_extension::<F>();
+        let proof = lift_prove_multi_root::<F, E4, Sha512>(
+            &params,
+            &mut pt,
+            &all_states,
+            row_w.clone(),
+            &row_claims,
+        )
+        .expect("multi-root group prove");
+        // 5 tables across 2 groups must collapse to ONLY 2 Merkle multiproofs!
+        assert_eq!(proof.column_multiproofs.len(), 2);
+
+        let eval_row_w0 = |alphas: &[E4]| -> Result<Vec<E4>, Error> {
+            let mut cur = row_w.clone();
+            for &a in alphas {
+                let h = cur.len() / 2;
+                for i in 0..h {
+                    cur[i] = cur[2 * i] + a * (cur[2 * i + 1] - cur[2 * i]);
+                }
+                cur.truncate(h);
+            }
+            Ok(cur)
+        };
+        let mut vt = Transcript::<E4>::new_direct_extension::<F>();
+        lift_verify_multi_root::<F, E4, Sha512, _>(
+            &params,
+            &mut vt,
+            &all_comms,
+            &row_claims,
+            &proof,
+            eval_row_w0,
+        )
+        .expect("multi-root group verify");
+
+        // Tamper claim -> reject
+        let mut bad_claims = row_claims.clone();
+        bad_claims[2][5] += E4::one();
+        let mut vt_bad = Transcript::<E4>::new_direct_extension::<F>();
+        assert!(
+            lift_verify_multi_root::<F, E4, Sha512, _>(
+                &params,
+                &mut vt_bad,
+                &all_comms,
+                &bad_claims,
+                &proof,
+                eval_row_w0,
+            )
+            .is_err()
+        );
+
+        // 2. Zero-knowledge LiftWHIR roundtrip + tamper rejection
+        let params_zk = LiftParameters::<F, E4>::new(13, 4, 4, 24).expect("zk lift params");
+        let witness = make_evals(9);
+        let mut rng = StdRng::seed_from_u64(777);
+        let (zk_comm, zk_state) =
+            lift_commit_zk::<F, E4, Sha512, _>(&params_zk, &witness, &mut rng).expect("zk commit");
+        let half_row = 1usize << (params_zk.inner.num_vars - 1);
+        let zk_w: Vec<E4> = (0..half_row)
+            .map(|i| E4::from_base(F::new((i as u64 * 29 + 3) % 991)))
+            .collect();
+        let zk_claims: Vec<E4> = (0..params_zk.num_rows)
+            .map(|r| {
+                witness[r * half_row..(r + 1) * half_row]
+                    .iter()
+                    .zip(&zk_w)
+                    .fold(E4::zero(), |acc, (&a, &w)| acc + w * a)
+            })
+            .collect();
+        let mut zpt = Transcript::<E4>::new_direct_extension::<F>();
+        let zk_proof = lift_prove_zk::<F, E4, Sha512, _>(
+            &params_zk,
+            &mut zpt,
+            &zk_state,
+            &zk_w,
+            &zk_claims,
+            &mut rng,
+        )
+        .expect("zk prove");
+        let mut padded_w = vec![E4::zero(); half_row * 2];
+        padded_w[..half_row].copy_from_slice(&zk_w);
+        let eval_zk_w0 = |alphas: &[E4]| -> Result<Vec<E4>, Error> {
+            let mut cur = padded_w.clone();
+            for &a in alphas {
+                let h = cur.len() / 2;
+                for i in 0..h {
+                    cur[i] = cur[2 * i] + a * (cur[2 * i + 1] - cur[2 * i]);
+                }
+                cur.truncate(h);
+            }
+            Ok(cur)
+        };
+        let mut zvt = Transcript::<E4>::new_direct_extension::<F>();
+        lift_verify_zk::<F, E4, Sha512, _>(
+            &params_zk,
+            &mut zvt,
+            &zk_comm,
+            &zk_claims,
+            &zk_proof,
+            eval_zk_w0,
+        )
+        .expect("zk verify");
+
+        // Tamper ZK claim -> reject
+        let mut bad_zk_claims = zk_claims.clone();
+        bad_zk_claims[0] += E4::one();
+        let mut zvt_bad = Transcript::<E4>::new_direct_extension::<F>();
+        assert!(
+            lift_verify_zk::<F, E4, Sha512, _>(
+                &params_zk,
+                &mut zvt_bad,
+                &zk_comm,
+                &bad_zk_claims,
+                &zk_proof,
+                eval_zk_w0,
+            )
+            .is_err()
         );
     }
 }

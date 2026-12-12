@@ -124,6 +124,48 @@ where
     };
     Ok(ProverSetup { verifier, br, ks })
 }
+/// Joint-tree grouped preprocessing for Protocol-13 (`ClassicalGkr`): commits all
+/// bootstrapping-key tables into ONE shared LiftWHIR SHA-512 Merkle tree.
+pub fn preprocess_grouped<F, H, P, R>(
+    pp: &Parameters<'_, P>,
+    config: Config,
+    br: &[NTTRGSW<F>],
+    ks: &[NTTGadgetRLWE<F>],
+    rng: &mut R,
+) -> Result<ProverSetup<F, H, P>, Error>
+where
+    F: NTTField + Serialize,
+    H: Hash + Send + Sync,
+    P: CanonicalPcs<F, H>,
+    R: Rng + CryptoRng,
+{
+    pp.validate::<F, H>(&config)?;
+    if br.len() != config.lwe
+        || br
+            .first()
+            .is_none_or(|r| r.c_neg_s_m().basis().bits() != config.br_bits)
+    {
+        return Err(error(
+            "bootstrapping key does not match trusted configuration",
+        ));
+    }
+    let br = bk::canonical::prepare_grouped::<F, H, P, R>(pp.source, config.n, br, rng)
+        .map_err(convert)?;
+    let ks = ks::canonical::preprocess::<F, H, P, R>(
+        pp.final_source,
+        ks::Config::new::<F>(config.n, config.lwe, config.ks_bits, config.repetitions)
+            .map_err(convert)?,
+        ks,
+        rng,
+    )
+    .map_err(convert)?;
+    let verifier = VerifierSetup {
+        config,
+        br: br.expected().clone(),
+        ks: ks.expected().clone(),
+    };
+    Ok(ProverSetup { verifier, br, ks })
+}
 /// Validate all logical dimensions and key contexts against trusted public setup.
 pub fn validate<F, H, P>(
     pp: &Parameters<'_, P>,

@@ -8,6 +8,7 @@ use crate::packed_key_switch::canonical::protocol::shared as shared_key;
 pub(super) trait Mode {
     const VERSION: u32;
     const DOMAIN: &'static [u8];
+    const USE_JOINT_GROUPS: bool = false;
 }
 pub(super) trait Stages<F, EF, H, P>: Mode
 where
@@ -233,6 +234,7 @@ impl Mode for ClassicalGkr {
     const VERSION: u32 = 13;
     const DOMAIN: &'static [u8] =
         b"HasteBoots complete classical-profile binary NAND PBS v13 LogUp-GKR";
+    const USE_JOINT_GROUPS: bool = true;
 }
 impl<F, EF, H, P> Stages<F, EF, H, P> for ClassicalGkr
 where

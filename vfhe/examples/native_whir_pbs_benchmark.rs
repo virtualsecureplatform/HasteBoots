@@ -39,7 +39,10 @@ fn peak_rss_mib() -> f64 {
 fn main() {
     let width = 4usize;
     let blowup = 4usize;
-    let queries = 146usize; // Lean-certified unconditional 128-bit Johnson-bound schedule over E4
+    let use_johnson = std::env::args().any(|a| a == "--johnson");
+    // Lean-certified unconditional 128-bit Beyond-Johnson schedule (`2026-2056.pdf`, Prop. C.2: t0=124)
+    // vs Johnson-bound schedule (`t0=146`).
+    let queries = if use_johnson { 146usize } else { 124usize };
     let cfg = pbs::Config::new::<F>(1024, 728, 8, 5, 1, 1).unwrap();
     let dims = cfg.variables(width).unwrap();
     println!(
@@ -70,15 +73,27 @@ fn main() {
     let evaluator =
         Evaluator::from_public_evaluation_key(Evaluator::new(&sk).public_evaluation_key());
 
+    let use_v12 = std::env::args().any(|a| a == "--v12");
     let t_pre = Instant::now();
-    let setup = classical::preprocess::<F, E4, _, _>(
-        &bundle,
-        cfg,
-        evaluator.binary_bootstrap_key().unwrap(),
-        evaluator.rlwe_key_switching_key().unwrap().as_slice(),
-        &mut StdRng::seed_from_u64(941),
-    )
-    .unwrap();
+    let setup = if use_v12 {
+        classical::preprocess::<F, E4, _, _>(
+            &bundle,
+            cfg,
+            evaluator.binary_bootstrap_key().unwrap(),
+            evaluator.rlwe_key_switching_key().unwrap().as_slice(),
+            &mut StdRng::seed_from_u64(941),
+        )
+        .unwrap()
+    } else {
+        classical::preprocess_gkr::<F, E4, _, _>(
+            &bundle,
+            cfg,
+            evaluator.binary_bootstrap_key().unwrap(),
+            evaluator.rlwe_key_switching_key().unwrap().as_slice(),
+            &mut StdRng::seed_from_u64(941),
+        )
+        .unwrap()
+    };
     let pre_s = t_pre.elapsed().as_secs_f64();
     let expected = setup.verifier();
     println!(
@@ -104,7 +119,6 @@ fn main() {
     };
     println!("[Native WHIR PBS] TFHE NAND trace={:.1}ms", fhe_ms);
 
-    let use_v12 = std::env::args().any(|a| a == "--v12");
     let mut stats = pbs::ProverStatistics::default();
     let (prove_s, bytes, verify_s, mode_label) = if use_v12 {
         let t_prove = Instant::now();
@@ -185,8 +199,10 @@ fn main() {
     );
 
     println!(
-        "[Native WHIR PBS ({}, GoldilocksExtension4, B=4, t0=146)] preprocess={:.2}s, prove={:.2}s, verify={:.2}s, proof_size={} bytes ({:.2} MiB), peak_rss={:.1} MiB",
+        "[Native WHIR PBS ({}, GoldilocksExtension4, B={}, t0={})] preprocess={:.2}s, prove={:.2}s, verify={:.2}s, proof_size={} bytes ({:.2} MiB), peak_rss={:.1} MiB",
         mode_label,
+        blowup,
+        queries,
         pre_s,
         prove_s,
         verify_s,

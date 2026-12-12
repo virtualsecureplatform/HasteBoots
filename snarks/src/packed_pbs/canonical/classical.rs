@@ -109,6 +109,47 @@ where
     })
 }
 
+/// Preprocess evaluation keys with joint-tree LiftWHIR grouping for Protocol-13 (`ClassicalGkr`).
+pub fn preprocess_gkr<F, EF, P, R>(
+    bundle: &ProfileParameters<P>,
+    config: Config,
+    br: &[NTTRGSW<F>],
+    ks: &[NTTGadgetRLWE<F>],
+    rng: &mut R,
+) -> Result<ProverSetup<F, P>, Error>
+where
+    F: NTTField + Serialize,
+    EF: AbstractExtensionField<F> + Serialize,
+    P: CanonicalPcs<F, Sha512>,
+    R: Rng + CryptoRng,
+{
+    bundle
+        .profile()
+        .validate_field::<F, EF>()
+        .map_err(convert)?;
+    let roles = bundle.roles();
+    let dimensions = config.variables(roles[0].width())?;
+    if roles.iter().zip(dimensions).any(|(p, n)| p.num_vars() != n) {
+        return Err(error("profile differs from native PBS dimensions"));
+    }
+    let inner = canonical_setup::preprocess_grouped::<F, Sha512, P, R>(
+        &canonical_setup::Parameters {
+            source: &roles[0],
+            helper: &roles[1],
+            final_source: &roles[2],
+            final_helper: &roles[3],
+        },
+        config,
+        br,
+        ks,
+        rng,
+    )?;
+    Ok(ProverSetup {
+        profile_id: bundle.profile().id(),
+        inner,
+    })
+}
+
 /// Prove every native PBS stage with an explicit profile and version-12 framing.
 pub fn prove<F, EF, P, R>(
     bundle: &ProfileParameters<P>,

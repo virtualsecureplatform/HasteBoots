@@ -28,8 +28,97 @@ where
     H: Hash + Send + Sync,
     P: CanonicalPcs<F, H>,
 {
-    trans.append_message(b"packed canonical gkr radix decomposition v1", &());
+    trans.append_message(b"packed canonical gkr radix decomposition v2 interior", &());
     super::bind::<F, EF, H, P>(trans, config, source, borrow, helper, digits)
+}
+
+/// Only the radix reconstruction relation `source = sum_{i=0}^{d-1} B^i * digit[i]`.
+/// Zero endpoint borrows (`b_0 = 0`, `b_d = 0`) are enforced directly by the endpoint
+/// comparison tables, eliminating both zero-borrow commitments and all borrow linear openings.
+fn reconstruction_relations<F: PrimeField>(config: &Config) -> Result<Vec<Relation<F>>, Error> {
+    let d = config.num_digits::<F>()?;
+    let mut power = F::one();
+    let radix = field::<F>(config.radix()?)?;
+    let mut terms = vec![(-F::one(), 0)];
+    for i in 0..d {
+        terms.push((power, i + 1));
+        power *= radix;
+    }
+    Ok(vec![Relation { terms }])
+}
+
+/// Comparison requests over registry `[digits[0..d], interior_borrows[0..d-1]]`:
+/// limb `0` enforces `borrow_in = 0` directly and limb `d - 1` enforces `borrow_out = 0` directly.
+fn comparison_requests_interior<F: PrimeField>(
+    config: &Config,
+) -> Result<Vec<comparisons::Request<F>>, Error> {
+    let d = config.num_digits::<F>()?;
+    let radix = config.radix()?;
+    let mut requests = Vec::with_capacity(d);
+    if d == 1 {
+        let bound = config.modulus_digit::<F>(0)?;
+        let table: Vec<Vec<F>> = (0..=bound).map(|v| Ok(vec![field::<F>(v)?])).collect::<Result<_, Error>>()?;
+        let cfg = crate::packed_tuple_lookup::Config::new(
+            config.logical_len(),
+            table,
+            config.repetitions(),
+        )
+        .map_err(convert)?;
+        requests.push(comparisons::Request {
+            config: cfg,
+            source_slots: vec![0],
+        });
+        return Ok(requests);
+    }
+    for i in 0..d {
+        let bound = config.modulus_digit::<F>(i)?;
+        if i == 0 {
+            let table: Vec<Vec<F>> = (0..radix)
+                .map(|v| Ok(vec![field::<F>(v)?, field::<F>(usize::from(v > bound))?]))
+                .collect::<Result<_, Error>>()?;
+            let cfg = crate::packed_tuple_lookup::Config::new(
+                config.logical_len(),
+                table,
+                config.repetitions(),
+            )
+            .map_err(convert)?;
+            requests.push(comparisons::Request {
+                config: cfg,
+                source_slots: vec![0, d],
+            });
+        } else if i + 1 == d {
+            let mut table = Vec::with_capacity(2 * radix);
+            for v in 0..radix {
+                for b_in in 0..2 {
+                    if v + b_in <= bound {
+                        table.push(vec![field::<F>(v)?, field::<F>(b_in)?]);
+                    }
+                }
+            }
+            let cfg = crate::packed_tuple_lookup::Config::new(
+                config.logical_len(),
+                table,
+                config.repetitions(),
+            )
+            .map_err(convert)?;
+            requests.push(comparisons::Request {
+                config: cfg,
+                source_slots: vec![i, d + i - 1],
+            });
+        } else {
+            let cfg = crate::packed_tuple_lookup::Config::new(
+                config.logical_len(),
+                config.comparison_table::<F>(i)?,
+                config.repetitions(),
+            )
+            .map_err(convert)?;
+            requests.push(comparisons::Request {
+                config: cfg,
+                source_slots: vec![i, d + i - 1, d + i],
+            });
+        }
+    }
+    Ok(requests)
 }
 
 /// Prove radix decomposition and canonical limb comparisons using LogUp-GKR.
@@ -81,15 +170,14 @@ where
 {
     let public: Vec<_> = digits.iter().map(|d| d.verifier()).collect();
     bind::<F, EF, H, P>(trans, config, &source.verifier(), borrow, helper, &public)?;
-    let columns = borrow_tables::<F, H, P>(config, source, digits)?;
-    let (borrow_commitments, states): (Vec<_>, Vec<_>) = columns
-        .into_iter()
-        .map(|t| borrow.commit(&t, rng).map_err(convert))
-        .collect::<Result<Vec<_>, _>>()?
-        .into_iter()
-        .unzip();
+    let columns = borrow_tables_interior::<F, H, P>(config, source, digits)?;
+    let (borrow_commitments, states) = if columns.is_empty() {
+        (Vec::new(), Vec::new())
+    } else {
+        borrow.commit_group(&columns, rng).map_err(convert)?
+    };
     trans.append_message(
-        b"packed canonical decomposition borrow roots",
+        b"packed canonical decomposition interior borrow roots",
         &borrow_commitments,
     );
     let borrows: Vec<_> = borrow_commitments
@@ -101,13 +189,13 @@ where
             state,
         })
         .collect();
-    let mut linear_sources = vec![source];
+    let mut linear_sources = Vec::with_capacity(digits.len() + 1);
+    linear_sources.push(source);
     linear_sources.extend(digits.iter().copied());
-    linear_sources.extend(borrows.iter());
     let linear = packed_linear::prove_batched_canonical::<F, H, P>(
         trans,
         &linear_sources,
-        &relations::<F>(config)?,
+        &reconstruction_relations::<F>(config)?,
     )
     .map_err(convert)?;
     let registry: Vec<_> = digits.iter().copied().chain(borrows.iter()).collect();
@@ -115,7 +203,7 @@ where
         trans,
         helper,
         &registry,
-        &comparison_requests::<F>(config)?,
+        &comparison_requests_interior::<F>(config)?,
         statistics,
         rng,
     )
@@ -145,11 +233,11 @@ where
 {
     bind::<F, EF, H, P>(trans, config, source, borrow, helper, digits)?;
     let d = config.num_digits::<F>()?;
-    if proof.borrow_commitments.len() != d + 1 {
+    if proof.borrow_commitments.len() != d.saturating_sub(1) {
         return Err(error("decomposition proof counts"));
     }
     trans.append_message(
-        b"packed canonical decomposition borrow roots",
+        b"packed canonical decomposition interior borrow roots",
         &proof.borrow_commitments,
     );
     let borrows: Vec<_> = proof
@@ -160,8 +248,8 @@ where
             commitment,
         })
         .collect();
-    let mut linear_sources = Vec::with_capacity(2 * d + 2);
-    for s in std::iter::once(source).chain(digits).chain(&borrows) {
+    let mut linear_sources = Vec::with_capacity(d + 1);
+    for s in std::iter::once(source).chain(digits) {
         linear_sources.push(CanonicalVerifierOracle {
             parameters: s.parameters,
             commitment: s.commitment,
@@ -170,7 +258,7 @@ where
     packed_linear::verify_batched_canonical::<F, H, P>(
         trans,
         &linear_sources,
-        &relations::<F>(config)?,
+        &reconstruction_relations::<F>(config)?,
         &proof.linear,
     )
     .map_err(convert)?;
@@ -186,7 +274,7 @@ where
         trans,
         helper,
         &registry,
-        &comparison_requests::<F>(config)?,
+        &comparison_requests_interior::<F>(config)?,
         &proof.comparisons,
     )
     .map_err(convert)

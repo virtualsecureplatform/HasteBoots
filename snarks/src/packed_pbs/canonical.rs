@@ -413,7 +413,24 @@ where
         return Err(error("native digit count"));
     }
     let final_acc = pp.coefficients.normalize_values(final_acc);
-    let (coefficients, co_states) = commit::<F, H, P, R>(pp.coefficients, &co_tables, rng)?;
+    let (coefficients, co_states) = if D::USE_JOINT_GROUPS {
+        let (mut c0, mut s0) = pp
+            .coefficients
+            .commit_group(&co_tables[..d], rng)
+            .map_err(convert)?;
+        let (c1, s1) = pp
+            .coefficients
+            .commit_group(&co_tables[d..2 * d], rng)
+            .map_err(convert)?;
+        let (c_last, s_last) = pp.coefficients.commit(&co_tables[2 * d], rng).map_err(convert)?;
+        c0.extend(c1);
+        c0.push(c_last);
+        s0.extend(s1);
+        s0.push(s_last);
+        (c0, s0)
+    } else {
+        commit::<F, H, P, R>(pp.coefficients, &co_tables, rng)?
+    };
     drop(co_tables);
     let log_n = cfg.n.ilog2();
     F::init_ntt_table(log_n).map_err(convert)?;
@@ -431,7 +448,11 @@ where
             PackedTable::new(eval_num_vars, width, v).map_err(convert)
         })
         .collect::<Result<Vec<_>, _>>()?;
-    let (evaluations, ev_states) = commit::<F, H, P, R>(pp.evaluations, &tables, rng)?;
+    let (evaluations, ev_states) = if D::USE_JOINT_GROUPS {
+        pp.evaluations.commit_group(&tables, rng).map_err(convert)?
+    } else {
+        commit::<F, H, P, R>(pp.evaluations, &tables, rng)?
+    };
     drop(tables);
     let pairs = ac_tables
         .iter()

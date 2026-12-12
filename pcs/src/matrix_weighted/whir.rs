@@ -256,6 +256,81 @@ where
         ))
     }
 
+    /// Commit a group of `PackedTable<F>` sharing `self` into ONE joint LiftWHIR SHA-512 Merkle tree
+    /// (falls back to independent commits for small plain-WHIR tables).
+    pub fn commit_group<H: Hash + Send + Sync>(
+        &self,
+        tables: &[PackedTable<F>],
+    ) -> Result<(Vec<Commitment<H::Output>>, Vec<State<F, E, H>>), Error> {
+        if tables.is_empty() {
+            return Err(Error("empty group commit"));
+        }
+        match &self.inner {
+            InnerParams::Plain(_) => {
+                let mut comms = Vec::with_capacity(tables.len());
+                let mut states = Vec::with_capacity(tables.len());
+                for t in tables {
+                    let (c, s) = self.commit::<H>(t)?;
+                    comms.push(c);
+                    states.push(s);
+                }
+                Ok((comms, states))
+            }
+            InnerParams::Lifted(lp) => {
+                use rayon::prelude::*;
+                let total_len = 1usize << self.total_vars();
+                let padded_lanes = 1usize << self.lane_vars;
+                let num_cells = 1usize << self.logical_vars;
+                let mut canon_tables = Vec::with_capacity(tables.len());
+                let mut evals_list = Vec::with_capacity(tables.len());
+                for table in tables {
+                    table.validate().map_err(|_| Error("source table shape"))?;
+                    if table.num_vars() != self.logical_vars || table.width() != self.width {
+                        return Err(Error("source table shape mismatch"));
+                    }
+                    let canon_vals: Vec<F> = if table.values().len() >= 4096 {
+                        table.values().par_iter().map(|v| v.canonicalized()).collect()
+                    } else {
+                        table.values().iter().map(|v| v.canonicalized()).collect()
+                    };
+                    let evals = if self.width == padded_lanes && canon_vals.len() == total_len {
+                        canon_vals.clone()
+                    } else {
+                        let mut evals = vec![F::zero(); total_len];
+                        for cell in 0..num_cells {
+                            let src = &canon_vals[cell * self.width..(cell + 1) * self.width];
+                            let dst =
+                                &mut evals[cell * padded_lanes..cell * padded_lanes + self.width];
+                            dst.copy_from_slice(src);
+                        }
+                        evals
+                    };
+                    let ct = PackedTable::new(self.logical_vars, self.width, canon_vals)
+                        .map_err(|_| Error("source table canonicalization"))?;
+                    canon_tables.push(ct);
+                    evals_list.push(evals);
+                }
+                let (whir_comms, whir_states) =
+                    whir::lift_commit_group::<F, E, H>(lp, evals_list)?;
+                let context = self.context_digest::<H>();
+                let comms = whir_comms
+                    .into_iter()
+                    .map(|c| Commitment { root: c.root })
+                    .collect();
+                let states = canon_tables
+                    .into_iter()
+                    .zip(whir_states)
+                    .map(|(table, s)| State {
+                        table,
+                        inner: InnerState::Lifted(s),
+                        context,
+                    })
+                    .collect();
+                Ok((comms, states))
+            }
+        }
+    }
+
     fn canonical_claims(
         &self,
         queries: &[Vec<MatrixPair<F>>],
@@ -1230,6 +1305,14 @@ where
         _rng: &mut R,
     ) -> Result<(Commitment<H::Output>, Self::State), Self::Error> {
         Parameters::commit::<H>(self, table)
+    }
+
+    fn commit_group<R: Rng + CryptoRng>(
+        &self,
+        tables: &[PackedTable<F>],
+        _rng: &mut R,
+    ) -> Result<(Vec<Commitment<H::Output>>, Vec<Self::State>), Self::Error> {
+        Parameters::commit_group::<H>(self, tables)
     }
 
     fn table(state: &Self::State) -> &PackedTable<F> {

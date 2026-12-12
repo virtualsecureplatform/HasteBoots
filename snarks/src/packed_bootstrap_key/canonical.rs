@@ -103,3 +103,36 @@ where
         marker: std::marker::PhantomData,
     })
 }
+
+/// Commit all authenticated native evaluation-key tables into ONE joint Merkle tree group
+/// (for Protocol-13 multi-root batched LiftWHIR).
+pub fn prepare_grouped<F, H, P, R>(
+    pp: &P,
+    n: usize,
+    key: &[NTTRGSW<F>],
+    rng: &mut R,
+) -> Result<ProverKey<F, H, P>, Error>
+where
+    F: NTTField + Serialize,
+    H: Hash + Send + Sync,
+    P: CanonicalPcs<F, H>,
+    R: Rng + CryptoRng,
+{
+    let tables = tables(pp.width(), n, key)?;
+    if tables[0].num_vars() != pp.num_vars() {
+        return Err(Error("public key PCS dimensions".into()));
+    }
+    let context = pp.context().map_err(convert)?;
+    let (roots, states) = pp.commit_group(&tables, rng).map_err(convert)?;
+    Ok(ProverKey {
+        expected: PublicKey {
+            roots,
+            context,
+            polynomial_size: n,
+            rounds: key.len(),
+            basis_bits: key[0].c_neg_s_m().basis().bits(),
+        },
+        states,
+        marker: std::marker::PhantomData,
+    })
+}
