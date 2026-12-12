@@ -141,6 +141,121 @@ fn goldilocks_ext4_whir_blowup4_128bit_nand_pbs_end_to_end() {
 }
 
 #[test]
+fn goldilocks_ext4_liftwhir_logup_gkr_128bit_nand_pbs_end_to_end() {
+    let width = 4usize;
+    let blowup = 4usize;
+    let queries = 146usize;
+    let cfg = pbs::Config::new::<F>(32, 21, 8, 5, 1, 1).unwrap();
+    let dims = cfg.variables(width).unwrap();
+    let roles = dims.map(|num_vars| Role {
+        num_vars,
+        width,
+        queries,
+        left_vars: None,
+        block_width: None,
+    });
+    let specification = Specification {
+        backend: Backend::Whir,
+        roles,
+        blowup,
+        fragment_vars: None,
+    };
+    let profile = ClassicalProfile::new_atomic_columns::<F, E4>(specification).unwrap();
+    let bundle = profile.whir_parameters::<F, E4>().unwrap();
+
+    let sk = fixture::secret::<F>(42);
+    let encryptor = Encryptor::new(sk.clone());
+    let decryptor = Decryptor::new(sk.clone());
+    let evaluator =
+        Evaluator::from_public_evaluation_key(Evaluator::new(&sk).public_evaluation_key());
+
+    let t_pre = Instant::now();
+    let setup = classical::preprocess::<F, E4, _, _>(
+        &bundle,
+        cfg,
+        evaluator.binary_bootstrap_key().unwrap(),
+        evaluator.rlwe_key_switching_key().unwrap().as_slice(),
+        &mut StdRng::seed_from_u64(941),
+    )
+    .unwrap();
+    let pre_ms = t_pre.elapsed().as_secs_f64() * 1e3;
+    let expected = setup.verifier();
+
+    for (left, right) in [(0usize, 0usize), (0, 1), (1, 0), (1, 1)] {
+        let x = encryptor.encrypt(left.as_into());
+        let y = encryptor.encrypt(right.as_into());
+        let (out, trace) = evaluator.nand(&x, &y);
+        let value: <F as Field>::Value = (1usize - left * right).as_into();
+        assert_eq!(decryptor.decrypt_with_noise(&out).0, value);
+        let statement = pbs::Statement {
+            left_a: x.a(),
+            left_b: x.b(),
+            right_a: y.a(),
+            right_b: y.b(),
+            output_a: out.a(),
+            output_b: out.b(),
+        };
+
+        let t_prove = Instant::now();
+        let mut stats = pbs::ProverStatistics::default();
+        let proof = classical::prove_gkr_with_statistics::<F, E4, _, _>(
+            &bundle,
+            &setup,
+            &statement,
+            &trace,
+            &mut StdRng::seed_from_u64(951),
+            &mut stats,
+        )
+        .unwrap();
+        let prove_ms = t_prove.elapsed().as_secs_f64() * 1e3;
+        drop(trace);
+
+        let bytes = bincode::serde::encode_to_vec(&proof, bincode::config::standard()).unwrap();
+        let (decoded, used): (
+            classical::GkrProof<
+                F,
+                E4,
+                pcs::matrix_weighted::whir::Proof<F, E4, pcs::utils::hash::Digest512>,
+                pcs::matrix_weighted::whir::Proof<F, E4, pcs::utils::hash::Digest512>,
+            >,
+            usize,
+        ) = bincode::serde::decode_from_slice(&bytes, bincode::config::standard()).unwrap();
+        assert_eq!(used, bytes.len());
+
+        let t_verify = Instant::now();
+        classical::verify_gkr::<F, E4, _>(&bundle, &expected, &statement, &decoded).unwrap();
+        let verify_ms = t_verify.elapsed().as_secs_f64() * 1e3;
+
+        if left == 0 && right == 0 {
+            println!(
+                "[LiftWHIR + LogUp-GKR 128-bit NAND PBS (GoldilocksExtension4, B=4, t0=146)] preprocess={:.1}ms, prove={:.1}ms, verify={:.1}ms, proof_size={} bytes ({:.2} MiB)",
+                pre_ms,
+                prove_ms,
+                verify_ms,
+                bytes.len(),
+                bytes.len() as f64 / (1024.0 * 1024.0)
+            );
+        }
+
+        // Tampered proof must fail verification.
+        let mut bad = bytes;
+        bad[0] ^= 1;
+        let (bad_decoded, _): (
+            classical::GkrProof<
+                F,
+                E4,
+                pcs::matrix_weighted::whir::Proof<F, E4, pcs::utils::hash::Digest512>,
+                pcs::matrix_weighted::whir::Proof<F, E4, pcs::utils::hash::Digest512>,
+            >,
+            usize,
+        ) = bincode::serde::decode_from_slice(&bad, bincode::config::standard()).unwrap();
+        assert!(
+            classical::verify_gkr::<F, E4, _>(&bundle, &expected, &statement, &bad_decoded).is_err()
+        );
+    }
+}
+
+#[test]
 fn goldilocks_ext4_whir_joint_batch_pbs_role_benchmark() {
     use algebra::AbstractExtensionField;
     use helper::Transcript;

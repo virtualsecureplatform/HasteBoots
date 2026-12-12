@@ -509,3 +509,6 @@ pub(crate) mod audit;
 
 /// Final key switching with shared canonical limb comparisons.
 pub mod shared;
+
+/// Final key switching with zero-helper-commitment LogUp-GKR limb comparisons.
+pub mod gkr;

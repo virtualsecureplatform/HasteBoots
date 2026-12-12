@@ -572,5 +572,8 @@ mod tests;
 /// Shared scalar challenges with canonical source sessions.
 pub mod shared;
 
+/// Zero-helper-commitment batched LogUp-GKR (`refs/2023-1284.pdf`).
+pub mod gkr;
+
 #[cfg(test)]
 pub(crate) mod audit;

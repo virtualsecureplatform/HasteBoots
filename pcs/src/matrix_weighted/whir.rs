@@ -12,15 +12,41 @@ use algebra::{
 };
 use helper::{FiatShamirTranscript, Transcript};
 use rand::{CryptoRng, Rng};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
 /// Invalid parameters, witness, or rejected WHIR opening.
 pub use whir::Error;
 
-/// Serialized WHIR opening proof (used for both single and batched openings).
-pub type Proof<F, E, O> = whir::Proof<F, E, O>;
+/// Default log2 lift factor (`2^4 = 16` interleaved rows) used for large tables (`logical_vars >= 12`).
+pub const DEFAULT_LIFT_VARS: usize = 4;
+/// Minimum `logical_vars` at which LiftWHIR interleaved coding is activated.
+pub const LIFT_MIN_LOGICAL_VARS: usize = 12;
 
-/// Trusted logical geometry, field basis, and WHIR parameters.
+/// Matrix-weighted LiftWHIR opening proof (`refs/2026-1561.pdf`, Section 3.1).
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct LiftMatrixProof<F, E, O> {
+    /// Per-query row-folded base-field evaluations `v_t[0..m*W]` before top-variable folding.
+    pub row_evals: Vec<Vec<F>>,
+    /// Underlying LiftWHIR proof on the `m`-times smaller folded row polynomial.
+    pub lift_proof: whir::LiftProof<F, E, O>,
+}
+
+/// Serialized WHIR or LiftWHIR opening proof (used for both single and batched openings).
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub enum Proof<F, E, O> {
+    /// Standard WHIR proof (used for smaller tables `logical_vars < 12`).
+    Plain(whir::Proof<F, E, O>),
+    /// LiftWHIR proof (`refs/2026-1561.pdf`, used for large tables `logical_vars >= 12`).
+    Lifted(LiftMatrixProof<F, E, O>),
+}
+
+#[derive(Clone, Debug, Serialize)]
+enum InnerParams<F, E> {
+    Plain(whir::Parameters<F, E>),
+    Lifted(whir::LiftParameters<F, E>),
+}
+
+/// Trusted logical geometry, field basis, and WHIR / LiftWHIR parameters.
 #[derive(Clone, Debug, Serialize)]
 pub struct Parameters<F, E> {
     logical_vars: usize,
@@ -29,17 +55,22 @@ pub struct Parameters<F, E> {
     base_modulus: String,
     extension_degree: usize,
     basis_products: Vec<F>,
-    inner: whir::Parameters<F, E>,
+    inner: InnerParams<F, E>,
 }
 
-/// Retained prover state for a WHIR-committed `PackedTable<F>`.
-pub struct State<F, H: Hash + Send + Sync> {
+enum InnerState<F, E, H: Hash + Send + Sync> {
+    Plain(whir::State<F, H>),
+    Lifted(whir::LiftState<F, E, H>),
+}
+
+/// Retained prover state for a WHIR- or LiftWHIR-committed `PackedTable<F>`.
+pub struct State<F, E, H: Hash + Send + Sync> {
     table: PackedTable<F>,
-    inner: whir::State<F, H>,
+    inner: InnerState<F, E, H>,
     context: H::Output,
 }
 
-impl<F: Field, H: Hash + Send + Sync> State<F, H> {
+impl<F: Field, E, H: Hash + Send + Sync> State<F, E, H> {
     /// Borrow the original logical table for prover-side algebra.
     pub fn table(&self) -> &PackedTable<F> {
         &self.table
@@ -72,7 +103,20 @@ where
             .checked_add(lane_vars)
             .ok_or(Error("variable count overflow"))?
             .max(1);
-        let inner = whir::Parameters::<F, E>::new(total_vars, blowup, initial_queries)?;
+        let inner = if logical_vars >= LIFT_MIN_LOGICAL_VARS {
+            InnerParams::Lifted(whir::LiftParameters::<F, E>::new(
+                total_vars,
+                DEFAULT_LIFT_VARS,
+                blowup,
+                initial_queries,
+            )?)
+        } else {
+            InnerParams::Plain(whir::Parameters::<F, E>::new(
+                total_vars,
+                blowup,
+                initial_queries,
+            )?)
+        };
 
         let basis: Vec<E> = (0..E::D)
             .map(|i| E::from_base_fn(|j| if i == j { F::one() } else { F::zero() }))
@@ -111,9 +155,20 @@ where
         self.width
     }
 
-    /// Underlying WHIR parameters.
+    /// Underlying WHIR parameters (for lifted tables, the row-level WHIR schedule).
     pub fn whir(&self) -> &whir::Parameters<F, E> {
-        &self.inner
+        match &self.inner {
+            InnerParams::Plain(p) => p,
+            InnerParams::Lifted(lp) => &lp.inner,
+        }
+    }
+
+    /// Total physical variables `m_0` of the committed polynomial.
+    fn total_vars(&self) -> usize {
+        match &self.inner {
+            InnerParams::Plain(p) => p.num_vars,
+            InnerParams::Lifted(lp) => lp.total_vars,
+        }
     }
 
     /// Cryptographic digest binding backend, fields, basis, and WHIR schedule.
@@ -128,11 +183,11 @@ where
         hasher.output_reset()
     }
 
-    /// Commit a `PackedTable<F>` into a base-field WHIR RS oracle.
+    /// Commit a `PackedTable<F>` into a base-field WHIR or LiftWHIR RS oracle.
     pub fn commit<H: Hash + Send + Sync>(
         &self,
         table: &PackedTable<F>,
-    ) -> Result<(Commitment<H::Output>, State<F, H>), Error> {
+    ) -> Result<(Commitment<H::Output>, State<F, E, H>), Error> {
         table.validate().map_err(|_| Error("source table shape"))?;
         if table.num_vars() != self.logical_vars || table.width() != self.width {
             return Err(Error("source table shape mismatch"));
@@ -144,7 +199,7 @@ where
         )
         .map_err(|_| Error("source table canonicalization"))?;
 
-        let total_len = 1usize << self.inner.num_vars;
+        let total_len = 1usize << self.total_vars();
         let padded_lanes = 1usize << self.lane_vars;
         let num_cells = 1usize << self.logical_vars;
         let mut evals = vec![F::zero(); total_len];
@@ -154,7 +209,16 @@ where
             dst.copy_from_slice(src);
         }
 
-        let (comm, inner) = whir::commit::<F, E, H>(&self.inner, evals)?;
+        let (comm, inner) = match &self.inner {
+            InnerParams::Plain(p) => {
+                let (c, s) = whir::commit::<F, E, H>(p, evals)?;
+                (c, InnerState::Plain(s))
+            }
+            InnerParams::Lifted(lp) => {
+                let (c, s) = whir::lift_commit::<F, E, H>(lp, evals)?;
+                (c, InnerState::Lifted(s))
+            }
+        };
         Ok((
             Commitment { root: comm.root },
             State {
@@ -240,20 +304,22 @@ where
         child
     }
 
-    /// Build the prover's combined weight table `w_0[0..2^{m_0}]` and scalar claim
+    /// Build the prover's combined weight table `w_0[0..2^{target_total_vars}]` and scalar claim
     /// for Construction 5.5 batching with challenge `gamma`.
     ///
-    /// Uses flat ping-pong buffers and `rayon` parallelism (zero per-cell heap allocations).
-    fn build_batched_weights(
+    /// Uses flat ping-pong buffers, scalar-matrix fast paths, and `rayon` parallelism.
+    fn build_batched_weights_for(
         &self,
-        queries: &[Vec<MatrixPair<F>>],
+        target_logical_vars: usize,
+        target_total_vars: usize,
+        queries: &[&[MatrixPair<F>]],
         values: &[Vec<F>],
         gamma: E,
     ) -> (Vec<E>, E) {
         use rayon::prelude::*;
-        let total_len = 1usize << self.inner.num_vars;
+        let total_len = 1usize << target_total_vars;
         let padded_lanes = 1usize << self.lane_vars;
-        let num_cells = 1usize << self.logical_vars;
+        let num_cells = 1usize << target_logical_vars;
         let w = self.width;
         let single_unpadded = queries.len() == 1 && w == padded_lanes && total_len == num_cells * w;
         let mut weight_table = if single_unpadded {
@@ -352,13 +418,15 @@ where
 
     /// Verifier-side evaluation of `[w_0(all_alphas, b) for b in {0,1}^{m_M}]`
     /// in `O(q * (n + 2^{m_M}) * W^2)` operations.
-    fn eval_batched_weights_on_final_cube(
+    fn eval_batched_weights_on_final_cube_for(
         &self,
-        queries: &[Vec<MatrixPair<F>>],
+        target_logical_vars: usize,
+        target_total_vars: usize,
+        m_final: usize,
+        queries: &[&[MatrixPair<F>]],
         gamma: E,
         all_alphas: &[E],
     ) -> Result<Vec<E>, Error> {
-        let m_final = self.inner.final_vars;
         let final_len = 1usize << m_final;
         let mut out = vec![E::zero(); final_len];
         let mut gamma_pow = E::one();
@@ -368,7 +436,7 @@ where
             let cell_prefix_alphas = &all_alphas[self.lane_vars..];
             // Precompute eq(bits(l), lane_alphas) for l in 0..width.
             let lane_eq = build_eq_vec(lane_alphas, self.width);
-            let cell_prefix_len = cell_prefix_alphas.len().min(self.logical_vars);
+            let cell_prefix_len = cell_prefix_alphas.len().min(target_logical_vars);
 
             for query in queries {
                 let mut u = Vec::with_capacity(self.width);
@@ -381,7 +449,7 @@ where
                 for (j, &r_j) in cell_prefix_alphas[..cell_prefix_len].iter().enumerate() {
                     right = combined_matrix_mul_col(&query[j], r_j, &right);
                 }
-                // Expand remaining cell variables (cell_prefix_len..logical_vars) over {0,1}.
+                // Expand remaining cell variables (cell_prefix_len..target_logical_vars) over {0,1}.
                 let mut rows: Vec<Vec<E>> = vec![u];
                 for pair in query[cell_prefix_len..].iter().rev() {
                     let mut next = Vec::with_capacity(rows.len() * 2);
@@ -391,7 +459,6 @@ where
                     }
                     rows = next;
                 }
-                // Note: if logical_vars + lane_vars == 0 (dummy padded 1-var case), rows has len 1.
                 for (b, row) in rows.iter().enumerate() {
                     if b < final_len {
                         let mut dot = E::zero();
@@ -404,7 +471,9 @@ where
             }
         } else {
             // Small-table fallback when m_0 - m_M < lane_vars.
-            let (full_w, _) = self.build_batched_weights(
+            let (full_w, _) = self.build_batched_weights_for(
+                target_logical_vars,
+                target_total_vars,
                 queries,
                 &vec![vec![F::zero(); self.width]; queries.len()],
                 gamma,
@@ -423,42 +492,144 @@ where
         Ok(out)
     }
 
-    /// Open multiple ordered matrix-weighted queries against one WHIR commitment.
+    /// Open multiple ordered matrix-weighted queries against one WHIR / LiftWHIR commitment.
     pub fn open_many<H: Hash + Send + Sync>(
         &self,
         parent: &mut Transcript<F>,
         root: &Commitment<H::Output>,
-        state: &State<F, H>,
+        state: &State<F, E, H>,
         queries: &[Vec<MatrixPair<F>>],
         values: &[Vec<F>],
     ) -> Result<Proof<F, E, H::Output>, Error> {
         let (queries, values) = self.canonical_claims(queries, values)?;
         let context = self.context_digest::<H>();
-        if state.context != context || state.inner.tree.root != root.root {
+        if state.context != context {
             return Err(Error("source context or root mismatch"));
         }
-        let mut child = self.begin_transcript::<H>(parent, &root.root, &queries, &values, context);
-        let gamma: E = child.get_challenge(b"WHIR batch gamma v1");
-        let (weight_table, claim) = self.build_batched_weights(&queries, &values, gamma);
-        // Fast parallel inner-product check `<f_0, w_0> == claim` using `E * F`
-        // (avoids repeating O(2^n) single-threaded `PackedTable::evaluate` per query).
-        {
-            use rayon::prelude::*;
-            let actual: E = state
-                .inner
-                .evals
-                .par_iter()
-                .zip(weight_table.par_iter())
-                .map(|(&f, &w)| w * f)
-                .reduce(E::zero, |a, b| a + b);
-            if actual != claim {
-                return Err(Error("false ordered source claim"));
+        match (&self.inner, &state.inner) {
+            (InnerParams::Plain(p), InnerState::Plain(st)) => {
+                if st.tree.root != root.root {
+                    return Err(Error("source context or root mismatch"));
+                }
+                let mut child =
+                    self.begin_transcript::<H>(parent, &root.root, &queries, &values, context);
+                let gamma: E = child.get_challenge(b"WHIR batch gamma v1");
+                let q_refs: Vec<&[MatrixPair<F>]> = queries.iter().map(|q| q.as_slice()).collect();
+                let (weight_table, claim) = self.build_batched_weights_for(
+                    self.logical_vars,
+                    p.num_vars,
+                    &q_refs,
+                    &values,
+                    gamma,
+                );
+                {
+                    use rayon::prelude::*;
+                    let actual: E = st
+                        .evals
+                        .par_iter()
+                        .zip(weight_table.par_iter())
+                        .map(|(&f, &w)| w * f)
+                        .reduce(E::zero, |a, b| a + b);
+                    if actual != claim {
+                        return Err(Error("false ordered source claim"));
+                    }
+                }
+                let proof = whir::prove::<F, E, H>(p, &mut child, st, weight_table, claim)?;
+                Ok(Proof::Plain(proof))
             }
+            (InnerParams::Lifted(lp), InnerState::Lifted(st)) => {
+                use rayon::prelude::*;
+                if st.bound_root != root.root {
+                    return Err(Error("source context or root mismatch"));
+                }
+                let lift_vars = lp.lift_vars;
+                let num_rows = lp.num_rows;
+                let row_logical_vars = self.logical_vars - lift_vars;
+                let row_cells = 1usize << row_logical_vars;
+                let w = self.width;
+                let table_vals = state.table.values();
+
+                // Evaluate each row `i in 0..m` in parallel on `queries[t][..row_logical_vars]`.
+                let row_evals: Vec<Vec<F>> = queries
+                    .iter()
+                    .zip(&values)
+                    .map(|(q, expected_v)| {
+                        let low_q = &q[..row_logical_vars];
+                        let high_q = &q[row_logical_vars..];
+                        let per_row: Vec<Vec<F>> = (0..num_rows)
+                            .into_par_iter()
+                            .map(|r| {
+                                let start = r * row_cells * w;
+                                let sub = PackedTable::new(
+                                    row_logical_vars,
+                                    w,
+                                    table_vals[start..start + row_cells * w].to_vec(),
+                                )
+                                .map_err(|_| Error("lift row table shape"))?;
+                                sub.evaluate(low_q).map_err(|_| Error("lift row evaluation"))
+                            })
+                            .collect::<Result<Vec<_>, _>>()?;
+                        let mut flat = Vec::with_capacity(num_rows * w);
+                        for row_v in per_row {
+                            flat.extend(row_v.into_iter().map(|x| x.canonicalized()));
+                        }
+                        let top = PackedTable::new(lift_vars, w, flat.clone())
+                            .map_err(|_| Error("lift top table shape"))?;
+                        let got = top
+                            .evaluate(high_q)
+                            .map_err(|_| Error("lift top evaluation"))?;
+                        let got_canon: Vec<F> = got.into_iter().map(|x| x.canonicalized()).collect();
+                        if got_canon != *expected_v {
+                            return Err(Error("false ordered source claim"));
+                        }
+                        Ok(flat)
+                    })
+                    .collect::<Result<Vec<_>, _>>()?;
+
+                let mut child =
+                    self.begin_transcript::<H>(parent, &root.root, &queries, &values, context);
+                child.append_message(b"LiftWHIR row evals v1", &row_evals);
+                let gamma: E = child.get_challenge(b"WHIR batch gamma v1");
+
+                // Compute per-row batched scalar claims `<U_i, row_weights>`.
+                let mut row_eval_claims = vec![E::zero(); num_rows];
+                let mut gamma_pow = E::one();
+                for flat in &row_evals {
+                    for l in 0..w {
+                        for r in 0..num_rows {
+                            row_eval_claims[r] += gamma_pow * flat[r * w + l];
+                        }
+                        gamma_pow *= gamma;
+                    }
+                }
+
+                let low_q_refs: Vec<&[MatrixPair<F>]> =
+                    queries.iter().map(|q| &q[..row_logical_vars]).collect();
+                let zero_vals = vec![vec![F::zero(); w]; queries.len()];
+                let (row_weights, _) = self.build_batched_weights_for(
+                    row_logical_vars,
+                    lp.inner.num_vars,
+                    &low_q_refs,
+                    &zero_vals,
+                    gamma,
+                );
+                let lift_proof = whir::lift_prove::<F, E, H>(
+                    lp,
+                    &mut child,
+                    st,
+                    row_weights,
+                    &row_eval_claims,
+                )?;
+                Ok(Proof::Lifted(LiftMatrixProof {
+                    row_evals,
+                    lift_proof,
+                }))
+            }
+            _ => Err(Error("WHIR / LiftWHIR parameter-state mismatch")),
         }
-        whir::prove::<F, E, H>(&self.inner, &mut child, &state.inner, weight_table, claim)
     }
 
-    /// Verify multiple ordered matrix-weighted queries against one WHIR commitment.
+    /// Verify multiple ordered matrix-weighted queries against one WHIR / LiftWHIR commitment.
     pub fn verify_many<H: Hash + Send + Sync>(
         &self,
         parent: &mut Transcript<F>,
@@ -470,26 +641,102 @@ where
         let (queries, values) = self.canonical_claims(queries, values)?;
         let context = self.context_digest::<H>();
         let mut child = self.begin_transcript::<H>(parent, &root.root, &queries, &values, context);
-        let gamma: E = child.get_challenge(b"WHIR batch gamma v1");
-
-        let mut claim = E::zero();
-        let mut gamma_pow = E::one();
-        for value in &values {
-            for &v in value {
-                claim += gamma_pow * E::from_base(v);
-                gamma_pow *= gamma;
-            }
-        }
-
         let whir_comm = whir::Commitment { root: root.root };
-        whir::verify::<F, E, H, _>(
-            &self.inner,
-            &mut child,
-            &whir_comm,
-            claim,
-            proof,
-            |all_alphas| self.eval_batched_weights_on_final_cube(&queries, gamma, all_alphas),
-        )
+
+        match (&self.inner, proof) {
+            (InnerParams::Plain(p), Proof::Plain(inner_proof)) => {
+                let gamma: E = child.get_challenge(b"WHIR batch gamma v1");
+                let mut claim = E::zero();
+                let mut gamma_pow = E::one();
+                for value in &values {
+                    for &v in value {
+                        claim += gamma_pow * E::from_base(v);
+                        gamma_pow *= gamma;
+                    }
+                }
+                let q_refs: Vec<&[MatrixPair<F>]> = queries.iter().map(|q| q.as_slice()).collect();
+                whir::verify::<F, E, H, _>(
+                    p,
+                    &mut child,
+                    &whir_comm,
+                    claim,
+                    inner_proof,
+                    |all_alphas| {
+                        self.eval_batched_weights_on_final_cube_for(
+                            self.logical_vars,
+                            p.num_vars,
+                            p.final_vars,
+                            &q_refs,
+                            gamma,
+                            all_alphas,
+                        )
+                    },
+                )
+            }
+            (InnerParams::Lifted(lp), Proof::Lifted(lifted)) => {
+                let lift_vars = lp.lift_vars;
+                let num_rows = lp.num_rows;
+                let row_logical_vars = self.logical_vars - lift_vars;
+                let w = self.width;
+                if lifted.row_evals.len() != queries.len() {
+                    return Err(Error("unexpected LiftWHIR row_evals query count"));
+                }
+                let mut canon_row_evals = Vec::with_capacity(queries.len());
+                for ((q, expected_v), raw_flat) in
+                    queries.iter().zip(&values).zip(&lifted.row_evals)
+                {
+                    if raw_flat.len() != num_rows * w {
+                        return Err(Error("unexpected LiftWHIR row_evals shape"));
+                    }
+                    let flat: Vec<F> = raw_flat.iter().map(|x| x.canonicalized()).collect();
+                    let top = PackedTable::new(lift_vars, w, flat.clone())
+                        .map_err(|_| Error("lift top table shape"))?;
+                    let got = top
+                        .evaluate(&q[row_logical_vars..])
+                        .map_err(|_| Error("lift top evaluation"))?;
+                    let got_canon: Vec<F> = got.into_iter().map(|x| x.canonicalized()).collect();
+                    if got_canon != *expected_v {
+                        return Err(Error("LiftWHIR top-level matrix evaluation check failed"));
+                    }
+                    canon_row_evals.push(flat);
+                }
+
+                child.append_message(b"LiftWHIR row evals v1", &canon_row_evals);
+                let gamma: E = child.get_challenge(b"WHIR batch gamma v1");
+
+                let mut row_eval_claims = vec![E::zero(); num_rows];
+                let mut gamma_pow = E::one();
+                for flat in &canon_row_evals {
+                    for l in 0..w {
+                        for r in 0..num_rows {
+                            row_eval_claims[r] += gamma_pow * flat[r * w + l];
+                        }
+                        gamma_pow *= gamma;
+                    }
+                }
+
+                let low_q_refs: Vec<&[MatrixPair<F>]> =
+                    queries.iter().map(|q| &q[..row_logical_vars]).collect();
+                whir::lift_verify::<F, E, H, _>(
+                    lp,
+                    &mut child,
+                    &whir_comm,
+                    &row_eval_claims,
+                    &lifted.lift_proof,
+                    |all_alphas| {
+                        self.eval_batched_weights_on_final_cube_for(
+                            row_logical_vars,
+                            lp.inner.num_vars,
+                            lp.inner.final_vars,
+                            &low_q_refs,
+                            gamma,
+                            all_alphas,
+                        )
+                    },
+                )
+            }
+            _ => Err(Error("WHIR / LiftWHIR proof variant mismatch")),
+        }
     }
 }
 
@@ -596,7 +843,7 @@ where
     E: AbstractExtensionField<F> + Serialize,
     H: Hash + Send + Sync,
 {
-    type State = State<F, H>;
+    type State = State<F, E, H>;
     type BatchProof = Proof<F, E, H::Output>;
     type SingleProof = Proof<F, E, H::Output>;
     const LINEAR_DOMAIN: &'static [u8] = b"whir packed canonical linear relations v1";
@@ -702,7 +949,7 @@ mod tests {
 
     #[test]
     fn matrix_weighted_whir_single_and_batch_openings() {
-        for &(num_vars, width) in &[(8usize, 4usize), (9usize, 3usize)] {
+        for &(num_vars, width) in &[(8usize, 4usize), (9usize, 3usize), (12usize, 4usize)] {
             let params = Parameters::<F, E>::new(num_vars, width, 4, 24).expect("params");
             let values: Vec<F> = (0..(1usize << num_vars) * width)
                 .map(|i| F::new((i as u64 * 23 + 9) % 1013))

@@ -1,7 +1,9 @@
 use super::*;
 use crate::packed_decomposition::canonical as per_limb;
+use crate::packed_decomposition::canonical::gkr as gkr_radix;
 use crate::packed_decomposition::canonical::shared as shared_radix;
 use crate::packed_key_switch::canonical::protocol as per_limb_key;
+use crate::packed_key_switch::canonical::protocol::gkr as gkr_key;
 use crate::packed_key_switch::canonical::protocol::shared as shared_key;
 pub(super) trait Mode {
     const VERSION: u32;
@@ -145,4 +147,11 @@ backend!(
     shared_key,
     12,
     b"HasteBoots complete classical-profile binary NAND PBS v12"
+);
+backend!(
+    ClassicalGkr,
+    gkr_radix,
+    gkr_key,
+    13,
+    b"HasteBoots complete classical-profile binary NAND PBS v13 LogUp-GKR"
 );

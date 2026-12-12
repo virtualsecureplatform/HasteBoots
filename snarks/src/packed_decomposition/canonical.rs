@@ -301,3 +301,6 @@ mod wire_tests;
 
 /// All limb comparisons share one scalar point and canonical terminal query.
 pub mod shared;
+
+/// All limb comparisons proved via zero-helper-commitment LogUp-GKR (`refs/2023-1284.pdf`).
+pub mod gkr;

@@ -104,20 +104,71 @@ fn main() {
     };
     println!("[Native WHIR PBS] TFHE NAND trace={:.1}ms", fhe_ms);
 
-    let t_prove = Instant::now();
+    let use_v12 = std::env::args().any(|a| a == "--v12");
     let mut stats = pbs::ProverStatistics::default();
-    let proof = classical::prove_with_statistics::<F, E4, _, _>(
-        &bundle,
-        &setup,
-        &statement,
-        &trace,
-        &mut StdRng::seed_from_u64(951),
-        &mut stats,
-    )
-    .unwrap();
-    let prove_s = t_prove.elapsed().as_secs_f64();
+    let (prove_s, bytes, verify_s, mode_label) = if use_v12 {
+        let t_prove = Instant::now();
+        let proof = classical::prove_with_statistics::<F, E4, _, _>(
+            &bundle,
+            &setup,
+            &statement,
+            &trace,
+            &mut StdRng::seed_from_u64(951),
+            &mut stats,
+        )
+        .unwrap();
+        let prove_s = t_prove.elapsed().as_secs_f64();
+        drop(trace);
+        let bytes = bincode::serde::encode_to_vec(&proof, bincode::config::standard()).unwrap();
+        let (decoded, used): (
+            classical::Proof<
+                F,
+                E4,
+                pcs::matrix_weighted::whir::Proof<F, E4, pcs::utils::hash::Digest512>,
+                pcs::matrix_weighted::whir::Proof<F, E4, pcs::utils::hash::Digest512>,
+            >,
+            usize,
+        ) = bincode::serde::decode_from_slice(&bytes, bincode::config::standard()).unwrap();
+        assert_eq!(used, bytes.len());
+        let t_verify = Instant::now();
+        classical::verify::<F, E4, _>(&bundle, &expected, &statement, &decoded).unwrap();
+        (prove_s, bytes, t_verify.elapsed().as_secs_f64(), "v12 LiftWHIR")
+    } else {
+        let t_prove = Instant::now();
+        let proof = classical::prove_gkr_with_statistics::<F, E4, _, _>(
+            &bundle,
+            &setup,
+            &statement,
+            &trace,
+            &mut StdRng::seed_from_u64(951),
+            &mut stats,
+        )
+        .unwrap();
+        let prove_s = t_prove.elapsed().as_secs_f64();
+        drop(trace);
+        let bytes = bincode::serde::encode_to_vec(&proof, bincode::config::standard()).unwrap();
+        let (decoded, used): (
+            classical::GkrProof<
+                F,
+                E4,
+                pcs::matrix_weighted::whir::Proof<F, E4, pcs::utils::hash::Digest512>,
+                pcs::matrix_weighted::whir::Proof<F, E4, pcs::utils::hash::Digest512>,
+            >,
+            usize,
+        ) = bincode::serde::decode_from_slice(&bytes, bincode::config::standard()).unwrap();
+        assert_eq!(used, bytes.len());
+        let t_verify = Instant::now();
+        classical::verify_gkr::<F, E4, _>(&bundle, &expected, &statement, &decoded).unwrap();
+        (
+            prove_s,
+            bytes,
+            t_verify.elapsed().as_secs_f64(),
+            "v13 LiftWHIR+LogUp-GKR",
+        )
+    };
     println!(
-        "[Native WHIR PBS breakdown] prep={:.2}s, hadamard={:.2}s, ntt={:.2}s, decomp={:.2}s (lookup: prep={:.2}s, commit={:.2}s, sumcheck={:.2}s, term={:.2}s, open={:.2}s), acc={:.2}s, mono={:.2}s, ks={:.2}s",
+        "[Native WHIR PBS breakdown ({})] prep={:.2}s, hadamard={:.2}s, ntt={:.2}s, decomp={:.2}s (lookup: prep={:.2}s, commit={:.2}s, sumcheck={:.2}s, term={:.2}s, open={:.2}s), acc={:.2}s, mono={:.2}s, ks={:.2}s",
+        mode_label,
         stats.preparation.as_secs_f64(),
         stats.hadamard.as_secs_f64(),
         stats.ntt.as_secs_f64(),
@@ -131,26 +182,10 @@ fn main() {
         stats.monomial.as_secs_f64(),
         stats.key_switch.as_secs_f64(),
     );
-    drop(trace);
-
-    let bytes = bincode::serde::encode_to_vec(&proof, bincode::config::standard()).unwrap();
-    let (decoded, used): (
-        classical::Proof<
-            F,
-            E4,
-            pcs::matrix_weighted::whir::Proof<F, E4, pcs::utils::hash::Digest512>,
-            pcs::matrix_weighted::whir::Proof<F, E4, pcs::utils::hash::Digest512>,
-        >,
-        usize,
-    ) = bincode::serde::decode_from_slice(&bytes, bincode::config::standard()).unwrap();
-    assert_eq!(used, bytes.len());
-
-    let t_verify = Instant::now();
-    classical::verify::<F, E4, _>(&bundle, &expected, &statement, &decoded).unwrap();
-    let verify_s = t_verify.elapsed().as_secs_f64();
 
     println!(
-        "[Native WHIR PBS (GoldilocksExtension4, B=4, t0=146)] preprocess={:.2}s, prove={:.2}s, verify={:.2}s, proof_size={} bytes ({:.2} MiB), peak_rss={:.1} MiB",
+        "[Native WHIR PBS ({}, GoldilocksExtension4, B=4, t0=146)] preprocess={:.2}s, prove={:.2}s, verify={:.2}s, proof_size={} bytes ({:.2} MiB), peak_rss={:.1} MiB",
+        mode_label,
         pre_s,
         prove_s,
         verify_s,

@@ -70,11 +70,33 @@ where
         folding_factor: usize,
         max_final_vars: usize,
     ) -> Result<Self, Error> {
+        Self::with_first_folding(
+            num_vars,
+            blowup,
+            initial_queries,
+            folding_factor,
+            folding_factor,
+            max_final_vars,
+        )
+    }
+
+    /// Build a WHIR parameter set with distinct round-0 folding factor `first_folding`
+    /// and subsequent folding factor `next_folding` (used by LiftWHIR to keep column
+    /// leaves compact while folding aggressively in extension rounds).
+    pub fn with_first_folding(
+        num_vars: usize,
+        blowup: usize,
+        initial_queries: usize,
+        first_folding: usize,
+        next_folding: usize,
+        max_final_vars: usize,
+    ) -> Result<Self, Error> {
         if num_vars == 0
             || blowup < 2
             || !blowup.is_power_of_two()
             || initial_queries == 0
-            || folding_factor == 0
+            || first_folding == 0
+            || next_folding == 0
             || E::D == 0
         {
             return Err(Error("invalid WHIR geometry or blowup"));
@@ -110,10 +132,15 @@ where
         let mut cur_domain_bits = domain_bits as usize;
 
         while remaining > max_final_vars || folding_factors.is_empty() {
-            let k = if remaining > max_final_vars {
-                folding_factor.min(remaining - max_final_vars).max(1)
+            let round_fold = if folding_factors.is_empty() {
+                first_folding
             } else {
-                folding_factor.min(remaining)
+                next_folding
+            };
+            let k = if remaining > max_final_vars {
+                round_fold.min(remaining - max_final_vars).max(1)
+            } else {
+                round_fold.min(remaining)
             };
             if k == 0 || cur_domain_bits < k {
                 break;
@@ -3443,6 +3470,809 @@ where
     )
 }
 
+/// Evaluate a base-field multilinear polynomial at `pow(z, m) = (z, z^2, ..., z^{2^{m-1}})`,
+/// performing the first fold directly with `E * F` scalar multiplications.
+pub fn eval_multilinear_at_pow_base<F, E>(evals: &[F], z: E, m: usize) -> E
+where
+    F: Field,
+    E: AbstractExtensionField<F>,
+{
+    debug_assert_eq!(evals.len(), 1usize << m);
+    if m == 0 {
+        return E::from_base(evals[0]);
+    }
+    let half = evals.len() / 2;
+    let mut cur = Vec::with_capacity(half);
+    for i in 0..half {
+        let a = evals[2 * i];
+        let diff = evals[2 * i + 1] - a;
+        cur.push(z * diff + a);
+    }
+    let mut z_pow = z * z;
+    for _ in 1..m {
+        let h = cur.len() / 2;
+        for i in 0..h {
+            cur[i] = cur[2 * i] + z_pow * (cur[2 * i + 1] - cur[2 * i]);
+        }
+        cur.truncate(h);
+        z_pow *= z_pow;
+    }
+    cur[0]
+}
+
+/// LiftWHIR parameters (`refs/2026-1561.pdf`, Section 3):
+/// reshapes a `2^{total_vars}` base-field polynomial into `m = 2^{lift_vars}` interleaved
+/// rows of `2^{row_vars}` elements, commits column-major in one SHA-512 Merkle tree with
+/// DEEP out-of-domain bindings, and proves evaluations via an `m`-times smaller WHIR instance.
+#[derive(Clone, Debug, Serialize)]
+pub struct LiftParameters<F, E> {
+    /// Total multilinear variables `mu = lift_vars + row_vars`.
+    pub total_vars: usize,
+    /// Log2 number of interleaved rows (`m = 2^{lift_vars}`).
+    pub lift_vars: usize,
+    /// Number of interleaved rows `m = 2^{lift_vars}`.
+    pub num_rows: usize,
+    /// Inner WHIR parameters for each `2^{row_vars}` row (`k_0 = 3`, `k_{i>=1} = 5`).
+    pub inner: Parameters<F, E>,
+}
+
+impl<F, E> LiftParameters<F, E>
+where
+    F: NTTField + Serialize,
+    E: AbstractExtensionField<F> + Serialize,
+{
+    /// Construct LiftWHIR parameters with `2^{lift_vars}` interleaved rows and
+    /// compact round-0 block size `k_0 = 3` (`8` elements/row -> `128` base elements/leaf at `m = 16`).
+    pub fn new(
+        total_vars: usize,
+        lift_vars: usize,
+        blowup: usize,
+        initial_queries: usize,
+    ) -> Result<Self, Error> {
+        if lift_vars == 0 || lift_vars >= total_vars {
+            return Err(Error("invalid LiftWHIR geometry"));
+        }
+        let row_vars = total_vars - lift_vars;
+        let num_rows = 1usize << lift_vars;
+        let inner = Parameters::<F, E>::with_first_folding(
+            row_vars,
+            blowup,
+            initial_queries,
+            3,
+            DEFAULT_FOLDING_FACTOR,
+            DEFAULT_FINAL_VARS,
+        )?;
+        Ok(Self {
+            total_vars,
+            lift_vars,
+            num_rows,
+            inner,
+        })
+    }
+
+    /// Cryptographic digest binding all trusted LiftWHIR parameters and fields.
+    pub fn context<H: Hash>(&self) -> H::Output {
+        hash_value_fixed::<H, _>(&(
+            b"HasteBoots LiftWHIR params v1",
+            F::MODULUS_VALUE.to_string(),
+            E::D,
+            self,
+        ))
+    }
+}
+
+/// Prover-side retained state for a LiftWHIR-committed polynomial.
+pub struct LiftState<F, E, H: Hash + Send + Sync> {
+    /// Original Boolean hypercube evaluations (`m * 2^{row_vars}`).
+    pub evals: Vec<F>,
+    /// Per-row bit-reversed RS codewords (`m` vectors of length `N_row = 2^{row_vars} * blowup`).
+    pub row_codewords: Vec<Vec<F>>,
+    /// Single column-major Merkle tree over `N_row / 2^{k_0}` interleaved coset leaves.
+    pub tree: MerkleTree<H>,
+    /// Out-of-domain DEEP point derived from `(context, tree.root)`.
+    pub deep_alpha: E,
+    /// Committed row evaluations `c_i = P_i(deep_alpha)` for `i in 0..m`.
+    pub deep_evals: Vec<E>,
+    /// Public bound commitment root `H(context, tree.root, deep_evals)`.
+    pub bound_root: H::Output,
+    /// Parameter digest bound at commit time.
+    pub context: H::Output,
+}
+
+impl<F, E, H: Hash + Send + Sync> LiftState<F, E, H> {
+    /// Public bound commitment (single digest committing both `tree.root` and `deep_evals`).
+    pub fn commitment(&self) -> Commitment<H::Output> {
+        Commitment {
+            root: self.bound_root,
+        }
+    }
+}
+
+/// One authenticated column-major coset opening across all `m` interleaved rows.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct LiftColumnOpening<F, O> {
+    /// Row-major flattened coset values (`m * 2^{k_0}` elements: row `i` at `i*B .. (i+1)*B`).
+    pub flat_values: Vec<F>,
+    /// Single shared Merkle authentication path against `tree_root`.
+    pub path: Vec<O>,
+}
+
+/// Complete LiftWHIR proof (`refs/2026-1561.pdf`, Section 3.1).
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct LiftProof<F, E, O> {
+    /// Outer column-major Merkle tree root (bound inside `Commitment.root`).
+    pub tree_root: O,
+    /// Committed DEEP evaluations `c_i = P_i(alpha)` for `i in 0..m` (bound inside `Commitment.root`).
+    pub deep_evals: Vec<E>,
+    /// Initial `k_0`-round sumcheck polynomials on the `m`-times smaller folded row `U_r`.
+    pub initial_sumcheck: Vec<SumcheckPoly<E>>,
+    /// Opened outer interleaved columns for round 0 (length `t_0`).
+    pub column_openings: Vec<LiftColumnOpening<F, O>>,
+    /// Intermediate WHIR rounds `i = 1..M-1` on `row_vars`.
+    pub rounds: Vec<RoundProof<E, O>>,
+    /// Final multilinear polynomial `f_M` (length `2^{m_M}`).
+    pub final_poly: Vec<E>,
+    /// Final extension coset openings from `f_{M-1}` (empty when `M == 1`).
+    pub final_ext_openings: Vec<ExtBlockOpening<E, O>>,
+    /// Optional PoW grinding nonce (0 when `pow_bits == 0`).
+    pub pow_nonce: u64,
+}
+
+fn hash_lift_column_leaf<F: Serialize, H: Hash>(
+    context: &H::Output,
+    block_idx: usize,
+    flat_values: &[F],
+) -> H::Output {
+    hash_value_fixed::<H, _>(&(b"LWH1", context, block_idx as u64, flat_values))
+}
+
+fn derive_lift_deep_alpha<F, E, H>(context: &H::Output, tree_root: &H::Output) -> E
+where
+    F: NTTField + Serialize,
+    E: AbstractExtensionField<F> + Serialize,
+    H: Hash,
+{
+    let mut t = Transcript::<E>::new_direct_extension::<F>();
+    t.append_message(b"HasteBoots LiftWHIR DEEP alpha v1", &(context, tree_root));
+    t.get_challenge(b"LiftWHIR DEEP alpha")
+}
+
+fn compute_lift_bound_root<E: Serialize, H: Hash>(
+    context: &H::Output,
+    tree_root: &H::Output,
+    deep_evals: &[E],
+) -> H::Output {
+    hash_value_fixed::<H, _>(&(
+        b"HasteBoots LiftWHIR bound root v1".as_slice(),
+        context,
+        tree_root,
+        deep_evals,
+    ))
+}
+
+/// Commit a `2^{total_vars}` base-field polynomial using LiftWHIR (`refs/2026-1561.pdf`).
+pub fn lift_commit<F, E, H>(
+    params: &LiftParameters<F, E>,
+    evals: Vec<F>,
+) -> Result<(Commitment<H::Output>, LiftState<F, E, H>), Error>
+where
+    F: NTTField + Serialize,
+    E: AbstractExtensionField<F> + Serialize,
+    H: Hash + Send + Sync,
+{
+    let expected_len = 1usize << params.total_vars;
+    if evals.len() != expected_len {
+        return Err(Error("LiftWHIR evaluation length mismatch"));
+    }
+    let context = params.context::<H>();
+    let row_len = 1usize << params.inner.num_vars;
+    let row_domain_len = params.inner.domain_len(0);
+    let row_root = params.inner.domain_root;
+
+    // Encode all `m = num_rows` rows in parallel using L3-resident in-place `concrete-ntt`.
+    let row_codewords: Vec<Vec<F>> = evals
+        .par_chunks_exact(row_len)
+        .map(|row| {
+            let mut coeffs = row.to_vec();
+            evals_to_monomial_coeffs(&mut coeffs);
+            fft_bit_reversed_ntt_staged(&coeffs, row_domain_len, row_root, 0)
+        })
+        .collect();
+
+    let k0 = params.inner.folding_factors[0];
+    let block_size = 1usize << k0;
+    let num_blocks = row_domain_len / block_size;
+    let num_rows = params.num_rows;
+
+    // Hash column-major coset leaves in parallel.
+    let leaves: Vec<H::Output> = (0..num_blocks)
+        .into_par_iter()
+        .map(|block_idx| {
+            let start = block_idx * block_size;
+            let mut flat = Vec::with_capacity(num_rows * block_size);
+            for cw in &row_codewords {
+                flat.extend_from_slice(&cw[start..start + block_size]);
+            }
+            hash_lift_column_leaf::<F, H>(&context, block_idx, &flat)
+        })
+        .collect();
+
+    let mut tree = MerkleTree::<H>::new();
+    tree.generate(&leaves);
+
+    let deep_alpha = derive_lift_deep_alpha::<F, E, H>(&context, &tree.root);
+    let deep_evals: Vec<E> = evals
+        .par_chunks_exact(row_len)
+        .map(|row| eval_multilinear_at_pow_base::<F, E>(row, deep_alpha, params.inner.num_vars))
+        .collect();
+    let bound_root = compute_lift_bound_root::<E, H>(&context, &tree.root, &deep_evals);
+
+    Ok((
+        Commitment { root: bound_root },
+        LiftState {
+            evals,
+            row_codewords,
+            tree,
+            deep_alpha,
+            deep_evals,
+            bound_root,
+            context,
+        },
+    ))
+}
+
+/// Prove per-row weighted linear constraints `<U_i, row_weights> = row_eval_claims[i]`
+/// for all `i in 0..m` via LiftWHIR (`refs/2026-1561.pdf`, Section 3.1).
+pub fn lift_prove<F, E, H>(
+    params: &LiftParameters<F, E>,
+    transcript: &mut Transcript<E>,
+    state: &LiftState<F, E, H>,
+    mut row_weights: Vec<E>,
+    row_eval_claims: &[E],
+) -> Result<LiftProof<F, E, H::Output>, Error>
+where
+    F: NTTField + Serialize,
+    E: AbstractExtensionField<F> + Serialize,
+    H: Hash + Send + Sync,
+{
+    let row_len = 1usize << params.inner.num_vars;
+    if row_weights.len() != row_len || row_eval_claims.len() != params.num_rows {
+        return Err(Error("LiftWHIR prover input shape mismatch"));
+    }
+    let context = params.context::<H>();
+    if state.context != context {
+        return Err(Error("LiftWHIR state parameter context mismatch"));
+    }
+
+    transcript.append_message(
+        b"HasteBoots LiftWHIR instance v1",
+        &(
+            context,
+            state.bound_root,
+            state.tree.root,
+            &state.deep_evals,
+            row_eval_claims,
+        ),
+    );
+    let row_challenges: Vec<E> = (0..params.num_rows)
+        .map(|_| transcript.get_challenge(b"LiftWHIR row fold r"))
+        .collect();
+    let deep_gamma: E = transcript.get_challenge(b"LiftWHIR DEEP batch gamma");
+
+    // Fold the `m` base-field rows into one `m`-times smaller extension polynomial `U_r`.
+    let mut f_evals: Vec<E> = (0..row_len)
+        .into_par_iter()
+        .map(|j| {
+            let mut acc = E::zero();
+            for (i, &r_i) in row_challenges.iter().enumerate() {
+                acc += r_i * state.evals[i * row_len + j];
+            }
+            acc
+        })
+        .collect();
+
+    // Combine evaluation weight `row_weights` with DEEP constraint `deep_gamma * eq(pow(alpha), .)`.
+    add_pow_eq_table(&mut row_weights, state.deep_alpha, params.inner.num_vars, deep_gamma);
+    let mut y_eval = E::zero();
+    let mut y_deep = E::zero();
+    for i in 0..params.num_rows {
+        y_eval += row_challenges[i] * row_eval_claims[i];
+        y_deep += row_challenges[i] * state.deep_evals[i];
+    }
+    let mut sigma = y_eval + deep_gamma * y_deep;
+
+    let inner = &params.inner;
+    let inner_context = inner.context::<H>();
+    let k0 = inner.folding_factors[0];
+    let (initial_sumcheck, mut prev_alphas) =
+        prove_sumcheck_rounds(transcript, &mut f_evals, &mut row_weights, &mut sigma, k0, 0);
+    let pow_nonce = grind_pow::<H, E>(transcript, inner.pow_bits);
+
+    let num_rounds = inner.num_rounds();
+    let mut column_openings = Vec::new();
+    let mut rounds = Vec::with_capacity(num_rounds.saturating_sub(1));
+    let mut prev_ext_codeword: Option<Vec<E>> = None;
+    let mut prev_ext_tree: Option<MerkleTree<H>> = None;
+
+    for round in 1..num_rounds {
+        let m_i = inner.round_vars(round);
+        let domain_len_i = inner.domain_len(round);
+        let omega_i = inner.domain_generator(round);
+        let k_i = inner.folding_factors[round];
+        let block_size_i = 1usize << k_i;
+
+        let mut coeffs_i = f_evals.clone();
+        evals_to_monomial_coeffs(&mut coeffs_i);
+        let codeword_i = fft_bit_reversed_ext::<F, E>(&coeffs_i, domain_len_i, omega_i);
+        let leaves_i: Vec<H::Output> = codeword_i
+            .par_chunks_exact(block_size_i)
+            .enumerate()
+            .map(|(block_idx, block)| hash_ext_block::<E, H>(&inner_context, round, block_idx, block))
+            .collect();
+        let mut tree_i = MerkleTree::<H>::new();
+        tree_i.generate(&leaves_i);
+        let root_i = tree_i.root;
+
+        transcript.append_message(b"WHIR round root v1", &(round as u64, root_i));
+        let z_ood = sample_ext_challenge::<F, E>(transcript, b"WHIR ood point v1");
+        let y_ood = eval_multilinear_at_pow(&f_evals, z_ood, m_i);
+        transcript.append_message(b"WHIR ood eval v1", &(round as u64, y_ood));
+
+        let prev_k = inner.folding_factors[round - 1];
+        let prev_domain_bits = inner.domain_bits(round - 1);
+        let prev_num_blocks = 1usize << (prev_domain_bits - prev_k);
+        let t_prev = inner.queries[round - 1];
+        let query_indices = sample_indices(transcript, prev_num_blocks, t_prev);
+        let gamma_i = sample_ext_challenge::<F, E>(transcript, b"WHIR shift gamma v1");
+
+        let prev_omega = inner.domain_generator(round - 1);
+        let prev_block_size = 1usize << prev_k;
+        let mut folded_vals = Vec::with_capacity(t_prev);
+        let mut ext_openings = Vec::new();
+
+        if round == 1 {
+            column_openings.reserve(t_prev);
+            for &block_idx in &query_indices {
+                let start = block_idx * prev_block_size;
+                let mut flat_values = Vec::with_capacity(params.num_rows * prev_block_size);
+                let mut combined = vec![E::zero(); prev_block_size];
+                for (i, cw) in state.row_codewords.iter().enumerate() {
+                    let slice = &cw[start..start + prev_block_size];
+                    flat_values.extend_from_slice(slice);
+                    let r_i = row_challenges[i];
+                    for (dst, &val) in combined.iter_mut().zip(slice) {
+                        *dst += r_i * val;
+                    }
+                }
+                let folded = fold_block_ext(
+                    &combined,
+                    block_idx,
+                    prev_domain_bits,
+                    prev_omega,
+                    &prev_alphas,
+                );
+                folded_vals.push(folded);
+                column_openings.push(LiftColumnOpening {
+                    flat_values,
+                    path: state.tree.query(block_idx),
+                });
+            }
+        } else {
+            let prev_cw = prev_ext_codeword.as_ref().expect("prev codeword");
+            let prev_t = prev_ext_tree.as_ref().expect("prev tree");
+            ext_openings.reserve(t_prev);
+            for &block_idx in &query_indices {
+                let start = block_idx * prev_block_size;
+                let block = prev_cw[start..start + prev_block_size].to_vec();
+                let folded = fold_block_ext(
+                    &block,
+                    block_idx,
+                    prev_domain_bits,
+                    prev_omega,
+                    &prev_alphas,
+                );
+                folded_vals.push(folded);
+                ext_openings.push(ExtBlockOpening {
+                    values: block,
+                    path: prev_t.query(block_idx),
+                });
+            }
+        }
+
+        let mut gamma_pow = gamma_i;
+        sigma += gamma_pow * y_ood;
+        add_pow_eq_table(&mut row_weights, z_ood, m_i, gamma_pow);
+
+        let mut base_pts_and_scales = Vec::with_capacity(t_prev);
+        let prev_folded_omega = pow_u64(prev_omega, 1u64 << prev_k);
+        let prev_folded_bits = prev_domain_bits - prev_k;
+        for (&block_idx, &folded_val) in query_indices.iter().zip(&folded_vals) {
+            gamma_pow *= gamma_i;
+            sigma += gamma_pow * folded_val;
+            let z_j = pow_u64(
+                prev_folded_omega,
+                bit_reverse_index(block_idx, prev_folded_bits) as u64,
+            );
+            base_pts_and_scales.push((z_j, gamma_pow));
+        }
+        add_many_pow_eq_tables_base::<F, E>(&mut row_weights, &base_pts_and_scales, m_i);
+
+        let (sumcheck_i, alphas_i) = prove_sumcheck_rounds(
+            transcript,
+            &mut f_evals,
+            &mut row_weights,
+            &mut sigma,
+            k_i,
+            round,
+        );
+
+        rounds.push(RoundProof {
+            root: root_i,
+            ood_eval: y_ood,
+            ext_openings,
+            sumcheck: sumcheck_i,
+        });
+
+        prev_alphas = alphas_i;
+        prev_ext_codeword = Some(codeword_i);
+        prev_ext_tree = Some(tree_i);
+    }
+
+    let final_poly = f_evals;
+    transcript.append_message(b"WHIR final poly v1", &final_poly);
+
+    let last_round = num_rounds - 1;
+    let last_k = inner.folding_factors[last_round];
+    let last_domain_bits = inner.domain_bits(last_round);
+    let last_num_blocks = 1usize << (last_domain_bits - last_k);
+    let last_block_size = 1usize << last_k;
+    let t_last = inner.queries[last_round];
+    let final_indices = sample_indices(transcript, last_num_blocks, t_last);
+
+    let mut final_ext_openings = Vec::new();
+    if num_rounds == 1 {
+        column_openings.reserve(t_last);
+        for &block_idx in &final_indices {
+            let start = block_idx * last_block_size;
+            let mut flat_values = Vec::with_capacity(params.num_rows * last_block_size);
+            for cw in &state.row_codewords {
+                flat_values.extend_from_slice(&cw[start..start + last_block_size]);
+            }
+            column_openings.push(LiftColumnOpening {
+                flat_values,
+                path: state.tree.query(block_idx),
+            });
+        }
+    } else {
+        let prev_cw = prev_ext_codeword.as_ref().expect("last codeword");
+        let prev_t = prev_ext_tree.as_ref().expect("last tree");
+        final_ext_openings.reserve(t_last);
+        for &block_idx in &final_indices {
+            let start = block_idx * last_block_size;
+            let block = prev_cw[start..start + last_block_size].to_vec();
+            final_ext_openings.push(ExtBlockOpening {
+                values: block,
+                path: prev_t.query(block_idx),
+            });
+        }
+    }
+
+    Ok(LiftProof {
+        tree_root: state.tree.root,
+        deep_evals: state.deep_evals.clone(),
+        initial_sumcheck,
+        column_openings,
+        rounds,
+        final_poly,
+        final_ext_openings,
+        pow_nonce,
+    })
+}
+
+/// Verify a LiftWHIR proof given `eval_row_w0_on_final_cube(all_alphas)` returning
+/// `[row_w0(all_alphas, b) for b in {0,1}^{m_M}]`.
+pub fn lift_verify<F, E, H, W>(
+    params: &LiftParameters<F, E>,
+    transcript: &mut Transcript<E>,
+    commitment: &Commitment<H::Output>,
+    row_eval_claims: &[E],
+    proof: &LiftProof<F, E, H::Output>,
+    eval_row_w0_on_final_cube: W,
+) -> Result<(), Error>
+where
+    F: NTTField + Serialize,
+    E: AbstractExtensionField<F> + Serialize,
+    H: Hash + Send + Sync,
+    W: FnOnce(&[E]) -> Result<Vec<E>, Error>,
+{
+    let inner = &params.inner;
+    let num_rounds = inner.num_rounds();
+    if row_eval_claims.len() != params.num_rows
+        || proof.deep_evals.len() != params.num_rows
+        || proof.rounds.len() + 1 != num_rounds
+        || proof.final_poly.len() != (1usize << inner.final_vars)
+    {
+        return Err(Error("unexpected LiftWHIR proof shape"));
+    }
+
+    let context = params.context::<H>();
+    let expected_bound_root =
+        compute_lift_bound_root::<E, H>(&context, &proof.tree_root, &proof.deep_evals);
+    if expected_bound_root != commitment.root {
+        return Err(Error("LiftWHIR commitment root binding mismatch"));
+    }
+    let deep_alpha = derive_lift_deep_alpha::<F, E, H>(&context, &proof.tree_root);
+
+    transcript.append_message(
+        b"HasteBoots LiftWHIR instance v1",
+        &(
+            context,
+            commitment.root,
+            proof.tree_root,
+            &proof.deep_evals,
+            row_eval_claims,
+        ),
+    );
+    let row_challenges: Vec<E> = (0..params.num_rows)
+        .map(|_| transcript.get_challenge(b"LiftWHIR row fold r"))
+        .collect();
+    let deep_gamma: E = transcript.get_challenge(b"LiftWHIR DEEP batch gamma");
+
+    let mut y_eval = E::zero();
+    let mut y_deep = E::zero();
+    for i in 0..params.num_rows {
+        y_eval += row_challenges[i] * row_eval_claims[i];
+        y_deep += row_challenges[i] * proof.deep_evals[i];
+    }
+    let mut sigma = y_eval + deep_gamma * y_deep;
+
+    let inner_context = inner.context::<H>();
+    let k0 = inner.folding_factors[0];
+    let mut prev_alphas =
+        verify_sumcheck_rounds(transcript, &proof.initial_sumcheck, &mut sigma, k0, 0)?;
+    verify_pow::<H, E>(transcript, inner.pow_bits, proof.pow_nonce)?;
+    let mut all_alphas = prev_alphas.clone();
+
+    let mut prev_root = proof.tree_root;
+    let mut constraints: Vec<ShiftConstraint<E>> = Vec::with_capacity(num_rounds.saturating_sub(1));
+
+    for round in 1..num_rounds {
+        let rp = &proof.rounds[round - 1];
+        let m_i = inner.round_vars(round);
+        let k_i = inner.folding_factors[round];
+
+        transcript.append_message(b"WHIR round root v1", &(round as u64, rp.root));
+        let z_ood = sample_ext_challenge::<F, E>(transcript, b"WHIR ood point v1");
+        transcript.append_message(b"WHIR ood eval v1", &(round as u64, rp.ood_eval));
+
+        let prev_k = inner.folding_factors[round - 1];
+        let prev_domain_bits = inner.domain_bits(round - 1);
+        let prev_num_blocks = 1usize << (prev_domain_bits - prev_k);
+        let prev_block_size = 1usize << prev_k;
+        let prev_omega = inner.domain_generator(round - 1);
+        let t_prev = inner.queries[round - 1];
+        let query_indices = sample_indices(transcript, prev_num_blocks, t_prev);
+        let gamma_i = sample_ext_challenge::<F, E>(transcript, b"WHIR shift gamma v1");
+
+        let mut folded_vals = Vec::with_capacity(t_prev);
+        if round == 1 {
+            if !rp.ext_openings.is_empty() || proof.column_openings.len() != t_prev {
+                return Err(Error("unexpected LiftWHIR column opening count"));
+            }
+            for (&block_idx, opening) in query_indices.iter().zip(&proof.column_openings) {
+                if opening.flat_values.len() != params.num_rows * prev_block_size {
+                    return Err(Error("unexpected LiftWHIR column block size"));
+                }
+                let leaf =
+                    hash_lift_column_leaf::<F, H>(&context, block_idx, &opening.flat_values);
+                if opening.path.is_empty()
+                    || opening.path[0] != leaf
+                    || opening.path.len() != (prev_domain_bits - prev_k) + 1
+                    || !MerkleTree::<H>::check(&prev_root, block_idx, &opening.path)
+                {
+                    return Err(Error("invalid LiftWHIR round-0 column Merkle opening"));
+                }
+                let mut combined = vec![E::zero(); prev_block_size];
+                for (i, &r_i) in row_challenges.iter().enumerate() {
+                    let row_slice =
+                        &opening.flat_values[i * prev_block_size..(i + 1) * prev_block_size];
+                    for (dst, &val) in combined.iter_mut().zip(row_slice) {
+                        *dst += r_i * val;
+                    }
+                }
+                folded_vals.push(fold_block_ext(
+                    &combined,
+                    block_idx,
+                    prev_domain_bits,
+                    prev_omega,
+                    &prev_alphas,
+                ));
+            }
+        } else {
+            if rp.ext_openings.len() != t_prev {
+                return Err(Error("unexpected extension opening count"));
+            }
+            for (&block_idx, opening) in query_indices.iter().zip(&rp.ext_openings) {
+                if opening.values.len() != prev_block_size {
+                    return Err(Error("unexpected extension block size"));
+                }
+                let leaf =
+                    hash_ext_block::<E, H>(&inner_context, round - 1, block_idx, &opening.values);
+                if opening.path.is_empty()
+                    || opening.path[0] != leaf
+                    || opening.path.len() != (prev_domain_bits - prev_k) + 1
+                    || !MerkleTree::<H>::check(&prev_root, block_idx, &opening.path)
+                {
+                    return Err(Error("invalid intermediate Merkle opening"));
+                }
+                folded_vals.push(fold_block_ext(
+                    &opening.values,
+                    block_idx,
+                    prev_domain_bits,
+                    prev_omega,
+                    &prev_alphas,
+                ));
+            }
+        }
+
+        let mut points = Vec::with_capacity(1 + t_prev);
+        points.push(z_ood);
+        let mut gamma_pow = gamma_i;
+        sigma += gamma_pow * rp.ood_eval;
+
+        let prev_folded_omega = pow_u64(prev_omega, 1u64 << prev_k);
+        let prev_folded_bits = prev_domain_bits - prev_k;
+        for (&block_idx, &folded_val) in query_indices.iter().zip(&folded_vals) {
+            gamma_pow *= gamma_i;
+            sigma += gamma_pow * folded_val;
+            let z_j = E::from_base(pow_u64(
+                prev_folded_omega,
+                bit_reverse_index(block_idx, prev_folded_bits) as u64,
+            ));
+            points.push(z_j);
+        }
+
+        constraints.push(ShiftConstraint {
+            var_offset: inner.num_vars - m_i,
+            m_i,
+            points,
+            gamma: gamma_i,
+        });
+
+        let alphas_i = verify_sumcheck_rounds(transcript, &rp.sumcheck, &mut sigma, k_i, round)?;
+        all_alphas.extend_from_slice(&alphas_i);
+        prev_alphas = alphas_i;
+        prev_root = rp.root;
+    }
+
+    transcript.append_message(b"WHIR final poly v1", &proof.final_poly);
+
+    let last_round = num_rounds - 1;
+    let last_k = inner.folding_factors[last_round];
+    let last_domain_bits = inner.domain_bits(last_round);
+    let last_num_blocks = 1usize << (last_domain_bits - last_k);
+    let last_block_size = 1usize << last_k;
+    let last_omega = inner.domain_generator(last_round);
+    let last_folded_omega = pow_u64(last_omega, 1u64 << last_k);
+    let last_folded_bits = last_domain_bits - last_k;
+    let t_last = inner.queries[last_round];
+    let final_indices = sample_indices(transcript, last_num_blocks, t_last);
+
+    if num_rounds == 1 {
+        if !proof.final_ext_openings.is_empty() || proof.column_openings.len() != t_last {
+            return Err(Error("unexpected final LiftWHIR column opening count"));
+        }
+        for (&block_idx, opening) in final_indices.iter().zip(&proof.column_openings) {
+            if opening.flat_values.len() != params.num_rows * last_block_size {
+                return Err(Error("unexpected final LiftWHIR column block size"));
+            }
+            let leaf = hash_lift_column_leaf::<F, H>(&context, block_idx, &opening.flat_values);
+            if opening.path.is_empty()
+                || opening.path[0] != leaf
+                || opening.path.len() != last_folded_bits + 1
+                || !MerkleTree::<H>::check(&prev_root, block_idx, &opening.path)
+            {
+                return Err(Error("invalid final LiftWHIR column Merkle opening"));
+            }
+            let mut combined = vec![E::zero(); last_block_size];
+            for (i, &r_i) in row_challenges.iter().enumerate() {
+                let row_slice =
+                    &opening.flat_values[i * last_block_size..(i + 1) * last_block_size];
+                for (dst, &val) in combined.iter_mut().zip(row_slice) {
+                    *dst += r_i * val;
+                }
+            }
+            let folded = fold_block_ext(
+                &combined,
+                block_idx,
+                last_domain_bits,
+                last_omega,
+                &prev_alphas,
+            );
+            let z_j = E::from_base(pow_u64(
+                last_folded_omega,
+                bit_reverse_index(block_idx, last_folded_bits) as u64,
+            ));
+            let expected = eval_multilinear_at_pow(&proof.final_poly, z_j, inner.final_vars);
+            if folded != expected {
+                return Err(Error("final LiftWHIR polynomial coset consistency check failed"));
+            }
+        }
+    } else {
+        if proof.final_ext_openings.len() != t_last {
+            return Err(Error("unexpected final extension opening count"));
+        }
+        for (&block_idx, opening) in final_indices.iter().zip(&proof.final_ext_openings) {
+            if opening.values.len() != last_block_size {
+                return Err(Error("unexpected final extension block size"));
+            }
+            let leaf =
+                hash_ext_block::<E, H>(&inner_context, last_round, block_idx, &opening.values);
+            if opening.path.is_empty()
+                || opening.path[0] != leaf
+                || opening.path.len() != last_folded_bits + 1
+                || !MerkleTree::<H>::check(&prev_root, block_idx, &opening.path)
+            {
+                return Err(Error("invalid final extension Merkle opening"));
+            }
+            let folded = fold_block_ext(
+                &opening.values,
+                block_idx,
+                last_domain_bits,
+                last_omega,
+                &prev_alphas,
+            );
+            let z_j = E::from_base(pow_u64(
+                last_folded_omega,
+                bit_reverse_index(block_idx, last_folded_bits) as u64,
+            ));
+            let expected = eval_multilinear_at_pow(&proof.final_poly, z_j, inner.final_vars);
+            if folded != expected {
+                return Err(Error("final LiftWHIR polynomial coset consistency check failed"));
+            }
+        }
+    }
+
+    // Final sumcheck constraint: row_w0 + deep_gamma * eq(pow(deep_alpha), .) + shifts.
+    let mut w_final = eval_row_w0_on_final_cube(&all_alphas)?;
+    if w_final.len() != proof.final_poly.len() {
+        return Err(Error("final LiftWHIR weight cube length mismatch"));
+    }
+    let m_final = inner.final_vars;
+    {
+        let mut z_pow = deep_alpha;
+        let mut prefix_factor = deep_gamma;
+        for &a in &all_alphas {
+            prefix_factor *= eq_term(z_pow, a);
+            z_pow *= z_pow;
+        }
+        add_pow_eq_table(&mut w_final, z_pow, m_final, prefix_factor);
+    }
+    for c in &constraints {
+        let prefix_alphas = &all_alphas[c.var_offset..];
+        let mut gamma_pow = c.gamma;
+        for &z in &c.points {
+            let mut z_pow = z;
+            let mut prefix_factor = gamma_pow;
+            for &a in prefix_alphas {
+                prefix_factor *= eq_term(z_pow, a);
+                z_pow *= z_pow;
+            }
+            add_pow_eq_table(&mut w_final, z_pow, m_final, prefix_factor);
+            gamma_pow *= c.gamma;
+        }
+    }
+
+    let mut lhs = E::zero();
+    for (&f_val, &w_val) in proof.final_poly.iter().zip(&w_final) {
+        lhs += f_val * w_val;
+    }
+    if lhs != sigma {
+        return Err(Error("final LiftWHIR sumcheck evaluation failed"));
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3807,5 +4637,72 @@ mod tests {
             Ok(cur[0])
         })
         .expect("verify ZK WHIR");
+    }
+
+    #[test]
+    fn whir_lift_prove_verify_and_tamper_rejection() {
+        let total_vars = 14usize;
+        let lift_vars = 4usize; // m = 16 interleaved rows of 2^10 elements
+        let params = LiftParameters::<F, E4>::new(total_vars, lift_vars, 4, 24).expect("params");
+        let n = 1usize << total_vars;
+        let row_len = 1usize << (total_vars - lift_vars);
+        let evals: Vec<F> = (0..n).map(|i| F::new((i as u64 * 23 + 7) % 997)).collect();
+        let (comm, state) = lift_commit::<F, E4, Sha512>(&params, evals.clone()).expect("commit");
+
+        let row_weights: Vec<E4> = (0..row_len)
+            .map(|i| E4::from_base(F::new((i as u64 * 41 + 13) % 1009)))
+            .collect();
+        let row_claims: Vec<E4> = evals
+            .chunks_exact(row_len)
+            .map(|row| {
+                row.iter()
+                    .zip(&row_weights)
+                    .fold(E4::zero(), |acc, (&f, &w)| acc + w * f)
+            })
+            .collect();
+
+        let mut pt = Transcript::<E4>::new_direct_extension::<F>();
+        let proof = lift_prove::<F, E4, Sha512>(
+            &params,
+            &mut pt,
+            &state,
+            row_weights.clone(),
+            &row_claims,
+        )
+        .expect("lift_prove");
+
+        let eval_row_w0 = |alphas: &[E4]| -> Result<Vec<E4>, Error> {
+            let mut cur = row_weights.clone();
+            for &a in alphas {
+                let half = cur.len() / 2;
+                for i in 0..half {
+                    cur[i] = cur[2 * i] + a * (cur[2 * i + 1] - cur[2 * i]);
+                }
+                cur.truncate(half);
+            }
+            Ok(cur)
+        };
+
+        let mut vt = Transcript::<E4>::new_direct_extension::<F>();
+        lift_verify::<F, E4, Sha512, _>(&params, &mut vt, &comm, &row_claims, &proof, eval_row_w0)
+            .expect("verify LiftWHIR proof");
+
+        // Tamper with a row claim -> must reject.
+        let mut bad_claims = row_claims.clone();
+        bad_claims[3] += E4::one();
+        let mut vt_bad = Transcript::<E4>::new_direct_extension::<F>();
+        assert!(
+            lift_verify::<F, E4, Sha512, _>(&params, &mut vt_bad, &comm, &bad_claims, &proof, eval_row_w0)
+                .is_err()
+        );
+
+        // Tamper with DEEP eval -> must reject at commitment binding.
+        let mut bad_proof = proof.clone();
+        bad_proof.deep_evals[0] += E4::one();
+        let mut vt_bad2 = Transcript::<E4>::new_direct_extension::<F>();
+        assert!(
+            lift_verify::<F, E4, Sha512, _>(&params, &mut vt_bad2, &comm, &row_claims, &bad_proof, eval_row_w0)
+                .is_err()
+        );
     }
 }

@@ -203,6 +203,92 @@ where
     )
 }
 
+/// Dedicated complete wire/transcript version for LogUp-GKR classical-profile plumbing.
+pub const PROTOCOL_VERSION_GKR: u32 = 13;
+
+/// Complete proof using zero-helper-commitment LogUp-GKR (`refs/2023-1284.pdf`).
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct GkrProof<F: Field, EF: Field, S, B> {
+    pub(super) profile_id: Digest512,
+    pub(super) payload: BackendProof<
+        F,
+        Digest512,
+        S,
+        B,
+        crate::packed_decomposition::canonical::gkr::Proof<F, EF, Digest512, S, B>,
+        crate::packed_key_switch::canonical::protocol::gkr::Proof<F, EF, Digest512, S, B>,
+    >,
+}
+
+/// Prove every native PBS stage using zero-helper-commitment LogUp-GKR (`PROTOCOL_VERSION_GKR = 13`).
+pub fn prove_gkr_with_statistics<F, EF, P, R>(
+    bundle: &ProfileParameters<P>,
+    setup: &ProverSetup<F, P>,
+    s: &Statement<'_, F>,
+    trace: &PBSTrace<F>,
+    rng: &mut R,
+    stats: &mut ProverStatistics,
+) -> Result<GkrProof<F, EF, P::SingleProof, P::BatchProof>, Error>
+where
+    F: NTTField + Serialize,
+    EF: AbstractExtensionField<F> + Serialize,
+    P: CanonicalPcs<F, Sha512>,
+    R: Rng + CryptoRng,
+{
+    bundle
+        .profile()
+        .validate_field::<F, EF>()
+        .map_err(convert)?;
+    let id = bundle.profile().id();
+    if id != setup.profile_id {
+        return Err(error("classical prover profile mismatch"));
+    }
+    let transcript = bundle.profile().parent_transcript::<F>().map_err(convert)?;
+    let payload = super::prove_inner::<F, EF, Sha512, P, R, stages::ClassicalGkr>(
+        &parameters(bundle),
+        &setup.inner,
+        s,
+        trace,
+        rng,
+        stats,
+        Some(transcript),
+    )?;
+    Ok(GkrProof {
+        profile_id: id,
+        payload,
+    })
+}
+
+/// Verify a LogUp-GKR complete PBS proof (`PROTOCOL_VERSION_GKR = 13`).
+pub fn verify_gkr<F, EF, P>(
+    bundle: &ProfileParameters<P>,
+    setup: &VerifierSetup,
+    s: &Statement<'_, F>,
+    proof: &GkrProof<F, EF, P::SingleProof, P::BatchProof>,
+) -> Result<(), Error>
+where
+    F: NTTField + Serialize,
+    EF: AbstractExtensionField<F> + Serialize,
+    P: CanonicalPcs<F, Sha512>,
+{
+    bundle
+        .profile()
+        .validate_field::<F, EF>()
+        .map_err(convert)?;
+    let id = bundle.profile().id();
+    if id != setup.profile_id || id != proof.profile_id {
+        return Err(error("classical verifier profile mismatch"));
+    }
+    let transcript = bundle.profile().parent_transcript::<F>().map_err(convert)?;
+    super::verify_inner::<F, EF, Sha512, P, stages::ClassicalGkr>(
+        &parameters(bundle),
+        &setup.inner,
+        s,
+        &proof.payload,
+        Some(transcript),
+    )
+}
+
 /// Optional measured verifier oracle interfaces; excluded from default builds.
 #[cfg(feature = "transcript-audit")]
 pub mod oracle_audit;
