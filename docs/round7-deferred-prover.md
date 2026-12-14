@@ -4292,9 +4292,49 @@ same directory.
   ```
 
   This covers singleton trees with identical schedules through the
-  initial sumcheck and the modeled openings. The scope still
-  excludes new auxiliary block disclosures after the switch,
-  the full Rust execution schedule and later WHIR rounds.
+  initial sumcheck and the modeled openings when all auxiliary
+  blocks are disclosed before pad reservation.
+* `LiftAuxLate.lean.in` lets the two stages share one auxiliary
+  opening budget. For a fixed split `before + u ≤ 106`, each stage
+  can select addresses adaptively. The second stage can use the
+  reserved pad and earlier replies. `transfer` replaces the auxiliary
+  codeword throughout both stages before applying the independent
+  pad argument. The two directions of the replacement bound cost
+  two auxiliary guessing terms.
+
+  `LiftLateWire.lean.in` allows auxiliary reads, joint witness and
+  mask reads, and hash probes to interleave after the initial
+  sumcheck. `agree` proves that resolving the auxiliary reads first
+  or resolving the witness and mask reads first gives the same
+  output. `LateWire.gold` handles the identical schedules with a
+  singleton above. `LiftLateSeparate.lean.in` gives the corresponding
+  `LateSeparate.gold` for disjoint leaf domains. Both derive the
+  block uniformity laws from the checked setup and layout. Their
+  `probability` theorems use one input-indexed SHAKE world for
+  measurable events. In both layouts, `measurable_fixed` proves
+  measurability when the policy, stage and rows are fixed functions
+  of the modeled inputs. In the disjoint case, `LateSeparate.paths`
+  records at most 64 extra SHAKE coordinates per probe along the
+  actual path. The normalized error for disjoint domains is
+
+  ```text
+  2 (p + q) / |K| + ((g + 1) q + A g (g + 1)) / N
+  ```
+
+  Identical schedules add `(A + p) g / N`. When there are no
+  late reads, the earlier theorems give a tighter bound.
+
+  All four adaptive regressions finish and verify
+  a four-root auxiliary proof using a test transcript seeded with
+  the earlier root, eta and sigma. They reconstruct the first
+  tree independently and check the ordered blocks and Merkle
+  multiproof. A second verifier repeats the same allocations and
+  rejects a change to the first opened field element. The early
+  test reads are diagnostic. They do not
+  enforce the combined budget on a production transcript.
+  The Lean results leave the full Rust schedule, the three other
+  auxiliary roots and later WHIR rounds outside this argument.
+  Concrete RNG and hash security and extraction remain assumptions.
 * Both `scripts/check-hasteboots-lift-budget` and
   `scripts/check-hasteboots-whir-check` in FormalProof4FHE use
   `GoldQuarticProof.lean.in`. They extract the same four wide
