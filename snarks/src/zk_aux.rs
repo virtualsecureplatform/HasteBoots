@@ -903,10 +903,7 @@ where
         let mut cur_rc = r_c_vals;
 
         let mut mask_prefix = gate_mask.c0;
-        let mut mask_suffix = EF::zero();
-        for &[ma, mb, md] in &gate_mask.terms {
-            mask_suffix += ma + mb + md;
-        }
+        let mut mask_suffix = gate_suffix(&gate_mask.terms, EF::zero());
         let mut gate_sumcheck = Vec::with_capacity(gate_vars);
         let mut z_gate = Vec::with_capacity(gate_vars);
         let mut cur_claim = rho_gate * gate_mask.hypercube_sum();
@@ -916,8 +913,8 @@ where
         for round in 0..gate_vars {
             let half = cur_a.len() / 2;
             let evals = gate_samples(&eq_tbl, &cur_a, &cur_b, &cur_tc, &cur_rc, EF::zero());
-            let [ma, mb, md] = gate_mask.terms[round];
-            mask_suffix -= ma + mb + md;
+            let term = gate_mask.terms[round];
+            mask_suffix = gate_remove(mask_suffix, term);
             let mp = gate_mask.round_poly(round, mask_prefix, mask_suffix);
             let (c0, c1, c2, c3) =
                 gate_cubic(evals, inv6, rho_gate, (mp.c0, mp.c1, mp.c2, mp.c3));
@@ -926,7 +923,7 @@ where
             child.append_message(b"AuxZkBatch gate sc poly v1", &(round as u64, &emitted));
             let z_r: EF = child.get_challenge(b"AuxZkBatch gate sc z");
             cur_claim = emitted.eval(z_r);
-            mask_prefix += z_r * (ma + z_r * (mb + z_r * md));
+            mask_prefix = gate_advance(mask_prefix, term, z_r);
             gate_sumcheck.push(emitted);
             z_gate.push(z_r);
             fold_gate_tables(
@@ -1579,6 +1576,33 @@ where
         }
         Ok(())
     }
+}
+
+fn gate_suffix<T>(terms: &[[T; 3]], mut sum: T) -> T
+where
+    T: Copy + core::ops::Add<Output = T>,
+{
+    let mut j = 0;
+    while j < terms.len() {
+        let term = terms[j];
+        sum = sum + (term[0] + term[1] + term[2]);
+        j += 1;
+    }
+    sum
+}
+
+fn gate_remove<T>(suffix: T, term: [T; 3]) -> T
+where
+    T: Copy + core::ops::Add<Output = T> + core::ops::Sub<Output = T>,
+{
+    suffix - (term[0] + term[1] + term[2])
+}
+
+fn gate_advance<T>(prefix: T, term: [T; 3], z: T) -> T
+where
+    T: Copy + core::ops::Add<Output = T> + core::ops::Mul<Output = T>,
+{
+    prefix + z * (term[0] + z * (term[1] + z * term[2]))
 }
 
 /// Interpolate at 0, 1, 2, 3 and add the scaled cubic mask.
