@@ -639,6 +639,7 @@ struct RecordedGate<EF: Field> {
     r_c_offset: usize,
 }
 
+#[inline(always)]
 fn eval_terms<F, T>(xs: &[F], terms: &[(usize, T)], mut acc: T) -> T
 where
     F: Copy,
@@ -653,6 +654,7 @@ where
     acc
 }
 
+#[inline(always)]
 fn gate_values<F: Field, T: AbstractExtensionField<F>>(
     xs: &[F],
     gates: &[RecordedGate<T>],
@@ -715,6 +717,17 @@ fn gate_words<F: Field, T: AbstractExtensionField<F>>(rows: &[T], full_len: usiz
     words
 }
 
+// Only live products need canonicalization. Fill the padded suffix in bulk.
+fn padded_gate_words<F: Field, T: AbstractExtensionField<F>>(
+    rows: &[T],
+    used: usize,
+    full_len: usize,
+) -> Vec<F> {
+    let mut words = gate_words::<F, T>(&rows[..used], full_len);
+    words.resize(rows.len() * T::D, F::zero());
+    words
+}
+
 #[test]
 fn gate_columns_match_sparse_inputs_and_zero_padding() {
     use algebra::{Goldilocks as F, GoldilocksExtension4 as E};
@@ -737,7 +750,7 @@ fn gate_columns_match_sparse_inputs_and_zero_padding() {
     for n in [0, 1, 8, 13] {
         let width = 16;
         let (a, b, tc, rc) = gate_columns(&xs, &gates[..n], width, E::zero());
-        let words = gate_words::<F, E>(&tc, 128);
+        let words = padded_gate_words::<F, E>(&tc, n, 128);
         assert_eq!(words.len(), 4 * width);
         assert!(words.iter().all(|x| x.is_canonical()));
         for (row, group) in tc.iter().zip(words.chunks_exact(4)) {
@@ -1075,7 +1088,7 @@ where
             num_gates_pow2,
             EF::zero(),
         );
-        let mut gate_c_evals = gate_words::<F, EF>(&tilde_c_vals, self.full_len);
+        let mut gate_c_evals = padded_gate_words::<F, EF>(&tilde_c_vals, num_gates, self.full_len);
         for _ in gate_base_len..self.full_len {
             gate_c_evals.push(F::random(rng));
         }
