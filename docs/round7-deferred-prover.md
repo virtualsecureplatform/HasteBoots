@@ -4592,16 +4592,31 @@ same directory.
   those outputs with the inputs of `GateMaskRun.trace` in a
   successful gate transcript.
 
+  `MaskRead.borrow` verifies the extracted `borrow_aux` function.
+  Its slice starts at the old cursor and ends at the new one.
+  Internal mask consumers borrow this slice from the committed
+  table. The public `alloc_base` wrapper still returns an owned
+  vector for callers that retain it.
+
+* `LiftBorrowMask.lean.in` checks GKR layer allocation. Prover
+  and verifier call the same checked length function. At degree
+  four, `n` layers consume `2 * n * (3 * n + 5)` base words.
+  `length` proves the result for every machine-sized count,
+  including zero and counts where the arithmetic overflows.
+  `allocated` proves both cursors end at the same position.
+  The extracted loop decodes layer `j + 1` starting immediately
+  after the first `j` layers, preserving the constant and each
+  triple in order. `too_large` covers both arithmetic failure
+  before reservation and rejection with an unchanged cursor.
+
   The model takes the circuit, earlier transcript, linear
   challenge, multiplicity data, representation choices and
   oracle world as inputs. The composition of the helpers is
   written in Lean. The Rust caller still has to establish the
-  initial table contents and cursor position. The model uses
-  the selected slice directly and treats the allocator's
-  `to_vec` copy as preserving its contents. Native arithmetic
+  initial table contents and cursor position. Native arithmetic
   dispatch (including inversion), vector truncation and the
-  GKR caller's sequence of layer offsets also need a full
-  correspondence proof.
+  owned copy in the public allocation callback still need a
+  full correspondence proof.
   The proof also needs to compose earlier
   commitment observations in one SHAKE world and cover the
   later WHIR rounds. The finite counts use ideal draws.
