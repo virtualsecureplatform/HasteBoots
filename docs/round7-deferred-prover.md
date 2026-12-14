@@ -3469,12 +3469,36 @@ same directory.
   They also see the decoded block values and the chosen addresses.
 
   The observer has no separate access to the leaf hash table.
-  Guessing payloads through public hash queries requires a further
-  argument. The result allows arbitrary stored bytes in the leaf
-  payload but does not give the observer raw field representatives.
+  The result allows arbitrary stored bytes in the leaf payload
+  but does not give the observer raw field representatives.
   It does not cover other transcript inputs, other rounds or
   full transcript hiding. Concrete hash and RNG security remain
   assumptions.
+* `LiftBlockGuess.lean.in` bounds guesses of unopened decoded
+  blocks. For any fixed history of adaptive openings, `conditional`
+  proves that each possible value at a fresh address occurs equally
+  often over uniform suffix tapes. This includes repeated openings.
+  The proof adds the fresh address to the history and permutes only
+  its coordinates. `gold` checks that the plain ZK layout leaves
+  enough suffix space for this extra block.
+
+  With block width `b = 2^fold(k)` and field size `|K|`, the chance
+  that any of `q` guesses hits is at most `q / |K|^b`. The guesses
+  may use all decoded replies and need no independence from each
+  other. Each guess uses the same history, so the padding budget
+  needs room for only one extra block regardless of `q`.
+
+  `BlockGuess.seeded` adds one distinguishing advantage for the
+  concrete seed expander and field sampler. The test checks for a
+  correct guess with the table fixed. Its coins can include an
+  independent ideal hash table. As in `seeded_bound`, we assume a
+  fresh uniform 32-byte seed and leave the numerical advantage
+  for efficient tests as a concrete RNG assumption.
+
+  This bounds a guess in the ideal experiment. To cover public
+  leaf queries we still need to relate their replies to the real
+  table until a correct guess, accounting for queries interleaved
+  with openings and the encoding of raw field representatives.
 * Both `scripts/check-hasteboots-lift-budget` and
   `scripts/check-hasteboots-whir-check` in FormalProof4FHE use
   `GoldQuarticProof.lean.in`. They extract the same four wide
