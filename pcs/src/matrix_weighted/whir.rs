@@ -812,7 +812,8 @@ where
         let seed = |values: &[F], dst: &mut [E], power: E, claim: E| {
             batch_seed_into(
                 values,
-                &mut dst[..w],
+                dst,
+                w,
                 power,
                 claim,
                 gamma,
@@ -5041,7 +5042,8 @@ fn copy_weight_lane<E: Copy>(dst: &mut [E], row: &[E]) {
 #[inline]
 fn batch_seed_into<F: Copy, E: Copy, S: Fn(E, F) -> E, A: Fn(E, E) -> E, M: Fn(E, E) -> E>(
     values: &[F],
-    dst: &mut [E],
+    buffer: &mut [E],
+    w: usize,
     mut power: E,
     mut claim: E,
     gamma: E,
@@ -5049,6 +5051,7 @@ fn batch_seed_into<F: Copy, E: Copy, S: Fn(E, F) -> E, A: Fn(E, E) -> E, M: Fn(E
     add: A,
     mul: M,
 ) -> (E, E) {
+    let dst = &mut buffer[..w];
     let mut i = 0;
     while i < values.len() {
         dst[i] = power;
