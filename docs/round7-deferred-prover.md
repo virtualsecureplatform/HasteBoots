@@ -3958,6 +3958,43 @@ same directory.
   A full session proof still requires mapping the Rust schedule and
   other commitments to the modeled operations and proving hiding
   for the transcript after eta.
+* `LiftMaskedRounds.lean.in` covers the initial sumcheck for a fixed
+  public prefix, fixed masked witness claims and fixed weights.
+  `MaskedRounds.gold` proves equal counts for every test on the real
+  and simulated runs restricted to nonzero eta. The test can see
+  the mask claim, eta, the combined pad, all polynomial messages and
+  challenges, the accumulated transcript and the final folded state.
+  The challenge callback may depend on all preceding messages and
+  a fixed oracle. The simulator needs a fresh masked scalar and a
+  fresh table. The permutation in `MaskedBatch.rerandomize` preserves
+  their joint uniform law. This statement uses independent uniform
+  coins at the fixed prefix. Applying it jointly with the adaptive
+  commitment experiment still requires a coupling of that prefix
+  and the coins.
+
+  `cancel` recovers the prover's initial target by subtracting
+  `sigma_otp` from the verifier's masked target. `exact_poly`
+  proves that the projective formula recovers the sum of
+  `f₀ Δw + Δf w₀` over adjacent pairs. `correct` preserves the dot product through any number
+  of folds for which the starting length is divisible by the
+  corresponding power of two.
+
+  The plain deferred prover normalizes newly masked cross evaluations,
+  the blinded mask claim and the combined pad. The shared
+  `prove_sumcheck_rounds_with_offset` loop normalizes the three
+  coefficients before absorption and storage for all callers.
+  `canonical` identifies each encoded limb with the canonical
+  Goldilocks representative. This can change proof bytes and the
+  ensuing challenge sequence when the old arithmetic left a lazy
+  representative. The wire format and verifier acceptance rules
+  are unchanged.
+
+  The adaptive Rust test regenerates all four mask rows from the
+  seeded streams, replays the classical transcript, computes the
+  linear coefficient directly and checks every folded dot product
+  with nonconstant weights. Source hashes flag changes to the
+  prover and verifier for review. Connecting the callbacks to the
+  full Rust execution and covering later WHIR rounds remain open.
 * Both `scripts/check-hasteboots-lift-budget` and
   `scripts/check-hasteboots-whir-check` in FormalProof4FHE use
   `GoldQuarticProof.lean.in`. They extract the same four wide

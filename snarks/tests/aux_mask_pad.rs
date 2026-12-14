@@ -61,6 +61,24 @@ fn aux_committed_quartic_pad_at_limit() {
         .unwrap()
     };
     let unpadded = prove(E::zero()).0.zk_mask.unwrap();
+    // Force a zero wire claim via cancellation, including lazy representatives.
+    let (cancelled, cancelled_eta, cancelled_offset) = prove(-unpadded.mask_claim);
+    let zero_claim = cancelled.zk_mask.as_ref().unwrap().mask_claim;
+    assert_eq!(zero_claim, E::zero());
+    assert!(zero_claim.is_canonical());
+    // The verifier absorbs the returned claim. A lazy zero absorbed only
+    // on the prover side would change the classical challenge here.
+    let replay_eta = whir::verify_shared_multi_root_zk_blinded::<F, E, Sha512, _>(
+        &params,
+        &mut transcript(),
+        std::slice::from_ref(&root),
+        &masked,
+        cancelled_offset,
+        &cancelled,
+        |_| Ok(vec![E::one(); 1 << params.final_vars]),
+    )
+    .unwrap();
+    assert_eq!(replay_eta, cancelled_eta);
     let (proof, eta, sigma) = prove(pad);
     let opening = proof.zk_mask.as_ref().unwrap();
     assert_eq!(opening.mask_tree_root, unpadded.mask_tree_root);
@@ -84,7 +102,7 @@ fn adaptive_aux_prefix_keeps_prover_and_verifier_in_sync() {
     use algebra::{Goldilocks as F, GoldilocksExtension4 as E};
     use helper::classical_transcript::ClassicalTranscript;
     use pcs::utils::hash::{Hash, Shake256Hash};
-    use rand::{SeedableRng, rngs::StdRng};
+    use rand::{RngCore, SeedableRng, rngs::StdRng};
     use sha3::{
         Shake256,
         digest::{ExtendableOutput, Update, XofReader},
@@ -211,14 +229,15 @@ fn adaptive_aux_prefix_keeps_prover_and_verifier_in_sync() {
     let n = 1 << params.num_vars;
     let row = (0..n).map(|_| F::random(&mut rng)).collect();
     let (comm, state) = whir::commit::<F, E, Shake256Hash>(&params, row).unwrap();
-    let weights = vec![E::one(); n];
+    let weights: Vec<_> = (0..n).map(|_| E::random(&mut rng)).collect();
+    let mut seeds = rng.clone();
     let claim = E::dot_base(&weights, &state.evals);
     let masked = vec![claim + witness_pad];
     let (proof, eta, sigma) = whir::prove_shared_multi_root_zk_blinded::<F, E, Shake256Hash, _>(
         &params,
         &mut sender,
         &[&state],
-        weights,
+        weights.clone(),
         &[claim],
         &masked,
         &[witness_pad],
@@ -240,6 +259,7 @@ fn adaptive_aux_prefix_keeps_prover_and_verifier_in_sync() {
         )
         .unwrap();
     let mask = proof.zk_mask.as_ref().unwrap();
+    assert!(mask.mask_claim.is_canonical() && sigma.is_canonical());
     native
         .append_message(
             b"WHIR shared ZK mask v1",
@@ -251,6 +271,60 @@ fn adaptive_aux_prefix_keeps_prover_and_verifier_in_sync() {
         .challenge_extension::<F, E>(b"WHIR shared multi-root eta v1", 1)
         .unwrap();
     assert_eq!(eta, scalar[0]);
+
+    // Rebuild the combined row from the independent mask streams.
+    let mut streams: [StdRng; 4] = std::array::from_fn(|_| {
+        let mut seed = [0; 32];
+        seeds.fill_bytes(&mut seed);
+        StdRng::from_seed(seed)
+    });
+    let mut row: Vec<_> = state
+        .evals
+        .iter()
+        .map(|&v| {
+            let words: [F; 4] = std::array::from_fn(|d| F::random(&mut streams[d]));
+            E::from_base(v) + eta * E::from_base_slice(&words)
+        })
+        .collect();
+    let fold = |v: &[E], alpha: E| -> Vec<E> {
+        v.chunks_exact(2)
+            .map(|a| a[0] + alpha * (a[1] - a[0]))
+            .collect()
+    };
+    let mut w = weights.clone();
+    let mut target = masked[0] + eta * mask.mask_claim - sigma;
+    native
+        .append_message(b"WHIR shared ZK blinded sigma_otp v1", &sigma)
+        .unwrap();
+    assert_eq!(proof.initial_sumcheck.len(), params.folding_factors[0]);
+    for (step, poly) in proof.initial_sumcheck.iter().enumerate() {
+        assert!(poly.c0.is_canonical() && poly.c1.is_canonical() && poly.c2.is_canonical());
+        // Compute the linear term directly, independently of sigma.
+        let mut coeffs = [E::zero(); 3];
+        for (f, g) in row.chunks_exact(2).zip(w.chunks_exact(2)) {
+            let df = f[1] - f[0];
+            let dg = g[1] - g[0];
+            coeffs[0] += f[0] * g[0];
+            coeffs[1] += f[0] * dg + df * g[0];
+            coeffs[2] += df * dg;
+        }
+        assert_eq!(coeffs, [poly.c0, poly.c1, poly.c2]);
+        assert_eq!(poly.boolean_sum(), target);
+        native
+            .append_message(b"WHIR sumcheck poly v1", &(0u64, step as u64, poly))
+            .unwrap();
+        native.append_bytes(b"typed request kind", b"scalar");
+        let alpha = native
+            .challenge_extension::<F, E>(b"WHIR sumcheck alpha v1", 1)
+            .unwrap()[0];
+        target = poly.eval(alpha);
+        row = fold(&row, alpha);
+        w = fold(&w, alpha);
+        assert_eq!(
+            target,
+            row.iter().zip(&w).fold(E::zero(), |s, (&f, &g)| s + f * g)
+        );
+    }
     let checked = whir::verify_shared_multi_root_zk_blinded::<F, E, Shake256Hash, _>(
         &params,
         &mut receiver,
@@ -258,7 +332,7 @@ fn adaptive_aux_prefix_keeps_prover_and_verifier_in_sync() {
         &masked,
         sigma,
         &proof,
-        |_| Ok(vec![E::one(); 1 << params.final_vars]),
+        |alphas| Ok(alphas.iter().fold(weights.clone(), |v, &a| fold(&v, a))),
     )
     .unwrap();
     assert_eq!(checked, eta);

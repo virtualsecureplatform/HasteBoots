@@ -1327,6 +1327,12 @@ fn prove_sumcheck_rounds_with_offset<E: Field + Serialize>(
         };
 
         let poly = projective_sumcheck_poly(*sigma, h0, c2);
+        // The same three field values must give the same challenge bytes.
+        let poly = SumcheckPoly {
+            c0: poly.c0.canonicalized(),
+            c1: poly.c1.canonicalized(),
+            c2: poly.c2.canonicalized(),
+        };
         debug_assert_eq!(poly.boolean_sum(), *sigma);
 
         transcript.append_message(
@@ -3233,7 +3239,7 @@ where
             mask_claim += E::monomial(d) * dot;
         }
         let wire_mask_claim = match blinded {
-            Some((_, _, mask_otp)) => mask_claim + mask_otp,
+            Some((_, _, mask_otp)) => (mask_claim + mask_otp).canonicalized(),
             None => mask_claim,
         };
         transcript.append_message(b"WHIR shared ZK mask v1", &(tree.root, wire_mask_claim));
@@ -3262,6 +3268,8 @@ where
         for (r, &otp) in claim_otps.iter().enumerate() {
             s += eta_pows[r] * otp;
         }
+        // Serialize only the field value, independent of the reduction history.
+        let s = s.canonicalized();
         transcript.append_message(b"WHIR shared ZK blinded sigma_otp v1", &s);
         s
     } else {
@@ -3389,7 +3397,7 @@ where
                     .collect();
                 let mp = md.tree.query_multi(&unique_indices);
                 let wire_claim = match blinded {
-                    Some((_, _, mask_otp)) => md.claim + mask_otp,
+                    Some((_, _, mask_otp)) => (md.claim + mask_otp).canonicalized(),
                     None => md.claim,
                 };
                 zk_mask_opening = Some(SharedZkMaskOpening {
@@ -3553,7 +3561,7 @@ where
                 .collect();
             let mp = md.tree.query_multi(&unique_indices);
             let wire_claim = match blinded {
-                Some((_, _, mask_otp)) => md.claim + mask_otp,
+                Some((_, _, mask_otp)) => (md.claim + mask_otp).canonicalized(),
                 None => md.claim,
             };
             zk_mask_opening = Some(SharedZkMaskOpening {

@@ -2910,7 +2910,7 @@ where
                             let (c_off, c_otp_base) =
                                 alloc_otp(E::D).map_err(|_| Error("aux OTP alloc failed"))?;
                             let c_otp = E::from_base_slice(&c_otp_base);
-                            let mc = acc + c_otp;
+                            let mc = (acc + c_otp).canonicalized();
                             real_cs[u][s] = acc;
                             masked_cs[u][s] = mc;
                             otp_cs[u][s] = c_otp;
