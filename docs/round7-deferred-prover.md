@@ -3417,9 +3417,8 @@ same directory.
   The seed must be fresh and independent of the observer's coins.
   The implementation still has to use the modeled seed and draw order.
 
-  These results cover block values alone. They exclude Merkle
-  roots and paths, other rounds and any transcript inputs that
-  depend on the witness or random suffix beyond the replies.
+  This argument covers block values alone. The separate leaf
+  oracle model below adds the Merkle root and authentication paths.
 * `LiftStagedFFT.lean.in` supplies a Goldilocks encoder for the
   adaptive proof. `execute` loads the table and suffix, calls
   the extracted Möbius stage loop, zero-pads the coefficients
@@ -3443,6 +3442,39 @@ same directory.
   the concrete SIMD and cache dispatch still require correspondence
   with the model. The Rust test `staged_fft_prefix_and_chunk_boundaries`
   compares those paths with the reference DIF output.
+* `LiftAuthPath.lean.in` checks the single-leaf authentication path
+  for a full binary tree. `generated` connects the extracted
+  layer builder to the root and all indexed paths. The path starts
+  with the leaf and has one sibling per level. `walk_exact` checks
+  the offsets into the flat array. `climb_exact` reconstructs the
+  tagged root in the correct left and right order for any node
+  hash. This includes a tree of depth zero. The Rust query and
+  check loops are source-checked models. The builder still needs
+  its layer writer and initialization contracts.
+* `LiftLeafROM.lean.in` isolates an ideal leaf hash table for one
+  fixed commitment context and round zero. The table has an
+  independent uniform digest for each address and payload pair.
+  `frame_inj` proves that the modeled fixed-width `WHB1` frames
+  distinguish such pairs for addresses fitting in 64 bits.
+  `frame_node` separates them from internal node frames. The
+  node hash can be any fixed function independent of this table.
+
+  `real_eq` swaps the table entry for the actual payload with
+  the entry for a fixed zero payload at each address. This
+  permutation preserves counts even when the payload depends
+  on the entire random suffix. `LeafROM.simulator` then shows
+  exact equality with the zero-table simulator under uniform
+  suffix draws. The strategy and test receive the root and can
+  inspect every path, including before choosing their first block.
+  They also see the decoded block values and the chosen addresses.
+
+  The observer has no separate access to the leaf hash table.
+  Guessing payloads through public hash queries requires a further
+  argument. The result allows arbitrary stored bytes in the leaf
+  payload but does not give the observer raw field representatives.
+  It does not cover other transcript inputs, other rounds or
+  full transcript hiding. Concrete hash and RNG security remain
+  assumptions.
 * Both `scripts/check-hasteboots-lift-budget` and
   `scripts/check-hasteboots-whir-check` in FormalProof4FHE use
   `GoldQuarticProof.lean.in`. They extract the same four wide
