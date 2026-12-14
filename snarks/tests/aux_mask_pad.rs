@@ -190,6 +190,14 @@ struct AuxDraw {
 
 #[cfg(feature = "transcript-audit")]
 impl AuxDraw {
+    fn frame(out: &mut Vec<u8>, kind: u8, tag: &[u8], payload: &[u8]) {
+        out.push(kind);
+        out.extend_from_slice(&(tag.len() as u64).to_le_bytes());
+        out.extend_from_slice(tag);
+        out.extend_from_slice(&(payload.len() as u64).to_le_bytes());
+        out.extend_from_slice(payload);
+    }
+
     fn requests() -> Vec<(&'static [u8], Vec<u8>)> {
         use algebra::Goldilocks as F;
         let tags: &[&[u8]] = &[
@@ -203,15 +211,161 @@ impl AuxDraw {
         ];
         tags.iter()
             .map(|&tag| {
-                let mut request = vec![4];
-                request.extend_from_slice(&(tag.len() as u64).to_le_bytes());
-                request.extend_from_slice(tag);
-                request.extend_from_slice(&24u64.to_le_bytes());
-                request.extend_from_slice(&(F::MODULUS_VALUE as u128).to_le_bytes());
-                request.extend_from_slice(&4u64.to_le_bytes());
+                let mut request = Vec::new();
+                let mut descriptor = (F::MODULUS_VALUE as u128).to_le_bytes().to_vec();
+                descriptor.extend_from_slice(&4u64.to_le_bytes());
+                Self::frame(&mut request, 4, tag, &descriptor);
                 (tag, request)
             })
             .collect()
+    }
+
+    // Reconstruct the bytes between two SHAKE requests without invoking Transcript.
+    // Keep the raw representatives of the four words in each serialized scalar.
+    fn check_gate_chain(
+        draws: &[Self],
+        context: pcs::utils::hash::Digest512,
+        roots: &[pcs::utils::hash::Digest512; 4],
+        claims: &[algebra::GoldilocksExtension4],
+        batch: &snarks::zk_aux::AuxBatchProof<
+            algebra::Goldilocks,
+            algebra::GoldilocksExtension4,
+            pcs::utils::hash::Digest512,
+        >,
+    ) {
+        use algebra::GoldilocksExtension4 as E;
+        use sha3::{
+            Shake256,
+            digest::{ExtendableOutput, Update, XofReader},
+        };
+        let scalar = |out: &mut Vec<u8>, value: E| {
+            out.push(4);
+            for word in value.as_base_slice() {
+                let bytes =
+                    bincode::serde::encode_to_vec(word, bincode::config::standard()).unwrap();
+                assert_eq!(bytes.len(), 8);
+                out.extend(bytes);
+            }
+        };
+        // Multiplication table of 1, X, X², X³ modulo X⁴ - 7.
+        let mut basis = 4u64.to_le_bytes().to_vec();
+        for i in 0..4 {
+            for j in 0..4 {
+                for k in 0..4 {
+                    let v: u128 = if (i + j) % 4 != k {
+                        0
+                    } else if i + j < 4 {
+                        1
+                    } else {
+                        7
+                    };
+                    basis.extend_from_slice(&v.to_le_bytes());
+                }
+            }
+        }
+        let requests = Self::requests();
+        let mut round = 0;
+        for pair in draws.windows(2) {
+            let (prev, next) = (&pair[0], &pair[1]);
+            let mut expected = prev.input.clone();
+            let mut consumed = Shake256::default();
+            consumed.update(b"HasteBoots consumed field bytes v1");
+            consumed.update(&prev.bytes);
+            let mut receipt = [0u8; 80];
+            receipt[..16].copy_from_slice(&(prev.bytes.len() as u128).to_le_bytes());
+            consumed.finalize_xof().read(&mut receipt[16..]);
+            Self::frame(&mut expected, 5, prev.tag, &receipt);
+            let mut payload = Vec::new();
+            match next.tag {
+                b"AuxZkBatch gate zerocheck r" if prev.tag == b"AuxZkBatch gamma_lin v1" => {
+                    scalar(&mut payload, batch.y_lin_gate);
+                    Self::frame(&mut expected, 1, b"AuxZkBatch y_lin_gate v1", &payload);
+                }
+                b"AuxZkBatch gate zerocheck r" | b"AuxZkBatch gate zerocheck rho" => {}
+                b"AuxZkBatch gate sc z" => {
+                    let p = &batch.gate_sumcheck[round];
+                    assert!(round < 12);
+                    payload.push(round as u8);
+                    for c in [p.c0, p.c1, p.c2, p.c3] {
+                        scalar(&mut payload, c);
+                    }
+                    Self::frame(&mut expected, 1, b"AuxZkBatch gate sc poly v1", &payload);
+                    round += 1;
+                }
+                b"AuxZkBatch root fold gamma v1" => {
+                    for c in batch.gate_terminal {
+                        scalar(&mut payload, c);
+                    }
+                    Self::frame(&mut expected, 1, b"AuxZkBatch gate terminal v1", &payload);
+                }
+                b"AuxZkBatch stage beta v1" => {
+                    assert_eq!(batch.cross_evals.len(), 12);
+                    payload.push(12);
+                    for &c in &batch.cross_evals {
+                        scalar(&mut payload, c);
+                    }
+                    Self::frame(&mut expected, 1, b"AuxZkBatch cross evals v1", &payload);
+                }
+                b"WHIR shared multi-root eta v1" => {
+                    let proof = &batch.shared_proof;
+                    let mask = proof.zk_mask.as_ref().unwrap();
+                    payload.extend_from_slice(&context.0);
+                    for digests in [roots.as_slice(), proof.tree_roots.as_slice()] {
+                        assert_eq!(digests.len(), 4);
+                        payload.push(4);
+                        for digest in digests {
+                            payload.extend_from_slice(&digest.0);
+                        }
+                    }
+                    for group in [&proof.group_indices, &proof.group_sizes] {
+                        assert_eq!(group.len(), 4);
+                        payload.push(4);
+                        for &v in group {
+                            assert!(v <= 4);
+                            payload.push(v as u8);
+                        }
+                    }
+                    assert_eq!(claims.len(), 4);
+                    payload.push(4);
+                    for &claim in claims {
+                        scalar(&mut payload, claim);
+                    }
+                    Self::frame(
+                        &mut expected,
+                        1,
+                        b"WHIR shared multi-root instance v2",
+                        &payload,
+                    );
+                    payload.clear();
+                    payload.extend_from_slice(&mask.mask_tree_root.0);
+                    scalar(&mut payload, mask.mask_claim);
+                    Self::frame(&mut expected, 1, b"WHIR shared ZK mask v1", &payload);
+                }
+                _ => panic!("unexpected gate request"),
+            }
+            Self::frame(&mut expected, 1, b"typed request kind", b"scalar");
+            Self::frame(
+                &mut expected,
+                1,
+                b"field challenge kind",
+                b"extension vector",
+            );
+            Self::frame(&mut expected, 1, b"extension basis", &basis);
+            let (_, request) = requests.iter().find(|(tag, _)| *tag == next.tag).unwrap();
+            expected.extend_from_slice(request);
+            let common = expected
+                .iter()
+                .zip(&next.input)
+                .take_while(|(x, y)| x == y)
+                .count();
+            assert_eq!(
+                (common, expected.len()),
+                (next.input.len(), next.input.len()),
+                "request mismatch before {}",
+                String::from_utf8_lossy(next.tag)
+            );
+        }
+        assert_eq!(round, batch.gate_sumcheck.len());
     }
 
     fn record(
@@ -944,25 +1098,16 @@ fn check_adaptive_prefix(groups: &[usize], order: &[usize], shared_context: bool
             }
         }
     }
-    let _challenges = check_cross_evaluations(
+    check_cross_evaluations(
         parent(),
         pos,
         shared_context,
         mult_claims,
         [&state, &other_trees[0], &other_trees[1], &other_trees[2]],
         &batch,
+        #[cfg(feature = "transcript-audit")]
+        &fields.lock().unwrap(),
     );
-    #[cfg(feature = "transcript-audit")]
-    {
-        let log = fields.lock().unwrap();
-        assert_eq!(log.len(), 2 * _challenges.len());
-        let (prover, verifier) = log.split_at(_challenges.len());
-        assert_eq!(prover, verifier);
-        for (draw, (tag, challenge)) in prover.iter().zip(_challenges) {
-            assert_eq!(draw.tag, tag);
-            assert_eq!(draw.decode(), challenge);
-        }
-    }
     batch.shared_proof.base_blocks[0][0][0] += F::one();
     assert!(replayed.verify(&mut parent(), &batch).is_err());
 }
@@ -980,7 +1125,8 @@ fn check_cross_evaluations(
         algebra::GoldilocksExtension4,
         pcs::utils::hash::Digest512,
     >,
-) -> Vec<(&'static [u8], algebra::GoldilocksExtension4)> {
+    #[cfg(feature = "transcript-audit")] log: &[AuxDraw],
+) {
     use algebra::{Goldilocks as F, GoldilocksExtension4 as E};
     let roots = tables.map(|st| st.bound_root);
     let first = usize::from(user_gate);
@@ -1204,16 +1350,26 @@ fn check_cross_evaluations(
         .rev()
         .fold(mask.mask_claim, |a, &v| a * eta + v);
     assert_eq!(proof.initial_sumcheck[0].boolean_sum(), target);
-    let mut challenges: Vec<(&'static [u8], E)> = vec![(b"AuxZkBatch gamma_lin v1", linear)];
-    for x in r {
-        challenges.push((b"AuxZkBatch gate zerocheck r", x));
+    #[cfg(feature = "transcript-audit")]
+    {
+        let mut challenges: Vec<(&'static [u8], E)> = vec![(b"AuxZkBatch gamma_lin v1", linear)];
+        for x in r {
+            challenges.push((b"AuxZkBatch gate zerocheck r", x));
+        }
+        challenges.push((b"AuxZkBatch gate zerocheck rho", rho));
+        for x in z {
+            challenges.push((b"AuxZkBatch gate sc z", x));
+        }
+        challenges.push((b"AuxZkBatch root fold gamma v1", gamma));
+        challenges.push((b"AuxZkBatch stage beta v1", beta));
+        challenges.push((b"WHIR shared multi-root eta v1", eta));
+        assert_eq!(log.len(), 2 * challenges.len());
+        let (prover, verifier) = log.split_at(challenges.len());
+        assert_eq!(prover, verifier);
+        for (draw, (tag, challenge)) in prover.iter().zip(challenges) {
+            assert_eq!(draw.tag, tag);
+            assert_eq!(draw.decode(), challenge);
+        }
+        AuxDraw::check_gate_chain(prover, tables[0].context, &roots, &claims, batch);
     }
-    challenges.push((b"AuxZkBatch gate zerocheck rho", rho));
-    for x in z {
-        challenges.push((b"AuxZkBatch gate sc z", x));
-    }
-    challenges.push((b"AuxZkBatch root fold gamma v1", gamma));
-    challenges.push((b"AuxZkBatch stage beta v1", beta));
-    challenges.push((b"WHIR shared multi-root eta v1", eta));
-    challenges
 }
