@@ -4399,8 +4399,15 @@ same directory.
   The Rust regression replays the classical child through the
   gate challenges, computes all twelve cross-evaluations from the
   four reconstructed tables, and checks the beta and eta folds
-  against the first WHIR sumcheck polynomial. It uses only the
-  four dummy gates and no extra linear equations.
+  against the first WHIR sumcheck polynomial. Three fixtures use
+  only the four dummy gates. The shared-context fixture adds a
+  nonzero product and a linear equation checking that its unmasked
+  output equals twice the first auxiliary extension word plus two.
+  Five gates occupy eight rows after zero padding. In each fixture
+  the test sums over the remaining Boolean variables at four
+  distinct points per round to check every cubic. It also checks
+  the terminal evaluations and recovers all four diagonal claims
+  from the public messages and challenges.
 
 * `LiftUnblinded.lean.in` adds a shared finite leaf table for
   four singleton commitments and their joint extension mask.
@@ -4432,11 +4439,32 @@ same directory.
   This is a standalone experiment. It fixes the four active
   prefixes before sampling the slots, tails, mask and leaf table.
   A preceding proof may already have used the same auxiliary
-  commitment or queried that table. Composing those observations
-  with this experiment in one SHAKE world, deriving the diagonal
-  claims from the preceding protocol, and covering the complete
-  Rust schedule and later WHIR transcript remain open. Concrete
-  RNG and hash security and extraction remain assumptions.
+  commitment or queried that table.
+
+* `LiftDiagonal.lean.in` derives the four diagonal claims from a
+  public gate round and two masked multiplicity claims. For each
+  choice of leaf labels, the linear equations must hold, the last
+  dummy gate must have zero left input, and the gate row must
+  store the masked products followed by zero padding. The gate
+  challenge rho must be nonzero for terminal recovery.
+
+  `computed` and `zero_gap` prove the product identity across the
+  padded Boolean cube. Only the mask contributes to the initial
+  sum. `trace` proves that cubic messages satisfying the sumcheck
+  recurrence exist for any challenge sequence. `columns` relates
+  the terminal and linear claims to the auxiliary and gate rows.
+  `mult` accounts for the active multiplicity entries and the
+  extra four-word extension slot. `public_diag` and `Diagonal.gold`
+  use these identities in the standalone experiment above with
+  the same error bound.
+
+  The proof still needs to connect the Rust schedule to the
+  stage data, cubic messages and transcript challenges, compose
+  earlier commitment observations in the same SHAKE world, and
+  cover the later WHIR rounds. The finite counts use ideal draws.
+  Applying them to the concrete RNG requires the separate
+  indistinguishability assumption below. Concrete hash security
+  and extraction also remain assumptions.
 * Both `scripts/check-hasteboots-lift-budget` and
   `scripts/check-hasteboots-whir-check` in FormalProof4FHE use
   `GoldQuarticProof.lean.in`. They extract the same four wide
