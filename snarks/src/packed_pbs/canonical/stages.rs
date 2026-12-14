@@ -738,3 +738,436 @@ where
         gkr_key::verify_batched_zk::<F, EF, H, P>(trans, pp, key, acc, a, b, proof).map_err(convert)
     }
 }
+
+/// Deferred-Role-0 stage adapter for Protocol-13 (`ClassicalGkr`) and Protocol-14 (`ClassicalGkrZk`).
+pub(super) trait DeferredGkrStages<F, EF, H, P>: Mode
+where
+    F: NTTField + Serialize,
+    EF: AbstractExtensionField<F> + Serialize,
+    H: Hash + Send + Sync,
+    P: CanonicalPcs<F, H>,
+{
+    type DeferredHadamard;
+    type DeferredDecomposition;
+    type DeferredMonomial;
+    type DeferredKeySwitch;
+
+    fn borrow_commitments(proof: &Self::DeferredDecomposition) -> &[Commitment<H::Output>];
+
+    fn hadamard_deferred<R: Rng + CryptoRng>(
+        trans: &mut Transcript<F>,
+        shape: &sumcheck::packed::PackedShape<F>,
+        bound_factors: &[CanonicalVerifierOracle<'_, H::Output, P>],
+        eval_factors: &[&PackedTable<F>],
+        helper: &P,
+        rng: &mut R,
+    ) -> Result<(Self::DeferredHadamard, relation::DeferredClaims<F>), Error>;
+
+    fn verify_hadamard_deferred(
+        trans: &mut Transcript<F>,
+        shape: &sumcheck::packed::PackedShape<F>,
+        factors: &[CanonicalVerifierOracle<'_, H::Output, P>],
+        helper: &P,
+        proof: &Self::DeferredHadamard,
+    ) -> Result<relation::DeferredClaims<F>, Error>;
+
+    fn monomial_deferred<R: Rng + CryptoRng>(
+        trans: &mut Transcript<F>,
+        plan: &mono::Plan,
+        evaluation_parameters: &P,
+        coefficients: &[&CanonicalProverOracle<'_, F, H, P>],
+        helper: &P,
+        rng: &mut R,
+    ) -> Result<(Self::DeferredMonomial, relation::DeferredClaims<F>), Error>;
+
+    fn verify_monomial_deferred(
+        trans: &mut Transcript<F>,
+        plan: &mono::Plan,
+        evaluation_parameters: &P,
+        coefficients: &[CanonicalVerifierOracle<'_, H::Output, P>],
+        helper: &P,
+        proof: &Self::DeferredMonomial,
+    ) -> Result<relation::DeferredClaims<F>, Error>;
+
+    fn decompose_pair_deferred<R: Rng + CryptoRng>(
+        trans: &mut Transcript<F>,
+        cfg: &decomp::Config,
+        sources: [&CanonicalProverOracle<'_, F, H, P>; 2],
+        borrow: &P,
+        helper: &P,
+        digits: [&[&CanonicalProverOracle<'_, F, H, P>]; 2],
+        borrow_layout: Option<&pcs::matrix_weighted::backend::LiftRowLayout>,
+        statistics: &mut crate::packed_extension_lookup::ProverStatistics,
+        rng: &mut R,
+    ) -> Result<
+        (
+            Self::DeferredDecomposition,
+            Vec<P::State>,
+            gkr_radix::DeferredPairClaims<F>,
+        ),
+        Error,
+    >;
+
+    fn verify_decomposition_pair_deferred(
+        trans: &mut Transcript<F>,
+        cfg: &decomp::Config,
+        sources: [&CanonicalVerifierOracle<'_, H::Output, P>; 2],
+        borrow: &P,
+        helper: &P,
+        digits: [&[CanonicalVerifierOracle<'_, H::Output, P>]; 2],
+        proof: &Self::DeferredDecomposition,
+    ) -> Result<gkr_radix::DeferredPairClaims<F>, Error>;
+
+    fn deferred_key_switch<R: Rng + CryptoRng>(
+        trans: &mut Transcript<F>,
+        pp: &final_stage::Parameters<'_, P>,
+        key: &ks::canonical::ProverKey<F, H, P>,
+        acc: &[F],
+        a: &[F],
+        b: F,
+        coefficients: &[PackedTable<F>],
+        rng: &mut R,
+    ) -> Result<Self::DeferredKeySwitch, Error>;
+
+    fn verify_deferred_key_switch(
+        trans: &mut Transcript<F>,
+        pp: &final_stage::Parameters<'_, P>,
+        key: &ks::ExpectedKey<H::Output>,
+        acc: &[F],
+        a: &[F],
+        b: F,
+        proof: &Self::DeferredKeySwitch,
+    ) -> Result<(), Error>;
+}
+
+impl<F, EF, H, P> DeferredGkrStages<F, EF, H, P> for ClassicalGkr
+where
+    F: NTTField + Serialize,
+    EF: AbstractExtensionField<F> + Serialize,
+    H: Hash + Send + Sync,
+    P: CanonicalPcs<F, H>,
+{
+    type DeferredHadamard = relation::BatchedCanonicalRelationProof<F, ()>;
+    type DeferredDecomposition = gkr_radix::MultProof<F, EF, H::Output, ()>;
+    type DeferredMonomial = mono::canonical::VirtualDeferredProof<F>;
+    type DeferredKeySwitch = gkr_key::DeferredProof<F, EF, H::Output, P::MultiRootProof>;
+
+    fn borrow_commitments(proof: &Self::DeferredDecomposition) -> &[Commitment<H::Output>] {
+        &proof.borrow_commitments
+    }
+
+    fn hadamard_deferred<R: Rng + CryptoRng>(
+        trans: &mut Transcript<F>,
+        shape: &sumcheck::packed::PackedShape<F>,
+        bound_factors: &[CanonicalVerifierOracle<'_, H::Output, P>],
+        eval_factors: &[&PackedTable<F>],
+        _helper: &P,
+        _rng: &mut R,
+    ) -> Result<(Self::DeferredHadamard, relation::DeferredClaims<F>), Error> {
+        relation::prove_deferred_virtual_canonical::<F, H, P>(
+            trans,
+            shape,
+            bound_factors,
+            eval_factors,
+            &mut relation::ProverStatistics::default(),
+        )
+        .map_err(convert)
+    }
+
+    fn verify_hadamard_deferred(
+        trans: &mut Transcript<F>,
+        shape: &sumcheck::packed::PackedShape<F>,
+        factors: &[CanonicalVerifierOracle<'_, H::Output, P>],
+        _helper: &P,
+        proof: &Self::DeferredHadamard,
+    ) -> Result<relation::DeferredClaims<F>, Error> {
+        relation::verify_deferred_canonical::<F, H, P>(trans, shape, factors, proof)
+            .map_err(convert)
+    }
+
+    fn monomial_deferred<R: Rng + CryptoRng>(
+        trans: &mut Transcript<F>,
+        plan: &mono::Plan,
+        evaluation_parameters: &P,
+        coefficients: &[&CanonicalProverOracle<'_, F, H, P>],
+        _helper: &P,
+        _rng: &mut R,
+    ) -> Result<(Self::DeferredMonomial, relation::DeferredClaims<F>), Error> {
+        mono::canonical::prove_virtual_deferred::<F, H, P>(
+            trans,
+            plan,
+            evaluation_parameters,
+            coefficients,
+        )
+        .map_err(convert)
+    }
+
+    fn verify_monomial_deferred(
+        trans: &mut Transcript<F>,
+        plan: &mono::Plan,
+        evaluation_parameters: &P,
+        coefficients: &[CanonicalVerifierOracle<'_, H::Output, P>],
+        _helper: &P,
+        proof: &Self::DeferredMonomial,
+    ) -> Result<relation::DeferredClaims<F>, Error> {
+        mono::canonical::verify_virtual_deferred::<F, H, P>(
+            trans,
+            plan,
+            evaluation_parameters,
+            coefficients,
+            proof,
+        )
+        .map_err(convert)
+    }
+
+    fn decompose_pair_deferred<R: Rng + CryptoRng>(
+        trans: &mut Transcript<F>,
+        cfg: &decomp::Config,
+        sources: [&CanonicalProverOracle<'_, F, H, P>; 2],
+        borrow: &P,
+        helper: &P,
+        digits: [&[&CanonicalProverOracle<'_, F, H, P>]; 2],
+        borrow_layout: Option<&pcs::matrix_weighted::backend::LiftRowLayout>,
+        statistics: &mut crate::packed_extension_lookup::ProverStatistics,
+        rng: &mut R,
+    ) -> Result<
+        (
+            Self::DeferredDecomposition,
+            Vec<P::State>,
+            gkr_radix::DeferredPairClaims<F>,
+        ),
+        Error,
+    > {
+        gkr_radix::prove_pair_deferred_with_statistics::<F, EF, H, P, R>(
+            trans,
+            cfg,
+            sources,
+            borrow,
+            helper,
+            digits,
+            borrow_layout,
+            statistics,
+            rng,
+        )
+        .map_err(convert)
+    }
+
+    fn verify_decomposition_pair_deferred(
+        trans: &mut Transcript<F>,
+        cfg: &decomp::Config,
+        sources: [&CanonicalVerifierOracle<'_, H::Output, P>; 2],
+        borrow: &P,
+        helper: &P,
+        digits: [&[CanonicalVerifierOracle<'_, H::Output, P>]; 2],
+        proof: &Self::DeferredDecomposition,
+    ) -> Result<gkr_radix::DeferredPairClaims<F>, Error> {
+        gkr_radix::verify_pair_deferred::<F, EF, H, P>(
+            trans, cfg, sources, borrow, helper, digits, proof,
+        )
+        .map_err(convert)
+    }
+
+    fn deferred_key_switch<R: Rng + CryptoRng>(
+        trans: &mut Transcript<F>,
+        pp: &final_stage::Parameters<'_, P>,
+        key: &ks::canonical::ProverKey<F, H, P>,
+        acc: &[F],
+        a: &[F],
+        b: F,
+        coefficients: &[PackedTable<F>],
+        rng: &mut R,
+    ) -> Result<Self::DeferredKeySwitch, Error> {
+        gkr_key::prove_deferred::<F, EF, H, P, R>(trans, pp, key, acc, a, b, coefficients, rng)
+            .map_err(convert)
+    }
+
+    fn verify_deferred_key_switch(
+        trans: &mut Transcript<F>,
+        pp: &final_stage::Parameters<'_, P>,
+        key: &ks::ExpectedKey<H::Output>,
+        acc: &[F],
+        a: &[F],
+        b: F,
+        proof: &Self::DeferredKeySwitch,
+    ) -> Result<(), Error> {
+        gkr_key::verify_deferred::<F, EF, H, P>(trans, pp, key, acc, a, b, proof).map_err(convert)
+    }
+}
+
+impl<F, EF, H, P> DeferredGkrStages<F, EF, H, P> for ClassicalGkrZk
+where
+    F: NTTField + Serialize,
+    EF: AbstractExtensionField<F> + Serialize,
+    H: Hash + Send + Sync,
+    P: CanonicalPcs<F, H>,
+{
+    type DeferredHadamard = relation::ZkDeferredRelationProof<F, EF, H::Output>;
+    type DeferredDecomposition = gkr_radix::CommittedZkProof<F, EF, H::Output, ()>;
+    type DeferredMonomial = mono::canonical::VirtualZkDeferredProof<F, EF, H::Output>;
+    type DeferredKeySwitch = gkr_key::DeferredZkProof<F, EF, H::Output, P::MultiRootProof>;
+
+    fn borrow_commitments(proof: &Self::DeferredDecomposition) -> &[Commitment<H::Output>] {
+        &proof.borrow_commitments
+    }
+
+    fn hadamard_deferred<R: Rng + CryptoRng>(
+        trans: &mut Transcript<F>,
+        shape: &sumcheck::packed::PackedShape<F>,
+        bound_factors: &[CanonicalVerifierOracle<'_, H::Output, P>],
+        eval_factors: &[&PackedTable<F>],
+        helper: &P,
+        rng: &mut R,
+    ) -> Result<(Self::DeferredHadamard, relation::DeferredClaims<F>), Error> {
+        let (blowup, initial_queries, pow_bits) = helper.zk_mask_params();
+        relation::prove_deferred_zk_virtual_canonical::<F, EF, H, P, R>(
+            trans,
+            shape,
+            bound_factors,
+            eval_factors,
+            blowup,
+            initial_queries,
+            pow_bits,
+            &mut relation::ProverStatistics::default(),
+            rng,
+        )
+        .map_err(convert)
+    }
+
+    fn verify_hadamard_deferred(
+        trans: &mut Transcript<F>,
+        shape: &sumcheck::packed::PackedShape<F>,
+        factors: &[CanonicalVerifierOracle<'_, H::Output, P>],
+        helper: &P,
+        proof: &Self::DeferredHadamard,
+    ) -> Result<relation::DeferredClaims<F>, Error> {
+        let (blowup, initial_queries, pow_bits) = helper.zk_mask_params();
+        relation::verify_deferred_zk_canonical::<F, EF, H, P>(
+            trans,
+            shape,
+            factors,
+            blowup,
+            initial_queries,
+            pow_bits,
+            proof,
+        )
+        .map_err(convert)
+    }
+
+    fn monomial_deferred<R: Rng + CryptoRng>(
+        trans: &mut Transcript<F>,
+        plan: &mono::Plan,
+        evaluation_parameters: &P,
+        coefficients: &[&CanonicalProverOracle<'_, F, H, P>],
+        helper: &P,
+        rng: &mut R,
+    ) -> Result<(Self::DeferredMonomial, relation::DeferredClaims<F>), Error> {
+        let (blowup, initial_queries, pow_bits) = helper.zk_mask_params();
+        mono::canonical::prove_virtual_deferred_zk::<F, EF, H, P, R>(
+            trans,
+            plan,
+            evaluation_parameters,
+            coefficients,
+            blowup,
+            initial_queries,
+            pow_bits,
+            rng,
+        )
+        .map_err(convert)
+    }
+
+    fn verify_monomial_deferred(
+        trans: &mut Transcript<F>,
+        plan: &mono::Plan,
+        evaluation_parameters: &P,
+        coefficients: &[CanonicalVerifierOracle<'_, H::Output, P>],
+        helper: &P,
+        proof: &Self::DeferredMonomial,
+    ) -> Result<relation::DeferredClaims<F>, Error> {
+        let (blowup, initial_queries, pow_bits) = helper.zk_mask_params();
+        mono::canonical::verify_virtual_deferred_zk::<F, EF, H, P>(
+            trans,
+            plan,
+            evaluation_parameters,
+            coefficients,
+            blowup,
+            initial_queries,
+            pow_bits,
+            proof,
+        )
+        .map_err(convert)
+    }
+
+    fn decompose_pair_deferred<R: Rng + CryptoRng>(
+        trans: &mut Transcript<F>,
+        cfg: &decomp::Config,
+        sources: [&CanonicalProverOracle<'_, F, H, P>; 2],
+        borrow: &P,
+        helper: &P,
+        digits: [&[&CanonicalProverOracle<'_, F, H, P>]; 2],
+        borrow_layout: Option<&pcs::matrix_weighted::backend::LiftRowLayout>,
+        statistics: &mut crate::packed_extension_lookup::ProverStatistics,
+        rng: &mut R,
+    ) -> Result<
+        (
+            Self::DeferredDecomposition,
+            Vec<P::State>,
+            gkr_radix::DeferredPairClaims<F>,
+        ),
+        Error,
+    > {
+        gkr_radix::prove_pair_deferred_committed_zk_with_statistics::<F, EF, H, P, R>(
+            trans,
+            cfg,
+            sources,
+            borrow,
+            helper,
+            digits,
+            borrow_layout,
+            statistics,
+            rng,
+        )
+        .map_err(convert)
+    }
+
+    fn verify_decomposition_pair_deferred(
+        trans: &mut Transcript<F>,
+        cfg: &decomp::Config,
+        sources: [&CanonicalVerifierOracle<'_, H::Output, P>; 2],
+        borrow: &P,
+        helper: &P,
+        digits: [&[CanonicalVerifierOracle<'_, H::Output, P>]; 2],
+        proof: &Self::DeferredDecomposition,
+    ) -> Result<gkr_radix::DeferredPairClaims<F>, Error> {
+        gkr_radix::verify_pair_deferred_committed_zk::<F, EF, H, P>(
+            trans, cfg, sources, borrow, helper, digits, proof,
+        )
+        .map_err(convert)
+    }
+
+    fn deferred_key_switch<R: Rng + CryptoRng>(
+        trans: &mut Transcript<F>,
+        pp: &final_stage::Parameters<'_, P>,
+        key: &ks::canonical::ProverKey<F, H, P>,
+        acc: &[F],
+        a: &[F],
+        b: F,
+        coefficients: &[PackedTable<F>],
+        rng: &mut R,
+    ) -> Result<Self::DeferredKeySwitch, Error> {
+        gkr_key::prove_deferred_zk::<F, EF, H, P, R>(trans, pp, key, acc, a, b, coefficients, rng)
+            .map_err(convert)
+    }
+
+    fn verify_deferred_key_switch(
+        trans: &mut Transcript<F>,
+        pp: &final_stage::Parameters<'_, P>,
+        key: &ks::ExpectedKey<H::Output>,
+        acc: &[F],
+        a: &[F],
+        b: F,
+        proof: &Self::DeferredKeySwitch,
+    ) -> Result<(), Error> {
+        gkr_key::verify_deferred_zk::<F, EF, H, P>(trans, pp, key, acc, a, b, proof)
+            .map_err(convert)
+    }
+}

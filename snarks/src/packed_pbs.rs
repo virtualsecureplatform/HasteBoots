@@ -242,6 +242,7 @@ pub struct ProverStatistics {
     pub decomposition: Duration,
     pub accumulator: Duration,
     pub monomial: Duration,
+    pub role0_opening: Duration,
     pub key_switch: Duration,
 }
 /// Prove a complete NAND relation from a native witness (raw or padded trace).
@@ -857,21 +858,18 @@ fn witness<F: NTTField>(
     ),
     Error,
 > {
+    use rayon::prelude::*;
     let shape = acc::Shape::new(cfg.n, cfg.lwe).map_err(convert)?;
     let active = cfg.n * cfg.lwe;
     let half = cfg.n * shape.padded_rounds();
     let vars = (2 * half / width).ilog2() as usize;
-    let pad = |v: &[F]| -> Result<Vec<F>, Error> {
-        if v.len() != active && v.len() != half {
+    let pair = |a: &[F], b: &[F]| -> Result<PackedTable<F>, Error> {
+        if (a.len() != active && a.len() != half) || (b.len() != active && b.len() != half) {
             return Err(error("native active/padded source length"));
         }
-        let mut out = vec![F::zero(); half];
-        out[..active].copy_from_slice(&v[..active]);
-        Ok(out)
-    };
-    let pair = |a: &[F], b: &[F]| -> Result<PackedTable<F>, Error> {
-        let mut v = pad(a)?;
-        v.extend(pad(b)?);
+        let mut v = vec![F::zero(); 2 * half];
+        v[..active].copy_from_slice(&a[..active]);
+        v[half..half + active].copy_from_slice(&b[..active]);
         PackedTable::new(vars, width, v).map_err(convert)
     };
     let h = &trace.blind_rotation_trace.hadamard_trace;
@@ -884,42 +882,35 @@ fn witness<F: NTTField>(
     }
     let mut co = h
         .vec_hadamard
-        .iter()
+        .par_iter()
         .map(|h| pair(&h.bit.poly, &h.bit.poly))
         .collect::<Result<Vec<_>, _>>()?;
     co.push(pair(&h.sum_prod.poly.0, &h.sum_prod.poly.1)?);
     let a = &trace.blind_rotation_trace.acc_trace;
-    let acc = [
-        &a.input_acc.poly,
-        &a.monomial_times_acc.poly,
-        &a.external_product_input.poly,
-        &a.output_acc.poly,
-    ]
-    .iter()
-    .map(|(a, b)| pair(a, b))
-    .collect::<Result<Vec<_>, _>>()?;
+    let acc_pairs = [
+        (&a.input_acc.poly.0, &a.input_acc.poly.1),
+        (&a.monomial_times_acc.poly.0, &a.monomial_times_acc.poly.1),
+        (&a.external_product_input.poly.0, &a.external_product_input.poly.1),
+        (&a.output_acc.poly.0, &a.output_acc.poly.1),
+    ];
+    let acc = acc_pairs
+        .par_iter()
+        .map(|(x, y)| pair(x, y))
+        .collect::<Result<Vec<_>, _>>()?;
     let e = &acc[2];
     let input = vec![
-        PackedTable::new(
-            vars,
-            width,
-            e.values()[..half]
-                .iter()
-                .chain(&e.values()[..half])
-                .copied()
-                .collect(),
-        )
-        .map_err(convert)?,
-        PackedTable::new(
-            vars,
-            width,
-            e.values()[half..]
-                .iter()
-                .chain(&e.values()[half..])
-                .copied()
-                .collect(),
-        )
-        .map_err(convert)?,
+        {
+            let mut v = vec![F::zero(); 2 * half];
+            v[..active].copy_from_slice(&e.values()[..active]);
+            v[half..half + active].copy_from_slice(&e.values()[..active]);
+            PackedTable::new(vars, width, v).map_err(convert)?
+        },
+        {
+            let mut v = vec![F::zero(); 2 * half];
+            v[..active].copy_from_slice(&e.values()[half..half + active]);
+            v[half..half + active].copy_from_slice(&e.values()[half..half + active]);
+            PackedTable::new(vars, width, v).map_err(convert)?
+        },
     ];
     if a.final_acc.poly.0.len() != cfg.n || a.final_acc.poly.1.len() != cfg.n {
         return Err(error("native final accumulator length"));

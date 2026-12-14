@@ -151,7 +151,7 @@ where
     }
     let br = bk::canonical::prepare_grouped::<F, H, P, R>(pp.source, config.n, br, rng)
         .map_err(convert)?;
-    let ks = ks::canonical::preprocess::<F, H, P, R>(
+    let ks = ks::canonical::preprocess_grouped::<F, H, P, R>(
         pp.final_source,
         ks::Config::new::<F>(config.n, config.lwe, config.ks_bits, config.repetitions)
             .map_err(convert)?,
