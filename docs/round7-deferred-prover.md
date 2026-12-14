@@ -4496,8 +4496,8 @@ same directory.
 * `LiftGateFold.lean.in` discharges the linear, terminal and
   four-sample hypotheses for a field model of the prover.
   `linear_dot` evaluates the dense gate weights, including the
-  anchor. `built` derives the equality table from reverse
-  expansion. `folded` shows that adjacent pairs fix successive
+  anchor. `built` identifies the recursive even and odd
+  weights with the Boolean equality polynomial. `folded` shows that adjacent pairs fix successive
   low bits. `compressed` accounts for the repeated prefixes in
   the Boolean sum, leaving one entry per remaining suffix.
 
@@ -4507,6 +4507,22 @@ same directory.
   `evaluation` then proves the emitted masked cubic agrees with
   the line sum at those points. `replay` recovers the public
   round for either permitted raw representation of each word.
+
+* `LiftGateEquality.lean.in` verifies the extracted Rust
+  `build_eq_table`. The table starts with a single one. Step
+  `j` reads each old entry `v` once, appends `v * p[j]` and
+  replaces the old entry by `v - v * p[j]`. The new bit has
+  weight `2^j`. A table of `N` entries needs `N - 1` field
+  multiplications, down from `2 * (N - 1)`.
+
+  `inner` tracks the untouched entries between the updated
+  prefix and the appended weights. `exact_table` proves the
+  resulting vector equals the recursive specification for
+  every input point whose table fits in a machine word.
+  `GateEquality.online` identifies the initial equality row
+  of the gate fold history and the weights at the final
+  challenge point. These are equalities in the quartic field.
+  They allow different raw representatives of a field element.
 
 * `LiftGateOnline.lean.in` starts immediately after gamma_lin.
   `GateFold.causal` proves that later challenges cannot change
