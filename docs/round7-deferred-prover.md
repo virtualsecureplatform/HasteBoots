@@ -3968,9 +3968,8 @@ same directory.
   a fixed oracle. The simulator needs a fresh masked scalar and a
   fresh table. The permutation in `MaskedBatch.rerandomize` preserves
   their joint uniform law. This statement uses independent uniform
-  coins at the fixed prefix. Applying it jointly with the adaptive
-  commitment experiment still requires a coupling of that prefix
-  and the coins.
+  coins at the fixed prefix. The next result accounts for the
+  earlier commitment to the auxiliary pad.
 
   `cancel` recovers the prover's initial target by subtracting
   `sigma_otp` from the verifier's masked target. `exact_poly`
@@ -3995,6 +3994,51 @@ same directory.
   with nonconstant weights. Source hashes flag changes to the
   prover and verifier for review. Connecting the callbacks to the
   full Rust execution and covering later WHIR rounds remain open.
+* `LiftAuxRounds.lean.in` connects the adaptive auxiliary allocator
+  to the initial sumcheck. For the calibrated 32,768-word table,
+  `AuxRounds.shared_gold` bounds the difference in the probability
+  of either Boolean result by `q / |K|`. The Lean statement gives
+  the two inequalities on finite counts. The extra factor of
+  `|K|` on the real count accounts for the simulator's independent
+  scalar. With no leaf probes the two output distributions agree.
+
+  The real experiment commits the cleared tape with a random tail.
+  The policy sees the leaf labels, may consume successive slices,
+  read up to 106 blocks and make up to `q` explicit leaf probes.
+  At a successful stop the prover uses the next four words for the
+  mask claim pad. The slot and trial can select the masked claims,
+  witness rows, weights, eta request, challenge callbacks and test.
+  Aborts, unfinished eta draws and zero eta return false in both
+  experiments. The bound is unconditional with these conventions.
+  It does not bound the distance after conditioning on success.
+
+  `transfer` charges the leaf simulation once. In the simulated
+  experiment the auxiliary code uses a zero head and fresh tail.
+  For fixed simulator coins, `rotate` and `average` translate the
+  selected slot without changing the earlier allocation history.
+  This replaces the next scalar with a fresh uniform one, even at
+  an adaptively chosen offset. `equal` then permutes the scalar and
+  the independent sumcheck mask together. The resulting simulator
+  computes the combined pad, messages and folded state without
+  the witness rows.
+
+  `shared_same` lets the real eta sampler read a SHAKE world with
+  the very same auxiliary leaf table installed. `replay` follows
+  all reads of a completed scalar request and reconstructs its
+  receipt. The 120-byte leaf inputs are disjoint from the eta input.
+  No retry cap or independence of two copies of eta is needed.
+
+  The Rust test inverts the permutation for one witness, derives the
+  combined pad from the public masked claims and simulated table,
+  absorbs independently computed coefficients, and compares every
+  initial alpha with the verifier's challenges.
+
+  The prefix policy supplies the separate mask root before the
+  fresh table is drawn in this model. The real prover constructs
+  that root from its mask. A full proof still needs to couple that
+  commitment and the witness roots to the simulated transcript,
+  account for any further shared oracle reads by the callbacks,
+  and cover subsequent openings and rounds.
 * Both `scripts/check-hasteboots-lift-budget` and
   `scripts/check-hasteboots-whir-check` in FormalProof4FHE use
   `GoldQuarticProof.lean.in`. They extract the same four wide

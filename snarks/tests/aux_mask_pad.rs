@@ -272,29 +272,44 @@ fn adaptive_aux_prefix_keeps_prover_and_verifier_in_sync() {
         .unwrap();
     assert_eq!(eta, scalar[0]);
 
-    // Rebuild the combined row from the independent mask streams.
+    // Invert MaskedBatch.rerandomize for one witness. This constructs the
+    // coupled simulator coins for this particular real run.
+    assert!(!eta.is_zero());
+    let inv_eta = E::one() / eta;
     let mut streams: [StdRng; 4] = std::array::from_fn(|_| {
         let mut seed = [0; 32];
         seeds.fill_bytes(&mut seed);
         StdRng::from_seed(seed)
     });
-    let mut row: Vec<_> = state
+    let simulated_mask: Vec<_> = state
         .evals
         .iter()
         .map(|&v| {
             let words: [F; 4] = std::array::from_fn(|d| F::random(&mut streams[d]));
-            E::from_base(v) + eta * E::from_base_slice(&words)
+            let real_mask = E::from_base_slice(&words);
+            let coin = real_mask + inv_eta * E::from_base(v);
+            assert_eq!(coin - inv_eta * E::from_base(v), real_mask);
+            coin
         })
         .collect();
+    // From here the simulation uses only the masked claims, eta, public
+    // weights and the coupled coins. Compare the actual wire messages.
+    let mut row: Vec<_> = simulated_mask.iter().map(|&z| eta * z).collect();
+    let mut target = row
+        .iter()
+        .zip(&weights)
+        .fold(E::zero(), |s, (&f, &w)| s + f * w);
+    let simulated_offset = (masked[0] + eta * mask.mask_claim - target).canonicalized();
+    assert_eq!(simulated_offset, sigma);
+    let mut replay_alphas = Vec::new();
     let fold = |v: &[E], alpha: E| -> Vec<E> {
         v.chunks_exact(2)
             .map(|a| a[0] + alpha * (a[1] - a[0]))
             .collect()
     };
     let mut w = weights.clone();
-    let mut target = masked[0] + eta * mask.mask_claim - sigma;
     native
-        .append_message(b"WHIR shared ZK blinded sigma_otp v1", &sigma)
+        .append_message(b"WHIR shared ZK blinded sigma_otp v1", &simulated_offset)
         .unwrap();
     assert_eq!(proof.initial_sumcheck.len(), params.folding_factors[0]);
     for (step, poly) in proof.initial_sumcheck.iter().enumerate() {
@@ -308,16 +323,18 @@ fn adaptive_aux_prefix_keeps_prover_and_verifier_in_sync() {
             coeffs[1] += f[0] * dg + df * g[0];
             coeffs[2] += df * dg;
         }
+        let coeffs = coeffs.map(Field::canonicalized);
         assert_eq!(coeffs, [poly.c0, poly.c1, poly.c2]);
         assert_eq!(poly.boolean_sum(), target);
         native
-            .append_message(b"WHIR sumcheck poly v1", &(0u64, step as u64, poly))
+            .append_message(b"WHIR sumcheck poly v1", &(0u64, step as u64, coeffs))
             .unwrap();
         native.append_bytes(b"typed request kind", b"scalar");
         let alpha = native
             .challenge_extension::<F, E>(b"WHIR sumcheck alpha v1", 1)
             .unwrap()[0];
-        target = poly.eval(alpha);
+        replay_alphas.push(alpha);
+        target = coeffs[0] + alpha * (coeffs[1] + alpha * coeffs[2]);
         row = fold(&row, alpha);
         w = fold(&w, alpha);
         assert_eq!(
@@ -332,7 +349,10 @@ fn adaptive_aux_prefix_keeps_prover_and_verifier_in_sync() {
         &masked,
         sigma,
         &proof,
-        |alphas| Ok(alphas.iter().fold(weights.clone(), |v, &a| fold(&v, a))),
+        |alphas| {
+            assert!(alphas.starts_with(&replay_alphas));
+            Ok(alphas.iter().fold(weights.clone(), |v, &a| fold(&v, a)))
+        },
     )
     .unwrap();
     assert_eq!(checked, eta);
