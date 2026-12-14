@@ -450,6 +450,41 @@ where
     }
 }
 
+#[inline]
+fn gate_prefix<T>(xs: &mut [T]) -> &mut [T] {
+    let half = xs.len() / 2;
+    &mut xs[..half]
+}
+
+// The next round sees only the folded half of each buffer.
+#[inline]
+fn gate_step<'a, T>(
+    eq: &'a mut [T],
+    a: &'a mut [T],
+    b: &'a mut [T],
+    tc: &'a mut [T],
+    rc: &'a mut [T],
+    z: T,
+) -> (
+    &'a mut [T],
+    &'a mut [T],
+    &'a mut [T],
+    &'a mut [T],
+    &'a mut [T],
+)
+where
+    T: Copy + core::ops::Add<Output = T> + core::ops::Sub<Output = T> + core::ops::Mul<Output = T>,
+{
+    fold_gate_tables(eq, a, b, tc, rc, z);
+    (
+        gate_prefix(eq),
+        gate_prefix(a),
+        gate_prefix(b),
+        gate_prefix(tc),
+        gate_prefix(rc),
+    )
+}
+
 #[test]
 fn borrowed_masks_share_storage_and_reject_overflow() {
     use algebra::{Goldilocks as F, GoldilocksExtension4 as E};
@@ -543,14 +578,17 @@ fn gate_samples_and_folds_match_out_of_place_evaluation() {
             let masked = mask.0 + x * (mask.1 + x * (mask.2 + x * mask.3));
             assert_eq!(c0 + x * (c1 + x * (c2 + x * c3)), expected + rho * masked);
         }
-        fold_gate_tables(eq, a, b, tc, rc, z);
+        let (e, l, r, c, p) = gate_step(eq, a, b, tc, rc, z);
+        for (live, old) in [e, l, r, c, p].into_iter().zip(&before) {
+            assert_eq!(live.len(), old.len() / 2);
+            for (&out, pair) in live.iter().zip(old.chunks_exact(2)) {
+                assert_eq!(out, (E::one() - z) * pair[0] + z * pair[1]);
+            }
+        }
         for (row, old) in rows.iter_mut().zip(before) {
             let half = old.len() / 2;
             assert_eq!(row[half..], old[half..]);
             row.truncate(half);
-            for (&out, pair) in row.iter().zip(old.chunks_exact(2)) {
-                assert_eq!(out, (E::one() - z) * pair[0] + z * pair[1]);
-            }
         }
         round += 1;
     }
@@ -986,10 +1024,11 @@ where
             return Err(err("AuxZkBatch degenerate zero rho_gate"));
         }
         let mut eq_tbl = build_eq_table(&r_gate);
-        let mut cur_a = a_vals;
-        let mut cur_b = b_vals;
-        let mut cur_tc = tilde_c_vals;
-        let mut cur_rc = r_c_vals;
+        let mut eq = eq_tbl.as_mut_slice();
+        let mut cur_a = a_vals.as_mut_slice();
+        let mut cur_b = b_vals.as_mut_slice();
+        let mut cur_tc = tilde_c_vals.as_mut_slice();
+        let mut cur_rc = r_c_vals.as_mut_slice();
 
         let mut mask_prefix = gate_mask.c0;
         let mut mask_suffix = gate_suffix(&gate_mask.terms, EF::zero());
@@ -1000,8 +1039,7 @@ where
         let three = EF::one() + EF::one() + EF::one();
         let inv6 = (three + three).inv();
         for round in 0..gate_vars {
-            let half = cur_a.len() / 2;
-            let evals = gate_samples(&eq_tbl, &cur_a, &cur_b, &cur_tc, &cur_rc, EF::zero());
+            let evals = gate_samples(eq, cur_a, cur_b, cur_tc, cur_rc, EF::zero());
             let term = gate_mask.terms[round];
             mask_suffix = gate_remove(mask_suffix, term);
             let mp = gate_mask.round_poly(round, mask_prefix, mask_suffix);
@@ -1015,19 +1053,7 @@ where
             mask_prefix = gate_advance(mask_prefix, term, z_r);
             gate_sumcheck.push(emitted);
             z_gate.push(z_r);
-            fold_gate_tables(
-                &mut eq_tbl,
-                &mut cur_a,
-                &mut cur_b,
-                &mut cur_tc,
-                &mut cur_rc,
-                z_r,
-            );
-            eq_tbl.truncate(half);
-            cur_a.truncate(half);
-            cur_b.truncate(half);
-            cur_tc.truncate(half);
-            cur_rc.truncate(half);
+            (eq, cur_a, cur_b, cur_tc, cur_rc) = gate_step(eq, cur_a, cur_b, cur_tc, cur_rc, z_r);
         }
         let gate_terminal = [cur_a[0], cur_b[0], cur_tc[0], cur_rc[0]];
         child.append_message(b"AuxZkBatch gate terminal v1", &gate_terminal);
