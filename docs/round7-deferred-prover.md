@@ -3278,10 +3278,19 @@ same directory.
   of equal-length buffers. Linearity lets the common prefix run once
   on their sum. The model assumes square matrices, correctly sized
   active slices, a positive width and a final length that fits in
-  `usize`. The pinned Rust wrapper still supplies the query/value
-  pairing, gamma powers, total claim, buffer slicing and swaps,
-  matrix equality and final padding. The proof models these loops
-  around the extracted row operations.
+  `usize`.
+* `LiftQuerySeed.lean.in` verifies the extracted `batch_seed_into`
+  loop used by both branches. The helper writes the current power
+  before advancing it and scales each claim term by its base-field
+  value. `prepare_exact` carries the power and claim across query
+  boundaries. `QuerySeed.build_exact` connects these rows to the
+  batching theorem and identifies the decoded claim with
+  `sum_i gamma^i * values[i]` over the flattened query-major values,
+  starting at exponent zero. It assumes one width-sized value row
+  per query. The model uses quartic field multiplication for the
+  power update and arbitrary initial scratch contents. The Rust
+  wrapper still supplies query/value pairing, closure bindings,
+  buffer slicing and swaps, matrix equality and final padding.
 
 Run `cargo test --locked -p pcs --lib whir::tests` in HasteBoots to
 compare the Rust paths on all four coordinates and check the adjoint
@@ -3295,7 +3304,9 @@ each cutoff. It also covers empty buffers.
 The batched regression checks every shared length for six matrices,
 including a final query that shortens the prefix. It compares the
 weights and claim with independent dense expansions using a single
-sequence of gamma powers across queries.
+sequence of gamma powers across queries. It tests zero, one and a
+non-base challenge and computes reference claim terms by embedding
+the value before multiplying in the extension.
 The scratch regression checks the degree-three and degree-four
 extensions with lazy words and a distinct rotation per coordinate.
 Run `cargo test --locked -p algebra --lib goldilocks_ntt` to check

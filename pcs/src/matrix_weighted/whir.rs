@@ -809,6 +809,18 @@ where
             expand_extension_rows(pair, w, cells, src, dst);
         };
 
+        let seed = |values: &[F], dst: &mut [E], power: E, claim: E| {
+            batch_seed_into(
+                values,
+                &mut dst[..w],
+                power,
+                claim,
+                gamma,
+                |x, c| x * c,
+                |x, y| x + y,
+                |x, y| x * y,
+            )
+        };
         let mut total_claim = E::zero();
         let mut gamma_pow = E::one();
         let suffix_cells = 1usize << (target_logical_vars - common_prefix);
@@ -817,11 +829,7 @@ where
 
         // Expand each query over its unshared suffix and sum into `acc_buf` (size `suffix_cells * w`).
         if queries.len() == 1 {
-            for (l, &v) in values[0].iter().enumerate() {
-                buf_a[l] = gamma_pow;
-                total_claim += gamma_pow * E::from_base(v);
-                gamma_pow *= gamma;
-            }
+            (_, total_claim) = seed(&values[0], &mut buf_a, gamma_pow, total_claim);
             let mut cur_cells = 1usize;
             for pair in queries[0].iter().rev() {
                 expand_step(
@@ -837,11 +845,7 @@ where
         } else {
             let mut acc_buf = vec![E::zero(); suffix_cells * w];
             for (query, value) in queries.iter().zip(values) {
-                for (l, &v) in value.iter().enumerate() {
-                    buf_a[l] = gamma_pow;
-                    total_claim += gamma_pow * E::from_base(v);
-                    gamma_pow *= gamma;
-                }
+                (gamma_pow, total_claim) = seed(value, &mut buf_a, gamma_pow, total_claim);
                 let mut cur_cells = 1usize;
                 for pair in query[common_prefix..].iter().rev() {
                     expand_step(
@@ -5008,6 +5012,27 @@ fn extension_side_into<F: Copy, E: Copy, M: Fn(E, F) -> E, A: Fn(E, E) -> E>(
 }
 
 #[inline]
+fn batch_seed_into<F: Copy, E: Copy, S: Fn(E, F) -> E, A: Fn(E, E) -> E, M: Fn(E, E) -> E>(
+    values: &[F],
+    dst: &mut [E],
+    mut power: E,
+    mut claim: E,
+    gamma: E,
+    scale: S,
+    add: A,
+    mul: M,
+) -> (E, E) {
+    let mut i = 0;
+    while i < values.len() {
+        dst[i] = power;
+        claim = add(claim, scale(power, values[i]));
+        power = mul(power, gamma);
+        i += 1;
+    }
+    (power, claim)
+}
+
+#[inline]
 fn extension_pair_into<F: Copy, E: Copy, M: Fn(E, F) -> E + Copy, A: Fn(E, E) -> E + Copy>(
     row: &[E],
     sides: (ExtensionSide<'_, F>, ExtensionSide<'_, F>),
@@ -6168,7 +6193,6 @@ mod tests {
 
         let (logical, w) = (6usize, 4usize);
         let params = Parameters::<F, E>::new(logical, w, 4, 32).unwrap();
-        let gamma = E::from_base_fn(|d| F::new(17 + 71 * d as u64));
         let first: Vec<_> = (0..logical).map(|i| random_pair(w, i as u64 + 70)).collect();
         let total = logical + w.ilog2() as usize;
         for prefix in 0..=logical {
@@ -6178,7 +6202,14 @@ mod tests {
             }
             // The last query can shorten the prefix found for the first two.
             let batch = [first.as_slice(), first.as_slice(), other.as_slice()];
-            for count in [0, 1, 3] {
+            let challenge = E::from_base_fn(|d| F::new(17 + 71 * d as u64));
+            for (count, gamma) in [
+                (0, challenge),
+                (1, challenge),
+                (3, challenge),
+                (3, E::zero()),
+                (3, E::one()),
+            ] {
                 let queries = &batch[..count];
                 let values: Vec<Vec<_>> = (0..count)
                     .map(|i| (0..w).map(|j| F::new((1 + i * w + j) as u64)).collect())
@@ -6190,7 +6221,7 @@ mod tests {
                     let mut rows = Vec::new();
                     for &v in value {
                         rows.push(power);
-                        claim += power * v;
+                        claim += power * E::from_base(v);
                         power *= gamma;
                     }
                     for pair in query.iter().rev() {
