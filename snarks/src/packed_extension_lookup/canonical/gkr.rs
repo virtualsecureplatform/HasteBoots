@@ -2587,6 +2587,33 @@ pub mod zk {
         pub terms: Vec<[EF; 3]>,
     }
 
+    // Keep the preceding power for the suffix. With no variables left its weight is zero.
+    fn mask_round<T>(
+        mut rem: usize,
+        prefix: T,
+        suffix: T,
+        term: [T; 3],
+        zero: T,
+        one: T,
+    ) -> (T, T, T, T)
+    where
+        T: Copy + core::ops::Add<Output = T> + core::ops::Mul<Output = T>,
+    {
+        let mut full = one;
+        let mut half = zero;
+        while rem != 0 {
+            half = full;
+            full = full + full;
+            rem -= 1;
+        }
+        (
+            full * prefix + half * suffix,
+            full * term[0],
+            full * term[1],
+            full * term[2],
+        )
+    }
+
     impl<EF: Field> ZkLayerMask<EF> {
         /// Sample a fresh uniform random separable degree-3 mask over `EF`.
         pub fn random<F: NTTField, R: Rng + CryptoRng>(num_vars: usize, rng: &mut R) -> Self
@@ -2618,25 +2645,19 @@ pub mod zk {
             two_pow_k * self.c0 + two_pow_km1 * sum_terms
         }
 
-        /// Exact `O(1)` univariate cubic contribution of `g` at sumcheck round `round`,
+        /// Exact univariate cubic contribution of `g` at sumcheck round `round`,
         /// given `prefix_eval = c0 + sum_{j < round} (a_j r_j + b_j r_j^2 + d_j r_j^3)`
         /// and `suffix_sum = sum_{j > round} (a_j + b_j + d_j)`.
         pub fn round_poly(&self, round: usize, prefix_eval: EF, suffix_sum: EF) -> CubicPoly<EF> {
-            let k = self.terms.len();
-            let rem = k - 1 - round;
-            let scale_full = pow2_ef::<EF>(rem);
-            let scale_half = if rem == 0 {
-                EF::zero()
-            } else {
-                pow2_ef::<EF>(rem - 1)
-            };
-            let [a, b, d] = self.terms[round];
-            CubicPoly {
-                c0: scale_full * prefix_eval + scale_half * suffix_sum,
-                c1: scale_full * a,
-                c2: scale_full * b,
-                c3: scale_full * d,
-            }
+            let (c0, c1, c2, c3) = mask_round(
+                self.terms.len() - 1 - round,
+                prefix_eval,
+                suffix_sum,
+                self.terms[round],
+                EF::zero(),
+                EF::one(),
+            );
+            CubicPoly { c0, c1, c2, c3 }
         }
 
         /// Evaluate `g(point)` in `O(k)` field operations.
@@ -3024,7 +3045,7 @@ pub mod zk {
                 })
                 .collect();
 
-            // Verify every layer's closed-form O(1) round_poly satisfies exact sumcheck recurrence!
+            // Verify every layer's closed-form round_poly satisfies exact sumcheck recurrence!
             for (mask, pt) in masks.iter().zip(&points) {
                 let mut claim = mask.hypercube_sum();
                 let mut prefix_eval = mask.c0;
