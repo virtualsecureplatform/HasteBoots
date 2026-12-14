@@ -3,6 +3,7 @@
 //! Backend choice and parameters are trusted caller inputs, never proof metadata.
 use super::{BatchOpening, Commitment, Opening, Parameters, State, masked_polyfrim};
 use crate::utils::{code::RowCode, hash::Hash};
+pub use crate::whir::LiftRowLayout;
 use algebra::{
     AbstractExtensionField, NTTField, PrimeField,
     matrix_weighted::{MatrixPair, PackedTable},
@@ -10,6 +11,34 @@ use algebra::{
 use helper::Transcript;
 use rand::{CryptoRng, Rng};
 use serde::Serialize;
+
+/// One deferred stage's matrix-weighted evaluation claims against a subset of
+/// a deduplicated table registry sharing one `CanonicalPcs` parameter set.
+#[derive(Clone, Debug)]
+pub struct DeferredStageClaim<F: PrimeField> {
+    /// Distinct indices into the deduplicated `roots` / `states` slice for this stage.
+    pub table_indices: Vec<usize>,
+    /// Shared ordered matrix-weighted queries for this stage.
+    pub queries: Vec<Vec<MatrixPair<F>>>,
+    /// Claimed responses: `values_per_table[pos][q_idx]` (length `width`) for
+    /// `table_indices[pos]` at `queries[q_idx]`.
+    pub values_per_table: Vec<Vec<Vec<F>>>,
+    /// Optional Virtual-NTT polynomial block size `N` (`None` = direct evaluation of committed
+    /// tables; `Some(N)` = evaluate `(I ⊗ NTT_N) * table` virtually by folding `NTT_N^T` into
+    /// the PCS weight vector, eliminating NTT commitments and `packed_ntt` sub-proofs).
+    pub ntt_poly_size: Option<usize>,
+}
+
+/// Linear OTP constraint emitted by a blinded deferred PCS opening (`z_IP = 0` full-transcript HVZK):
+/// enforces `sum_{(aux_idx, coeff_ef)} coeff_ef * aux_mask[aux_idx] == rhs_ef` where each
+/// extension-field scalar is represented in canonical base-field basis coordinates `[F; D]`.
+#[derive(Clone, Debug)]
+pub struct BlindedLinearCheck<F> {
+    /// Sparse `(aux_mask_base_index, coeff_in_ext_coords)` terms.
+    pub terms: Vec<(usize, Vec<F>)>,
+    /// Target RHS in extension-field basis coordinates.
+    pub rhs: Vec<F>,
+}
 
 /// Canonical table commitments and ordered terminal authentication.
 /// Implementations must bind the complete parameter context and expected root.
@@ -42,6 +71,12 @@ pub trait CanonicalPcs<F: PrimeField, H: Hash + Send + Sync> {
     fn num_vars(&self) -> usize;
     /// Original consecutive lane count.
     fn width(&self) -> usize;
+    /// Security-matched `(blowup, initial_queries, pow_bits)` for auxiliary ZK mask
+    /// WHIR openings (inherits active classical / PQ-128 profile parameters instead of
+    /// hardcoding classical-only query counts).
+    fn zk_mask_params(&self) -> (usize, usize, usize) {
+        (4, 124, 0)
+    }
     /// Declared per-source opening lifetime, if this backend bounds reuse.
     /// None means the backend does not expose a finite opening limit.
     fn opening_limit(&self) -> Option<usize> {
@@ -149,6 +184,109 @@ pub trait CanonicalPcs<F: PrimeField, H: Hash + Send + Sync> {
         values_per_root: &[Vec<Vec<F>>],
         proof: &Self::MultiRootProof,
     ) -> Result<(), Self::Error>;
+    /// Commit a group of tables using optional per-table public `LiftRowLayout` templates
+    /// (allowing LiftWHIR backends to store only unique non-zero physical rows).
+    /// Non-lifted backends default to `commit_group`.
+    fn commit_group_with_layouts<R: Rng + CryptoRng>(
+        &self,
+        tables: &[PackedTable<F>],
+        _layouts: &[LiftRowLayout],
+        rng: &mut R,
+    ) -> Result<(Vec<Commitment<H::Output>>, Vec<Self::State>), Self::Error> {
+        self.commit_group(tables, rng)
+    }
+    /// Commit an owned group of tables using public `LiftRowLayout` templates,
+    /// canonicalizing in place to avoid cloning full witness tables during commit.
+    fn commit_group_with_layouts_owned<R: Rng + CryptoRng>(
+        &self,
+        tables: Vec<PackedTable<F>>,
+        layouts: &[LiftRowLayout],
+        rng: &mut R,
+    ) -> Result<(Vec<Commitment<H::Output>>, Vec<Self::State>), Self::Error> {
+        self.commit_group_with_layouts(&tables, layouts, rng)
+    }
+    /// Number of LiftWHIR logical rows (`2^{lift_vars}`), or `None` for non-lifted backends.
+    fn lift_logical_rows(&self) -> Option<usize> {
+        None
+    }
+    /// Authenticate multiple deferred query stages across a deduplicated list of commitments
+    /// sharing `self` in ONE single opening proof (folding stage weights via Schwartz-Zippel `beta`).
+    fn open_deferred_multi_root(
+        &self,
+        _t: &mut Transcript<F>,
+        _roots: &[&Commitment<H::Output>],
+        _states: &[&Self::State],
+        _stages: &[DeferredStageClaim<F>],
+    ) -> Result<Self::MultiRootProof, Self::Error> {
+        panic!("open_deferred_multi_root is only implemented for WHIR/LiftWHIR backends")
+    }
+    /// Authenticate multiple deferred query stages with explicit per-table `LiftRowLayout` templates.
+    fn open_deferred_multi_root_with_layouts(
+        &self,
+        t: &mut Transcript<F>,
+        roots: &[&Commitment<H::Output>],
+        states: &[&Self::State],
+        stages: &[DeferredStageClaim<F>],
+        _layouts: &[LiftRowLayout],
+    ) -> Result<Self::MultiRootProof, Self::Error> {
+        self.open_deferred_multi_root(t, roots, states, stages)
+    }
+    /// Verify multiple deferred query stages across a deduplicated list of commitments
+    /// sharing `self` in ONE single opening proof.
+    fn verify_deferred_multi_root(
+        &self,
+        _t: &mut Transcript<F>,
+        _roots: &[&Commitment<H::Output>],
+        _stages: &[DeferredStageClaim<F>],
+        _proof: &Self::MultiRootProof,
+    ) -> Result<(), Self::Error> {
+        panic!("verify_deferred_multi_root is only implemented for WHIR/LiftWHIR backends")
+    }
+    /// Verify multiple deferred query stages with explicit per-table `LiftRowLayout` templates.
+    fn verify_deferred_multi_root_with_layouts(
+        &self,
+        t: &mut Transcript<F>,
+        roots: &[&Commitment<H::Output>],
+        stages: &[DeferredStageClaim<F>],
+        _layouts: &[LiftRowLayout],
+        proof: &Self::MultiRootProof,
+    ) -> Result<(), Self::Error> {
+        self.verify_deferred_multi_root(t, roots, stages, proof)
+    }
+    /// OTP-blinded HVZK (`z_IP = 0`) variant of `open_deferred_multi_root_with_layouts`:
+    /// blinds `row_evals`, `cross_evals`, and the opening mask claim using OTPs allocated from
+    /// `alloc_otp`, absorbing `masked_stages` in the transcript and returning the proof plus
+    /// exact linear OTP checks to verify against the upfront `aux_mask` commitment.
+    #[allow(clippy::too_many_arguments)]
+    fn open_deferred_multi_root_blinded(
+        &self,
+        _t: &mut Transcript<F>,
+        _roots: &[&Commitment<H::Output>],
+        _states: &[&Self::State],
+        _real_stages: &[DeferredStageClaim<F>],
+        _masked_stages: &[DeferredStageClaim<F>],
+        _stage_value_otp_offsets: &[Vec<Vec<usize>>],
+        _stage_value_otps: &[Vec<Vec<Vec<F>>>],
+        _layouts: Option<&[LiftRowLayout]>,
+        _alloc_otp: &mut dyn FnMut(usize) -> Result<(usize, Vec<F>), String>,
+    ) -> Result<(Self::MultiRootProof, Vec<BlindedLinearCheck<F>>), Self::Error> {
+        panic!("open_deferred_multi_root_blinded is only implemented for WHIR/LiftWHIR backends")
+    }
+    /// Verify an OTP-blinded HVZK (`z_IP = 0`) deferred multi-root opening against `masked_stages`,
+    /// returning the exact linear OTP checks to verify against the upfront `aux_mask` commitment.
+    #[allow(clippy::too_many_arguments)]
+    fn verify_deferred_multi_root_blinded(
+        &self,
+        _t: &mut Transcript<F>,
+        _roots: &[&Commitment<H::Output>],
+        _masked_stages: &[DeferredStageClaim<F>],
+        _stage_value_otp_offsets: &[Vec<Vec<usize>>],
+        _layouts: Option<&[LiftRowLayout]>,
+        _proof: &Self::MultiRootProof,
+        _alloc_otp_offset: &mut dyn FnMut(usize) -> Result<usize, String>,
+    ) -> Result<Vec<BlindedLinearCheck<F>>, Self::Error> {
+        panic!("verify_deferred_multi_root_blinded is only implemented for WHIR/LiftWHIR backends")
+    }
 }
 impl<F, H, C> CanonicalPcs<F, H> for Parameters<C>
 where

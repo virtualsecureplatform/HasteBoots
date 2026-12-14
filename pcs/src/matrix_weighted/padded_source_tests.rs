@@ -1,6 +1,6 @@
 //! Authentic RS columns with forbidden padded coefficients must still reject.
 use super::*;
-use algebra::{Field, matrix_weighted::Matrix};
+use algebra::matrix_weighted::Matrix;
 use sha2::Sha512;
 
 fn check<F: NTTField + Serialize + for<'de> Deserialize<'de>>(width: usize, block: usize) {
