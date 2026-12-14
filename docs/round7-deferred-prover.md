@@ -3385,11 +3385,12 @@ same directory.
   restores the original draw order, including repetitions.
   `all_count` sums over the earlier random words.
 
-  The result assumes successful modeled setup and root checks,
-  a domain covering the table, and the encoder's load, padding
-  and transform contracts. The staged FFT used by Rust must still
-  realize the modeled DIF output. The source checks track this
-  dispatch, block slicing and the seeded `StdRng` path.
+  The generic result assumes successful modeled setup and root
+  checks, a domain covering the table, and the encoder's load and
+  transform contracts. `ofPass` supplies the FFT contract from the
+  extracted DIF driver. The staged implementation is covered below.
+  The source checks track dispatch, block slicing and the seeded
+  `StdRng` path.
 * `LiftAdaptiveBlocks.lean.in` extends this result to an observer
   who chooses each first-oracle block after seeing the previous
   replies. The observer can use independent coins and repeat
@@ -3419,6 +3420,29 @@ same directory.
   These results cover block values alone. They exclude Merkle
   roots and paths, other rounds and any transcript inputs that
   depend on the witness or random suffix beyond the replies.
+* `LiftStagedFFT.lean.in` supplies a Goldilocks encoder for the
+  adaptive proof. `execute` loads the table and suffix, calls
+  the extracted Möbius stage loop, zero-pads the coefficients
+  and computes one codeword before answering any block queries.
+  `simulator` proves equal acceptance counts with an all-zero
+  table using this computation. It requires the modeled setup,
+  an accepted root and matching message and domain lengths.
+
+  `step_exact` shows that skipping a zero right half preserves
+  the butterfly result and establishes the active prefix for
+  both children. `twiddle_exact` covers the power progression
+  starting at one and the restart at each 2048-word chunk.
+  `run_exact` follows the squared root down the tree. It covers
+  the break below length 128, the small DIF fallback and the
+  cached serial driver for any plan lookup. `execute_exact`
+  relates the returned blocks to the adaptive proof's reader.
+
+  The model uses snapshots of disjoint chunks, field arithmetic
+  for the upper stages and canonical words at the serial boundary.
+  Rust scheduling, word representations at that boundary, and
+  the concrete SIMD and cache dispatch still require correspondence
+  with the model. The Rust test `staged_fft_prefix_and_chunk_boundaries`
+  compares those paths with the reference DIF output.
 * Both `scripts/check-hasteboots-lift-budget` and
   `scripts/check-hasteboots-whir-check` in FormalProof4FHE use
   `GoldQuarticProof.lean.in`. They extract the same four wide
