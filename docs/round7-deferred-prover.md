@@ -3540,15 +3540,47 @@ same directory.
   The result holds for every choice of that independent table.
   `WireLeaf.gold` preserves the same query budget and seeded bound.
 
-  This covers one plain commitment at a fixed context and round.
-  The grouped and mask changes share the normalization routine,
-  but their joint hiding is outside this theorem. The proof still
-  relies on the FFT correspondence, ordered chunk writeback and
-  the source bindings for serialization and hashing. The Rust test
-  `plain_codewords_have_unique_wire_bytes` checks both serial and
-  parallel normalization, equivalent input representatives, direct
-  byte access and agreement between scalar and eight-way hashing.
-  Other rounds and full transcript hiding remain open.
+  This theorem covers one plain commitment at a fixed context and
+  round. The proof still relies on the FFT correspondence, ordered
+  chunk writeback and the source bindings for serialization and
+  hashing. The Rust test `plain_codewords_have_unique_wire_bytes`
+  checks both serial and parallel normalization, equivalent input
+  representatives, direct byte access and agreement between scalar
+  and eight-way hashing.
+* `LiftGroupLeaf.lean.in` covers one joint plain WHIR tree at
+  round zero. Each opening reveals the same address in every row.
+  `count` factors the number of tapes compatible with an opening
+  history into the product of the row counts. `joint` proves that
+  uniformity at a fresh address survives this grouping. The proof
+  uses a separate uniform suffix for each row. Reusing the same
+  suffix across tables would invalidate the counting argument.
+
+  For `G` rows of `b` elements per block, `GroupLeaf.gold` bounds
+  the probability of either Boolean outcome by its probability
+  with zero witness tables, plus `q / |K|^(G*b)` and one joint
+  sampler advantage. Here `q` counts public hash queries. The
+  observer has the tree view and may interleave hash queries and
+  openings. It can compute the public slot roots from the common
+  root and the slot metadata. `seeded` compares independent
+  uniform seeds of 32 bytes each against independent uniform
+  field tapes. The concrete assumption covers this joint test
+  and the parent RNG that supplies the seeds.
+
+  The serial encoder uses `SparseFFT.evaluation` with a zero-padded
+  input buffer and any cache schedule. `serialized` concatenates
+  the canonical blocks in table order. For groups of size two or
+  more, `frame_inj` distinguishes address and payload pairs for
+  a fixed group shape and context, with addresses fitting in 64
+  bits. The `WHG1` frame has one total element count. Its tag
+  separates it from `WHB1` singleton leaves and internal nodes.
+  The Rust test `plain_group_suffixes_and_leaf_bytes_follow_table_order`
+  reconstructs every suffix, the next parent RNG word and every
+  leaf digest for a three-table commitment.
+
+  The bound applies to one group. Separate trees with the same
+  context and shape can query the same hash entries. Joint hiding
+  across those trees, mask commitments, other rounds and the full
+  transcript require further arguments.
 * Both `scripts/check-hasteboots-lift-budget` and
   `scripts/check-hasteboots-whir-check` in FormalProof4FHE use
   `GoldQuarticProof.lean.in`. They extract the same four wide

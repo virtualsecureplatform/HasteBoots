@@ -5438,6 +5438,66 @@ mod tests {
     }
 
     #[test]
+    fn plain_group_suffixes_and_leaf_bytes_follow_table_order() {
+        use rand::RngCore;
+
+        let params = Parameters::<F, E>::new(5, 2, 4, 8)
+            .unwrap()
+            .with_zk_blinding(true)
+            .unwrap();
+        let InnerParams::Plain(p) = &params.inner else {
+            panic!("expected plain WHIR");
+        };
+        let tables: Vec<_> = (0..3)
+            .map(|i| PackedTable::new(5, 2, vec![F::new(13 + i); 64]).unwrap())
+            .collect();
+        let mut rng = StdRng::seed_from_u64(103);
+        let mut reference = rng.clone();
+        let (_, states) = params
+            .commit_group_with_rng::<Sha512, _>(&tables, Some(&mut rng))
+            .unwrap();
+        assert_eq!(states.len(), tables.len());
+        let rows: Vec<_> = states
+            .iter()
+            .map(|s| match &s.inner {
+                InnerState::Plain(row) => row,
+                _ => panic!("expected plain row"),
+            })
+            .collect();
+        for (i, row) in rows.iter().enumerate() {
+            assert_eq!(row.group_index as usize, i);
+            assert_eq!(row.group_size as usize, rows.len());
+            assert!(std::sync::Arc::ptr_eq(&rows[0].tree, &row.tree));
+            assert_eq!(&row.evals[..64], tables[i].values());
+            assert_eq!(row.evals.len(), 1 << p.num_vars);
+            let mut seed = [0u8; 32];
+            reference.fill_bytes(&mut seed);
+            let mut sampler = StdRng::from_seed(seed);
+            for x in &row.evals[64..] {
+                assert_eq!(*x, F::random(&mut sampler));
+            }
+        }
+        assert_eq!(rng.next_u64(), reference.next_u64());
+        let block = 1 << p.folding_factors[0];
+        let leaves = rows[0].codeword.len() / block;
+        assert!(leaves >= 8 && leaves % 8 == 0);
+        for i in 0..leaves {
+            let mut frame = b"WHG1".to_vec();
+            frame.extend_from_slice(p.context::<Sha512>().as_ref());
+            frame.extend_from_slice(&(i as u64).to_le_bytes());
+            frame.extend_from_slice(&((rows.len() * block) as u64).to_le_bytes());
+            for row in &rows {
+                for x in &row.codeword[i * block..(i + 1) * block] {
+                    frame.extend_from_slice(&x.value().to_le_bytes());
+                }
+            }
+            let mut h = Sha512::new();
+            h.update_hash_value(&frame);
+            assert_eq!(rows[0].tree.tree[i], h.output_reset());
+        }
+    }
+
+    #[test]
     fn lift_budget_matches_wide_arithmetic() {
         let cap = 1u64 << 48;
         for r in [1, 2, 186, cap / 4, cap / 4 + 1, cap, cap + 1] {
