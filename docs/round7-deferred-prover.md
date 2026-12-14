@@ -4574,12 +4574,33 @@ same directory.
   these coefficients agree with every gate message in a
   successful transcript run.
 
+* `LiftMaskRead.lean.in` starts with a raw Goldilocks table
+  whose usable prefix represents the auxiliary memory. The
+  table may contain lazy representatives. `copy` checks that
+  binomial extension decoding retains the four raw words in
+  order. `wrong_width` proves that any other length takes
+  the panic branch. Rust copies directly into a fixed array
+  without allocating a temporary vector per word.
+
+  `exact_decode` checks the extracted `decode_mask` loop at any
+  valid starting offset, including a mask with zero triples.
+  Gate and GKR masks use the same decoder. `window` uses the
+  gate allocation bound to prove that `reserve_aux` succeeds
+  at the circuit offset. The decoder reads the constant and
+  every triple from the selected slice and consumes exactly
+  `4 * (1 + 3 * k)` base words. `MaskRead.online` identifies
+  those outputs with the inputs of `GateMaskRun.trace` in a
+  successful gate transcript.
+
   The model takes the circuit, earlier transcript, linear
   challenge, multiplicity data, representation choices and
   oracle world as inputs. The composition of the helpers is
-  written in Lean. The Rust caller, initial tables, decoding of
-  mask triples from the base slice, native arithmetic dispatch
-  (including inversion) and vector truncation still need a full
+  written in Lean. The Rust caller still has to establish the
+  initial table contents and cursor position. The model uses
+  the selected slice directly and treats the allocator's
+  `to_vec` copy as preserving its contents. Native arithmetic
+  dispatch (including inversion), vector truncation and the
+  GKR caller's sequence of layer offsets also need a full
   correspondence proof.
   The proof also needs to compose earlier
   commitment observations in one SHAKE world and cover the
