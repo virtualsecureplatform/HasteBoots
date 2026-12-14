@@ -4535,15 +4535,35 @@ same directory.
   additions, including subtraction of the output pad before
   interpolation. `GateUpdate.online` connects these messages and
   the final four entries to the ordered transcript receipts.
-  The Rust test `gate_folds_preserve_unwritten_slots` checks
-  all twelve rounds starting at 4096 rows, including challenges
+
+* `LiftGateSamples.lean.in` checks the Aeneas translations of
+  `gate_samples` and `gate_cubic`. For each adjacent pair,
+  `inner` proves that the four accumulator entries receive
+  the contributions at 0, 1, 2 and 3. `outer` and `exact_sum`
+  prove that the loop includes every pair exactly once.
+  `live` derives the table lengths from the fold history.
+
+  The prover inverts six once per gate sumcheck. Each round
+  derives one third and one half by addition. `cubic` proves
+  that, given the inverse of six and the round mask, the Rust
+  helper returns all four masked Newton coefficients.
+  `GateSamples.online` connects the extracted loops and
+  coefficients to the messages in a successful transcript run.
+  These arithmetic identities hold for fixed field inputs and
+  require no randomness assumption.
+
+  The Rust test
+  `gate_samples_and_folds_match_out_of_place_evaluation`
+  checks the samples, masked cubic and table updates in all
+  twelve rounds starting at 4096 rows, including challenges
   zero and one.
 
   The model takes the circuit, earlier transcript, linear
   challenge, multiplicity data, representation choices and
   oracle world as inputs. The caller, initial table construction,
-  native arithmetic dispatch, vector truncation and sample
-  accumulation still need a full Rust correspondence proof.
+  native arithmetic dispatch (including inversion), vector
+  truncation and construction of the round mask still need a
+  full Rust correspondence proof.
   The proof also needs to compose earlier
   commitment observations in one SHAKE world and cover the
   later WHIR rounds. The finite counts use ideal draws.
