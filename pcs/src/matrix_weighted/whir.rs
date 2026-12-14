@@ -830,50 +830,41 @@ where
         // Expand each query over its unshared suffix and sum into `acc_buf` (size `suffix_cells * w`).
         if queries.len() == 1 {
             (_, total_claim) = seed(&values[0], &mut buf_a, gamma_pow, total_claim);
-            let mut cur_cells = 1usize;
-            for pair in queries[0].iter().rev() {
-                expand_step(
-                    pair,
-                    cur_cells,
-                    &buf_a[..cur_cells * w],
-                    &mut buf_b[..cur_cells * 2 * w],
-                );
-                std::mem::swap(&mut buf_a, &mut buf_b);
-                cur_cells *= 2;
-            }
+            let cur_cells = expand_weight_query(
+                queries[0],
+                w,
+                1usize,
+                &mut buf_a,
+                &mut buf_b,
+                expand_step,
+            );
             debug_assert_eq!(cur_cells, num_cells);
         } else {
             let mut acc_buf = vec![E::zero(); suffix_cells * w];
             for (query, value) in queries.iter().zip(values) {
                 (gamma_pow, total_claim) = seed(value, &mut buf_a, gamma_pow, total_claim);
-                let mut cur_cells = 1usize;
-                for pair in query[common_prefix..].iter().rev() {
-                    expand_step(
-                        pair,
-                        cur_cells,
-                        &buf_a[..cur_cells * w],
-                        &mut buf_b[..cur_cells * 2 * w],
-                    );
-                    std::mem::swap(&mut buf_a, &mut buf_b);
-                    cur_cells *= 2;
-                }
+                let cur_cells = expand_weight_query(
+                    &query[common_prefix..],
+                    w,
+                    1usize,
+                    &mut buf_a,
+                    &mut buf_b,
+                    expand_step,
+                );
                 debug_assert_eq!(cur_cells, suffix_cells);
                 for (dst, &src) in acc_buf.iter_mut().zip(&buf_a[..suffix_cells * w]) {
                     *dst += src;
                 }
             }
             buf_a[..suffix_cells * w].copy_from_slice(&acc_buf);
-            let mut cur_cells = suffix_cells;
-            for pair in queries[0][..common_prefix].iter().rev() {
-                expand_step(
-                    pair,
-                    cur_cells,
-                    &buf_a[..cur_cells * w],
-                    &mut buf_b[..cur_cells * 2 * w],
-                );
-                std::mem::swap(&mut buf_a, &mut buf_b);
-                cur_cells *= 2;
-            }
+            let cur_cells = expand_weight_query(
+                &queries[0][..common_prefix],
+                w,
+                suffix_cells,
+                &mut buf_a,
+                &mut buf_b,
+                expand_step,
+            );
             debug_assert_eq!(cur_cells, num_cells);
         }
 
@@ -5009,6 +5000,37 @@ fn extension_side_into<F: Copy, E: Copy, M: Fn(E, F) -> E, A: Fn(E, E) -> E>(
             }
         }
     }
+}
+
+trait WeightExpansion<T, E> {
+    fn expand(&self, pair: &T, cells: usize, src: &[E], dst: &mut [E]);
+}
+
+impl<T, E, M: Fn(&T, usize, &[E], &mut [E])> WeightExpansion<T, E> for M {
+    #[inline]
+    fn expand(&self, pair: &T, cells: usize, src: &[E], dst: &mut [E]) {
+        self(pair, cells, src, dst);
+    }
+}
+
+#[inline]
+fn expand_weight_query<T, E, M: WeightExpansion<T, E>>(
+    pairs: &[T],
+    w: usize,
+    mut cells: usize,
+    buf_a: &mut Vec<E>,
+    buf_b: &mut Vec<E>,
+    expand: M,
+) -> usize {
+    let mut end = pairs.len();
+    while end > 0 {
+        end -= 1;
+        let next = cells * 2;
+        expand.expand(&pairs[end], cells, &buf_a[..cells * w], &mut buf_b[..next * w]);
+        std::mem::swap(buf_a, buf_b);
+        cells = next;
+    }
+    cells
 }
 
 #[inline]

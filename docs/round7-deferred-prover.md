@@ -3265,7 +3265,7 @@ same directory.
   still supplies the buffer shapes. The correspondence between the
   model and the pinned iterator and Rayon sources and the binding
   of coordinate operations remain review boundaries.
-* `LiftQueryBatch.lean.in` models the active slices of
+* `LiftQueryBatch.lean.in` models the two full scratch buffers of
   `build_batched_weights_for` before lane padding. Given one seed
   row per query, `build_exact` proves that the decoded output equals
   the sum of independent full expansions. This covers empty and
@@ -3277,14 +3277,18 @@ same directory.
   decoded entries, including lazy words, at the registered width.
   The checker pins the derived equality and field order of both
   matrix types. Lean models the vector and iterator comparisons.
-  The proof derives the shape
-  of each suffix and prefix from the full sequence of active slices.
-  `execute_exact` composes the verified extension dispatches in
-  reverse query order. `add_exact` covers coordinate-wise addition
-  of equal-length buffers. Linearity lets the common prefix run once
-  on their sum. The model assumes square matrices, correctly sized
-  active slices, a positive width and a final length that fits in
-  `usize`.
+  `loop_exact` verifies the extracted `expand_weight_query` loop.
+  It derives the active slice bounds from the starting cell count,
+  width and remaining query length. Each iteration reads the last
+  remaining pair, writes twice the active length, restores the
+  mutable slice and swaps the two vectors. `execute_exact` proves
+  that both capacities in elements suffice throughout the expansion
+  and that the first returned vector contains the result. The model
+  carries both vectors across queries and into the shared prefix.
+  `add_exact` covers coordinate-wise addition of the active rows.
+  Linearity lets the common prefix run once on their sum. The proof
+  requires square matrices, a positive width and a final length
+  that fits in `usize`.
 * `LiftQuerySeed.lean.in` verifies the extracted `batch_seed_into`
   loop used by both branches. The helper writes the current power
   before advancing it and scales each claim term by its base-field
@@ -3300,8 +3304,10 @@ same directory.
   `decode_quartic` relates the stored coordinate order to evaluation
   at that generator. The loop carries the returned words into the
   next iteration, including noncanonical representations. The Rust
-  wrapper still supplies query/value pairing, closure bindings,
-  and the active slices and swaps used during expansion.
+  wrapper still supplies query/value pairing and closure bindings.
+  The model prepares each seed row separately and copies it to the
+  active prefix. Rust writes it in place. The prefix proof permits
+  arbitrary contents in the remaining scratch space.
 * `LiftWeightLayout.lean.in` connects the seed and claim theorem to
   the final table. `copy_exact` verifies the extracted
   `copy_weight_lane` helper. The model returns the dense buffer
