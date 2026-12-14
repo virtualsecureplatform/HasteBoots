@@ -10037,6 +10037,54 @@ mod tests {
     }
 
     #[test]
+    fn shared_mask_and_group_use_the_same_leaf_table() {
+        use rand::{SeedableRng, rngs::StdRng};
+
+        // Deliberately match every mask input in this test. A separate oracle
+        // for mask leaves would miss these shared entries.
+        let params = Parameters::<F, E4>::new(10, 4, 16).unwrap();
+        let n = 1 << params.num_vars;
+        let mut rng = StdRng::seed_from_u64(306);
+        let mut reference = rng.clone();
+        let rows: Vec<Vec<F>> = (0..E4::D)
+            .map(|_| {
+                let mut seed = [0u8; 32];
+                reference.fill_bytes(&mut seed);
+                let mut local = StdRng::from_seed(seed);
+                (0..n).map(|_| F::random(&mut local)).collect()
+            })
+            .collect();
+        let weights = vec![E4::one(); n];
+        let claims: Vec<_> = rows.iter().map(|row| E4::dot_base(&weights, row)).collect();
+        let (comms, states) = commit_group::<F, E4, Sha512>(&params, rows).unwrap();
+        let refs: Vec<_> = states.iter().collect();
+        let mut prover = Transcript::<E4>::new_direct_extension::<F>();
+        let proof = prove_shared_multi_root_zk::<F, E4, Sha512, _>(
+            &params, &mut prover, &refs, weights, &claims, &mut rng,
+        )
+        .unwrap();
+        assert_eq!(rng.next_u64(), reference.next_u64());
+        let mask = proof.zk_mask.as_ref().unwrap();
+        assert_eq!(mask.mask_tree_root, states[0].tree.root);
+        let claim = claims.iter().enumerate().fold(E4::zero(), |sum, (d, c)| {
+            sum + E4::monomial(d) * *c
+        });
+        assert_eq!(mask.mask_claim, claim);
+        assert!(!mask.mask_blocks.is_empty());
+        assert_eq!(mask.mask_blocks.len(), proof.base_blocks[0].len());
+        for (i, block) in mask.mask_blocks.iter().enumerate() {
+            let flat: Vec<_> = proof.base_blocks.iter().flat_map(|r| &r[i]).copied().collect();
+            assert_eq!(block, &flat);
+        }
+        let mut verifier = Transcript::<E4>::new_direct_extension::<F>();
+        verify_shared_multi_root_zk::<F, E4, Sha512, _>(
+            &params, &mut verifier, &comms, &claims, &proof,
+            |_| Ok(vec![E4::one(); 1 << params.final_vars]),
+        )
+        .unwrap();
+    }
+
+    #[test]
     fn whir_multi_root_batching_and_size_reduction() {
         let m0 = 10;
         let num_roots = 8usize;

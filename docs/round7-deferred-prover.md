@@ -3577,10 +3577,42 @@ same directory.
   reconstructs every suffix, the next parent RNG word and every
   leaf digest for a three-table commitment.
 
-  The bound applies to one group. Separate trees with the same
-  context and shape can query the same hash entries. Joint hiding
-  across those trees, mask commitments, other rounds and the full
-  transcript require further arguments.
+* `LiftSharedLeaf.lean.in` covers multiple trees of the same shape
+  and context, including the case where a mask leaf and a witness
+  leaf have identical inputs. They use one public leaf hash table.
+  An opening gives all witness blocks at the chosen address. The
+  observer sees the tree views and may interleave openings with
+  queries on arbitrary payload bytes.
+
+  `reduce` fixes all but one witness tree and queries the common
+  table for every leaf of the other trees. `change_tree` sums over
+  the fixed tapes. `hybrid` replaces each witness tree in turn with
+  a fresh commitment to zero witness tables, still using the same
+  public oracle. Each replacement pays for two comparisons to the
+  one-tree simulator. The simulator keeps the auxiliary trees intact.
+
+  With `g` witness trees, `d` auxiliary trees, `N` leaf addresses,
+  `G` rows per tree, block width `b` and `q` public leaf queries,
+  `SharedLeaf.gold` bounds the increase in probability of either
+  Boolean outcome by `2*g*(q + (g-1+d)*N) / |K|^(G*b)` plus
+  one joint seeded sampler advantage. Use the tighter one-tree
+  bound above when auxiliary trees are absent and `g = 1`.
+
+  The result holds for every fixed auxiliary codeword independent
+  of the witness tapes and the oracle. In particular, for a mask
+  tree with the same number of rows, one may fix the mask draws
+  and give their values to the observer. It can compute the mask
+  openings and the mask claim for public weights. Independence of
+  the mask and witness seeds in the concrete implementation remains
+  an RNG assumption. The Rust test
+  `shared_mask_and_group_use_the_same_leaf_table` deliberately
+  matches every mask input to a group input and checks equality
+  of roots and opened blocks, the claim and proof verification.
+
+  This is a round-zero hiding bound. It does not justify revealing
+  the mask together with a linear combination of witness and mask.
+  The combined sumcheck, later rounds, mixed group shapes and full
+  transcript hiding need separate arguments.
 * Both `scripts/check-hasteboots-lift-budget` and
   `scripts/check-hasteboots-whir-check` in FormalProof4FHE use
   `GoldQuarticProof.lean.in`. They extract the same four wide
