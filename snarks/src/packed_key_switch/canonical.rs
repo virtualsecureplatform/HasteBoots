@@ -97,5 +97,33 @@ where
     })
 }
 
+/// Joint-tree grouped preprocessing for deferred-Role-2 protocols (`Protocol-13` / `Protocol-14`):
+/// commits all switching-key tables `ko[0..d]` into ONE shared Merkle tree.
+pub fn preprocess_grouped<F, H, P, R>(
+    pp: &P,
+    config: Config,
+    key: &[NTTGadgetRLWE<F>],
+    rng: &mut R,
+) -> Result<ProverKey<F, H, P>, Error>
+where
+    F: NTTField + Serialize,
+    H: Hash + Send + Sync,
+    P: CanonicalPcs<F, H>,
+    R: Rng + CryptoRng,
+{
+    let tables = key_tables::<F>(pp.num_vars(), pp.width(), &config, key)?;
+    let context = pp.context().map_err(convert)?;
+    let (roots, states) = pp.commit_group(&tables, rng).map_err(convert)?;
+    Ok(ProverKey {
+        expected: ExpectedKey {
+            config,
+            context,
+            roots,
+        },
+        states,
+        marker: std::marker::PhantomData,
+    })
+}
+
 /// Complete final-stage proof composition over retained canonical backend roots.
 pub mod protocol;

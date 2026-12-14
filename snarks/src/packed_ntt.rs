@@ -541,6 +541,145 @@ where
         .map_err(convert)
 }
 
+/// Deferred opening payload `(queries, values_per_root)` for `[coefficients..., evaluations...]`.
+pub type DeferredClaims<F> = (Vec<Vec<MatrixPair<F>>>, Vec<Vec<Vec<F>>>);
+
+/// Prove `L` batched NTT pairs WITHOUT running the PCS opening yet.
+pub fn prove_deferred_canonical<F, H, P>(
+    trans: &mut Transcript<F>,
+    shape: &Shape,
+    coefficients: &[CanonicalProverOracle<'_, F, H, P>],
+    evaluations: &[CanonicalProverOracle<'_, F, H, P>],
+) -> Result<(BatchedCanonicalProof<F, ()>, DeferredClaims<F>), Error>
+where
+    F: NTTField + Serialize,
+    H: Hash + Send + Sync,
+    P: CanonicalPcs<F, H>,
+{
+    let pub_co: Vec<_> = coefficients.iter().map(|s| s.verifier()).collect();
+    let pub_ev: Vec<_> = evaluations.iter().map(|s| s.verifier()).collect();
+    bind_batched::<F, H, P>(trans, shape, &pub_co, &pub_ev)?;
+    let pp0 = pub_co[0].parameters;
+    for s in coefficients.iter().chain(evaluations.iter()) {
+        let table = s.table();
+        table.validate().map_err(convert)?;
+        if table.num_vars() != s.parameters.num_vars() || table.width() != shape.width {
+            return Err(error("source table shape mismatch"));
+        }
+    }
+    let points = row_points(trans, shape);
+    let co_tables: Vec<&PackedTable<F>> = coefficients.iter().map(|s| s.table()).collect();
+    let ev_tables: Vec<&PackedTable<F>> = evaluations.iter().map(|s| s.table()).collect();
+    let raw_co: Vec<Vec<Vec<F>>> = co_tables
+        .iter()
+        .map(|t| fold_rows(shape, t, &points))
+        .collect();
+    let raw_ev: Vec<Vec<Vec<F>>> = ev_tables
+        .iter()
+        .map(|t| fold_rows(shape, t, &points))
+        .collect();
+    let folded_co: Vec<Vec<Vec<F>>> = raw_co
+        .into_iter()
+        .map(|pair| pair.into_iter().map(|v| pp0.normalize_values(v)).collect())
+        .collect();
+    let folded_ev: Vec<Vec<Vec<F>>> = raw_ev
+        .into_iter()
+        .map(|pair| pair.into_iter().map(|v| pp0.normalize_values(v)).collect())
+        .collect();
+    trans.append_message(
+        b"packed batched NTT folded polynomials v1",
+        &(&folded_co, &folded_ev),
+    );
+    for (co_f, ev_f) in folded_co.iter().zip(&folded_ev) {
+        check_folded::<F>(shape, co_f, ev_f)?;
+    }
+    let compression = coefficient_query(trans, shape)?;
+    let queries = points
+        .iter()
+        .map(|point| source_query(shape, &compression, point))
+        .collect::<Result<Vec<_>, _>>()?;
+    let mut values_per_root = Vec::with_capacity(coefficients.len() * 2);
+    for folded in &folded_co {
+        let vals = folded
+            .iter()
+            .map(|v| compressed_value(shape, v, &compression))
+            .collect::<Result<Vec<_>, _>>()?;
+        values_per_root.push(vals);
+    }
+    for folded in &folded_ev {
+        let vals = folded
+            .iter()
+            .map(|v| compressed_value(shape, v, &compression))
+            .collect::<Result<Vec<_>, _>>()?;
+        values_per_root.push(vals);
+    }
+    Ok((
+        BatchedCanonicalProof {
+            coefficients: folded_co,
+            evaluations: folded_ev,
+            opening: (),
+        },
+        (queries, values_per_root),
+    ))
+}
+
+/// Verify the algebraic NTT fold & compression checks and return `(queries, values_per_root)`
+/// for `[coefficients..., evaluations...]` to be opened in one cross-stage PCS proof.
+pub fn verify_deferred_canonical<F, H, P>(
+    trans: &mut Transcript<F>,
+    shape: &Shape,
+    coefficients: &[CanonicalVerifierOracle<'_, H::Output, P>],
+    evaluations: &[CanonicalVerifierOracle<'_, H::Output, P>],
+    proof: &BatchedCanonicalProof<F, ()>,
+) -> Result<DeferredClaims<F>, Error>
+where
+    F: NTTField + Serialize,
+    H: Hash + Send + Sync,
+    P: CanonicalPcs<F, H>,
+{
+    bind_batched::<F, H, P>(trans, shape, coefficients, evaluations)?;
+    if proof.coefficients.len() != coefficients.len()
+        || proof.evaluations.len() != evaluations.len()
+    {
+        return Err(error("batched NTT proof pair count mismatch"));
+    }
+    let pp0 = coefficients[0].parameters;
+    for pair in proof.coefficients.iter().chain(&proof.evaluations) {
+        for row in pair {
+            pp0.validate_values(row).map_err(convert)?;
+        }
+    }
+    let points = row_points(trans, shape);
+    trans.append_message(
+        b"packed batched NTT folded polynomials v1",
+        &(&proof.coefficients, &proof.evaluations),
+    );
+    for (co_f, ev_f) in proof.coefficients.iter().zip(&proof.evaluations) {
+        check_folded::<F>(shape, co_f, ev_f)?;
+    }
+    let compression = coefficient_query(trans, shape)?;
+    let queries = points
+        .iter()
+        .map(|point| source_query(shape, &compression, point))
+        .collect::<Result<Vec<_>, _>>()?;
+    let mut values_per_root = Vec::with_capacity(coefficients.len() * 2);
+    for folded in &proof.coefficients {
+        let vals = folded
+            .iter()
+            .map(|v| compressed_value(shape, v, &compression))
+            .collect::<Result<Vec<_>, _>>()?;
+        values_per_root.push(vals);
+    }
+    for folded in &proof.evaluations {
+        let vals = folded
+            .iter()
+            .map(|v| compressed_value(shape, v, &compression))
+            .collect::<Result<Vec<_>, _>>()?;
+        values_per_root.push(vals);
+    }
+    Ok((queries, values_per_root))
+}
+
 fn bind<F, H, P>(
     trans: &mut Transcript<F>,
     shape: &Shape,

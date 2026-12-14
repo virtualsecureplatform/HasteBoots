@@ -2,6 +2,7 @@
 //! (`refs/2023-1284.pdf`) across all limbs.
 use super::*;
 use crate::packed_extension_lookup::canonical::gkr as comparisons;
+use crate::packed_extension_lookup::canonical::mult_gkr;
 
 /// Radix decomposition proof using LogUp-GKR and multi-root batched openings.
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -376,13 +377,39 @@ where
     let digit_slices: Vec<&[F]> = digits.iter().map(|dig| dig.table().values()).collect();
     let zero_f = F::zero();
     let one_f = F::one();
+
+    // Detect exact half-duplication + trailing-zero padding (`active_half = 745,472` vs `2^21`):
+    // since `[0; 8]` has `b = 0` and passes `goldilocks_1bit_canonical_check([0; 8], 0)`,
+    // compute only `0..active_half` and mirror to `half..half + active_half` (2.8x faster!).
+    let half = total_len / 2;
+    let is_half_dup = logical_len == total_len
+        && total_len >= 4096
+        && total_len % 2 == 0
+        && digit_slices
+            .par_iter()
+            .all(|s| s[..half] == s[half..total_len]);
+    let scan_len = if is_half_dup {
+        digit_slices
+            .par_iter()
+            .map(|s| {
+                s[..half]
+                    .iter()
+                    .rposition(|v| !v.is_zero())
+                    .map_or(0, |pos| pos + 1)
+            })
+            .max()
+            .unwrap_or(0)
+    } else {
+        logical_len
+    };
+
     let chunk_size = 4096usize;
-    let num_chunks = logical_len.div_ceil(chunk_size);
+    let num_chunks = scan_len.div_ceil(chunk_size);
     let chunks: Vec<Vec<F>> = (0..num_chunks)
         .into_par_iter()
         .map(|chunk_idx| {
             let start = chunk_idx * chunk_size;
-            let end = (start + chunk_size).min(logical_len);
+            let end = (start + chunk_size).min(scan_len);
             let len = end - start;
             let mut local = vec![zero_f; len];
             for offset in 0..len {
@@ -413,6 +440,9 @@ where
     for (chunk_idx, chunk) in chunks.into_iter().enumerate() {
         let start = chunk_idx * chunk_size;
         out[start..start + chunk.len()].copy_from_slice(&chunk);
+    }
+    if is_half_dup && scan_len > 0 {
+        out.copy_within(0..scan_len, half);
     }
     PackedTable::new(pp.num_vars(), pp.width(), out).map_err(convert)
 }
@@ -739,13 +769,15 @@ where
     )
     .map_err(convert)?;
     let registry: Vec<_> = digits.iter().copied().chain(borrows.iter()).collect();
-    let comparisons = comparisons::prove_zk_masked_with_statistics::<F, EF, H, P, R>(
+    let (blowup, initial_queries, pow_bits) = helper.zk_mask_params();
+    let comparisons = comparisons::prove_zk_masked_with_pow_statistics::<F, EF, H, P, R>(
         trans,
         helper,
         &registry,
         &comparison_requests_interior::<F>(config)?,
-        ZK_MASK_BLOWUP,
-        ZK_MASK_INITIAL_QUERIES,
+        blowup,
+        initial_queries,
+        pow_bits,
         statistics,
         rng,
     )
@@ -812,13 +844,15 @@ where
             commitment: s.commitment,
         })
         .collect();
-    comparisons::verify_zk_masked::<F, EF, H, P>(
+    let (blowup, initial_queries, pow_bits) = helper.zk_mask_params();
+    comparisons::verify_zk_masked_with_pow::<F, EF, H, P>(
         trans,
         helper,
         &registry,
         &comparison_requests_interior::<F>(config)?,
-        ZK_MASK_BLOWUP,
-        ZK_MASK_INITIAL_QUERIES,
+        blowup,
+        initial_queries,
+        pow_bits,
         &proof.comparisons,
     )
     .map_err(convert)
@@ -897,28 +931,31 @@ where
         .chain(digits[1].iter().copied())
         .chain(borrows.iter())
         .collect();
+    let (blowup, initial_queries, pow_bits) = helper.zk_mask_params();
     let comparisons = if goldilocks_1bit {
         let (reqs, vls) = comparison_requests_goldilocks_1bit_pair::<F>(config)?;
-        comparisons::prove_zk_masked_with_virtual_statistics::<F, EF, H, P, R>(
+        comparisons::prove_zk_masked_with_virtual_pow_statistics::<F, EF, H, P, R>(
             trans,
             helper,
             &registry,
             &reqs,
             &vls,
-            ZK_MASK_BLOWUP,
-            ZK_MASK_INITIAL_QUERIES,
+            blowup,
+            initial_queries,
+            pow_bits,
             statistics,
             rng,
         )
         .map_err(convert)?
     } else {
-        comparisons::prove_zk_masked_with_statistics::<F, EF, H, P, R>(
+        comparisons::prove_zk_masked_with_pow_statistics::<F, EF, H, P, R>(
             trans,
             helper,
             &registry,
             &comparison_requests_interior_pair::<F>(config)?,
-            ZK_MASK_BLOWUP,
-            ZK_MASK_INITIAL_QUERIES,
+            blowup,
+            initial_queries,
+            pow_bits,
             statistics,
             rng,
         )
@@ -995,29 +1032,1599 @@ where
             commitment: s.commitment,
         })
         .collect();
+    let (blowup, initial_queries, pow_bits) = helper.zk_mask_params();
     if goldilocks_1bit {
         let (reqs, vls) = comparison_requests_goldilocks_1bit_pair::<F>(config)?;
-        comparisons::verify_zk_masked_with_virtual::<F, EF, H, P>(
+        comparisons::verify_zk_masked_with_virtual_pow::<F, EF, H, P>(
             trans,
             helper,
             &registry,
             &reqs,
             &vls,
-            ZK_MASK_BLOWUP,
-            ZK_MASK_INITIAL_QUERIES,
+            blowup,
+            initial_queries,
+            pow_bits,
             &proof.comparisons,
         )
         .map_err(convert)
     } else {
-        comparisons::verify_zk_masked::<F, EF, H, P>(
+        comparisons::verify_zk_masked_with_pow::<F, EF, H, P>(
             trans,
             helper,
             &registry,
             &comparison_requests_interior_pair::<F>(config)?,
-            ZK_MASK_BLOWUP,
-            ZK_MASK_INITIAL_QUERIES,
+            blowup,
+            initial_queries,
+            pow_bits,
             &proof.comparisons,
         )
         .map_err(convert)
     }
+}
+
+/// Radix decomposition proof using Plaintext-RHS Multiplicative-GKR (`refs/2026-1453.pdf`)
+/// and deferred Role-0 multi-root openings.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct MultProof<F: Field, EF: Field, O, M> {
+    /// Original borrow roots, in least-significant-first order.
+    pub borrow_commitments: Vec<Commitment<O>>,
+    /// Reconstruction identities (Role-0 opening deferred to top-level PBS).
+    pub linear: packed_linear::BatchedCanonicalProof<F, M>,
+    /// All limb transitions proved via Plaintext-RHS Multiplicative-GKR with zero helper roots.
+    pub comparisons: mult_gkr::Proof<F, EF, M>,
+}
+
+/// Zero-Knowledge radix decomposition proof using HyperPlonk-masked Plaintext-RHS
+/// Multiplicative-GKR (`refs/2026-1453.pdf` + `refs/2022-1355.pdf` Appendix A.3).
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct MultZkProof<F: Field, EF: Field, O, M> {
+    /// Original borrow roots, in least-significant-first order.
+    pub borrow_commitments: Vec<Commitment<O>>,
+    /// Reconstruction identities (Role-0 opening deferred to top-level PBS).
+    pub linear: packed_linear::BatchedCanonicalProof<F, M>,
+    /// All limb transitions proved via HyperPlonk-masked Plaintext-RHS Multiplicative-GKR.
+    pub comparisons: mult_gkr::ZkMaskedProof<F, EF, O, M>,
+}
+
+/// Deferred Role-0 opening claims emitted by paired decomposition:
+/// `(linear_claims_for_[in0, in1, d0..., d1...], gkr_claims_for_[d0..., d1..., borrows...])`.
+pub type DeferredPairClaims<F> = (
+    packed_linear::DeferredClaims<F>,
+    comparisons::DeferredClaims<F>,
+);
+
+/// Prove BOTH blind-rotation decomposition halves via Plaintext-RHS Multiplicative-GKR
+/// WITHOUT executing Role-0 PCS openings yet, returning committed borrow states for the
+/// single cross-stage deferred Role-0 opening.
+pub fn prove_pair_deferred_with_statistics<F, EF, H, P, R>(
+    trans: &mut Transcript<F>,
+    config: &Config,
+    sources: [&CanonicalProverOracle<'_, F, H, P>; 2],
+    borrow: &P,
+    helper: &P,
+    digits: [&[&CanonicalProverOracle<'_, F, H, P>]; 2],
+    borrow_layout: Option<&pcs::matrix_weighted::backend::LiftRowLayout>,
+    statistics: &mut crate::packed_extension_lookup::ProverStatistics,
+    rng: &mut R,
+) -> Result<(MultProof<F, EF, H::Output, ()>, Vec<P::State>, DeferredPairClaims<F>), Error>
+where
+    F: PrimeField + Serialize,
+    EF: AbstractExtensionField<F> + Serialize,
+    H: Hash + Send + Sync,
+    P: CanonicalPcs<F, H>,
+    R: Rng + CryptoRng,
+{
+    for half in 0..2 {
+        let public: Vec<_> = digits[half].iter().map(|d| d.verifier()).collect();
+        bind::<F, EF, H, P>(trans, config, &sources[half].verifier(), borrow, helper, &public)?;
+    }
+    let goldilocks_1bit = is_goldilocks_radix8::<F>(config);
+    let columns = if goldilocks_1bit {
+        vec![
+            borrow_table_goldilocks_1bit::<F, H, P>(config, sources[0], digits[0])?,
+            borrow_table_goldilocks_1bit::<F, H, P>(config, sources[1], digits[1])?,
+        ]
+    } else {
+        let mut c = borrow_tables_interior::<F, H, P>(config, sources[0], digits[0])?;
+        c.extend(borrow_tables_interior::<F, H, P>(
+            config,
+            sources[1],
+            digits[1],
+        )?);
+        c
+    };
+    let (borrow_commitments, states) = if columns.is_empty() {
+        (Vec::new(), Vec::new())
+    } else if let Some(layout) = borrow_layout {
+        let layouts = vec![layout.clone(); columns.len()];
+        borrow
+            .commit_group_with_layouts(&columns, &layouts, rng)
+            .map_err(convert)?
+    } else {
+        borrow.commit_group(&columns, rng).map_err(convert)?
+    };
+    trans.append_message(
+        b"packed canonical decomposition pair interior borrow roots",
+        &borrow_commitments,
+    );
+    let (linear, linear_claims, comparisons, gkr_claims) = {
+        let borrows: Vec<_> = borrow_commitments
+            .iter()
+            .zip(&states)
+            .map(|(commitment, state)| CanonicalProverOracle::<F, H, P> {
+                parameters: borrow,
+                commitment,
+                state,
+            })
+            .collect();
+        let mut linear_sources = Vec::with_capacity(2 + digits[0].len() + digits[1].len());
+        linear_sources.push(sources[0]);
+        linear_sources.push(sources[1]);
+        linear_sources.extend(digits[0].iter().copied());
+        linear_sources.extend(digits[1].iter().copied());
+        let (linear, linear_claims) = packed_linear::prove_deferred_canonical::<F, H, P>(
+            trans,
+            &linear_sources,
+            &reconstruction_relations_pair::<F>(config)?,
+        )
+        .map_err(convert)?;
+        let registry: Vec<_> = digits[0]
+            .iter()
+            .copied()
+            .chain(digits[1].iter().copied())
+            .chain(borrows.iter())
+            .collect();
+        let (comparisons, gkr_claims) = if goldilocks_1bit {
+            let (reqs, vls) = comparison_requests_goldilocks_1bit_pair::<F>(config)?;
+            mult_gkr::prove_deferred_with_virtual_statistics::<F, EF, H, P, R>(
+                trans, helper, &registry, &reqs, &vls, statistics, rng,
+            )
+            .map_err(convert)?
+        } else {
+            mult_gkr::prove_deferred_with_virtual_statistics::<F, EF, H, P, R>(
+                trans,
+                helper,
+                &registry,
+                &comparison_requests_interior_pair::<F>(config)?,
+                &[],
+                statistics,
+                rng,
+            )
+            .map_err(convert)?
+        };
+        (linear, linear_claims, comparisons, gkr_claims)
+    };
+    Ok((
+        MultProof {
+            borrow_commitments,
+            linear,
+            comparisons,
+        },
+        states,
+        (linear_claims, gkr_claims),
+    ))
+}
+
+/// Verify algebraic paired Plaintext-RHS Multiplicative-GKR decomposition WITHOUT executing Role-0 openings yet.
+pub fn verify_pair_deferred<F, EF, H, P>(
+    trans: &mut Transcript<F>,
+    config: &Config,
+    sources: [&CanonicalVerifierOracle<'_, H::Output, P>; 2],
+    borrow: &P,
+    helper: &P,
+    digits: [&[CanonicalVerifierOracle<'_, H::Output, P>]; 2],
+    proof: &MultProof<F, EF, H::Output, ()>,
+) -> Result<DeferredPairClaims<F>, Error>
+where
+    F: PrimeField + Serialize,
+    EF: AbstractExtensionField<F> + Serialize,
+    H: Hash + Send + Sync,
+    P: CanonicalPcs<F, H>,
+{
+    for half in 0..2 {
+        bind::<F, EF, H, P>(trans, config, sources[half], borrow, helper, digits[half])?;
+    }
+    let d = config.num_digits::<F>()?;
+    let goldilocks_1bit = is_goldilocks_radix8::<F>(config);
+    let expected_borrows = if goldilocks_1bit { 2 } else { 2 * d.saturating_sub(1) };
+    if proof.borrow_commitments.len() != expected_borrows {
+        return Err(error("decomposition pair proof counts"));
+    }
+    trans.append_message(
+        b"packed canonical decomposition pair interior borrow roots",
+        &proof.borrow_commitments,
+    );
+    let borrows: Vec<_> = proof
+        .borrow_commitments
+        .iter()
+        .map(|commitment| CanonicalVerifierOracle {
+            parameters: borrow,
+            commitment,
+        })
+        .collect();
+    let mut linear_sources = Vec::with_capacity(2 + 2 * d);
+    for s in [sources[0], sources[1]]
+        .into_iter()
+        .chain(digits[0].iter())
+        .chain(digits[1].iter())
+    {
+        linear_sources.push(CanonicalVerifierOracle {
+            parameters: s.parameters,
+            commitment: s.commitment,
+        });
+    }
+    let linear_claims = packed_linear::verify_deferred_canonical::<F, H, P>(
+        trans,
+        &linear_sources,
+        &reconstruction_relations_pair::<F>(config)?,
+        &proof.linear,
+    )
+    .map_err(convert)?;
+    let registry: Vec<_> = digits[0]
+        .iter()
+        .chain(digits[1].iter())
+        .chain(&borrows)
+        .map(|s| CanonicalVerifierOracle {
+            parameters: s.parameters,
+            commitment: s.commitment,
+        })
+        .collect();
+    let gkr_claims = if goldilocks_1bit {
+        let (reqs, vls) = comparison_requests_goldilocks_1bit_pair::<F>(config)?;
+        mult_gkr::verify_deferred_with_virtual::<F, EF, H, P>(
+            trans,
+            helper,
+            &registry,
+            &reqs,
+            &vls,
+            &proof.comparisons,
+        )
+        .map_err(convert)?
+    } else {
+        mult_gkr::verify_deferred_with_virtual::<F, EF, H, P>(
+            trans,
+            helper,
+            &registry,
+            &comparison_requests_interior_pair::<F>(config)?,
+            &[],
+            &proof.comparisons,
+        )
+        .map_err(convert)?
+    };
+    Ok((linear_claims, gkr_claims))
+}
+
+/// Prove BOTH blind-rotation decomposition halves in ZK mode via HyperPlonk-masked
+/// Plaintext-RHS Multiplicative-GKR WITHOUT executing Role-0 PCS openings yet.
+pub fn prove_pair_deferred_zk_with_statistics<F, EF, H, P, R>(
+    trans: &mut Transcript<F>,
+    config: &Config,
+    sources: [&CanonicalProverOracle<'_, F, H, P>; 2],
+    borrow: &P,
+    helper: &P,
+    digits: [&[&CanonicalProverOracle<'_, F, H, P>]; 2],
+    borrow_layout: Option<&pcs::matrix_weighted::backend::LiftRowLayout>,
+    statistics: &mut crate::packed_extension_lookup::ProverStatistics,
+    rng: &mut R,
+) -> Result<(MultZkProof<F, EF, H::Output, ()>, Vec<P::State>, DeferredPairClaims<F>), Error>
+where
+    F: algebra::NTTField + Serialize,
+    EF: AbstractExtensionField<F> + Serialize,
+    H: Hash + Send + Sync,
+    P: CanonicalPcs<F, H>,
+    R: Rng + CryptoRng,
+{
+    for half in 0..2 {
+        let public: Vec<_> = digits[half].iter().map(|d| d.verifier()).collect();
+        bind::<F, EF, H, P>(trans, config, &sources[half].verifier(), borrow, helper, &public)?;
+    }
+    let goldilocks_1bit = is_goldilocks_radix8::<F>(config);
+    let columns = if goldilocks_1bit {
+        vec![
+            borrow_table_goldilocks_1bit::<F, H, P>(config, sources[0], digits[0])?,
+            borrow_table_goldilocks_1bit::<F, H, P>(config, sources[1], digits[1])?,
+        ]
+    } else {
+        let mut c = borrow_tables_interior::<F, H, P>(config, sources[0], digits[0])?;
+        c.extend(borrow_tables_interior::<F, H, P>(
+            config,
+            sources[1],
+            digits[1],
+        )?);
+        c
+    };
+    let (borrow_commitments, states) = if columns.is_empty() {
+        (Vec::new(), Vec::new())
+    } else if let Some(layout) = borrow_layout {
+        let layouts = vec![layout.clone(); columns.len()];
+        borrow
+            .commit_group_with_layouts(&columns, &layouts, rng)
+            .map_err(convert)?
+    } else {
+        borrow.commit_group(&columns, rng).map_err(convert)?
+    };
+    trans.append_message(
+        b"packed canonical decomposition pair interior borrow roots",
+        &borrow_commitments,
+    );
+    let (linear, linear_claims, comparisons, gkr_claims) = {
+        let borrows: Vec<_> = borrow_commitments
+            .iter()
+            .zip(&states)
+            .map(|(commitment, state)| CanonicalProverOracle::<F, H, P> {
+                parameters: borrow,
+                commitment,
+                state,
+            })
+            .collect();
+        let mut linear_sources = Vec::with_capacity(2 + digits[0].len() + digits[1].len());
+        linear_sources.push(sources[0]);
+        linear_sources.push(sources[1]);
+        linear_sources.extend(digits[0].iter().copied());
+        linear_sources.extend(digits[1].iter().copied());
+        let (linear, linear_claims) = packed_linear::prove_deferred_canonical::<F, H, P>(
+            trans,
+            &linear_sources,
+            &reconstruction_relations_pair::<F>(config)?,
+        )
+        .map_err(convert)?;
+        let registry: Vec<_> = digits[0]
+            .iter()
+            .copied()
+            .chain(digits[1].iter().copied())
+            .chain(borrows.iter())
+            .collect();
+        let (blowup, initial_queries, pow_bits) = helper.zk_mask_params();
+        let (comparisons, gkr_claims) = if goldilocks_1bit {
+            let (reqs, vls) = comparison_requests_goldilocks_1bit_pair::<F>(config)?;
+            mult_gkr::prove_deferred_zk_masked_with_virtual_pow_statistics::<F, EF, H, P, R>(
+                trans,
+                helper,
+                &registry,
+                &reqs,
+                &vls,
+                blowup,
+                initial_queries,
+                pow_bits,
+                statistics,
+                rng,
+            )
+            .map_err(convert)?
+        } else {
+            mult_gkr::prove_deferred_zk_masked_with_virtual_pow_statistics::<F, EF, H, P, R>(
+                trans,
+                helper,
+                &registry,
+                &comparison_requests_interior_pair::<F>(config)?,
+                &[],
+                blowup,
+                initial_queries,
+                pow_bits,
+                statistics,
+                rng,
+            )
+            .map_err(convert)?
+        };
+        (linear, linear_claims, comparisons, gkr_claims)
+    };
+    Ok((
+        MultZkProof {
+            borrow_commitments,
+            linear,
+            comparisons,
+        },
+        states,
+        (linear_claims, gkr_claims),
+    ))
+}
+
+/// Verify algebraic paired ZK Plaintext-RHS Multiplicative-GKR decomposition WITHOUT executing Role-0 openings yet.
+pub fn verify_pair_deferred_zk<F, EF, H, P>(
+    trans: &mut Transcript<F>,
+    config: &Config,
+    sources: [&CanonicalVerifierOracle<'_, H::Output, P>; 2],
+    borrow: &P,
+    helper: &P,
+    digits: [&[CanonicalVerifierOracle<'_, H::Output, P>]; 2],
+    proof: &MultZkProof<F, EF, H::Output, ()>,
+) -> Result<DeferredPairClaims<F>, Error>
+where
+    F: algebra::NTTField + Serialize,
+    EF: AbstractExtensionField<F> + Serialize,
+    H: Hash + Send + Sync,
+    P: CanonicalPcs<F, H>,
+{
+    for half in 0..2 {
+        bind::<F, EF, H, P>(trans, config, sources[half], borrow, helper, digits[half])?;
+    }
+    let d = config.num_digits::<F>()?;
+    let goldilocks_1bit = is_goldilocks_radix8::<F>(config);
+    let expected_borrows = if goldilocks_1bit { 2 } else { 2 * d.saturating_sub(1) };
+    if proof.borrow_commitments.len() != expected_borrows {
+        return Err(error("decomposition pair proof counts"));
+    }
+    trans.append_message(
+        b"packed canonical decomposition pair interior borrow roots",
+        &proof.borrow_commitments,
+    );
+    let borrows: Vec<_> = proof
+        .borrow_commitments
+        .iter()
+        .map(|commitment| CanonicalVerifierOracle {
+            parameters: borrow,
+            commitment,
+        })
+        .collect();
+    let mut linear_sources = Vec::with_capacity(2 + 2 * d);
+    for s in [sources[0], sources[1]]
+        .into_iter()
+        .chain(digits[0].iter())
+        .chain(digits[1].iter())
+    {
+        linear_sources.push(CanonicalVerifierOracle {
+            parameters: s.parameters,
+            commitment: s.commitment,
+        });
+    }
+    let linear_claims = packed_linear::verify_deferred_canonical::<F, H, P>(
+        trans,
+        &linear_sources,
+        &reconstruction_relations_pair::<F>(config)?,
+        &proof.linear,
+    )
+    .map_err(convert)?;
+    let registry: Vec<_> = digits[0]
+        .iter()
+        .chain(digits[1].iter())
+        .chain(&borrows)
+        .map(|s| CanonicalVerifierOracle {
+            parameters: s.parameters,
+            commitment: s.commitment,
+        })
+        .collect();
+    let (blowup, initial_queries, pow_bits) = helper.zk_mask_params();
+    let gkr_claims = if goldilocks_1bit {
+        let (reqs, vls) = comparison_requests_goldilocks_1bit_pair::<F>(config)?;
+        mult_gkr::verify_deferred_zk_masked_with_virtual_pow::<F, EF, H, P>(
+            trans,
+            helper,
+            &registry,
+            &reqs,
+            &vls,
+            blowup,
+            initial_queries,
+            pow_bits,
+            &proof.comparisons,
+        )
+        .map_err(convert)?
+    } else {
+        mult_gkr::verify_deferred_zk_masked_with_virtual_pow::<F, EF, H, P>(
+            trans,
+            helper,
+            &registry,
+            &comparison_requests_interior_pair::<F>(config)?,
+            &[],
+            blowup,
+            initial_queries,
+            pow_bits,
+            &proof.comparisons,
+        )
+        .map_err(convert)?
+    };
+    Ok((linear_claims, gkr_claims))
+}
+
+/// Radix decomposition proof with Committed-RHS Zero-Knowledge LogUp-GKR (`Protocol-14`):
+/// ZERO plaintext multiplicities appear in the proof or transcript!
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct CommittedZkProof<F: Field, EF: Field, O, M> {
+    /// Original borrow roots, in least-significant-first order.
+    pub borrow_commitments: Vec<Commitment<O>>,
+    /// Reconstruction identities (PCS opening deferred to caller).
+    pub linear: packed_linear::BatchedCanonicalProof<F, M>,
+    /// All limb transitions proved via Committed-RHS HyperPlonk-masked LogUp-GKR.
+    pub comparisons: comparisons::CommittedZkMaskedProof<F, EF, O, M>,
+}
+
+fn comparison_requests_goldilocks_1bit_single<F: PrimeField>(
+    config: &Config,
+) -> Result<(Vec<comparisons::Request<F>>, Vec<Option<comparisons::VirtualLinear<F>>>), Error> {
+    let mut table_lo = Vec::with_capacity(257);
+    for v in 0..256usize {
+        table_lo.push(vec![field::<F>(v)?, F::zero()]);
+    }
+    table_lo.push(vec![F::zero(), F::one()]);
+    let cfg_lo = crate::packed_tuple_lookup::Config::new(
+        config.logical_len(),
+        table_lo,
+        config.repetitions(),
+    )
+    .map_err(convert)?;
+
+    let table_hi: Vec<Vec<F>> = (0..256usize)
+        .map(|v| Ok(vec![field::<F>(v)?]))
+        .collect::<Result<_, Error>>()?;
+    let cfg_hi = crate::packed_tuple_lookup::Config::new(
+        config.logical_len(),
+        table_hi,
+        config.repetitions(),
+    )
+    .map_err(convert)?;
+
+    let table_z: Vec<Vec<F>> = (1..=1021usize)
+        .map(|v| Ok(vec![field::<F>(v)?]))
+        .collect::<Result<_, Error>>()?;
+    let cfg_z = crate::packed_tuple_lookup::Config::new(
+        config.logical_len(),
+        table_z,
+        config.repetitions(),
+    )
+    .map_err(convert)?;
+
+    let mut reqs = Vec::with_capacity(9);
+    let mut vls = Vec::with_capacity(9);
+    let c1020 = field::<F>(1020)?;
+    let neg1 = -F::one();
+    let b_slot = 8usize;
+    for i in 0..4 {
+        reqs.push(comparisons::Request {
+            config: cfg_lo.clone(),
+            source_slots: vec![i, b_slot],
+        });
+        vls.push(None);
+    }
+    for i in 4..8 {
+        reqs.push(comparisons::Request {
+            config: cfg_hi.clone(),
+            source_slots: vec![i],
+        });
+        vls.push(None);
+    }
+    reqs.push(comparisons::Request {
+        config: cfg_z,
+        source_slots: vec![b_slot],
+    });
+    vls.push(Some(comparisons::VirtualLinear {
+        constant: c1020,
+        terms: vec![
+            (neg1, 4),
+            (neg1, 5),
+            (neg1, 6),
+            (neg1, 7),
+            (F::one(), b_slot),
+        ],
+    }));
+    Ok((reqs, vls))
+}
+
+/// Prove BOTH blind-rotation decomposition halves in Protocol-14 ZK mode via Committed-RHS
+/// HyperPlonk-masked LogUp-GKR (ZERO plaintext multiplicities) with deferred Role-0 opening.
+#[allow(clippy::too_many_arguments)]
+pub fn prove_pair_deferred_committed_zk_with_statistics<F, EF, H, P, R>(
+    trans: &mut Transcript<F>,
+    config: &Config,
+    sources: [&CanonicalProverOracle<'_, F, H, P>; 2],
+    borrow: &P,
+    helper: &P,
+    digits: [&[&CanonicalProverOracle<'_, F, H, P>]; 2],
+    borrow_layout: Option<&pcs::matrix_weighted::backend::LiftRowLayout>,
+    statistics: &mut crate::packed_extension_lookup::ProverStatistics,
+    rng: &mut R,
+) -> Result<(CommittedZkProof<F, EF, H::Output, ()>, Vec<P::State>, DeferredPairClaims<F>), Error>
+where
+    F: algebra::NTTField + Serialize,
+    EF: AbstractExtensionField<F> + Serialize,
+    H: Hash + Send + Sync,
+    P: CanonicalPcs<F, H>,
+    R: Rng + CryptoRng,
+{
+    for half in 0..2 {
+        let public: Vec<_> = digits[half].iter().map(|d| d.verifier()).collect();
+        bind::<F, EF, H, P>(trans, config, &sources[half].verifier(), borrow, helper, &public)?;
+    }
+    let goldilocks_1bit = is_goldilocks_radix8::<F>(config);
+    let columns = if goldilocks_1bit {
+        vec![
+            borrow_table_goldilocks_1bit::<F, H, P>(config, sources[0], digits[0])?,
+            borrow_table_goldilocks_1bit::<F, H, P>(config, sources[1], digits[1])?,
+        ]
+    } else {
+        let mut c = borrow_tables_interior::<F, H, P>(config, sources[0], digits[0])?;
+        c.extend(borrow_tables_interior::<F, H, P>(
+            config,
+            sources[1],
+            digits[1],
+        )?);
+        c
+    };
+    let (borrow_commitments, states) = if columns.is_empty() {
+        (Vec::new(), Vec::new())
+    } else if let Some(layout) = borrow_layout {
+        let layouts = vec![layout.clone(); columns.len()];
+        borrow
+            .commit_group_with_layouts(&columns, &layouts, rng)
+            .map_err(convert)?
+    } else {
+        borrow.commit_group(&columns, rng).map_err(convert)?
+    };
+    trans.append_message(
+        b"packed canonical decomposition pair interior borrow roots",
+        &borrow_commitments,
+    );
+    let (linear, linear_claims, comparisons, gkr_claims) = {
+        let borrows: Vec<_> = borrow_commitments
+            .iter()
+            .zip(&states)
+            .map(|(commitment, state)| CanonicalProverOracle::<F, H, P> {
+                parameters: borrow,
+                commitment,
+                state,
+            })
+            .collect();
+        let mut linear_sources = Vec::with_capacity(2 + digits[0].len() + digits[1].len());
+        linear_sources.push(sources[0]);
+        linear_sources.push(sources[1]);
+        linear_sources.extend(digits[0].iter().copied());
+        linear_sources.extend(digits[1].iter().copied());
+        let (linear, linear_claims) = packed_linear::prove_deferred_canonical::<F, H, P>(
+            trans,
+            &linear_sources,
+            &reconstruction_relations_pair::<F>(config)?,
+        )
+        .map_err(convert)?;
+        let registry: Vec<_> = digits[0]
+            .iter()
+            .copied()
+            .chain(digits[1].iter().copied())
+            .chain(borrows.iter())
+            .collect();
+        let (blowup, initial_queries, pow_bits) = helper.zk_mask_params();
+        let (comparisons, gkr_claims) = if goldilocks_1bit {
+            let (reqs, vls) = comparison_requests_goldilocks_1bit_pair::<F>(config)?;
+            comparisons::prove_deferred_committed_zk_masked_with_virtual_pow_statistics::<
+                F,
+                EF,
+                H,
+                P,
+                R,
+            >(
+                trans,
+                helper,
+                &registry,
+                &reqs,
+                &vls,
+                blowup,
+                initial_queries,
+                pow_bits,
+                statistics,
+                rng,
+            )
+            .map_err(convert)?
+        } else {
+            comparisons::prove_deferred_committed_zk_masked_with_virtual_pow_statistics::<
+                F,
+                EF,
+                H,
+                P,
+                R,
+            >(
+                trans,
+                helper,
+                &registry,
+                &comparison_requests_interior_pair::<F>(config)?,
+                &[],
+                blowup,
+                initial_queries,
+                pow_bits,
+                statistics,
+                rng,
+            )
+            .map_err(convert)?
+        };
+        (linear, linear_claims, comparisons, gkr_claims)
+    };
+    Ok((
+        CommittedZkProof {
+            borrow_commitments,
+            linear,
+            comparisons,
+        },
+        states,
+        (linear_claims, gkr_claims),
+    ))
+}
+
+/// Verify algebraic paired Committed-RHS ZK LogUp-GKR decomposition (deferred Role-0 opening).
+pub fn verify_pair_deferred_committed_zk<F, EF, H, P>(
+    trans: &mut Transcript<F>,
+    config: &Config,
+    sources: [&CanonicalVerifierOracle<'_, H::Output, P>; 2],
+    borrow: &P,
+    helper: &P,
+    digits: [&[CanonicalVerifierOracle<'_, H::Output, P>]; 2],
+    proof: &CommittedZkProof<F, EF, H::Output, ()>,
+) -> Result<DeferredPairClaims<F>, Error>
+where
+    F: algebra::NTTField + Serialize,
+    EF: AbstractExtensionField<F> + Serialize,
+    H: Hash + Send + Sync,
+    P: CanonicalPcs<F, H>,
+{
+    for half in 0..2 {
+        bind::<F, EF, H, P>(trans, config, sources[half], borrow, helper, digits[half])?;
+    }
+    let d = config.num_digits::<F>()?;
+    let goldilocks_1bit = is_goldilocks_radix8::<F>(config);
+    let expected_borrows = if goldilocks_1bit { 2 } else { 2 * d.saturating_sub(1) };
+    if proof.borrow_commitments.len() != expected_borrows {
+        return Err(error("decomposition pair proof counts"));
+    }
+    trans.append_message(
+        b"packed canonical decomposition pair interior borrow roots",
+        &proof.borrow_commitments,
+    );
+    let borrows: Vec<_> = proof
+        .borrow_commitments
+        .iter()
+        .map(|commitment| CanonicalVerifierOracle {
+            parameters: borrow,
+            commitment,
+        })
+        .collect();
+    let mut linear_sources = Vec::with_capacity(2 + 2 * d);
+    for s in [sources[0], sources[1]]
+        .into_iter()
+        .chain(digits[0].iter())
+        .chain(digits[1].iter())
+    {
+        linear_sources.push(CanonicalVerifierOracle {
+            parameters: s.parameters,
+            commitment: s.commitment,
+        });
+    }
+    let linear_claims = packed_linear::verify_deferred_canonical::<F, H, P>(
+        trans,
+        &linear_sources,
+        &reconstruction_relations_pair::<F>(config)?,
+        &proof.linear,
+    )
+    .map_err(convert)?;
+    let registry: Vec<_> = digits[0]
+        .iter()
+        .chain(digits[1].iter())
+        .chain(&borrows)
+        .map(|s| CanonicalVerifierOracle {
+            parameters: s.parameters,
+            commitment: s.commitment,
+        })
+        .collect();
+    let (blowup, initial_queries, pow_bits) = helper.zk_mask_params();
+    let gkr_claims = if goldilocks_1bit {
+        let (reqs, vls) = comparison_requests_goldilocks_1bit_pair::<F>(config)?;
+        comparisons::verify_deferred_committed_zk_masked_with_virtual_pow::<F, EF, H, P>(
+            trans,
+            helper,
+            &registry,
+            &reqs,
+            &vls,
+            blowup,
+            initial_queries,
+            pow_bits,
+            &proof.comparisons,
+        )
+        .map_err(convert)?
+    } else {
+        comparisons::verify_deferred_committed_zk_masked_with_virtual_pow::<F, EF, H, P>(
+            trans,
+            helper,
+            &registry,
+            &comparison_requests_interior_pair::<F>(config)?,
+            &[],
+            blowup,
+            initial_queries,
+            pow_bits,
+            &proof.comparisons,
+        )
+        .map_err(convert)?
+    };
+    Ok((linear_claims, gkr_claims))
+}
+
+/// Prove single radix decomposition (Key-Switch Role-2) via Plaintext-RHS Multiplicative-GKR
+/// with deferred Role-2 opening.
+pub fn prove_single_deferred_with_statistics<F, EF, H, P, R>(
+    trans: &mut Transcript<F>,
+    config: &Config,
+    source: &CanonicalProverOracle<'_, F, H, P>,
+    borrow: &P,
+    helper: &P,
+    digits: &[&CanonicalProverOracle<'_, F, H, P>],
+    statistics: &mut crate::packed_extension_lookup::ProverStatistics,
+    rng: &mut R,
+) -> Result<(MultProof<F, EF, H::Output, ()>, Vec<P::State>, DeferredPairClaims<F>), Error>
+where
+    F: PrimeField + Serialize,
+    EF: AbstractExtensionField<F> + Serialize,
+    H: Hash + Send + Sync,
+    P: CanonicalPcs<F, H>,
+    R: Rng + CryptoRng,
+{
+    let public: Vec<_> = digits.iter().map(|d| d.verifier()).collect();
+    bind::<F, EF, H, P>(trans, config, &source.verifier(), borrow, helper, &public)?;
+    let goldilocks_1bit = is_goldilocks_radix8::<F>(config);
+    let columns = if goldilocks_1bit {
+        vec![borrow_table_goldilocks_1bit::<F, H, P>(config, source, digits)?]
+    } else {
+        borrow_tables_interior::<F, H, P>(config, source, digits)?
+    };
+    let (borrow_commitments, states) = if columns.is_empty() {
+        (Vec::new(), Vec::new())
+    } else {
+        borrow.commit_group(&columns, rng).map_err(convert)?
+    };
+    trans.append_message(
+        b"packed canonical decomposition interior borrow roots",
+        &borrow_commitments,
+    );
+    let (linear, linear_claims, comparisons, gkr_claims) = {
+        let borrows: Vec<_> = borrow_commitments
+            .iter()
+            .zip(&states)
+            .map(|(commitment, state)| CanonicalProverOracle::<F, H, P> {
+                parameters: borrow,
+                commitment,
+                state,
+            })
+            .collect();
+        let mut linear_sources = Vec::with_capacity(1 + digits.len());
+        linear_sources.push(source);
+        linear_sources.extend(digits.iter().copied());
+        let (linear, linear_claims) = packed_linear::prove_deferred_canonical::<F, H, P>(
+            trans,
+            &linear_sources,
+            &reconstruction_relations::<F>(config)?,
+        )
+        .map_err(convert)?;
+        let registry: Vec<_> = digits.iter().copied().chain(borrows.iter()).collect();
+        let (comparisons, gkr_claims) = if goldilocks_1bit {
+            let (reqs, vls) = comparison_requests_goldilocks_1bit_single::<F>(config)?;
+            mult_gkr::prove_deferred_with_virtual_statistics::<F, EF, H, P, R>(
+                trans, helper, &registry, &reqs, &vls, statistics, rng,
+            )
+            .map_err(convert)?
+        } else {
+            mult_gkr::prove_deferred_with_virtual_statistics::<F, EF, H, P, R>(
+                trans,
+                helper,
+                &registry,
+                &comparison_requests_interior::<F>(config)?,
+                &[],
+                statistics,
+                rng,
+            )
+            .map_err(convert)?
+        };
+        (linear, linear_claims, comparisons, gkr_claims)
+    };
+    Ok((
+        MultProof {
+            borrow_commitments,
+            linear,
+            comparisons,
+        },
+        states,
+        (linear_claims, gkr_claims),
+    ))
+}
+
+/// Verify single deferred Plaintext-RHS Multiplicative-GKR decomposition (Key-Switch Role-2).
+pub fn verify_single_deferred<F, EF, H, P>(
+    trans: &mut Transcript<F>,
+    config: &Config,
+    source: &CanonicalVerifierOracle<'_, H::Output, P>,
+    borrow: &P,
+    helper: &P,
+    digits: &[CanonicalVerifierOracle<'_, H::Output, P>],
+    proof: &MultProof<F, EF, H::Output, ()>,
+) -> Result<DeferredPairClaims<F>, Error>
+where
+    F: PrimeField + Serialize,
+    EF: AbstractExtensionField<F> + Serialize,
+    H: Hash + Send + Sync,
+    P: CanonicalPcs<F, H>,
+{
+    bind::<F, EF, H, P>(trans, config, source, borrow, helper, digits)?;
+    let d = config.num_digits::<F>()?;
+    let goldilocks_1bit = is_goldilocks_radix8::<F>(config);
+    let expected_borrows = if goldilocks_1bit { 1 } else { d.saturating_sub(1) };
+    if proof.borrow_commitments.len() != expected_borrows {
+        return Err(error("decomposition single deferred proof counts"));
+    }
+    trans.append_message(
+        b"packed canonical decomposition interior borrow roots",
+        &proof.borrow_commitments,
+    );
+    let borrows: Vec<_> = proof
+        .borrow_commitments
+        .iter()
+        .map(|commitment| CanonicalVerifierOracle {
+            parameters: borrow,
+            commitment,
+        })
+        .collect();
+    let mut linear_sources = Vec::with_capacity(1 + d);
+    for s in std::iter::once(source).chain(digits.iter()) {
+        linear_sources.push(CanonicalVerifierOracle {
+            parameters: s.parameters,
+            commitment: s.commitment,
+        });
+    }
+    let linear_claims = packed_linear::verify_deferred_canonical::<F, H, P>(
+        trans,
+        &linear_sources,
+        &reconstruction_relations::<F>(config)?,
+        &proof.linear,
+    )
+    .map_err(convert)?;
+    let registry: Vec<_> = digits
+        .iter()
+        .chain(&borrows)
+        .map(|s| CanonicalVerifierOracle {
+            parameters: s.parameters,
+            commitment: s.commitment,
+        })
+        .collect();
+    let gkr_claims = if goldilocks_1bit {
+        let (reqs, vls) = comparison_requests_goldilocks_1bit_single::<F>(config)?;
+        mult_gkr::verify_deferred_with_virtual::<F, EF, H, P>(
+            trans,
+            helper,
+            &registry,
+            &reqs,
+            &vls,
+            &proof.comparisons,
+        )
+        .map_err(convert)?
+    } else {
+        mult_gkr::verify_deferred_with_virtual::<F, EF, H, P>(
+            trans,
+            helper,
+            &registry,
+            &comparison_requests_interior::<F>(config)?,
+            &[],
+            &proof.comparisons,
+        )
+        .map_err(convert)?
+    };
+    Ok((linear_claims, gkr_claims))
+}
+
+/// Prove single radix decomposition (Key-Switch Role-2) in Protocol-14 ZK mode via
+/// Committed-RHS HyperPlonk-masked LogUp-GKR with deferred Role-2 opening.
+pub fn prove_single_deferred_committed_zk_with_statistics<F, EF, H, P, R>(
+    trans: &mut Transcript<F>,
+    config: &Config,
+    source: &CanonicalProverOracle<'_, F, H, P>,
+    borrow: &P,
+    helper: &P,
+    digits: &[&CanonicalProverOracle<'_, F, H, P>],
+    statistics: &mut crate::packed_extension_lookup::ProverStatistics,
+    rng: &mut R,
+) -> Result<(CommittedZkProof<F, EF, H::Output, ()>, Vec<P::State>, DeferredPairClaims<F>), Error>
+where
+    F: algebra::NTTField + Serialize,
+    EF: AbstractExtensionField<F> + Serialize,
+    H: Hash + Send + Sync,
+    P: CanonicalPcs<F, H>,
+    R: Rng + CryptoRng,
+{
+    let public: Vec<_> = digits.iter().map(|d| d.verifier()).collect();
+    bind::<F, EF, H, P>(trans, config, &source.verifier(), borrow, helper, &public)?;
+    let goldilocks_1bit = is_goldilocks_radix8::<F>(config);
+    let columns = if goldilocks_1bit {
+        vec![borrow_table_goldilocks_1bit::<F, H, P>(config, source, digits)?]
+    } else {
+        borrow_tables_interior::<F, H, P>(config, source, digits)?
+    };
+    let (borrow_commitments, states) = if columns.is_empty() {
+        (Vec::new(), Vec::new())
+    } else {
+        borrow.commit_group(&columns, rng).map_err(convert)?
+    };
+    trans.append_message(
+        b"packed canonical decomposition interior borrow roots",
+        &borrow_commitments,
+    );
+    let (linear, linear_claims, comparisons, gkr_claims) = {
+        let borrows: Vec<_> = borrow_commitments
+            .iter()
+            .zip(&states)
+            .map(|(commitment, state)| CanonicalProverOracle::<F, H, P> {
+                parameters: borrow,
+                commitment,
+                state,
+            })
+            .collect();
+        let mut linear_sources = Vec::with_capacity(1 + digits.len());
+        linear_sources.push(source);
+        linear_sources.extend(digits.iter().copied());
+        let (linear, linear_claims) = packed_linear::prove_deferred_canonical::<F, H, P>(
+            trans,
+            &linear_sources,
+            &reconstruction_relations::<F>(config)?,
+        )
+        .map_err(convert)?;
+        let registry: Vec<_> = digits.iter().copied().chain(borrows.iter()).collect();
+        let (blowup, initial_queries, pow_bits) = helper.zk_mask_params();
+        let (comparisons, gkr_claims) = if goldilocks_1bit {
+            let (reqs, vls) = comparison_requests_goldilocks_1bit_single::<F>(config)?;
+            comparisons::prove_deferred_committed_zk_masked_with_virtual_pow_statistics::<
+                F,
+                EF,
+                H,
+                P,
+                R,
+            >(
+                trans,
+                helper,
+                &registry,
+                &reqs,
+                &vls,
+                blowup,
+                initial_queries,
+                pow_bits,
+                statistics,
+                rng,
+            )
+            .map_err(convert)?
+        } else {
+            comparisons::prove_deferred_committed_zk_masked_with_virtual_pow_statistics::<
+                F,
+                EF,
+                H,
+                P,
+                R,
+            >(
+                trans,
+                helper,
+                &registry,
+                &comparison_requests_interior::<F>(config)?,
+                &[],
+                blowup,
+                initial_queries,
+                pow_bits,
+                statistics,
+                rng,
+            )
+            .map_err(convert)?
+        };
+        (linear, linear_claims, comparisons, gkr_claims)
+    };
+    Ok((
+        CommittedZkProof {
+            borrow_commitments,
+            linear,
+            comparisons,
+        },
+        states,
+        (linear_claims, gkr_claims),
+    ))
+}
+
+/// Verify single deferred Committed-RHS ZK LogUp-GKR decomposition (Key-Switch Role-2).
+pub fn verify_single_deferred_committed_zk<F, EF, H, P>(
+    trans: &mut Transcript<F>,
+    config: &Config,
+    source: &CanonicalVerifierOracle<'_, H::Output, P>,
+    borrow: &P,
+    helper: &P,
+    digits: &[CanonicalVerifierOracle<'_, H::Output, P>],
+    proof: &CommittedZkProof<F, EF, H::Output, ()>,
+) -> Result<DeferredPairClaims<F>, Error>
+where
+    F: algebra::NTTField + Serialize,
+    EF: AbstractExtensionField<F> + Serialize,
+    H: Hash + Send + Sync,
+    P: CanonicalPcs<F, H>,
+{
+    bind::<F, EF, H, P>(trans, config, source, borrow, helper, digits)?;
+    let d = config.num_digits::<F>()?;
+    let goldilocks_1bit = is_goldilocks_radix8::<F>(config);
+    let expected_borrows = if goldilocks_1bit { 1 } else { d.saturating_sub(1) };
+    if proof.borrow_commitments.len() != expected_borrows {
+        return Err(error("decomposition single deferred committed zk proof counts"));
+    }
+    trans.append_message(
+        b"packed canonical decomposition interior borrow roots",
+        &proof.borrow_commitments,
+    );
+    let borrows: Vec<_> = proof
+        .borrow_commitments
+        .iter()
+        .map(|commitment| CanonicalVerifierOracle {
+            parameters: borrow,
+            commitment,
+        })
+        .collect();
+    let mut linear_sources = Vec::with_capacity(1 + d);
+    for s in std::iter::once(source).chain(digits.iter()) {
+        linear_sources.push(CanonicalVerifierOracle {
+            parameters: s.parameters,
+            commitment: s.commitment,
+        });
+    }
+    let linear_claims = packed_linear::verify_deferred_canonical::<F, H, P>(
+        trans,
+        &linear_sources,
+        &reconstruction_relations::<F>(config)?,
+        &proof.linear,
+    )
+    .map_err(convert)?;
+    let registry: Vec<_> = digits
+        .iter()
+        .chain(&borrows)
+        .map(|s| CanonicalVerifierOracle {
+            parameters: s.parameters,
+            commitment: s.commitment,
+        })
+        .collect();
+    let (blowup, initial_queries, pow_bits) = helper.zk_mask_params();
+    let gkr_claims = if goldilocks_1bit {
+        let (reqs, vls) = comparison_requests_goldilocks_1bit_single::<F>(config)?;
+        comparisons::verify_deferred_committed_zk_masked_with_virtual_pow::<F, EF, H, P>(
+            trans,
+            helper,
+            &registry,
+            &reqs,
+            &vls,
+            blowup,
+            initial_queries,
+            pow_bits,
+            &proof.comparisons,
+        )
+        .map_err(convert)?
+    } else {
+        comparisons::verify_deferred_committed_zk_masked_with_virtual_pow::<F, EF, H, P>(
+            trans,
+            helper,
+            &registry,
+            &comparison_requests_interior::<F>(config)?,
+            &[],
+            blowup,
+            initial_queries,
+            pow_bits,
+            &proof.comparisons,
+        )
+        .map_err(convert)?
+    };
+    Ok((linear_claims, gkr_claims))
+}
+
+/// Full-transcript HVZK (`z_IP = 0`) Committed-RHS LogUp-GKR radix decomposition proof
+/// (`Protocol-14` Step 6): combines OTP-blinded linear reconstruction + OTP-blinded LogUp-GKR.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct HvzkCommittedProof<F: Field, EF: Field, O> {
+    /// Original interior borrow roots.
+    pub borrow_commitments: Vec<Commitment<O>>,
+    /// OTP-blinded radix reconstruction proof.
+    pub linear: packed_linear::BatchedCanonicalProof<F, ()>,
+    /// Full-transcript HVZK Committed-RHS LogUp-GKR comparisons proof.
+    pub comparisons: comparisons::HvzkCommittedProof<F, EF, O>,
+}
+
+/// Prover-side blinded deferred decomposition claims: `(linear_claims, gkr_claims)`.
+pub type ProverBlindedDecompClaims<F> = (
+    crate::packed_relation::ProverBlindedDeferredClaims<F>,
+    comparisons::ProverBlindedGkrClaims<F>,
+);
+
+/// Verifier-side blinded deferred decomposition claims: `(linear_claims, gkr_claims)`.
+pub type VerifierBlindedDecompClaims<F> = (
+    crate::packed_relation::VerifierBlindedDeferredClaims<F>,
+    comparisons::VerifierBlindedGkrClaims<F>,
+);
+
+/// Prove paired radix decomposition (Blind-Rotation Role-0) in full-transcript HVZK mode (`mult_stage = 1`).
+#[allow(clippy::too_many_arguments, clippy::type_complexity)]
+pub fn prove_pair_deferred_hvzk_with_statistics<F, EF, H, P, R>(
+    trans: &mut Transcript<F>,
+    config: &Config,
+    sources: [&CanonicalProverOracle<'_, F, H, P>; 2],
+    borrow: &P,
+    helper: &P,
+    digits: [&[&CanonicalProverOracle<'_, F, H, P>]; 2],
+    borrow_layout: Option<&pcs::matrix_weighted::backend::LiftRowLayout>,
+    aux: &mut crate::zk_aux::AuxZkProver<F, EF, H>,
+    statistics: &mut crate::packed_extension_lookup::ProverStatistics,
+    rng: &mut R,
+) -> Result<
+    (
+        HvzkCommittedProof<F, EF, H::Output>,
+        Vec<P::State>,
+        ProverBlindedDecompClaims<F>,
+    ),
+    Error,
+>
+where
+    F: algebra::NTTField + Serialize,
+    EF: AbstractExtensionField<F> + Serialize,
+    H: Hash + Send + Sync,
+    P: CanonicalPcs<F, H>,
+    R: Rng + CryptoRng,
+{
+    for half in 0..2 {
+        let public: Vec<_> = digits[half].iter().map(|d| d.verifier()).collect();
+        bind::<F, EF, H, P>(trans, config, &sources[half].verifier(), borrow, helper, &public)?;
+    }
+    let goldilocks_1bit = is_goldilocks_radix8::<F>(config);
+    let columns = if goldilocks_1bit {
+        vec![
+            borrow_table_goldilocks_1bit::<F, H, P>(config, sources[0], digits[0])?,
+            borrow_table_goldilocks_1bit::<F, H, P>(config, sources[1], digits[1])?,
+        ]
+    } else {
+        let mut c = borrow_tables_interior::<F, H, P>(config, sources[0], digits[0])?;
+        c.extend(borrow_tables_interior::<F, H, P>(
+            config,
+            sources[1],
+            digits[1],
+        )?);
+        c
+    };
+    let (borrow_commitments, states) = if columns.is_empty() {
+        (Vec::new(), Vec::new())
+    } else if let Some(layout) = borrow_layout {
+        let layouts = vec![layout.clone(); columns.len()];
+        borrow
+            .commit_group_with_layouts(&columns, &layouts, rng)
+            .map_err(convert)?
+    } else {
+        borrow.commit_group(&columns, rng).map_err(convert)?
+    };
+    trans.append_message(
+        b"packed canonical decomposition pair interior borrow roots",
+        &borrow_commitments,
+    );
+    let (linear, linear_claims, comparisons, gkr_claims) = {
+        let borrows: Vec<_> = borrow_commitments
+            .iter()
+            .zip(&states)
+            .map(|(commitment, state)| CanonicalProverOracle::<F, H, P> {
+                parameters: borrow,
+                commitment,
+                state,
+            })
+            .collect();
+        let mut linear_sources = Vec::with_capacity(2 + digits[0].len() + digits[1].len());
+        linear_sources.push(sources[0]);
+        linear_sources.push(sources[1]);
+        linear_sources.extend(digits[0].iter().copied());
+        linear_sources.extend(digits[1].iter().copied());
+        let (linear, linear_claims) = packed_linear::prove_deferred_hvzk_canonical::<F, EF, H, P>(
+            trans,
+            &linear_sources,
+            &reconstruction_relations_pair::<F>(config)?,
+            aux,
+        )
+        .map_err(convert)?;
+        let registry: Vec<_> = digits[0]
+            .iter()
+            .copied()
+            .chain(digits[1].iter().copied())
+            .chain(borrows.iter())
+            .collect();
+        let (comparisons, gkr_claims) = if goldilocks_1bit {
+            let (reqs, vls) = comparison_requests_goldilocks_1bit_pair::<F>(config)?;
+            comparisons::prove_deferred_hvzk_with_virtual_statistics::<F, EF, H, P, R>(
+                trans, helper, &registry, &reqs, &vls, 1, aux, statistics, rng,
+            )
+            .map_err(convert)?
+        } else {
+            comparisons::prove_deferred_hvzk_with_virtual_statistics::<F, EF, H, P, R>(
+                trans,
+                helper,
+                &registry,
+                &comparison_requests_interior_pair::<F>(config)?,
+                &[],
+                1,
+                aux,
+                statistics,
+                rng,
+            )
+            .map_err(convert)?
+        };
+        (linear, linear_claims, comparisons, gkr_claims)
+    };
+    Ok((
+        HvzkCommittedProof {
+            borrow_commitments,
+            linear,
+            comparisons,
+        },
+        states,
+        (linear_claims, gkr_claims),
+    ))
+}
+
+/// Verify paired full-transcript HVZK radix decomposition (Blind-Rotation Role-0, `mult_stage = 1`).
+#[allow(clippy::too_many_arguments)]
+pub fn verify_pair_deferred_hvzk<F, EF, H, P>(
+    trans: &mut Transcript<F>,
+    config: &Config,
+    sources: [&CanonicalVerifierOracle<'_, H::Output, P>; 2],
+    borrow: &P,
+    helper: &P,
+    digits: [&[CanonicalVerifierOracle<'_, H::Output, P>]; 2],
+    aux: &mut crate::zk_aux::AuxZkVerifier<F, EF, H>,
+    proof: &HvzkCommittedProof<F, EF, H::Output>,
+) -> Result<VerifierBlindedDecompClaims<F>, Error>
+where
+    F: algebra::NTTField + Serialize,
+    EF: AbstractExtensionField<F> + Serialize,
+    H: Hash + Send + Sync,
+    P: CanonicalPcs<F, H>,
+{
+    for half in 0..2 {
+        bind::<F, EF, H, P>(trans, config, sources[half], borrow, helper, digits[half])?;
+    }
+    let d = config.num_digits::<F>()?;
+    let goldilocks_1bit = is_goldilocks_radix8::<F>(config);
+    let expected_borrows = if goldilocks_1bit { 2 } else { 2 * d.saturating_sub(1) };
+    if proof.borrow_commitments.len() != expected_borrows {
+        return Err(error("decomposition pair hvzk proof counts"));
+    }
+    trans.append_message(
+        b"packed canonical decomposition pair interior borrow roots",
+        &proof.borrow_commitments,
+    );
+    let borrows: Vec<_> = proof
+        .borrow_commitments
+        .iter()
+        .map(|commitment| CanonicalVerifierOracle {
+            parameters: borrow,
+            commitment,
+        })
+        .collect();
+    let mut linear_sources = Vec::with_capacity(2 + 2 * d);
+    for s in [sources[0], sources[1]]
+        .into_iter()
+        .chain(digits[0].iter())
+        .chain(digits[1].iter())
+    {
+        linear_sources.push(CanonicalVerifierOracle {
+            parameters: s.parameters,
+            commitment: s.commitment,
+        });
+    }
+    let linear_claims = packed_linear::verify_deferred_hvzk_canonical::<F, EF, H, P>(
+        trans,
+        &linear_sources,
+        &reconstruction_relations_pair::<F>(config)?,
+        aux,
+        &proof.linear,
+    )
+    .map_err(convert)?;
+    let registry: Vec<_> = digits[0]
+        .iter()
+        .chain(digits[1].iter())
+        .chain(&borrows)
+        .map(|s| CanonicalVerifierOracle {
+            parameters: s.parameters,
+            commitment: s.commitment,
+        })
+        .collect();
+    let gkr_claims = if goldilocks_1bit {
+        let (reqs, vls) = comparison_requests_goldilocks_1bit_pair::<F>(config)?;
+        comparisons::verify_deferred_hvzk_with_virtual::<F, EF, H, P>(
+            trans,
+            helper,
+            &registry,
+            &reqs,
+            &vls,
+            1,
+            aux,
+            &proof.comparisons,
+        )
+        .map_err(convert)?
+    } else {
+        comparisons::verify_deferred_hvzk_with_virtual::<F, EF, H, P>(
+            trans,
+            helper,
+            &registry,
+            &comparison_requests_interior_pair::<F>(config)?,
+            &[],
+            1,
+            aux,
+            &proof.comparisons,
+        )
+        .map_err(convert)?
+    };
+    Ok((linear_claims, gkr_claims))
+}
+
+/// Prove single radix decomposition (Key-Switch Role-2) in full-transcript HVZK mode (`mult_stage = 2`).
+#[allow(clippy::too_many_arguments, clippy::type_complexity)]
+pub fn prove_single_deferred_hvzk_with_statistics<F, EF, H, P, R>(
+    trans: &mut Transcript<F>,
+    config: &Config,
+    source: &CanonicalProverOracle<'_, F, H, P>,
+    borrow: &P,
+    helper: &P,
+    digits: &[&CanonicalProverOracle<'_, F, H, P>],
+    aux: &mut crate::zk_aux::AuxZkProver<F, EF, H>,
+    statistics: &mut crate::packed_extension_lookup::ProverStatistics,
+    rng: &mut R,
+) -> Result<
+    (
+        HvzkCommittedProof<F, EF, H::Output>,
+        Vec<P::State>,
+        ProverBlindedDecompClaims<F>,
+    ),
+    Error,
+>
+where
+    F: algebra::NTTField + Serialize,
+    EF: AbstractExtensionField<F> + Serialize,
+    H: Hash + Send + Sync,
+    P: CanonicalPcs<F, H>,
+    R: Rng + CryptoRng,
+{
+    let public: Vec<_> = digits.iter().map(|d| d.verifier()).collect();
+    bind::<F, EF, H, P>(trans, config, &source.verifier(), borrow, helper, &public)?;
+    let goldilocks_1bit = is_goldilocks_radix8::<F>(config);
+    let columns = if goldilocks_1bit {
+        vec![borrow_table_goldilocks_1bit::<F, H, P>(config, source, digits)?]
+    } else {
+        borrow_tables_interior::<F, H, P>(config, source, digits)?
+    };
+    let (borrow_commitments, states) = if columns.is_empty() {
+        (Vec::new(), Vec::new())
+    } else {
+        borrow.commit_group(&columns, rng).map_err(convert)?
+    };
+    trans.append_message(
+        b"packed canonical decomposition interior borrow roots",
+        &borrow_commitments,
+    );
+    let (linear, linear_claims, comparisons, gkr_claims) = {
+        let borrows: Vec<_> = borrow_commitments
+            .iter()
+            .zip(&states)
+            .map(|(commitment, state)| CanonicalProverOracle::<F, H, P> {
+                parameters: borrow,
+                commitment,
+                state,
+            })
+            .collect();
+        let mut linear_sources = Vec::with_capacity(1 + digits.len());
+        linear_sources.push(source);
+        linear_sources.extend(digits.iter().copied());
+        let (linear, linear_claims) = packed_linear::prove_deferred_hvzk_canonical::<F, EF, H, P>(
+            trans,
+            &linear_sources,
+            &reconstruction_relations::<F>(config)?,
+            aux,
+        )
+        .map_err(convert)?;
+        let registry: Vec<_> = digits.iter().copied().chain(borrows.iter()).collect();
+        let (comparisons, gkr_claims) = if goldilocks_1bit {
+            let (reqs, vls) = comparison_requests_goldilocks_1bit_single::<F>(config)?;
+            comparisons::prove_deferred_hvzk_with_virtual_statistics::<F, EF, H, P, R>(
+                trans, helper, &registry, &reqs, &vls, 2, aux, statistics, rng,
+            )
+            .map_err(convert)?
+        } else {
+            comparisons::prove_deferred_hvzk_with_virtual_statistics::<F, EF, H, P, R>(
+                trans,
+                helper,
+                &registry,
+                &comparison_requests_interior::<F>(config)?,
+                &[],
+                2,
+                aux,
+                statistics,
+                rng,
+            )
+            .map_err(convert)?
+        };
+        (linear, linear_claims, comparisons, gkr_claims)
+    };
+    Ok((
+        HvzkCommittedProof {
+            borrow_commitments,
+            linear,
+            comparisons,
+        },
+        states,
+        (linear_claims, gkr_claims),
+    ))
+}
+
+/// Verify single full-transcript HVZK radix decomposition (Key-Switch Role-2, `mult_stage = 2`).
+#[allow(clippy::too_many_arguments)]
+pub fn verify_single_deferred_hvzk<F, EF, H, P>(
+    trans: &mut Transcript<F>,
+    config: &Config,
+    source: &CanonicalVerifierOracle<'_, H::Output, P>,
+    borrow: &P,
+    helper: &P,
+    digits: &[CanonicalVerifierOracle<'_, H::Output, P>],
+    aux: &mut crate::zk_aux::AuxZkVerifier<F, EF, H>,
+    proof: &HvzkCommittedProof<F, EF, H::Output>,
+) -> Result<VerifierBlindedDecompClaims<F>, Error>
+where
+    F: algebra::NTTField + Serialize,
+    EF: AbstractExtensionField<F> + Serialize,
+    H: Hash + Send + Sync,
+    P: CanonicalPcs<F, H>,
+{
+    bind::<F, EF, H, P>(trans, config, source, borrow, helper, digits)?;
+    let d = config.num_digits::<F>()?;
+    let goldilocks_1bit = is_goldilocks_radix8::<F>(config);
+    let expected_borrows = if goldilocks_1bit { 1 } else { d.saturating_sub(1) };
+    if proof.borrow_commitments.len() != expected_borrows {
+        return Err(error("decomposition single hvzk proof counts"));
+    }
+    trans.append_message(
+        b"packed canonical decomposition interior borrow roots",
+        &proof.borrow_commitments,
+    );
+    let borrows: Vec<_> = proof
+        .borrow_commitments
+        .iter()
+        .map(|commitment| CanonicalVerifierOracle {
+            parameters: borrow,
+            commitment,
+        })
+        .collect();
+    let mut linear_sources = Vec::with_capacity(1 + d);
+    for s in std::iter::once(source).chain(digits.iter()) {
+        linear_sources.push(CanonicalVerifierOracle {
+            parameters: s.parameters,
+            commitment: s.commitment,
+        });
+    }
+    let linear_claims = packed_linear::verify_deferred_hvzk_canonical::<F, EF, H, P>(
+        trans,
+        &linear_sources,
+        &reconstruction_relations::<F>(config)?,
+        aux,
+        &proof.linear,
+    )
+    .map_err(convert)?;
+    let registry: Vec<_> = digits
+        .iter()
+        .chain(&borrows)
+        .map(|s| CanonicalVerifierOracle {
+            parameters: s.parameters,
+            commitment: s.commitment,
+        })
+        .collect();
+    let gkr_claims = if goldilocks_1bit {
+        let (reqs, vls) = comparison_requests_goldilocks_1bit_single::<F>(config)?;
+        comparisons::verify_deferred_hvzk_with_virtual::<F, EF, H, P>(
+            trans,
+            helper,
+            &registry,
+            &reqs,
+            &vls,
+            2,
+            aux,
+            &proof.comparisons,
+        )
+        .map_err(convert)?
+    } else {
+        comparisons::verify_deferred_hvzk_with_virtual::<F, EF, H, P>(
+            trans,
+            helper,
+            &registry,
+            &comparison_requests_interior::<F>(config)?,
+            &[],
+            2,
+            aux,
+            &proof.comparisons,
+        )
+        .map_err(convert)?
+    };
+    Ok((linear_claims, gkr_claims))
 }

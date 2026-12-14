@@ -71,23 +71,25 @@ pub fn tables<F: NTTField>(
     let length = half
         .checked_mul(2)
         .ok_or_else(|| Error("key table overflow".into()))?;
-    let mut result = Vec::with_capacity(2 * d);
-    for component in 0..2 * d {
-        let mut values = vec![F::zero(); length];
-        for (row, r) in key.iter().enumerate() {
-            let g = if component < d {
-                r.c_neg_s_m()
-            } else {
-                r.c_m()
-            };
-            let p = &g.data()[component % d];
-            values[row * n..(row + 1) * n].copy_from_slice(p.a_slice());
-            values[half + row * n..half + (row + 1) * n].copy_from_slice(p.b_slice());
-        }
-        result.push(
-            PackedTable::new((length / width).ilog2() as usize, width, values).map_err(convert)?,
-        );
-    }
+    use rayon::prelude::*;
+    let num_vars = (length / width).ilog2() as usize;
+    let result = (0..2 * d)
+        .into_par_iter()
+        .map(|component| {
+            let mut values = vec![F::zero(); length];
+            for (row, r) in key.iter().enumerate() {
+                let g = if component < d {
+                    r.c_neg_s_m()
+                } else {
+                    r.c_m()
+                };
+                let p = &g.data()[component % d];
+                values[row * n..(row + 1) * n].copy_from_slice(p.a_slice());
+                values[half + row * n..half + (row + 1) * n].copy_from_slice(p.b_slice());
+            }
+            PackedTable::new(num_vars, width, values).map_err(convert)
+        })
+        .collect::<Result<Vec<_>, _>>()?;
     Ok(result)
 }
 /// Reusable public setup. The verifier must authenticate the key given here.

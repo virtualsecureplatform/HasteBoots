@@ -123,7 +123,15 @@ where
         return Err(Error("public key PCS dimensions".into()));
     }
     let context = pp.context().map_err(convert)?;
-    let (roots, states) = pp.commit_group(&tables, rng).map_err(convert)?;
+    let (roots, states) = if let Some(num_rows) = pp.lift_logical_rows() {
+        let (full_padded, _) =
+            pcs::matrix_weighted::backend::LiftRowLayout::pbs_padded_pair(key.len(), num_rows);
+        let layouts = vec![full_padded; tables.len()];
+        pp.commit_group_with_layouts_owned(tables, &layouts, rng)
+            .map_err(convert)?
+    } else {
+        pp.commit_group(&tables, rng).map_err(convert)?
+    };
     Ok(ProverKey {
         expected: PublicKey {
             roots,

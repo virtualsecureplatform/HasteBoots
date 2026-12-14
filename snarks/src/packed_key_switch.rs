@@ -708,6 +708,68 @@ fn extraction_shape_dimensions<F:NTTField>(num_vars:usize,width:usize)->PackedSh
         terms: vec![(F::one(), vec![0, 1]), (-F::one(), vec![2])],
     }
 }
+
+/// Full 2N-element committed `final_accumulator` table `[a_final, b_final]` for hidden-handoff
+/// `Protocol-14` ZK (replaces plaintext `final_accumulator: Vec<F>` on the wire).
+pub(crate) fn final_acc_table_dimensions<F: NTTField>(
+    num_vars: usize,
+    width: usize,
+    cfg: &Config,
+    final_acc: &[F],
+) -> Result<PackedTable<F>, Error> {
+    if final_acc.len() != 2 * cfg.n {
+        return Err(error("final accumulator length"));
+    }
+    PackedTable::new(num_vars, width, final_acc.to_vec()).map_err(convert)
+}
+
+/// Public extraction tables `(mask, b0_indicator, target_pub)` for hidden-`final_accumulator`
+/// `Protocol-14` ZK: checks `co[d] * mask + final_acc * b0_indicator - target_pub == 0`
+/// without exposing ANY coordinate of `final_acc` (including `final_acc[N] = b_final[0]`)!
+fn extraction_hidden_tables_dimensions<F: NTTField>(
+    num_vars: usize,
+    width: usize,
+    cfg: &Config,
+    a: &[F],
+    b: F,
+) -> Result<(PackedTable<F>, PackedTable<F>, PackedTable<F>), Error> {
+    if a.len() != cfg.lwe {
+        return Err(error("extraction output length"));
+    }
+    let mut mask = vec![F::zero(); 2 * cfg.n];
+    let mut b0_ind = vec![F::zero(); 2 * cfg.n];
+    let mut target = vec![F::zero(); 2 * cfg.n];
+    mask[0] = F::one();
+    target[0] = a[0];
+    for i in 1..cfg.lwe {
+        mask[cfg.n - i] = F::one();
+        target[cfg.n - i] = -a[i];
+    }
+    mask[cfg.n] = F::one();
+    b0_ind[cfg.n] = F::one();
+    let bias = packed_monomial::nand_lut::<F>(cfg.n, 1).map_err(convert)?[0];
+    target[cfg.n] = b - bias;
+    Ok((
+        PackedTable::new(num_vars, width, mask).map_err(convert)?,
+        PackedTable::new(num_vars, width, b0_ind).map_err(convert)?,
+        PackedTable::new(num_vars, width, target).map_err(convert)?,
+    ))
+}
+
+/// Degree-2 PackedZeroCheck shape for hidden-`final_accumulator` extraction:
+/// `co[d] * mask + final_acc * b0_indicator - target_pub == 0`.
+fn extraction_hidden_shape_dimensions<F: NTTField>(num_vars: usize, width: usize) -> PackedShape<F> {
+    PackedShape {
+        num_vars,
+        width,
+        num_factors: 5,
+        terms: vec![
+            (F::one(), vec![0, 1]),
+            (F::one(), vec![2, 3]),
+            (-F::one(), vec![4]),
+        ],
+    }
+}
 fn product_shape<F: NTTField, C>(pp: &Parameters<C>, d: usize) -> PackedShape<F> {
     product_shape_dimensions(pp.num_vars(),pp.width(),d)
 }

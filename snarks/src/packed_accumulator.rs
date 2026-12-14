@@ -421,6 +421,707 @@ where
     )
     .map_err(convert)
 }
+
+/// Deferred opening payload `(queries, values_per_root)` for all 7 accumulator sources.
+pub type DeferredClaims<F> = (Vec<Vec<MatrixPair<F>>>, Vec<Vec<Vec<F>>>);
+
+/// Prove all 7 accumulator linkage sources WITHOUT executing the PCS opening yet.
+pub fn prove_deferred_canonical<F, H, P>(
+    trans: &mut Transcript<F>,
+    shape: &Shape,
+    initial: &[F],
+    final_acc: &[F],
+    sources: &[&CanonicalProverOracle<'_, F, H, P>],
+) -> Result<(BatchedCanonicalProof<F, ()>, DeferredClaims<F>), Error>
+where
+    F: PrimeField + Serialize,
+    H: Hash + Send + Sync,
+    P: CanonicalPcs<F, H>,
+{
+    use rayon::prelude::*;
+    if sources.len() != SOURCES {
+        return Err(error("source count"));
+    }
+    let public: Vec<_> = sources.iter().map(|s| s.verifier()).collect();
+    let tables: Vec<_> = sources.iter().map(|s| s.table()).collect();
+    let pp0 = sources[0].parameters;
+    let initial = pp0.normalize_values(initial.to_vec());
+    let final_acc = pp0.normalize_values(final_acc.to_vec());
+    let (base, queries) =
+        bind_queries_backend::<F, H, P>(trans, shape, &initial, &final_acc, &public)?;
+    for (source, table) in public.iter().zip(&tables) {
+        table.validate().map_err(convert)?;
+        if table.width() != source.parameters.width()
+            || table.num_vars() != source.parameters.num_vars()
+        {
+            return Err(error("private source shape"));
+        }
+    }
+    let (unique_queries, mapping) = deduplicated_queries(&queries);
+    let q_refs: Vec<&[MatrixPair<F>]> = unique_queries.iter().map(Vec::as_slice).collect();
+    let per_source_vals: Vec<Vec<Vec<F>>> = (0..SOURCES)
+        .into_par_iter()
+        .map(|s| {
+            PackedTable::evaluate_many_slices(
+                tables[s].num_vars(),
+                tables[s].width(),
+                tables[s].values(),
+                &q_refs,
+            )
+            .map_err(convert)
+        })
+        .collect::<Result<Vec<_>, Error>>()?;
+    let mut values_per_root = Vec::with_capacity(SOURCES);
+    for (s, vals) in per_source_vals.into_iter().enumerate() {
+        let norm: Vec<_> = vals
+            .into_iter()
+            .map(|v| public[s].parameters.normalize_values(v))
+            .collect();
+        values_per_root.push(norm);
+    }
+    let checked_values: Vec<Vec<Vec<F>>> = (0..SOURCES)
+        .map(|s| {
+            mapping[s]
+                .iter()
+                .map(|&qi| values_per_root[s][qi].clone())
+                .collect()
+        })
+        .collect();
+    check(shape, &initial, &final_acc, &base, &checked_values)?;
+    Ok((
+        BatchedCanonicalProof {
+            values_per_root: values_per_root.clone(),
+            opening: (),
+        },
+        (unique_queries, values_per_root),
+    ))
+}
+
+/// Verify accumulator linkage equations and return `(unique_queries, values_per_root)`
+/// for deferred PCS opening.
+pub fn verify_deferred_canonical<F, H, P>(
+    trans: &mut Transcript<F>,
+    shape: &Shape,
+    initial: &[F],
+    final_acc: &[F],
+    sources: &[CanonicalVerifierOracle<'_, H::Output, P>],
+    proof: &BatchedCanonicalProof<F, ()>,
+) -> Result<DeferredClaims<F>, Error>
+where
+    F: PrimeField + Serialize,
+    H: Hash + Send + Sync,
+    P: CanonicalPcs<F, H>,
+{
+    if sources.len() != SOURCES {
+        return Err(error("source count"));
+    }
+    let pp0 = sources[0].parameters;
+    let initial = pp0.normalize_values(initial.to_vec());
+    let final_acc = pp0.normalize_values(final_acc.to_vec());
+    let (base, queries) =
+        bind_queries_backend::<F, H, P>(trans, shape, &initial, &final_acc, sources)?;
+    let (unique_queries, mapping) = deduplicated_queries(&queries);
+    let q_count = unique_queries.len();
+    if proof.values_per_root.len() != SOURCES
+        || proof
+            .values_per_root
+            .iter()
+            .any(|v| v.len() != q_count || v.iter().any(|x| x.len() != pp0.width()))
+    {
+        return Err(error("batched accumulator proof counts or widths"));
+    }
+    for (s, values) in sources.iter().zip(&proof.values_per_root) {
+        for value in values {
+            s.parameters.validate_values(value).map_err(convert)?;
+        }
+    }
+    let checked_values: Vec<Vec<Vec<F>>> = (0..SOURCES)
+        .map(|s| {
+            mapping[s]
+                .iter()
+                .map(|&qi| proof.values_per_root[s][qi].clone())
+                .collect()
+        })
+        .collect();
+    check(shape, &initial, &final_acc, &base, &checked_values)?;
+    Ok((unique_queries, proof.values_per_root.clone()))
+}
+/// Accumulator linkage proof with a **hidden** committed `final_accumulator` handoff
+/// (`Protocol-14` ZK): never puts the 2048-element intermediate RLWE ciphertext on the wire;
+/// instead binds its Role-2 hiding commitment root and passes the two random-point evaluations
+/// `[eval(a_final, base[..c]), eval(b_final, base[..c])]` to be authenticated in `role2_opening`.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct HiddenFinalProof<F, M> {
+    /// Claimed evaluations `[eval(a_final, base[..c]), eval(b_final, base[..c])]` (`2` width-`w` vectors).
+    pub final_acc_evals: [Vec<F>; 2],
+    /// Per-source responses on the deduplicated union of accumulator queries (`[7][Q_union][width]`).
+    pub values_per_root: Vec<Vec<Vec<F>>>,
+    /// Single multi-root opening across all 7 canonical sources.
+    pub opening: M,
+}
+
+/// Prove all 7 accumulator linkage sources with a hidden committed `final_accumulator` handoff.
+/// Returns `(proof, deferred_role0_claims, base_coeff_query)` where `base_coeff_query = base[..c]`
+/// is passed to Key Switching to authenticate `final_acc_evals` against the Role-2 commitment.
+pub fn prove_deferred_hidden_final_canonical<F, H, P>(
+    trans: &mut Transcript<F>,
+    shape: &Shape,
+    initial: &[F],
+    final_acc: &[F],
+    final_acc_root: &pcs::matrix_weighted::Commitment<H::Output>,
+    sources: &[&CanonicalProverOracle<'_, F, H, P>],
+) -> Result<(HiddenFinalProof<F, ()>, DeferredClaims<F>, Vec<MatrixPair<F>>), Error>
+where
+    F: PrimeField + Serialize,
+    H: Hash + Send + Sync,
+    P: CanonicalPcs<F, H>,
+{
+    use rayon::prelude::*;
+    if sources.len() != SOURCES {
+        return Err(error("source count"));
+    }
+    let public: Vec<_> = sources.iter().map(|s| s.verifier()).collect();
+    let tables: Vec<_> = sources.iter().map(|s| s.table()).collect();
+    let pp0 = sources[0].parameters;
+    let initial = pp0.normalize_values(initial.to_vec());
+    let final_acc = pp0.normalize_values(final_acc.to_vec());
+    if final_acc.len() != 2 * shape.polynomial_size {
+        return Err(error("hidden final accumulator length mismatch"));
+    }
+    let (base, queries) = bind_queries_hidden_final_backend::<F, H, P>(
+        trans,
+        shape,
+        &initial,
+        final_acc_root,
+        &public,
+    )?;
+    for (source, table) in public.iter().zip(&tables) {
+        table.validate().map_err(convert)?;
+        if table.width() != source.parameters.width()
+            || table.num_vars() != source.parameters.num_vars()
+        {
+            return Err(error("private source shape"));
+        }
+    }
+    let (unique_queries, mapping) = deduplicated_queries(&queries);
+    let q_refs: Vec<&[MatrixPair<F>]> = unique_queries.iter().map(Vec::as_slice).collect();
+    let per_source_vals: Vec<Vec<Vec<F>>> = (0..SOURCES)
+        .into_par_iter()
+        .map(|s| {
+            PackedTable::evaluate_many_slices(
+                tables[s].num_vars(),
+                tables[s].width(),
+                tables[s].values(),
+                &q_refs,
+            )
+            .map_err(convert)
+        })
+        .collect::<Result<Vec<_>, Error>>()?;
+    let mut values_per_root = Vec::with_capacity(SOURCES);
+    for (s, vals) in per_source_vals.into_iter().enumerate() {
+        let norm: Vec<_> = vals
+            .into_iter()
+            .map(|v| public[s].parameters.normalize_values(v))
+            .collect();
+        values_per_root.push(norm);
+    }
+    let checked_values: Vec<Vec<Vec<F>>> = (0..SOURCES)
+        .map(|s| {
+            mapping[s]
+                .iter()
+                .map(|&qi| values_per_root[s][qi].clone())
+                .collect()
+        })
+        .collect();
+    let end_vec = coefficient_values(shape, pp0.width(), &base, &final_acc)?;
+    let final_acc_evals = [
+        pp0.normalize_values(end_vec[0].clone()),
+        pp0.normalize_values(end_vec[1].clone()),
+    ];
+    check_with_end_evals(shape, &initial, &final_acc_evals, &base, &checked_values)?;
+    trans.append_message(
+        b"accumulator hidden-final terminal evals v1",
+        &(&final_acc_evals, &values_per_root),
+    );
+    let c = shape.coefficient_variables(pp0.width())?;
+    let base_coeff_query = base[..c].to_vec();
+    Ok((
+        HiddenFinalProof {
+            final_acc_evals,
+            values_per_root: values_per_root.clone(),
+            opening: (),
+        },
+        (unique_queries, values_per_root),
+        base_coeff_query,
+    ))
+}
+
+/// Verify accumulator linkage equations with a hidden committed `final_accumulator` handoff.
+/// Returns `(deferred_role0_claims, base_coeff_query)` for Role-0 and Role-2 verification.
+pub fn verify_deferred_hidden_final_canonical<F, H, P>(
+    trans: &mut Transcript<F>,
+    shape: &Shape,
+    initial: &[F],
+    final_acc_root: &pcs::matrix_weighted::Commitment<H::Output>,
+    sources: &[CanonicalVerifierOracle<'_, H::Output, P>],
+    proof: &HiddenFinalProof<F, ()>,
+) -> Result<(DeferredClaims<F>, Vec<MatrixPair<F>>), Error>
+where
+    F: PrimeField + Serialize,
+    H: Hash + Send + Sync,
+    P: CanonicalPcs<F, H>,
+{
+    if sources.len() != SOURCES {
+        return Err(error("source count"));
+    }
+    let pp0 = sources[0].parameters;
+    let initial = pp0.normalize_values(initial.to_vec());
+    let (base, queries) = bind_queries_hidden_final_backend::<F, H, P>(
+        trans,
+        shape,
+        &initial,
+        final_acc_root,
+        sources,
+    )?;
+    let (unique_queries, mapping) = deduplicated_queries(&queries);
+    let q_count = unique_queries.len();
+    if proof.values_per_root.len() != SOURCES
+        || proof
+            .values_per_root
+            .iter()
+            .any(|v| v.len() != q_count || v.iter().any(|x| x.len() != pp0.width()))
+        || proof.final_acc_evals[0].len() != pp0.width()
+        || proof.final_acc_evals[1].len() != pp0.width()
+    {
+        return Err(error("hidden-final accumulator proof counts or widths"));
+    }
+    for eval in &proof.final_acc_evals {
+        pp0.validate_values(eval).map_err(convert)?;
+    }
+    for (s, values) in sources.iter().zip(&proof.values_per_root) {
+        for value in values {
+            s.parameters.validate_values(value).map_err(convert)?;
+        }
+    }
+    let checked_values: Vec<Vec<Vec<F>>> = (0..SOURCES)
+        .map(|s| {
+            mapping[s]
+                .iter()
+                .map(|&qi| proof.values_per_root[s][qi].clone())
+                .collect()
+        })
+        .collect();
+    check_with_end_evals(shape, &initial, &proof.final_acc_evals, &base, &checked_values)?;
+    trans.append_message(
+        b"accumulator hidden-final terminal evals v1",
+        &(&proof.final_acc_evals, &proof.values_per_root),
+    );
+    let c = shape.coefficient_variables(pp0.width())?;
+    Ok(((unique_queries, proof.values_per_root.clone()), base[..c].to_vec()))
+}
+
+fn emit_hvzk_end_eval_equations<F, EF>(
+    shape: &Shape,
+    initial: &[F],
+    end_slots: &[crate::zk_aux::BaseOtpSlot<F>; 2],
+    base: &[MatrixPair<F>],
+    checked_slots: &[Vec<&crate::zk_aux::BaseOtpSlot<F>>],
+    push_eq: &mut dyn FnMut(crate::zk_aux::AuxExpr<EF>),
+) -> Result<(), Error>
+where
+    F: PrimeField,
+    EF: algebra::AbstractExtensionField<F>,
+{
+    use crate::zk_aux::AuxExpr;
+    let width = checked_slots[INPUT_ACC][0].masked.len();
+    let init = coefficient_values(shape, width, base, initial)?;
+    let identity = Matrix::identity(width).map_err(convert)?;
+    let expected_initial = mix_halves(base, &init, &identity)?;
+    let correction_initial = mix_halves(
+        base,
+        &init,
+        &row_weight(shape, width, base, shape.padded_rounds - 1)?,
+    )?;
+    let half = base.last().ok_or_else(|| error("half query missing"))?;
+    // `expected_final = half.zero * end[0] + half.one * end[1]`
+    let exp_m0 = half.zero.values();
+    let exp_m1 = half.one.values();
+    // `correction_final = (half.zero * rw) * end[0] + (half.one * rw) * end[1]`
+    let rw_final = row_weight(shape, width, base, shape.rounds - 1)?;
+    let corr_m0 = half.zero.mul(&rw_final).map_err(convert)?;
+    let corr_m1 = half.one.mul(&rw_final).map_err(convert)?;
+    let corr_m0_vals = corr_m0.values();
+    let corr_m1_vals = corr_m1.values();
+
+    for lane in 0..width {
+        // 1. EXTERNAL_INPUT[0] - MONOMIAL_PRODUCT[0] + INPUT_ACC[0] == 0
+        let mut e1 = AuxExpr::zero();
+        e1.add_unmasked_base(
+            EF::one(),
+            checked_slots[EXTERNAL_INPUT][0].masked[lane],
+            checked_slots[EXTERNAL_INPUT][0].offset + lane,
+        );
+        e1.add_unmasked_base(
+            -EF::one(),
+            checked_slots[MONOMIAL_PRODUCT][0].masked[lane],
+            checked_slots[MONOMIAL_PRODUCT][0].offset + lane,
+        );
+        e1.add_unmasked_base(
+            EF::one(),
+            checked_slots[INPUT_ACC][0].masked[lane],
+            checked_slots[INPUT_ACC][0].offset + lane,
+        );
+        push_eq(e1);
+
+        // 2. OUTPUT_ACC[0] - INPUT_ACC[0] - SUM_PRODUCT[0] == 0
+        let mut e2 = AuxExpr::zero();
+        e2.add_unmasked_base(
+            EF::one(),
+            checked_slots[OUTPUT_ACC][0].masked[lane],
+            checked_slots[OUTPUT_ACC][0].offset + lane,
+        );
+        e2.add_unmasked_base(
+            -EF::one(),
+            checked_slots[INPUT_ACC][0].masked[lane],
+            checked_slots[INPUT_ACC][0].offset + lane,
+        );
+        e2.add_unmasked_base(
+            -EF::one(),
+            checked_slots[SUM_PRODUCT][0].masked[lane],
+            checked_slots[SUM_PRODUCT][0].offset + lane,
+        );
+        push_eq(e2);
+
+        // 3. EXTERNAL_INPUT[1] - DECOMPOSITION_A[0] == 0
+        let mut e3 = AuxExpr::zero();
+        e3.add_unmasked_base(
+            EF::one(),
+            checked_slots[EXTERNAL_INPUT][1].masked[lane],
+            checked_slots[EXTERNAL_INPUT][1].offset + lane,
+        );
+        e3.add_unmasked_base(
+            -EF::one(),
+            checked_slots[DECOMPOSITION_A][0].masked[lane],
+            checked_slots[DECOMPOSITION_A][0].offset + lane,
+        );
+        push_eq(e3);
+
+        // 4. EXTERNAL_INPUT[2] - DECOMPOSITION_B[0] == 0
+        let mut e4 = AuxExpr::zero();
+        e4.add_unmasked_base(
+            EF::one(),
+            checked_slots[EXTERNAL_INPUT][2].masked[lane],
+            checked_slots[EXTERNAL_INPUT][2].offset + lane,
+        );
+        e4.add_unmasked_base(
+            -EF::one(),
+            checked_slots[DECOMPOSITION_B][0].masked[lane],
+            checked_slots[DECOMPOSITION_B][0].offset + lane,
+        );
+        push_eq(e4);
+
+        // 5. INPUT_ACC[1] - expected_initial == 0
+        let mut e5 = AuxExpr::constant(-EF::from_base(expected_initial[lane]));
+        e5.add_unmasked_base(
+            EF::one(),
+            checked_slots[INPUT_ACC][1].masked[lane],
+            checked_slots[INPUT_ACC][1].offset + lane,
+        );
+        push_eq(e5);
+
+        // 6. OUTPUT_ACC[1] - expected_final(end[0], end[1]) == 0
+        let mut e6 = AuxExpr::zero();
+        e6.add_unmasked_base(
+            EF::one(),
+            checked_slots[OUTPUT_ACC][1].masked[lane],
+            checked_slots[OUTPUT_ACC][1].offset + lane,
+        );
+        for col in 0..width {
+            e6.add_unmasked_base(
+                -EF::from_base(exp_m0[lane * width + col]),
+                end_slots[0].masked[col],
+                end_slots[0].offset + col,
+            );
+            e6.add_unmasked_base(
+                -EF::from_base(exp_m1[lane * width + col]),
+                end_slots[1].masked[col],
+                end_slots[1].offset + col,
+            );
+        }
+        push_eq(e6);
+
+        // 7. sum_{t>=2} INPUT_ACC[t] - OUTPUT_ACC[0] - correction_initial + correction_final == 0
+        let mut e7 = AuxExpr::constant(-EF::from_base(correction_initial[lane]));
+        for slot in &checked_slots[INPUT_ACC][2..] {
+            e7.add_unmasked_base(EF::one(), slot.masked[lane], slot.offset + lane);
+        }
+        e7.add_unmasked_base(
+            -EF::one(),
+            checked_slots[OUTPUT_ACC][0].masked[lane],
+            checked_slots[OUTPUT_ACC][0].offset + lane,
+        );
+        for col in 0..width {
+            e7.add_unmasked_base(
+                EF::from_base(corr_m0_vals[lane * width + col]),
+                end_slots[0].masked[col],
+                end_slots[0].offset + col,
+            );
+            e7.add_unmasked_base(
+                EF::from_base(corr_m1_vals[lane * width + col]),
+                end_slots[1].masked[col],
+                end_slots[1].offset + col,
+            );
+        }
+        push_eq(e7);
+    }
+    Ok(())
+}
+
+/// Prove all 7 accumulator linkage sources with hidden committed `final_accumulator` AND
+/// full-transcript HVZK (`z_IP = 0`) OTP-blinded evaluations via `AuxZkProver`.
+/// Returns `(proof, blinded_role0_claims, base_coeff_query, real_final_acc_evals, final_acc_otp_offsets)`.
+#[allow(clippy::type_complexity)]
+pub fn prove_deferred_hidden_final_hvzk<F, EF, H, P>(
+    trans: &mut Transcript<F>,
+    shape: &Shape,
+    initial: &[F],
+    final_acc: &[F],
+    final_acc_root: &pcs::matrix_weighted::Commitment<H::Output>,
+    sources: &[&CanonicalProverOracle<'_, F, H, P>],
+    aux: &mut crate::zk_aux::AuxZkProver<F, EF, H>,
+) -> Result<
+    (
+        HiddenFinalProof<F, ()>,
+        crate::packed_relation::ProverBlindedDeferredClaims<F>,
+        Vec<MatrixPair<F>>,
+        [Vec<F>; 2],
+        [usize; 2],
+    ),
+    Error,
+>
+where
+    F: algebra::NTTField + Serialize,
+    EF: algebra::AbstractExtensionField<F> + Serialize,
+    H: Hash + Send + Sync,
+    P: CanonicalPcs<F, H>,
+{
+    use rayon::prelude::*;
+    if sources.len() != SOURCES {
+        return Err(error("source count"));
+    }
+    let public: Vec<_> = sources.iter().map(|s| s.verifier()).collect();
+    let tables: Vec<_> = sources.iter().map(|s| s.table()).collect();
+    let pp0 = sources[0].parameters;
+    let initial = pp0.normalize_values(initial.to_vec());
+    let final_acc = pp0.normalize_values(final_acc.to_vec());
+    if final_acc.len() != 2 * shape.polynomial_size {
+        return Err(error("hidden final accumulator length mismatch"));
+    }
+    let (base, queries) = bind_queries_hidden_final_backend::<F, H, P>(
+        trans,
+        shape,
+        &initial,
+        final_acc_root,
+        &public,
+    )?;
+    for (source, table) in public.iter().zip(&tables) {
+        table.validate().map_err(convert)?;
+        if table.width() != source.parameters.width()
+            || table.num_vars() != source.parameters.num_vars()
+        {
+            return Err(error("private source shape"));
+        }
+    }
+    let (unique_queries, mapping) = deduplicated_queries(&queries);
+    let q_refs: Vec<&[MatrixPair<F>]> = unique_queries.iter().map(Vec::as_slice).collect();
+    let per_source_vals: Vec<Vec<Vec<F>>> = (0..SOURCES)
+        .into_par_iter()
+        .map(|s| {
+            PackedTable::evaluate_many_slices(
+                tables[s].num_vars(),
+                tables[s].width(),
+                tables[s].values(),
+                &q_refs,
+            )
+            .map_err(convert)
+        })
+        .collect::<Result<Vec<_>, Error>>()?;
+    let mut values_per_root = Vec::with_capacity(SOURCES);
+    for (s, vals) in per_source_vals.into_iter().enumerate() {
+        let norm: Vec<_> = vals
+            .into_iter()
+            .map(|v| public[s].parameters.normalize_values(v))
+            .collect();
+        values_per_root.push(norm);
+    }
+    let end_vec = coefficient_values(shape, pp0.width(), &base, &final_acc)?;
+    let real_final_acc_evals = [
+        pp0.normalize_values(end_vec[0].clone()),
+        pp0.normalize_values(end_vec[1].clone()),
+    ];
+
+    let end_slots = [
+        aux.blind_base_vec(&real_final_acc_evals[0]).map_err(convert)?,
+        aux.blind_base_vec(&real_final_acc_evals[1]).map_err(convert)?,
+    ];
+    let mut slots_per_root = Vec::with_capacity(SOURCES);
+    for vals in &values_per_root {
+        let mut row_slots = Vec::with_capacity(vals.len());
+        for v in vals {
+            row_slots.push(aux.blind_base_vec(v).map_err(convert)?);
+        }
+        slots_per_root.push(row_slots);
+    }
+
+    let masked_final_acc_evals = [end_slots[0].masked.clone(), end_slots[1].masked.clone()];
+    let masked_values_per_root: Vec<Vec<Vec<F>>> = slots_per_root
+        .iter()
+        .map(|rs| rs.iter().map(|s| s.masked.clone()).collect())
+        .collect();
+    let otp_offsets_per_root: Vec<Vec<usize>> = slots_per_root
+        .iter()
+        .map(|rs| rs.iter().map(|s| s.offset).collect())
+        .collect();
+    trans.append_message(
+        b"accumulator hidden-final hvzk terminal evals v1",
+        &(&masked_final_acc_evals, &masked_values_per_root),
+    );
+
+    let checked_slots: Vec<Vec<&crate::zk_aux::BaseOtpSlot<F>>> = (0..SOURCES)
+        .map(|s| mapping[s].iter().map(|&qi| &slots_per_root[s][qi]).collect())
+        .collect();
+    emit_hvzk_end_eval_equations::<F, EF>(
+        shape,
+        &initial,
+        &end_slots,
+        &base,
+        &checked_slots,
+        &mut |eq| aux.add_zero_eq(eq),
+    )?;
+
+    let c = shape.coefficient_variables(pp0.width())?;
+    let base_coeff_query = base[..c].to_vec();
+    let final_acc_otp_offsets = [end_slots[0].offset, end_slots[1].offset];
+    Ok((
+        HiddenFinalProof {
+            final_acc_evals: masked_final_acc_evals,
+            values_per_root: masked_values_per_root.clone(),
+            opening: (),
+        },
+        (
+            unique_queries,
+            values_per_root,
+            masked_values_per_root,
+            otp_offsets_per_root,
+        ),
+        base_coeff_query,
+        real_final_acc_evals,
+        final_acc_otp_offsets,
+    ))
+}
+
+/// Verify all 7 accumulator linkage sources with hidden committed `final_accumulator` AND
+/// full-transcript HVZK (`z_IP = 0`) OTP-blinded evaluations via `AuxZkVerifier`.
+/// Returns `(blinded_role0_claims, base_coeff_query, final_acc_otp_offsets)`.
+#[allow(clippy::type_complexity)]
+pub fn verify_deferred_hidden_final_hvzk<F, EF, H, P>(
+    trans: &mut Transcript<F>,
+    shape: &Shape,
+    initial: &[F],
+    final_acc_root: &pcs::matrix_weighted::Commitment<H::Output>,
+    sources: &[CanonicalVerifierOracle<'_, H::Output, P>],
+    aux: &mut crate::zk_aux::AuxZkVerifier<F, EF, H>,
+    proof: &HiddenFinalProof<F, ()>,
+) -> Result<
+    (
+        crate::packed_relation::VerifierBlindedDeferredClaims<F>,
+        Vec<MatrixPair<F>>,
+        [usize; 2],
+    ),
+    Error,
+>
+where
+    F: algebra::NTTField + Serialize,
+    EF: algebra::AbstractExtensionField<F> + Serialize,
+    H: Hash + Send + Sync,
+    P: CanonicalPcs<F, H>,
+{
+    if sources.len() != SOURCES {
+        return Err(error("source count"));
+    }
+    let pp0 = sources[0].parameters;
+    let initial = pp0.normalize_values(initial.to_vec());
+    let (base, queries) = bind_queries_hidden_final_backend::<F, H, P>(
+        trans,
+        shape,
+        &initial,
+        final_acc_root,
+        sources,
+    )?;
+    let (unique_queries, mapping) = deduplicated_queries(&queries);
+    let q_count = unique_queries.len();
+    if proof.values_per_root.len() != SOURCES
+        || proof
+            .values_per_root
+            .iter()
+            .any(|v| v.len() != q_count || v.iter().any(|x| x.len() != pp0.width()))
+        || proof.final_acc_evals[0].len() != pp0.width()
+        || proof.final_acc_evals[1].len() != pp0.width()
+    {
+        return Err(error("hidden-final accumulator proof counts or widths"));
+    }
+    for eval in &proof.final_acc_evals {
+        pp0.validate_values(eval).map_err(convert)?;
+    }
+    for (s, values) in sources.iter().zip(&proof.values_per_root) {
+        for value in values {
+            s.parameters.validate_values(value).map_err(convert)?;
+        }
+    }
+
+    let end_slots = [
+        aux.register_blinded_base_vec(proof.final_acc_evals[0].clone())
+            .map_err(convert)?,
+        aux.register_blinded_base_vec(proof.final_acc_evals[1].clone())
+            .map_err(convert)?,
+    ];
+    let mut slots_per_root = Vec::with_capacity(SOURCES);
+    for vals in &proof.values_per_root {
+        let mut row_slots = Vec::with_capacity(vals.len());
+        for v in vals {
+            row_slots.push(aux.register_blinded_base_vec(v.clone()).map_err(convert)?);
+        }
+        slots_per_root.push(row_slots);
+    }
+    trans.append_message(
+        b"accumulator hidden-final hvzk terminal evals v1",
+        &(&proof.final_acc_evals, &proof.values_per_root),
+    );
+
+    let checked_slots: Vec<Vec<&crate::zk_aux::BaseOtpSlot<F>>> = (0..SOURCES)
+        .map(|s| mapping[s].iter().map(|&qi| &slots_per_root[s][qi]).collect())
+        .collect();
+    emit_hvzk_end_eval_equations::<F, EF>(
+        shape,
+        &initial,
+        &end_slots,
+        &base,
+        &checked_slots,
+        &mut |eq| aux.add_zero_eq(eq),
+    )?;
+
+    let otp_offsets_per_root: Vec<Vec<usize>> = slots_per_root
+        .iter()
+        .map(|rs| rs.iter().map(|s| s.offset).collect())
+        .collect();
+    let c = shape.coefficient_variables(pp0.width())?;
+    Ok((
+        (unique_queries, proof.values_per_root.clone(), otp_offsets_per_root),
+        base[..c].to_vec(),
+        [end_slots[0].offset, end_slots[1].offset],
+    ))
+}
+
 #[cfg(test)]
 fn bind_queries<F, H, C>(
     trans: &mut Transcript<F>,
@@ -473,6 +1174,53 @@ where
     trans.append_message(
         P::ACCUMULATOR_DOMAIN,
         &(shape, initial, final_acc, contexts),
+    );
+    let base = (0..pp.num_vars())
+        .map(|_| {
+            challenge_pair(
+                &trans.get_vec_challenge(b"accumulator independent lane challenges", pp.width()),
+            )
+            .map_err(convert)
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    let queries = queries(shape, pp.width(), &base)?;
+    Ok((base, queries))
+}
+
+fn bind_queries_hidden_final_backend<F, H, P>(
+    trans: &mut Transcript<F>,
+    shape: &Shape,
+    initial: &[F],
+    final_acc_root: &pcs::matrix_weighted::Commitment<H::Output>,
+    sources: &[CanonicalVerifierOracle<'_, H::Output, P>],
+) -> Result<(Vec<MatrixPair<F>>, Vec<Vec<Vec<MatrixPair<F>>>>), Error>
+where
+    F: PrimeField + Serialize,
+    H: Hash + Send + Sync,
+    P: CanonicalPcs<F, H>,
+{
+    if sources.len() != SOURCES || initial.len() != 2 * shape.polynomial_size {
+        return Err(error("source count or public initial length"));
+    }
+    let pp = sources[0].parameters;
+    shape.validate_dimensions(pp.num_vars(), pp.width())?;
+    if sources
+        .iter()
+        .any(|s| s.parameters.width() != pp.width() || s.parameters.num_vars() != pp.num_vars())
+    {
+        return Err(error("incompatible canonical source dimensions"));
+    }
+    let p: u128 = F::MODULUS_VALUE.to_string().parse().map_err(convert)?;
+    if 2 * pp.width() as u128 >= p {
+        return Err(error("field too small for lane interpolation"));
+    }
+    let contexts = sources
+        .iter()
+        .map(|s| Ok((s.parameters.context().map_err(convert)?, s.commitment)))
+        .collect::<Result<Vec<_>, Error>>()?;
+    trans.append_message(
+        b"HasteBoots hidden-final accumulator v1",
+        &(P::ACCUMULATOR_DOMAIN, shape, initial, final_acc_root, contexts),
     );
     let base = (0..pp.num_vars())
         .map(|_| {
@@ -687,8 +1435,19 @@ fn check<F: PrimeField>(
     values: &[Vec<Vec<F>>],
 ) -> Result<(), Error> {
     let width = values[INPUT_ACC][0].len();
-    let init = coefficient_values(shape, width, base, initial)?;
     let end = coefficient_values(shape, width, base, final_acc)?;
+    check_with_end_evals(shape, initial, &end, base, values)
+}
+
+fn check_with_end_evals<F: PrimeField>(
+    shape: &Shape,
+    initial: &[F],
+    end: &[Vec<F>],
+    base: &[MatrixPair<F>],
+    values: &[Vec<Vec<F>>],
+) -> Result<(), Error> {
+    let width = values[INPUT_ACC][0].len();
+    let init = coefficient_values(shape, width, base, initial)?;
     let identity = Matrix::identity(width).map_err(convert)?;
     let expected_initial = mix_halves(base, &init, &identity)?;
     let expected_final = mix_halves(base, &end, &identity)?;

@@ -249,6 +249,233 @@ where
     pp0.verify_multi_root(trans, &roots, &[norm_query], &values_per_root, &proof.opening)
         .map_err(convert)
 }
+
+/// Deferred opening payload `(queries, values_per_root)` for `sources`.
+pub type DeferredClaims<F> = (Vec<Vec<MatrixPair<F>>>, Vec<Vec<Vec<F>>>);
+
+/// Prove linear identities WITHOUT executing the PCS opening yet.
+pub fn prove_deferred_canonical<F, H, P>(
+    trans: &mut Transcript<F>,
+    sources: &[&CanonicalProverOracle<'_, F, H, P>],
+    relations: &[Relation<F>],
+) -> Result<(BatchedCanonicalProof<F, ()>, DeferredClaims<F>), Error>
+where
+    F: PrimeField + Serialize,
+    H: Hash + Send + Sync,
+    P: CanonicalPcs<F, H>,
+{
+    let public: Vec<_> = sources.iter().map(|s| s.verifier()).collect();
+    let tables: Vec<_> = sources.iter().map(|s| s.table()).collect();
+    let query = query::<F, H, P>(trans, &public, relations)?;
+    let pp0 = public[0].parameters;
+    let ctx0 = pp0.context().map_err(convert)?;
+    for s in &public[1..] {
+        if s.parameters.context().map_err(convert)? != ctx0 {
+            return Err(error("batched linear requires uniform source parameters"));
+        }
+    }
+    let raw_values: Vec<Vec<F>> = tables
+        .par_iter()
+        .map(|table| table.evaluate(&query).map_err(convert))
+        .collect::<Result<_, _>>()?;
+    let mut values = Vec::with_capacity(public.len());
+    let mut norm_query_opt = None;
+    for value in raw_values {
+        let (q, v) = pp0.normalize_claim(query.clone(), value).map_err(convert)?;
+        if norm_query_opt.is_none() {
+            norm_query_opt = Some(q);
+        }
+        values.push(v);
+    }
+    check(&values, relations, pp0.width())?;
+    let norm_query = norm_query_opt.unwrap();
+    let values_per_root: Vec<Vec<Vec<F>>> = values.iter().map(|v| vec![v.clone()]).collect();
+    Ok((
+        BatchedCanonicalProof {
+            values,
+            opening: (),
+        },
+        (vec![norm_query], values_per_root),
+    ))
+}
+
+/// Verify linear identities and return `(queries, values_per_root)` for deferred PCS opening.
+pub fn verify_deferred_canonical<F, H, P>(
+    trans: &mut Transcript<F>,
+    sources: &[CanonicalVerifierOracle<'_, H::Output, P>],
+    relations: &[Relation<F>],
+    proof: &BatchedCanonicalProof<F, ()>,
+) -> Result<DeferredClaims<F>, Error>
+where
+    F: PrimeField + Serialize,
+    H: Hash + Send + Sync,
+    P: CanonicalPcs<F, H>,
+{
+    let query = query::<F, H, P>(trans, sources, relations)?;
+    if proof.values.len() != sources.len() {
+        return Err(error("incorrect source proof count"));
+    }
+    let pp0 = sources[0].parameters;
+    let ctx0 = pp0.context().map_err(convert)?;
+    for (source, value) in sources.iter().zip(&proof.values) {
+        if source.parameters.context().map_err(convert)? != ctx0 {
+            return Err(error("batched linear requires uniform source parameters"));
+        }
+        source.parameters.validate_values(value).map_err(convert)?;
+    }
+    check(&proof.values, relations, pp0.width())?;
+    let mut norm_query_opt = None;
+    let mut values_per_root = Vec::with_capacity(sources.len());
+    for value in &proof.values {
+        let (q, v) = pp0
+            .normalize_claim(query.clone(), value.clone())
+            .map_err(convert)?;
+        if norm_query_opt.is_none() {
+            norm_query_opt = Some(q);
+        }
+        values_per_root.push(vec![v]);
+    }
+    Ok((vec![norm_query_opt.unwrap()], values_per_root))
+}
+
+/// Prove linear identities with OTP-blinded responses (`z_IP = 0` full-transcript HVZK)
+/// verified via `AuxZkProver`.
+pub fn prove_deferred_hvzk_canonical<F, EF, H, P>(
+    trans: &mut Transcript<F>,
+    sources: &[&CanonicalProverOracle<'_, F, H, P>],
+    relations: &[Relation<F>],
+    aux: &mut crate::zk_aux::AuxZkProver<F, EF, H>,
+) -> Result<
+    (
+        BatchedCanonicalProof<F, ()>,
+        crate::packed_relation::ProverBlindedDeferredClaims<F>,
+    ),
+    Error,
+>
+where
+    F: algebra::NTTField + Serialize,
+    EF: algebra::AbstractExtensionField<F> + Serialize,
+    H: Hash + Send + Sync,
+    P: CanonicalPcs<F, H>,
+{
+    use crate::zk_aux::AuxExpr;
+    let public: Vec<_> = sources.iter().map(|s| s.verifier()).collect();
+    let tables: Vec<_> = sources.iter().map(|s| s.table()).collect();
+    let query = query::<F, H, P>(trans, &public, relations)?;
+    let pp0 = public[0].parameters;
+    let ctx0 = pp0.context().map_err(convert)?;
+    for s in &public[1..] {
+        if s.parameters.context().map_err(convert)? != ctx0 {
+            return Err(error("batched linear requires uniform source parameters"));
+        }
+    }
+    let raw_values: Vec<Vec<F>> = tables
+        .par_iter()
+        .map(|table| table.evaluate(&query).map_err(convert))
+        .collect::<Result<_, _>>()?;
+    let mut values = Vec::with_capacity(public.len());
+    let mut norm_query_opt = None;
+    for value in raw_values {
+        let (q, v) = pp0.normalize_claim(query.clone(), value).map_err(convert)?;
+        if norm_query_opt.is_none() {
+            norm_query_opt = Some(q);
+        }
+        values.push(v);
+    }
+    check(&values, relations, pp0.width())?;
+    let mut slots = Vec::with_capacity(values.len());
+    for v in &values {
+        slots.push(aux.blind_base_vec(v).map_err(convert)?);
+    }
+    let masked_values: Vec<Vec<F>> = slots.iter().map(|s| s.masked.clone()).collect();
+    trans.append_message(b"packed linear hvzk masked values v1", &masked_values);
+
+    let width = pp0.width();
+    for relation in relations {
+        let norm_coeffs = pp0.normalize_values(relation.terms.iter().map(|(a, _)| *a).collect());
+        for lane in 0..width {
+            let mut expr = AuxExpr::zero();
+            for (&a, &(_, i)) in norm_coeffs.iter().zip(&relation.terms) {
+                expr.add_unmasked_base(EF::from_base(a), slots[i].masked[lane], slots[i].offset + lane);
+            }
+            aux.add_zero_eq(expr);
+        }
+    }
+
+    let norm_query = norm_query_opt.unwrap();
+    let real_per_root: Vec<Vec<Vec<F>>> = values.into_iter().map(|v| vec![v]).collect();
+    let masked_per_root: Vec<Vec<Vec<F>>> = masked_values.iter().map(|v| vec![v.clone()]).collect();
+    let offsets_per_root: Vec<Vec<usize>> = slots.iter().map(|s| vec![s.offset]).collect();
+    Ok((
+        BatchedCanonicalProof {
+            values: masked_values,
+            opening: (),
+        },
+        (vec![norm_query], real_per_root, masked_per_root, offsets_per_root),
+    ))
+}
+
+/// Verify linear identities with OTP-blinded responses (`z_IP = 0` full-transcript HVZK)
+/// via `AuxZkVerifier`.
+pub fn verify_deferred_hvzk_canonical<F, EF, H, P>(
+    trans: &mut Transcript<F>,
+    sources: &[CanonicalVerifierOracle<'_, H::Output, P>],
+    relations: &[Relation<F>],
+    aux: &mut crate::zk_aux::AuxZkVerifier<F, EF, H>,
+    proof: &BatchedCanonicalProof<F, ()>,
+) -> Result<crate::packed_relation::VerifierBlindedDeferredClaims<F>, Error>
+where
+    F: algebra::NTTField + Serialize,
+    EF: algebra::AbstractExtensionField<F> + Serialize,
+    H: Hash + Send + Sync,
+    P: CanonicalPcs<F, H>,
+{
+    use crate::zk_aux::AuxExpr;
+    let query = query::<F, H, P>(trans, sources, relations)?;
+    if proof.values.len() != sources.len() {
+        return Err(error("incorrect source proof count"));
+    }
+    let pp0 = sources[0].parameters;
+    let ctx0 = pp0.context().map_err(convert)?;
+    for (source, value) in sources.iter().zip(&proof.values) {
+        if source.parameters.context().map_err(convert)? != ctx0 {
+            return Err(error("batched linear requires uniform source parameters"));
+        }
+        source.parameters.validate_values(value).map_err(convert)?;
+    }
+    let mut norm_query_opt = None;
+    let mut masked_values = Vec::with_capacity(sources.len());
+    for value in &proof.values {
+        let (q, v) = pp0
+            .normalize_claim(query.clone(), value.clone())
+            .map_err(convert)?;
+        if norm_query_opt.is_none() {
+            norm_query_opt = Some(q);
+        }
+        masked_values.push(v);
+    }
+    let mut slots = Vec::with_capacity(masked_values.len());
+    for v in &masked_values {
+        slots.push(aux.register_blinded_base_vec(v.clone()).map_err(convert)?);
+    }
+    trans.append_message(b"packed linear hvzk masked values v1", &masked_values);
+
+    let width = pp0.width();
+    for relation in relations {
+        let norm_coeffs = pp0.normalize_values(relation.terms.iter().map(|(a, _)| *a).collect());
+        for lane in 0..width {
+            let mut expr = AuxExpr::zero();
+            for (&a, &(_, i)) in norm_coeffs.iter().zip(&relation.terms) {
+                expr.add_unmasked_base(EF::from_base(a), slots[i].masked[lane], slots[i].offset + lane);
+            }
+            aux.add_zero_eq(expr);
+        }
+    }
+
+    let masked_per_root: Vec<Vec<Vec<F>>> = masked_values.into_iter().map(|v| vec![v]).collect();
+    let offsets_per_root: Vec<Vec<usize>> = slots.iter().map(|s| vec![s.offset]).collect();
+    Ok((vec![norm_query_opt.unwrap()], masked_per_root, offsets_per_root))
+}
 fn query<F, H, P>(
     trans: &mut Transcript<F>,
     sources: &[CanonicalVerifierOracle<'_, H::Output, P>],

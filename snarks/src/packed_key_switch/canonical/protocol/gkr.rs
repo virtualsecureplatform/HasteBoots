@@ -212,3 +212,285 @@ where
 {
     super::verify_batched_inner::<F, EF, H, P, comparison::GkrZk>(trans, pp, key, acc, a, b, proof)
 }
+
+/// Deferred-Role-2 key-switch proof (`Protocol-13`): collapses all 6 Role-2 openings
+/// into ONE single `role2_opening` + Plaintext-RHS Multiplicative-GKR decomposition.
+pub type DeferredProof<F, EF, O, M> = DeferredBackendProof<
+    O,
+    packed_relation::BatchedCanonicalRelationProof<F, ()>,
+    packed_decomposition::canonical::gkr::MultProof<F, EF, O, ()>,
+    M,
+    Extraction<F, ()>,
+>;
+
+/// Prove deferred-Role-2 key-switch stage (`Protocol-13`).
+pub fn prove_deferred<F, EF, H, P, R>(
+    trans: &mut Transcript<F>,
+    pp: &Parameters<'_, P>,
+    key: &ProverKey<F, H, P>,
+    acc: &[F],
+    a: &[F],
+    b: F,
+    coefficients: &[PackedTable<F>],
+    rng: &mut R,
+) -> Result<DeferredProof<F, EF, H::Output, P::MultiRootProof>, Error>
+where
+    F: NTTField + Serialize,
+    EF: AbstractExtensionField<F> + Serialize,
+    H: Hash + Send + Sync,
+    P: CanonicalPcs<F, H>,
+    R: Rng + CryptoRng,
+{
+    super::prove_deferred_gkr_inner::<F, EF, H, P, R>(trans, pp, key, acc, a, b, coefficients, rng)
+}
+
+/// Verify deferred-Role-2 key-switch stage (`Protocol-13`).
+pub fn verify_deferred<F, EF, H, P>(
+    trans: &mut Transcript<F>,
+    pp: &Parameters<'_, P>,
+    key: &ExpectedKey<H::Output>,
+    acc: &[F],
+    a: &[F],
+    b: F,
+    proof: &DeferredProof<F, EF, H::Output, P::MultiRootProof>,
+) -> Result<(), Error>
+where
+    F: NTTField + Serialize,
+    EF: AbstractExtensionField<F> + Serialize,
+    H: Hash + Send + Sync,
+    P: CanonicalPcs<F, H>,
+{
+    super::verify_deferred_gkr_inner::<F, EF, H, P>(trans, pp, key, acc, a, b, proof)
+}
+
+/// Deferred-Role-2 ZK key-switch proof (`Protocol-14`): Virtual-NTT (ZERO `ks.ev` / `ks.ntt`),
+/// single `role2_opening` (19 tables), ZK-masked `product` + ZK-masked `extraction` +
+/// Committed-RHS ZK LogUp-GKR (ZERO plaintext multiplicities!).
+pub type DeferredZkProof<F, EF, O, M> = DeferredBackendProof<
+    O,
+    packed_relation::ZkDeferredRelationProof<F, EF, O>,
+    packed_decomposition::canonical::gkr::CommittedZkProof<F, EF, O, ()>,
+    M,
+    ZkExtraction<F, EF, O>,
+>;
+
+/// Prove deferred-Role-2 ZK key-switch stage (`Protocol-14`).
+pub fn prove_deferred_zk<F, EF, H, P, R>(
+    trans: &mut Transcript<F>,
+    pp: &Parameters<'_, P>,
+    key: &ProverKey<F, H, P>,
+    acc: &[F],
+    a: &[F],
+    b: F,
+    coefficients: &[PackedTable<F>],
+    rng: &mut R,
+) -> Result<DeferredZkProof<F, EF, H::Output, P::MultiRootProof>, Error>
+where
+    F: NTTField + Serialize,
+    EF: AbstractExtensionField<F> + Serialize,
+    H: Hash + Send + Sync,
+    P: CanonicalPcs<F, H>,
+    R: Rng + CryptoRng,
+{
+    super::prove_deferred_gkr_zk_inner::<F, EF, H, P, R>(
+        trans,
+        pp,
+        key,
+        acc,
+        a,
+        b,
+        coefficients,
+        rng,
+    )
+}
+
+/// Verify deferred-Role-2 ZK key-switch stage (`Protocol-14`).
+pub fn verify_deferred_zk<F, EF, H, P>(
+    trans: &mut Transcript<F>,
+    pp: &Parameters<'_, P>,
+    key: &ExpectedKey<H::Output>,
+    acc: &[F],
+    a: &[F],
+    b: F,
+    proof: &DeferredZkProof<F, EF, H::Output, P::MultiRootProof>,
+) -> Result<(), Error>
+where
+    F: NTTField + Serialize,
+    EF: AbstractExtensionField<F> + Serialize,
+    H: Hash + Send + Sync,
+    P: CanonicalPcs<F, H>,
+{
+    super::verify_deferred_gkr_zk_inner::<F, EF, H, P>(trans, pp, key, acc, a, b, proof)
+}
+
+/// Deferred-Role-2 ZK key-switch proof with hidden committed `final_accumulator` (`Protocol-14` Step 5):
+/// ZERO plaintext `final_accumulator` elements on the wire!
+pub type DeferredHiddenZkProof<F, EF, O, M> = DeferredBackendProof<
+    O,
+    packed_relation::ZkDeferredRelationProof<F, EF, O>,
+    packed_decomposition::canonical::gkr::CommittedZkProof<F, EF, O, ()>,
+    M,
+    HiddenZkExtraction<F, EF, O>,
+>;
+
+/// Prove deferred-Role-2 ZK key-switch with hidden committed `final_accumulator` (`Protocol-14`).
+#[allow(clippy::too_many_arguments)]
+pub fn prove_deferred_zk_hidden<F, EF, H, P, R>(
+    trans: &mut Transcript<F>,
+    pp: &Parameters<'_, P>,
+    key: &ProverKey<F, H, P>,
+    acc: &[F],
+    final_acc_root: &Commitment<H::Output>,
+    final_acc_state: &P::State,
+    acc_base_coeff_query: &[algebra::matrix_weighted::MatrixPair<F>],
+    acc_final_evals: &[Vec<F>; 2],
+    a: &[F],
+    b: F,
+    coefficients: &[PackedTable<F>],
+    rng: &mut R,
+) -> Result<DeferredHiddenZkProof<F, EF, H::Output, P::MultiRootProof>, Error>
+where
+    F: NTTField + Serialize,
+    EF: AbstractExtensionField<F> + Serialize,
+    H: Hash + Send + Sync,
+    P: CanonicalPcs<F, H>,
+    R: Rng + CryptoRng,
+{
+    super::prove_deferred_gkr_zk_hidden_inner::<F, EF, H, P, R>(
+        trans,
+        pp,
+        key,
+        acc,
+        final_acc_root,
+        final_acc_state,
+        acc_base_coeff_query,
+        acc_final_evals,
+        a,
+        b,
+        coefficients,
+        rng,
+    )
+}
+
+/// Verify deferred-Role-2 ZK key-switch with hidden committed `final_accumulator` (`Protocol-14`).
+#[allow(clippy::too_many_arguments)]
+pub fn verify_deferred_zk_hidden<F, EF, H, P>(
+    trans: &mut Transcript<F>,
+    pp: &Parameters<'_, P>,
+    key: &ExpectedKey<H::Output>,
+    final_acc_root: &Commitment<H::Output>,
+    acc_base_coeff_query: &[algebra::matrix_weighted::MatrixPair<F>],
+    acc_final_evals: &[Vec<F>; 2],
+    a: &[F],
+    b: F,
+    proof: &DeferredHiddenZkProof<F, EF, H::Output, P::MultiRootProof>,
+) -> Result<(), Error>
+where
+    F: NTTField + Serialize,
+    EF: AbstractExtensionField<F> + Serialize,
+    H: Hash + Send + Sync,
+    P: CanonicalPcs<F, H>,
+{
+    super::verify_deferred_gkr_zk_hidden_inner::<F, EF, H, P>(
+        trans,
+        pp,
+        key,
+        final_acc_root,
+        acc_base_coeff_query,
+        acc_final_evals,
+        a,
+        b,
+        proof,
+    )
+}
+
+/// Deferred-Role-2 full-transcript HVZK (`z_IP = 0`) key-switch proof with hidden committed
+/// `final_accumulator` (`Protocol-14` Step 6): ZERO plaintext evaluations on the wire!
+pub type DeferredHiddenHvzkProof<F, EF, O, M> = DeferredBackendProof<
+    O,
+    packed_relation::HvzkDeferredRelationProof<F>,
+    packed_decomposition::canonical::gkr::HvzkCommittedProof<F, EF, O>,
+    M,
+    HiddenHvzkExtraction<F>,
+>;
+
+/// Prove deferred-Role-2 full-transcript HVZK key-switch with hidden committed `final_accumulator`.
+#[allow(clippy::too_many_arguments)]
+pub fn prove_deferred_hvzk_hidden<F, EF, H, P, R>(
+    trans: &mut Transcript<F>,
+    pp: &Parameters<'_, P>,
+    key: &ProverKey<F, H, P>,
+    acc: &[F],
+    final_acc_root: &Commitment<H::Output>,
+    final_acc_state: &P::State,
+    acc_base_coeff_query: &[algebra::matrix_weighted::MatrixPair<F>],
+    acc_final_evals_real: &[Vec<F>; 2],
+    acc_final_evals_masked: &[Vec<F>; 2],
+    acc_final_evals_otp_offsets: [usize; 2],
+    a: &[F],
+    b: F,
+    coefficients: &[PackedTable<F>],
+    aux: &mut crate::zk_aux::AuxZkProver<F, EF, H>,
+    rng: &mut R,
+) -> Result<DeferredHiddenHvzkProof<F, EF, H::Output, P::MultiRootProof>, Error>
+where
+    F: NTTField + Serialize,
+    EF: AbstractExtensionField<F> + Serialize,
+    H: Hash + Send + Sync,
+    P: CanonicalPcs<F, H>,
+    R: Rng + CryptoRng,
+{
+    super::prove_deferred_gkr_hvzk_hidden_inner::<F, EF, H, P, R>(
+        trans,
+        pp,
+        key,
+        acc,
+        final_acc_root,
+        final_acc_state,
+        acc_base_coeff_query,
+        acc_final_evals_real,
+        acc_final_evals_masked,
+        acc_final_evals_otp_offsets,
+        a,
+        b,
+        coefficients,
+        aux,
+        rng,
+    )
+}
+
+/// Verify deferred-Role-2 full-transcript HVZK key-switch with hidden committed `final_accumulator`.
+#[allow(clippy::too_many_arguments)]
+pub fn verify_deferred_hvzk_hidden<F, EF, H, P>(
+    trans: &mut Transcript<F>,
+    pp: &Parameters<'_, P>,
+    key: &ExpectedKey<H::Output>,
+    final_acc_root: &Commitment<H::Output>,
+    acc_base_coeff_query: &[algebra::matrix_weighted::MatrixPair<F>],
+    acc_final_evals_masked: &[Vec<F>; 2],
+    acc_final_evals_otp_offsets: [usize; 2],
+    a: &[F],
+    b: F,
+    aux: &mut crate::zk_aux::AuxZkVerifier<F, EF, H>,
+    proof: &DeferredHiddenHvzkProof<F, EF, H::Output, P::MultiRootProof>,
+) -> Result<(), Error>
+where
+    F: NTTField + Serialize,
+    EF: AbstractExtensionField<F> + Serialize,
+    H: Hash + Send + Sync,
+    P: CanonicalPcs<F, H>,
+{
+    super::verify_deferred_gkr_hvzk_hidden_inner::<F, EF, H, P>(
+        trans,
+        pp,
+        key,
+        final_acc_root,
+        acc_base_coeff_query,
+        acc_final_evals_masked,
+        acc_final_evals_otp_offsets,
+        a,
+        b,
+        aux,
+        proof,
+    )
+}
