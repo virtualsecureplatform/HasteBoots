@@ -3,7 +3,17 @@ use super::*;
 use crate::packed_decomposition::canonical::audit as per_limb;
 use crate::packed_decomposition::canonical::shared::audit as shared_radix;
 use crate::packed_key_switch::canonical::protocol::audit as key_audit;
-pub(super) trait AuditStages<F, EF, H, P>: stages::Stages<F, EF, H, P>
+pub(super) trait AuditStages<F, EF, H, P>:
+    stages::Stages<
+        F,
+        EF,
+        H,
+        P,
+        Hadamard = relation::CanonicalRelationProof<F, P::SingleProof>,
+        Ntt = Vec<ntt::CanonicalProof<F, P::BatchProof>>,
+        Accumulator = acc::CanonicalProof<F, P::BatchProof>,
+        Monomial = mono::canonical::Proof<F, H::Output, P::BatchProof, P::SingleProof>,
+    >
 where
     F: NTTField + Serialize,
     EF: AbstractExtensionField<F> + Serialize,

@@ -43,6 +43,7 @@ impl<F: PrimeField, H: Hash + Send + Sync, P: CanonicalPcs<F, H>> CanonicalPcs<F
     type State = P::State;
     type SingleProof = P::SingleProof;
     type BatchProof = P::BatchProof;
+    type MultiRootProof = P::MultiRootProof;
     type Error = P::Error;
     const LINEAR_DOMAIN: &'static [u8] = P::LINEAR_DOMAIN;
     const NTT_DOMAIN: &'static [u8] = P::NTT_DOMAIN;
@@ -109,6 +110,37 @@ impl<F: PrimeField, H: Hash + Send + Sync, P: CanonicalPcs<F, H>> CanonicalPcs<F
         v: &[Vec<F>],
     ) -> Result<Self::BatchProof, Self::Error> {
         <P as CanonicalPcs<F, H>>::open_many(self.inner, t, root, state, q, v)
+    }
+    fn open_multi_root(
+        &self,
+        t: &mut Transcript<F>,
+        roots: &[&Commitment<H::Output>],
+        states: &[&Self::State],
+        q: &[Vec<MatrixPair<F>>],
+        v: &[Vec<Vec<F>>],
+    ) -> Result<Self::MultiRootProof, Self::Error> {
+        self.inner.open_multi_root(t, roots, states, q, v)
+    }
+    fn verify_multi_root(
+        &self,
+        t: &mut Transcript<F>,
+        roots: &[&Commitment<H::Output>],
+        q: &[Vec<MatrixPair<F>>],
+        v: &[Vec<Vec<F>>],
+        proof: &Self::MultiRootProof,
+    ) -> Result<(), Self::Error> {
+        if count_call(self.role) {
+            let mut altered = v.to_vec();
+            let value = altered
+                .iter_mut()
+                .flatten()
+                .flatten()
+                .next()
+                .expect("expected a claimed field element");
+            *value += F::one();
+            return self.inner.verify_multi_root(t, roots, q, &altered, proof);
+        }
+        self.inner.verify_multi_root(t, roots, q, v, proof)
     }
     fn verify(
         &self,
@@ -314,6 +346,7 @@ where
             Brakedown => {
                 exercise_bundle::<F, E, _>(profile.brakedown_parameters::<F, E>().unwrap())
             }
+            Whir => exercise_bundle::<F, E, _>(profile.whir_parameters::<F, E>().unwrap()),
             Polyfrim => exercise_bundle::<F, E, _>(profile.polyfrim_parameters::<F, E>().unwrap()),
             PolyfrimDictionary => exercise_bundle::<F, E, _>(
                 profile.polyfrim_dictionary_parameters::<F, E>().unwrap(),

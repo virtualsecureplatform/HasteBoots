@@ -34,6 +34,7 @@ where
         Backend::Brakedown => {
             final_contexts::<F, _>(profile.brakedown_parameters::<F, EF>().ok()?)?
         }
+        Backend::Whir => final_contexts::<F, _>(profile.whir_parameters::<F, EF>().ok()?)?,
         Backend::Polyfrim => final_contexts::<F, _>(profile.polyfrim_parameters::<F, EF>().ok()?)?,
         Backend::PolyfrimDictionary => {
             final_contexts::<F, _>(profile.polyfrim_dictionary_parameters::<F, EF>().ok()?)?
@@ -545,6 +546,12 @@ where
                     Backend::Brakedown => exercise::<F, EF, _>(
                         profile.brakedown_parameters::<F, EF>().unwrap(),
                         wrong_profile.brakedown_parameters::<F, EF>().unwrap(),
+                        n,
+                        lwe,
+                    ),
+                    Backend::Whir => exercise::<F, EF, _>(
+                        profile.whir_parameters::<F, EF>().unwrap(),
+                        wrong_profile.whir_parameters::<F, EF>().unwrap(),
                         n,
                         lwe,
                     ),

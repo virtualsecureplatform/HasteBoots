@@ -213,6 +213,9 @@ where
             Backend::Brakedown => {
                 exercise_bundle::<F, EF, _>(profile.brakedown_parameters::<F, EF>().unwrap())
             }
+            Backend::Whir => {
+                exercise_bundle::<F, EF, _>(profile.whir_parameters::<F, EF>().unwrap())
+            }
             Backend::Polyfrim => {
                 exercise_bundle::<F, EF, _>(profile.polyfrim_parameters::<F, EF>().unwrap())
             }

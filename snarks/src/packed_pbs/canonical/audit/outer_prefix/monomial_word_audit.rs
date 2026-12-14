@@ -65,6 +65,10 @@ where
             &profile.brakedown_parameters::<F, EF>().ok()?.roles()[role_index],
         )
         .ok()?,
+        Backend::Whir => <_ as CanonicalPcs<F, Sha512>>::context(
+            &profile.whir_parameters::<F, EF>().ok()?.roles()[role_index],
+        )
+        .ok()?,
         Backend::Polyfrim => <_ as CanonicalPcs<F, Sha512>>::context(
             &profile.polyfrim_parameters::<F, EF>().ok()?.roles()[role_index],
         )
@@ -111,6 +115,8 @@ where
         }
         let frozen = view(source)?;
         let (promise, table) = match profile.specification().backend {
+            // WHIR uses folded openings outside this frozen column/symbol audit.
+            Backend::Whir => return None,
             Backend::Brakedown => {
                 use pcs::utils::code::{BlockReedSolomonCode, RowCode};
                 let left = role.left_vars?;

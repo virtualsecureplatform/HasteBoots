@@ -435,6 +435,7 @@ where
     )
     .unwrap();
     let proof = BackendProof {
+        _marker: std::marker::PhantomData,
         protocol_version: D::VERSION,
         coefficients: co_roots,
         evaluations: ev_roots,

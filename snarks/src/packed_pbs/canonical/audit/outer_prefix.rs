@@ -1044,6 +1044,11 @@ fn pcs_child_labels(backend: Backend) -> Option<(&'static [u8], &'static [u8], &
             b"fragmented virtual child v2",
             b"unmasked shared-query scalar bridge",
         ),
+        Backend::Whir => (
+            b"HasteBoots matrix-weighted WHIR claims v1",
+            b"classical matrix-weighted WHIR child v1",
+            b"matrix-weighted WHIR PCS",
+        ),
         Backend::Brakedown => return None,
     })
 }
@@ -19141,6 +19146,12 @@ where
                             lwe,
                             EF::D,
                         ),
+                        Backend::Whir => exercise_accumulator_geometry_bundle::<F, _>(
+                            profile.whir_parameters::<F, EF>().unwrap(),
+                            n,
+                            lwe,
+                            EF::D,
+                        ),
                         Backend::Polyfrim => exercise_accumulator_geometry_bundle::<F, _>(
                             profile.polyfrim_parameters::<F, EF>().unwrap(),
                             n,
@@ -19226,6 +19237,7 @@ where
     .unwrap();
     match backend {
         Brakedown => exercise_bundle::<F, EF, _>(profile.brakedown_parameters::<F, EF>().unwrap()),
+        Whir => exercise_bundle::<F, EF, _>(profile.whir_parameters::<F, EF>().unwrap()),
         Polyfrim => exercise_bundle::<F, EF, _>(profile.polyfrim_parameters::<F, EF>().unwrap()),
         PolyfrimDictionary => {
             exercise_bundle::<F, EF, _>(profile.polyfrim_dictionary_parameters::<F, EF>().unwrap())
