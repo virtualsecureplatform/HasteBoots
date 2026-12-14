@@ -5,6 +5,43 @@ use pcs::whir;
 use snarks::zk_aux::AuxZkProver;
 
 #[test]
+fn singleton_leaf_context_depends_on_schedule_and_not_on_role() {
+    use algebra::{Goldilocks as F, GoldilocksExtension4 as E};
+    use pcs::utils::hash::{Hash, Shake256Hash};
+    use snarks::zk_aux::aux_whir_params;
+
+    let encode = |params: &whir::Parameters<F, E>| {
+        let bytes = bincode::serde::encode_to_vec(
+            &(
+                b"HasteBoots WHIR parameters v1".as_slice(),
+                F::MODULUS_VALUE.to_string(),
+                E::D,
+                params,
+            ),
+            bincode::config::standard(),
+        )
+        .unwrap();
+        assert_eq!(bytes[0], 29);
+        assert_eq!(&bytes[1..30], b"HasteBoots WHIR parameters v1");
+        assert_eq!(bytes[30], 20);
+        assert_eq!(&bytes[31..51], b"18446744069414584321");
+        assert_eq!(bytes[51], 4);
+        assert_eq!(bytes[52] as usize, params.num_vars);
+        let mut hash = <Shake256Hash as Hash>::new();
+        hash.update_hash_value(&bytes);
+        assert_eq!(hash.output_reset(), params.context::<Shake256Hash>());
+        bytes
+    };
+    let aux = aux_whir_params::<F, E>(15, 4, 106, 0).unwrap();
+    let witness = whir::Parameters::<F, E>::new_zk(14, 4, 106, 0).unwrap();
+    let smaller = whir::Parameters::<F, E>::new_zk(13, 4, 106, 0).unwrap();
+    // With equal schedules both singleton trees hash WHB1 under the same context.
+    assert_eq!(encode(&aux), encode(&witness));
+    assert_ne!(encode(&aux), encode(&smaller));
+    assert_eq!(aux.folding_factors[0], witness.folding_factors[0]);
+}
+
+#[test]
 fn aux_committed_quartic_pad_at_limit() {
     use algebra::{Goldilocks as F, GoldilocksExtension4 as E};
     use rand::{SeedableRng, rngs::StdRng};
