@@ -398,7 +398,7 @@ where
 #[test]
 fn gate_samples_and_folds_match_out_of_place_evaluation() {
     use algebra::GoldilocksExtension4 as E;
-    use num_traits::{One, Zero};
+    use num_traits::{Inv, One, Zero};
     use rand::{SeedableRng, rngs::StdRng};
 
     let mut rng = StdRng::seed_from_u64(713);
@@ -416,12 +416,18 @@ fn gate_samples_and_folds_match_out_of_place_evaluation() {
         let samples = gate_samples(eq, a, b, tc, rc, E::zero());
         let one = E::one();
         let two = one + one;
+        let three = two + one;
+        let rho = E::random(&mut rng);
+        let mask = (three, two, one, two + three);
+        let (c0, c1, c2, c3) = gate_cubic(samples, (three + three).inv(), rho, mask);
         for (x, actual) in [E::zero(), one, two, two + one].into_iter().zip(samples) {
             let expected = (0..a.len() / 2).fold(E::zero(), |sum, j| {
                 let at = |v: &[E]| (one - x) * v[2 * j] + x * v[2 * j + 1];
                 sum + at(eq) * (at(a) * at(b) - (at(tc) - at(rc)))
             });
             assert_eq!(actual, expected);
+            let masked = mask.0 + x * (mask.1 + x * (mask.2 + x * mask.3));
+            assert_eq!(c0 + x * (c1 + x * (c2 + x * c3)), expected + rho * masked);
         }
         fold_gate_tables(eq, a, b, tc, rc, z);
         for (row, old) in rows.iter_mut().zip(before) {
@@ -904,19 +910,18 @@ where
         let mut gate_sumcheck = Vec::with_capacity(gate_vars);
         let mut z_gate = Vec::with_capacity(gate_vars);
         let mut cur_claim = rho_gate * gate_mask.hypercube_sum();
+        // One inversion for the entire gate sumcheck.
+        let three = EF::one() + EF::one() + EF::one();
+        let inv6 = (three + three).inv();
         for round in 0..gate_vars {
             let half = cur_a.len() / 2;
             let evals = gate_samples(&eq_tbl, &cur_a, &cur_b, &cur_tc, &cur_rc, EF::zero());
-            let poly_unmasked = interpolate_cubic_0123(evals);
             let [ma, mb, md] = gate_mask.terms[round];
             mask_suffix -= ma + mb + md;
             let mp = gate_mask.round_poly(round, mask_prefix, mask_suffix);
-            let emitted = CubicPoly {
-                c0: poly_unmasked.c0 + rho_gate * mp.c0,
-                c1: poly_unmasked.c1 + rho_gate * mp.c1,
-                c2: poly_unmasked.c2 + rho_gate * mp.c2,
-                c3: poly_unmasked.c3 + rho_gate * mp.c3,
-            };
+            let (c0, c1, c2, c3) =
+                gate_cubic(evals, inv6, rho_gate, (mp.c0, mp.c1, mp.c2, mp.c3));
+            let emitted = CubicPoly { c0, c1, c2, c3 };
             debug_assert_eq!(emitted.boolean_sum(), cur_claim);
             child.append_message(b"AuxZkBatch gate sc poly v1", &(round as u64, &emitted));
             let z_r: EF = child.get_challenge(b"AuxZkBatch gate sc z");
@@ -1576,25 +1581,27 @@ where
     }
 }
 
-/// Interpolate a cubic polynomial `c0 + c1*X + c2*X^2 + c3*X^3` from its values at `0, 1, 2, 3`.
-fn interpolate_cubic_0123<EF: Field>(y: [EF; 4]) -> CubicPoly<EF> {
-    let two = EF::one() + EF::one();
-    let three = two + EF::one();
-    let six = three + three;
-    let inv2 = two.inv();
-    let inv6 = six.inv();
-    // Forward differences at 0:
+/// Interpolate at 0, 1, 2, 3 and add the scaled cubic mask.
+fn gate_cubic<T>(y: [T; 4], inv6: T, rho: T, mask: (T, T, T, T)) -> (T, T, T, T)
+where
+    T: Copy + core::ops::Add<Output = T> + core::ops::Sub<Output = T> + core::ops::Mul<Output = T>,
+{
+    let inv3 = inv6 + inv6;
+    let inv2 = inv3 + inv6;
     let d1 = y[1] - y[0];
     let d2 = (y[2] - y[1]) - d1;
     let d3 = ((y[3] - y[2]) - (y[2] - y[1])) - d2;
-    // Newton form: y0 + d1*x + (d2/2)*x*(x-1) + (d3/6)*x*(x-1)*(x-2)
-    // = y0 + (d1 - d2/2 + d3/3)*x + (d2/2 - d3/2)*x^2 + (d3/6)*x^3
-    let c0 = y[0];
-    let c3 = d3 * inv6;
+    // Expand y0 + d1*x + d2*x*(x-1)/2 + d3*x*(x-1)*(x-2)/6.
     let d2_half = d2 * inv2;
+    let c1 = d1 - d2_half + d3 * inv3;
     let c2 = d2_half - d3 * inv2;
-    let c1 = d1 - d2_half + (d3 * three.inv());
-    CubicPoly { c0, c1, c2, c3 }
+    let c3 = d3 * inv6;
+    (
+        y[0] + rho * mask.0,
+        c1 + rho * mask.1,
+        c2 + rho * mask.2,
+        c3 + rho * mask.3,
+    )
 }
 
 /// Helper: add a `PackedZeroMask` lane linear constraint into `AuxExpr`:
