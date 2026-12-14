@@ -360,6 +360,46 @@ fn blind_slot_offset(full_len: usize, shamir_min: usize, ext_deg: usize, stage: 
     full_len - shamir_min - (4 - stage) * ext_deg
 }
 
+// Consume a draw even for each cleared coordinate to preserve the RNG stream.
+fn complete_aux_table<F: Field, D: FnMut() -> F>(
+    mut evals: Vec<F>,
+    full_len: usize,
+    blind: usize,
+    degree: usize,
+    draw: &mut D,
+) -> Vec<F> {
+    while evals.len() < full_len {
+        evals.push(draw());
+    }
+    let mut i = blind;
+    let end = blind + degree;
+    while i < end {
+        evals[i] = F::zero();
+        i += 1;
+    }
+    evals
+}
+
+#[test]
+fn table_completion_consumes_cleared_draws_and_keeps_the_tail() {
+    use algebra::Goldilocks as F;
+    use num_traits::Zero;
+    use rand::{SeedableRng, rngs::StdRng};
+
+    for stage in 0..4 {
+        let mut rng = StdRng::seed_from_u64(209 + stage as u64);
+        let prefix: Vec<_> = (0..stage * 4).map(|_| F::random(&mut rng)).collect();
+        let mut reference = rng.clone();
+        let mut expected = prefix.clone();
+        expected.resize_with(64, || F::random(&mut reference));
+        let blind = blind_slot_offset(64, 16, 4, stage);
+        expected[blind..blind + 4].fill(F::zero());
+        let actual = complete_aux_table(prefix, 64, blind, 4, &mut || F::random(&mut rng));
+        assert_eq!(actual, expected);
+        assert_eq!(F::random(&mut rng), F::random(&mut reference));
+    }
+}
+
 #[inline]
 fn eq_scalar<EF: Field>(a: EF, b: EF) -> EF {
     (EF::one() - a) * (EF::one() - b) + a * b
@@ -821,16 +861,14 @@ where
         }
         let b0 = blind_slot_offset(full_len, shamir_min, EF::D, 0);
         let usable_limit = b0;
-        let mut evals = Vec::with_capacity(full_len);
-        for _ in 0..full_len {
-            evals.push(F::random(rng));
-        }
-        // Stage 0 blinding slot `B_0 = 0` so `<aux_mask, w_0>` is unchanged;
-        // `B_1, B_2, B_3` AND the top Shamir suffix `[full_len - shamir_min .. full_len)`
-        // remain i.i.d. uniform random!
-        for d in 0..EF::D {
-            evals[b0 + d] = F::zero();
-        }
+        // Clear B_0 and keep all other slots and the Shamir tail random.
+        let evals = complete_aux_table(
+            Vec::with_capacity(full_len),
+            full_len,
+            b0,
+            EF::D,
+            &mut || F::random(rng),
+        );
         let (comm, state) =
             whir::commit::<F, EF, H>(&params, evals).map_err(|e| err(e.to_string()))?;
         Ok(Self {
@@ -989,13 +1027,8 @@ where
         for &r in &r_slice[mult_base.len()..] {
             evals.push(r.canonicalized());
         }
-        for _ in total_r..self.full_len {
-            evals.push(F::random(rng));
-        }
         let b_self = blind_slot_offset(self.full_len, self.shamir_min, EF::D, stage);
-        for d in 0..EF::D {
-            evals[b_self + d] = F::zero();
-        }
+        let evals = complete_aux_table(evals, self.full_len, b_self, EF::D, &mut || F::random(rng));
         let (comm, state) =
             whir::commit::<F, EF, H>(&self.params, evals).map_err(|e| err(e.to_string()))?;
         let reg = MultRegistration {
@@ -1088,14 +1121,10 @@ where
             num_gates_pow2,
             EF::zero(),
         );
-        let mut gate_c_evals = padded_gate_words::<F, EF>(&tilde_c_vals, num_gates, self.full_len);
-        for _ in gate_base_len..self.full_len {
-            gate_c_evals.push(F::random(rng));
-        }
+        let prefix = padded_gate_words::<F, EF>(&tilde_c_vals, num_gates, self.full_len);
         let b3_off = blind_slot_offset(self.full_len, self.shamir_min, EF::D, 3);
-        for d in 0..EF::D {
-            gate_c_evals[b3_off + d] = F::zero();
-        }
+        let gate_c_evals =
+            complete_aux_table(prefix, self.full_len, b3_off, EF::D, &mut || F::random(rng));
         let (gate_c_comm, gate_c_state) =
             whir::commit::<F, EF, H>(&self.params, gate_c_evals).map_err(|e| err(e.to_string()))?;
         let gate_c_root = gate_c_comm.root;
