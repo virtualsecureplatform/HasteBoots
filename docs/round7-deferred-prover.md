@@ -3292,8 +3292,11 @@ same directory.
 * `LiftQuerySeed.lean.in` verifies the extracted `batch_seed_into`
   loop used by both branches. The helper writes the current power
   before advancing it and scales each claim term by its base-field
-  value. `prepare_exact` carries the power and claim across query
-  boundaries. `QuerySeed.build_exact` connects these rows to the
+  value. `run_exact` proves that the helper writes the first row
+  in place and preserves the rest of the buffer. `prepare_exact`
+  expands the query suffix in that buffer. `stream_exact` carries
+  both buffers, the accumulated rows, the power and the claim
+  across queries. `QuerySeed.build_exact` connects this loop to the
   batching theorem and identifies the decoded claim with
   `sum_i gamma^i * values[i]` over the flattened query-major values,
   starting at exponent zero. It assumes one width-sized value row
@@ -3303,11 +3306,11 @@ same directory.
   defining equation for the Goldilocks extension generator and
   `decode_quartic` relates the stored coordinate order to evaluation
   at that generator. The loop carries the returned words into the
-  next iteration, including noncanonical representations. The Rust
-  wrapper still supplies query/value pairing and closure bindings.
-  The model prepares each seed row separately and copies it to the
-  active prefix. Rust writes it in place. The prefix proof permits
-  arbitrary contents in the remaining scratch space.
+  next iteration, including noncanonical representations.
+  `pair_exact` proves that zipping equal-length lists preserves
+  query order and consumes every value row in order. The count
+  and shape checks, iterator behavior and closure bindings still
+  rely on correspondence with the Rust wrapper.
 * `LiftWeightLayout.lean.in` connects the seed and claim theorem to
   the final table. `copy_exact` verifies the extracted
   `copy_weight_lane` helper. The model returns the dense buffer
@@ -3317,7 +3320,9 @@ same directory.
   at 4096 cells. The active words are preserved exactly. All
   unused lanes and all words beyond the active rows remain zero.
   `WeightLayout.build_exact` includes the empty batch and preserves
-  the weighted claim. `dimensions` checks machine shifts and products
+  the weighted claim. `paired_exact` states the table result in
+  terms of the original queries and the claim in terms of the
+  original value rows. `dimensions` checks machine shifts and products
   when the variable counts fit the platform, each row fits its
   lane allocation and the total variable count covers the logical
   and lane variables. `QueryBatch.allocate_exact` and
