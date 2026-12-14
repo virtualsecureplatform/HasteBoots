@@ -3494,11 +3494,33 @@ same directory.
   independent ideal hash table. As in `seeded_bound`, we assume a
   fresh uniform 32-byte seed and leave the numerical advantage
   for efficient tests as a concrete RNG assumption.
+* `LiftPublicLeaf.lean.in` allows the observer to alternate between
+  adaptive openings and public leaf hash queries in one round.
+  `Game` lets either request depend on every earlier response and
+  permits early termination. The observer can start with every leaf
+  digest. The Goldilocks theorem gives it the Merkle root and all
+  authentication paths computed with a fixed node hash.
 
-  This bounds a guess in the ideal experiment. To cover public
-  leaf queries we still need to relate their replies to the real
-  table until a correct guess, accounting for queries interleaved
-  with openings and the encoding of raw field representatives.
+  The real experiment hashes the encoded blocks and answers queries
+  from the same uniform table. `swap_read` uses a private extra
+  column to make those leaf labels independent of the witness.
+  The simulator samples a zero witness with a fresh uniform suffix.
+  It uses the independent label for a matching query at an opened
+  address and a separate random table for all other queries.
+
+  `compare` tracks the opening history at each request. A query
+  that guesses a fresh block can distinguish the two experiments,
+  even when the observer later opens that block. The proof charges
+  this event at the time of the query using `BlockGuess.conditional`.
+  Repeated openings and repeated hash queries are allowed.
+
+  For either Boolean outcome, `gold` bounds the real probability
+  by the simulator probability plus `q / |K|^b` and one seeded
+  sampler advantage. Here `q` counts public leaf queries. The proof
+  concerns decoded blocks in a single fixed context. It still
+  needs a connection to the actual stored field representatives
+  before it can cover public queries on arbitrary serialized bytes.
+  It does not establish hiding of the rest of the transcript.
 * Both `scripts/check-hasteboots-lift-budget` and
   `scripts/check-hasteboots-whir-check` in FormalProof4FHE use
   `GoldQuarticProof.lean.in`. They extract the same four wide
