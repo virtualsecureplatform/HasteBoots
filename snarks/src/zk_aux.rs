@@ -332,6 +332,41 @@ fn build_eq_table<EF: Field>(point: &[EF]) -> Vec<EF> {
     tbl
 }
 
+// Accumulate E(X) * (A(X) * B(X) - (TC(X) - RC(X))) at X = 0, 1, 2, 3.
+// Adjacent entries are the two endpoints of the current coordinate.
+#[inline]
+fn gate_samples<T>(eq: &[T], a: &[T], b: &[T], tc: &[T], rc: &[T], zero: T) -> [T; 4]
+where
+    T: Copy + core::ops::AddAssign + core::ops::Sub<Output = T> + core::ops::Mul<Output = T>,
+{
+    let half = a.len() / 2;
+    let mut evals = [zero; 4];
+    let mut j = 0;
+    while j < half {
+        let lo = 2 * j;
+        let hi = lo + 1;
+        let mut e_x = eq[lo];
+        let mut a_x = a[lo];
+        let mut b_x = b[lo];
+        let mut c_x = tc[lo] - rc[lo];
+        let de = eq[hi] - e_x;
+        let da = a[hi] - a_x;
+        let db = b[hi] - b_x;
+        let dc = (tc[hi] - rc[hi]) - c_x;
+        let mut k = 0;
+        while k < 4 {
+            evals[k] += e_x * (a_x * b_x - c_x);
+            e_x += de;
+            a_x += da;
+            b_x += db;
+            c_x += dc;
+            k += 1;
+        }
+        j += 1;
+    }
+    evals
+}
+
 // Fold in ascending order. At index b, all earlier writes are below 2*b.
 #[inline]
 fn fold_gate_pair<T>(row: &mut [T], b: usize, z: T)
@@ -361,7 +396,7 @@ where
 }
 
 #[test]
-fn gate_folds_preserve_unwritten_slots() {
+fn gate_samples_and_folds_match_out_of_place_evaluation() {
     use algebra::GoldilocksExtension4 as E;
     use num_traits::{One, Zero};
     use rand::{SeedableRng, rngs::StdRng};
@@ -378,6 +413,16 @@ fn gate_folds_preserve_unwritten_slots() {
         };
         let before = rows.clone();
         let [eq, a, b, tc, rc] = &mut rows;
+        let samples = gate_samples(eq, a, b, tc, rc, E::zero());
+        let one = E::one();
+        let two = one + one;
+        for (x, actual) in [E::zero(), one, two, two + one].into_iter().zip(samples) {
+            let expected = (0..a.len() / 2).fold(E::zero(), |sum, j| {
+                let at = |v: &[E]| (one - x) * v[2 * j] + x * v[2 * j + 1];
+                sum + at(eq) * (at(a) * at(b) - (at(tc) - at(rc)))
+            });
+            assert_eq!(actual, expected);
+        }
         fold_gate_tables(eq, a, b, tc, rc, z);
         for (row, old) in rows.iter_mut().zip(before) {
             let half = old.len() / 2;
@@ -861,30 +906,7 @@ where
         let mut cur_claim = rho_gate * gate_mask.hypercube_sum();
         for round in 0..gate_vars {
             let half = cur_a.len() / 2;
-            // Compute univariate cubic `S(X) = sum_{b < half} E(X) * (A(X)*B(X) - (TC(X) - RC(X)))`
-            // by evaluating at `X = 0, 1, 2, 3` (since `half <= 1024`, takes < 0.2ms!).
-            let mut evals = [EF::zero(); 4];
-            for b in 0..half {
-                let e0 = eq_tbl[2 * b];
-                let de = eq_tbl[2 * b + 1] - e0;
-                let a0 = cur_a[2 * b];
-                let da = cur_a[2 * b + 1] - a0;
-                let b0 = cur_b[2 * b];
-                let db = cur_b[2 * b + 1] - b0;
-                let c0 = cur_tc[2 * b] - cur_rc[2 * b];
-                let dc = (cur_tc[2 * b + 1] - cur_rc[2 * b + 1]) - c0;
-                let mut e_x = e0;
-                let mut a_x = a0;
-                let mut b_x = b0;
-                let mut c_x = c0;
-                for k in 0..4 {
-                    evals[k] += e_x * (a_x * b_x - c_x);
-                    e_x += de;
-                    a_x += da;
-                    b_x += db;
-                    c_x += dc;
-                }
-            }
+            let evals = gate_samples(&eq_tbl, &cur_a, &cur_b, &cur_tc, &cur_rc, EF::zero());
             let poly_unmasked = interpolate_cubic_0123(evals);
             let [ma, mb, md] = gate_mask.terms[round];
             mask_suffix -= ma + mb + md;
