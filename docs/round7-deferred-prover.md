@@ -3253,10 +3253,19 @@ same directory.
   the separate whole-buffer fill for two zero matrices.
   `arithmetic` checks coordinate addition and scaling against the
   extracted Goldilocks reductions. The checker pins the Rust binomial
-  operations and wrapper for review. The proof still relies on the
-  wrapper and iterators supplying the intended disjoint row slices,
-  the binding of the coordinate operations and the surrounding
-  batched query accumulation.
+  operations and wrapper for review.
+* `LiftExtensionBuffer.lean.in` verifies the extracted mutable split
+  and reassembly in `extension_pair_into` with `pair_exact`.
+  For positive widths and correctly sized buffers, the model of
+  zipped chunks covers every row once. Distinct rows write disjoint
+  ranges. `column_exact` relates each of the four output coordinates
+  to the base-field expansion, including the whole-buffer zero case.
+  `independent` proves field equality across modeled serial and
+  parallel schedules and initial scratch contents. The wrapper
+  still supplies the buffer shapes. The correspondence between the
+  model and the pinned iterator and Rayon sources, the binding of
+  coordinate operations and batched query accumulation remain
+  review boundaries.
 
 Run `cargo test --locked -p pcs --lib whir::tests` in HasteBoots to
 compare the Rust paths on all four coordinates and check the adjoint
@@ -3265,7 +3274,8 @@ the 4096-element parallel dispatch threshold. They also check that
 invalid sizes and incomplete chunks leave both inputs untouched.
 The extension-row regression compares scalar, dense, mixed and
 all-zero pairs against direct multiplication on both sides of the
-1024- and 2048-cell cutoffs.
+1024- and 2048-cell cutoffs, including odd counts immediately above
+each cutoff. It also covers empty buffers.
 The scratch regression checks the degree-three and degree-four
 extensions with lazy words and a distinct rotation per coordinate.
 Run `cargo test --locked -p algebra --lib goldilocks_ntt` to check

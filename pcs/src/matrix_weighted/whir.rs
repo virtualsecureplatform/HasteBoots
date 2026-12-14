@@ -5007,6 +5007,20 @@ fn extension_side_into<F: Copy, E: Copy, M: Fn(E, F) -> E, A: Fn(E, E) -> E>(
     }
 }
 
+#[inline]
+fn extension_pair_into<F: Copy, E: Copy, M: Fn(E, F) -> E + Copy, A: Fn(E, E) -> E + Copy>(
+    row: &[E],
+    sides: (ExtensionSide<'_, F>, ExtensionSide<'_, F>),
+    out: &mut [E],
+    zero: E,
+    mul: M,
+    add: A,
+) {
+    let (out0, out1) = out.split_at_mut(row.len());
+    extension_side_into(row, sides.0, out0, zero, mul, add);
+    extension_side_into(row, sides.1, out1, zero, mul, add);
+}
+
 fn expand_extension_rows<F: Field, E: AbstractExtensionField<F>>(
     pair: &MatrixPair<F>,
     w: usize,
@@ -5028,9 +5042,7 @@ fn expand_extension_rows<F: Field, E: AbstractExtensionField<F>>(
         return;
     };
     let apply = |(out, row): (&mut [E], &[E])| {
-        let (out0, out1) = out.split_at_mut(w);
-        extension_side_into(row, left, out0, E::zero(), |x, c| x * c, |x, y| x + y);
-        extension_side_into(row, right, out1, E::zero(), |x, c| x * c, |x, y| x + y);
+        extension_pair_into(row, (left, right), out, E::zero(), |x, c| x * c, |x, y| x + y);
     };
     if parallel {
         dst.par_chunks_exact_mut(2 * w)
@@ -6265,7 +6277,7 @@ mod tests {
                 zero: matrix(a, false),
                 one: matrix(b, dense),
             };
-            for cells in [1usize, 1023, 1024, 2047, 2048] {
+            for cells in [0usize, 1, 1023, 1024, 1025, 2047, 2048, 2049] {
                 let src: Vec<E> = (0..cells * w)
                     .map(|i| E::from_base_fn(|d| F::new(u64::MAX - (4 * i + d) as u64)))
                     .collect();
