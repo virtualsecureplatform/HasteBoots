@@ -3287,20 +3287,27 @@ same directory.
   batching theorem and identifies the decoded claim with
   `sum_i gamma^i * values[i]` over the flattened query-major values,
   starting at exponent zero. It assumes one width-sized value row
-  per query. The model uses quartic field multiplication for the
-  power update and arbitrary initial scratch contents. The Rust
+  per query and allows arbitrary initial scratch contents.
+  `QuerySeed.multiply_exact` advances the power using the four
+  extracted coefficient computations. `root_four` establishes the
+  defining equation for the Goldilocks extension generator and
+  `decode_quartic` relates the stored coordinate order to evaluation
+  at that generator. The loop carries the returned words into the
+  next iteration, including noncanonical representations. The Rust
   wrapper still supplies query/value pairing, closure bindings,
   buffer slicing and swaps, matrix equality and final padding.
-* Run `scripts/check-hasteboots-whir-check` in FormalProof4FHE for
-  the quartic multiplication used to advance the power. The checker
-  extracts the four wide accumulation sequences from
-  `goldilocks_ext4_mul` and checks their input and output order.
-  `whir_check.ext4_mul_exact` proves that evaluating the four reduced
+* Both `scripts/check-hasteboots-lift-budget` and
+  `scripts/check-hasteboots-whir-check` in FormalProof4FHE use
+  `GoldQuarticProof.lean.in`. They extract the same four wide
+  accumulation sequences from
+  `goldilocks_ext4_mul` and check their input and output order.
+  `ext4_mul_exact` proves that evaluating the four reduced
   coefficients at a root of `X^4 - 7` gives the product of the two
-  input evaluations. The carry conversion, disjoint bit packing,
-  modular subtraction and dispatch to the specialized kernel use
-  source checks and reviewed models. This arithmetic audit runs
-  separately from the seed loop proof.
+  input evaluations. The proof uses the extracted `add160` and
+  `mul7_160` helpers, including the conversion of the carry bit
+  and the bitwise OR of the two disjoint limbs. The binding of
+  modular subtraction and dispatch to the specialized kernel
+  remain source checks.
 
 Run `cargo test --locked -p pcs --lib whir::tests` in HasteBoots to
 compare the Rust paths on all four coordinates and check the adjoint
