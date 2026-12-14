@@ -396,6 +396,29 @@ where
 }
 
 #[test]
+fn mask_decoder_preserves_coordinates_and_cursor() {
+    use algebra::{Goldilocks as F, GoldilocksExtension4 as E};
+
+    let mut pos = 3;
+    let xs: Vec<_> = (0..1024)
+        .map(|i| F::new(F::MODULUS_VALUE + i))
+        .collect();
+    for count in [0, 1, 2, 7, 13, 16] {
+        let (constant, terms, end) = decode_mask::<F, E>(&xs, pos, count);
+        assert_eq!(terms.len(), count);
+        assert_eq!(end, pos + 4 * (1 + 3 * count));
+        let decoded: Vec<_> = std::iter::once(constant)
+            .chain(terms.into_iter().flatten())
+            .flat_map(|word| word.as_base_slice().to_vec())
+            .collect();
+        // Equality modulo the field would miss normalization of lazy representatives.
+        let wire = |v: &[F]| bincode::serde::encode_to_vec(v, bincode::config::standard()).unwrap();
+        assert_eq!(wire(&decoded), wire(&xs[pos..end]));
+        pos = end;
+    }
+}
+
+#[test]
 fn gate_samples_and_folds_match_out_of_place_evaluation() {
     use algebra::GoldilocksExtension4 as E;
     use num_traits::{Inv, One, Zero};
@@ -599,18 +622,8 @@ where
         let mut masks = Vec::with_capacity(num_layers);
         let mut pos = 0usize;
         for k in 1..=num_layers {
-            let c0 = EF::from_base_slice(&slice[pos..pos + EF::D]);
-            pos += EF::D;
-            let mut terms = Vec::with_capacity(k);
-            for _ in 0..k {
-                let a = EF::from_base_slice(&slice[pos..pos + EF::D]);
-                pos += EF::D;
-                let b = EF::from_base_slice(&slice[pos..pos + EF::D]);
-                pos += EF::D;
-                let d = EF::from_base_slice(&slice[pos..pos + EF::D]);
-                pos += EF::D;
-                terms.push([a, b, d]);
-            }
+            let (c0, terms, end) = decode_mask::<F, EF>(&slice, pos, k);
+            pos = end;
             masks.push(ZkLayerMask { c0, terms });
         }
         Ok((off, masks))
@@ -767,19 +780,9 @@ where
         // Allocate HyperPlonk mask for the `gate_vars`-round scalar ZeroCheck from `aux_mask`.
         let gate_mask_ef_len = 1 + 3 * gate_vars;
         let (gm_off, gm_slice) = self.alloc_base(gate_mask_ef_len * EF::D)?;
-        let gate_mask = {
-            let c0 = EF::from_base_slice(&gm_slice[0..EF::D]);
-            let mut terms = Vec::with_capacity(gate_vars);
-            for j in 0..gate_vars {
-                let base = (1 + 3 * j) * EF::D;
-                terms.push([
-                    EF::from_base_slice(&gm_slice[base..base + EF::D]),
-                    EF::from_base_slice(&gm_slice[base + EF::D..base + 2 * EF::D]),
-                    EF::from_base_slice(&gm_slice[base + 2 * EF::D..base + 3 * EF::D]),
-                ]);
-            }
-            ZkLayerMask { c0, terms }
-        };
+        let (c0, terms, end) = decode_mask::<F, EF>(&gm_slice, 0, gate_vars);
+        debug_assert_eq!(end, gm_slice.len());
+        let gate_mask = ZkLayerMask { c0, terms };
 
         // Evaluate all gates and build `tilde_gate_c`.
         let mut a_vals = vec![EF::zero(); num_gates_pow2];
@@ -1576,6 +1579,28 @@ where
         }
         Ok(())
     }
+}
+
+fn mask_word<F: Field, T: AbstractExtensionField<F>>(xs: &[F], pos: usize) -> (T, usize) {
+    let end = pos + T::D;
+    (T::from_base_slice(&xs[pos..end]), end)
+}
+
+fn decode_mask<F: Field, T: AbstractExtensionField<F>>(
+    xs: &[F],
+    start: usize,
+    count: usize,
+) -> (T, Vec<[T; 3]>, usize) {
+    let (c0, mut pos) = mask_word::<F, T>(xs, start);
+    let mut terms = Vec::with_capacity(count);
+    while terms.len() < count {
+        let (a, next) = mask_word::<F, T>(xs, pos);
+        let (b, next) = mask_word::<F, T>(xs, next);
+        let (d, next) = mask_word::<F, T>(xs, next);
+        terms.push([a, b, d]);
+        pos = next;
+    }
+    (c0, terms, pos)
 }
 
 fn gate_suffix<T>(terms: &[[T; 3]], mut sum: T) -> T
