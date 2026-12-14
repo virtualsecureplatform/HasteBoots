@@ -3390,9 +3390,33 @@ same directory.
   and transform contracts. The staged FFT used by Rust must still
   realize the modeled DIF output. The source checks track this
   dispatch, block slicing and the seeded `StdRng` path.
-  Relating pseudorandom draws to ideal uniform field words remains
-  separate. The theorem excludes Merkle data, adaptive transcript
-  selection, other rounds and the rest of the ZK transcript.
+* `LiftAdaptiveBlocks.lean.in` extends this result to an observer
+  who chooses each first-oracle block after seeing the previous
+  replies. The observer can use independent coins and repeat
+  addresses. `play_iff` reconstructs the addresses from a candidate
+  sequence of answers. `flat_count` uses the same length of random
+  tape for every sequence, even when the number of distinct
+  addresses changes. `fiber_count` then reduces the count for
+  each answer sequence to the fixed-draw result.
+
+  With independent uniform field words, `gold_simulator` proves
+  that using an all-zero table gives exactly the same acceptance
+  count for every test on the observer's coins, addresses and
+  returned values. The strategy has the query budget passed to
+  `new_zk`. An observer that stops early can ignore later replies.
+  The proof uses no random oracle.
+
+  For uniform 32-byte seeds, `seeded_bound` bounds the difference
+  in acceptance rates between two tables by the sum of two
+  distinguishing advantages against the field sampler. Each test
+  runs the same observer with one table fixed. The bound gives
+  no numerical guarantee for `StdRng`. Relating the concrete RNG
+  to that model and bounding those advantages for efficient tests
+  remain separate obligations.
+
+  These results cover block values alone. They exclude Merkle
+  roots and paths, other rounds and any transcript inputs that
+  depend on the witness or random suffix beyond the replies.
 * Both `scripts/check-hasteboots-lift-budget` and
   `scripts/check-hasteboots-whir-check` in FormalProof4FHE use
   `GoldQuarticProof.lean.in`. They extract the same four wide
