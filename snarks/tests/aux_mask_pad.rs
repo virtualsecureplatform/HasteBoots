@@ -953,6 +953,15 @@ fn check_cross_evaluations(
     };
     let cv: Vec<_> = (0..padded).map(|j| slot(3, 4 * j)).collect();
     let rv = pads(0);
+    let mut expected_linear = cv[first + 3];
+    if user_gate {
+        expected_linear += linear * cv[0];
+    }
+    assert_eq!(batch.y_lin_gate, expected_linear);
+    for j in 0..gates {
+        assert_eq!(cv[j] - rv[j], av[j] * bv[j]);
+    }
+    assert!(cv[gates..].iter().all(Zero::is_zero));
     let at = |p: &[E]| [dot(p, &av), dot(p, &bv), dot(p, &cv), dot(p, &rv)];
     assert_eq!(at(&z), batch.gate_terminal);
     let eq_rz = |p: &[E]| {
@@ -964,8 +973,13 @@ fn check_cross_evaluations(
         let [a, b, c, m] = at(p);
         eq_rz(p) * (a * b - (c - m)) + rho * mask(0, p)
     };
-    // Four distinct samples determine each cubic. Sum the Boolean suffix directly.
+    // The honest product gap vanishes on the cube, leaving only the mask.
+    let mask_sum = |row| (0..padded).fold(E::zero(), |v, j| v + mask(row, &cube(j)));
+    assert!(!rho.is_zero());
+    let mut claim = rho * mask_sum(0);
     for (i, poly) in batch.gate_sumcheck.iter().enumerate() {
+        assert_eq!(poly.eval(E::zero()) + poly.eval(one), claim);
+        // Four distinct samples determine each cubic. Sum the Boolean suffix directly.
         for sample in [E::zero(), one, two, two + one] {
             let expected = (0..(1usize << (vars - i - 1))).fold(E::zero(), |acc, bits| {
                 let mut p = z[..i].to_vec();
@@ -975,7 +989,9 @@ fn check_cross_evaluations(
             });
             assert_eq!(poly.eval(sample), expected);
         }
+        claim = poly.eval(z[i]);
     }
+    assert_eq!(claim, masked(&z));
     let mut cross = Vec::new();
     let mut matrix = [[E::zero(); 4]; 4];
     for (i, st) in tables.iter().enumerate() {
@@ -985,7 +1001,6 @@ fn check_cross_evaluations(
                 .iter()
                 .fold(ext(n), |a, &v| a + E::from_base(v))
         };
-        let mask_sum = (0..padded).fold(E::zero(), |v, j| v + mask(i, &cube(j)));
         let mut w0 = -ext(pos + 24);
         let mut w3 = ext(4 * (first + 3));
         let mut wa = eq(&z, first) * ext(pos);
@@ -995,7 +1010,7 @@ fn check_cross_evaluations(
             wa += eq(&z, 0) * ext(0);
         }
         let wb = eq(&z, first + 1) * ext(pos + 4) + eq(&z, first + 2) * ext(pos + 8);
-        let aux = [w0, wa, wb, dot(&z, &pads(i)), mask(i, &z), mask_sum]
+        let aux = [w0, wa, wb, dot(&z, &pads(i)), mask(i, &z), mask_sum(i)]
             .into_iter()
             .rev()
             .fold(E::zero(), |a, c| a * gamma + c);
