@@ -2414,17 +2414,28 @@ pub mod zk {
         let comm = Commitment {
             root: proof.mask_commitment,
         };
-        whir::verify_zk::<F, EF, H, _>(&params_zk, transcript, &comm, claim, &proof.whir_zk_proof, |z_prefix| {
-            let mut cur = weights.clone();
-            for &z in z_prefix {
-                let h = cur.len() / 2;
-                for i in 0..h {
-                    cur[i] = cur[2 * i] + z * (cur[2 * i + 1] - cur[2 * i]);
+        whir::verify_zk::<F, EF, H, _>(
+            &params_zk,
+            transcript,
+            &comm,
+            m_vars,
+            claim,
+            &proof.whir_zk_proof,
+            |z_prefix| {
+                if weights.len() != (1usize << z_prefix.len()) {
+                    return Err(pcs::whir::Error("ZK layer-mask weight length mismatch"));
                 }
-                cur.truncate(h);
-            }
-            Ok(cur[0])
-        })
+                let mut cur = weights.clone();
+                for &z in z_prefix {
+                    let h = cur.len() / 2;
+                    for i in 0..h {
+                        cur[i] = cur[2 * i] + z * (cur[2 * i + 1] - cur[2 * i]);
+                    }
+                    cur.truncate(h);
+                }
+                Ok(cur[0])
+            },
+        )
         .map_err(|e| e.to_string())
     }
 
