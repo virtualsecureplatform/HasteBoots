@@ -408,6 +408,42 @@ where
 }
 
 #[test]
+fn borrowed_masks_share_storage_and_reject_overflow() {
+    use algebra::{Goldilocks as F, GoldilocksExtension4 as E};
+
+    let xs: Vec<_> = (0..32264).map(F::new).collect();
+    for layers in [0, 1, 2, 7, 16, 32, 72] {
+        let len = layer_mask_len(layers, 4).unwrap();
+        assert_eq!(len, (1..=layers).map(|k| (1 + 3 * k) * 4).sum::<usize>());
+        let mut cursor = xs.len() - len;
+        let Ok((start, slice)) = borrow_aux(&xs, &mut cursor, len, xs.len()) else {
+            panic!("valid interval rejected");
+        };
+        assert_eq!(cursor, xs.len());
+        assert!(std::ptr::eq(slice, &xs[start..]));
+        let masks = decode_layers::<F, E>(slice, layers);
+        assert_eq!(masks.len(), layers);
+        let mut pos = start;
+        for (j, mask) in masks.iter().enumerate() {
+            assert_eq!(mask.terms.len(), j + 1);
+            for word in std::iter::once(&mask.c0).chain(mask.terms.iter().flatten()) {
+                assert_eq!(word.as_base_slice(), &xs[pos..pos + 4]);
+                pos += 4;
+            }
+        }
+        assert_eq!(pos, cursor);
+        for len in [1, usize::MAX] {
+            assert!(borrow_aux(&xs, &mut cursor, len, xs.len()).is_err());
+            assert_eq!(cursor, xs.len());
+        }
+    }
+    assert_eq!(layer_mask_len(usize::MAX, 4), None);
+    assert_eq!(layer_mask_len(usize::MAX / 3, 4), None);
+    assert_eq!(layer_mask_len(usize::MAX / 4, 4), None);
+    assert_eq!(layer_mask_len(1, usize::MAX), None);
+}
+
+#[test]
 fn mask_decoder_preserves_coordinates_and_cursor() {
     use algebra::{Goldilocks as F, GoldilocksExtension4 as E};
 
@@ -635,16 +671,9 @@ where
         &mut self,
         num_layers: usize,
     ) -> Result<(usize, Vec<ZkLayerMask<EF>>), Error> {
-        let total_ef: usize = (1..=num_layers).map(|k| 1 + 3 * k).sum();
-        let (off, slice) = self.alloc_base(total_ef * EF::D)?;
-        let mut masks = Vec::with_capacity(num_layers);
-        let mut pos = 0usize;
-        for k in 1..=num_layers {
-            let (c0, terms, end) = decode_mask::<F, EF>(&slice, pos, k);
-            pos = end;
-            masks.push(ZkLayerMask { c0, terms });
-        }
-        Ok((off, masks))
+        let len = layer_mask_len(num_layers, EF::D).ok_or_else(|| err("GKR mask size overflow"))?;
+        let (off, slice) = self.alloc_slice(len)?;
+        Ok((off, decode_layers::<F, EF>(slice, num_layers)))
     }
 
     /// Record a linear identity `expr == 0`.
@@ -1210,8 +1239,8 @@ where
 
     /// Reserve the exact `ZkLayerMask` offset for `num_layers` layers (`1..=num_layers`).
     pub fn alloc_gkr_layer_masks(&mut self, num_layers: usize) -> Result<usize, Error> {
-        let total_ef: usize = (1..=num_layers).map(|k| 1 + 3 * k).sum();
-        self.alloc_base(total_ef * EF::D)
+        let len = layer_mask_len(num_layers, EF::D).ok_or_else(|| err("GKR mask size overflow"))?;
+        self.alloc_base(len)
     }
 
     /// Record a linear identity `expr == 0`.
@@ -1619,6 +1648,34 @@ fn decode_mask<F: Field, T: AbstractExtensionField<F>>(
         pos = next;
     }
     (c0, terms, pos)
+}
+
+fn layer_mask_len(layers: usize, width: usize) -> Option<usize> {
+    // Sum of 1 + 3*k over k = 1..=layers, in base words.
+    let Some(slope) = layers.checked_mul(3) else {
+        return None;
+    };
+    let Some(span) = slope.checked_add(5) else {
+        return None;
+    };
+    let Some(twice) = layers.checked_mul(span) else {
+        return None;
+    };
+    (twice / 2).checked_mul(width)
+}
+
+fn decode_layers<F: Field, T: AbstractExtensionField<F>>(
+    xs: &[F],
+    count: usize,
+) -> Vec<ZkLayerMask<T>> {
+    let mut masks = Vec::with_capacity(count);
+    let mut pos = 0;
+    while masks.len() < count {
+        let (c0, terms, end) = decode_mask::<F, T>(xs, pos, masks.len() + 1);
+        masks.push(ZkLayerMask { c0, terms });
+        pos = end;
+    }
+    masks
 }
 
 fn gate_suffix<T>(terms: &[[T; 3]], mut sum: T) -> T
