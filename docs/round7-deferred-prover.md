@@ -3320,8 +3320,13 @@ same directory.
   the weighted claim. `dimensions` checks machine shifts and products
   when the variable counts fit the platform, each row fits its
   lane allocation and the total variable count covers the logical
-  and lane variables. The model assumes successful allocation and
-  the correspondence of Rust chunk iterators to the schedule.
+  and lane variables. `QueryBatch.allocate_exact` and
+  `allocateSlice_exact` use Aeneas's `alloc.vec.from_elem` to
+  verify the repeated zero rows for the scratch vectors, suffix
+  accumulator, empty result and padded table. This establishes
+  element counts and initial contents assuming successful allocation.
+  Memory availability and the correspondence of Rust chunk iterators
+  to the schedule remain outside the proof.
 * Both `scripts/check-hasteboots-lift-budget` and
   `scripts/check-hasteboots-whir-check` in FormalProof4FHE use
   `GoldQuarticProof.lean.in`. They extract the same four wide
