@@ -56,6 +56,18 @@ fn reserve_aux(cursor: &mut usize, len: usize, limit: usize) -> Result<usize, Au
     Ok(off)
 }
 
+fn borrow_aux<'a, F>(
+    xs: &'a [F],
+    cursor: &mut usize,
+    len: usize,
+    limit: usize,
+) -> Result<(usize, &'a [F]), AuxCursorError> {
+    match reserve_aux(cursor, len, limit) {
+        Ok(off) => Ok((off, &xs[off..*cursor])),
+        Err(e) => Err(e),
+    }
+}
+
 #[test]
 fn aux_cursor_boundaries() {
     let mut cursor = 32260;
@@ -562,30 +574,36 @@ where
         &self.params
     }
 
-    /// Allocate `len` consecutive uniform base-field elements from `aux_mask`.
-    pub fn alloc_base(&mut self, len: usize) -> Result<(usize, Vec<F>), Error> {
-        let off = reserve_aux(&mut self.cursor, len, self.usable_limit).map_err(|e| match e {
+    // Borrow the committed interval when the caller consumes it immediately.
+    fn alloc_slice(&mut self, len: usize) -> Result<(usize, &[F]), Error> {
+        let limit = self.usable_limit;
+        let m_pad = self.m_pad;
+        borrow_aux(&self.aux_state.evals, &mut self.cursor, len, limit).map_err(|e| match e {
             AuxCursorError::Overflow => err("aux_mask cursor overflow"),
             AuxCursorError::Capacity(end) => err(format!(
-                "aux_mask capacity exceeded: need {} > usable_limit {} (m_pad={})",
-                end, self.usable_limit, self.m_pad
+                "aux_mask capacity exceeded: need {end} > usable_limit {limit} (m_pad={m_pad})"
             )),
-        })?;
-        Ok((off, self.aux_state.evals[off..self.cursor].to_vec()))
+        })
+    }
+
+    /// Allocate `len` consecutive uniform base-field elements from `aux_mask`.
+    pub fn alloc_base(&mut self, len: usize) -> Result<(usize, Vec<F>), Error> {
+        let (off, slice) = self.alloc_slice(len)?;
+        Ok((off, slice.to_vec()))
     }
 
     /// Allocate one uniform extension-field element (`EF::D` base elements) from `aux_mask`.
     pub fn alloc_ext(&mut self) -> Result<(usize, EF), Error> {
-        let (off, slice) = self.alloc_base(EF::D)?;
-        Ok((off, EF::from_base_slice(&slice)))
+        let (off, slice) = self.alloc_slice(EF::D)?;
+        Ok((off, EF::from_base_slice(slice)))
     }
 
     /// Blind a base-field vector `values` with fresh OTPs from `aux_mask`, returning `BaseOtpSlot`.
     pub fn blind_base_vec(&mut self, values: &[F]) -> Result<BaseOtpSlot<F>, Error> {
-        let (offset, otps) = self.alloc_base(values.len())?;
+        let (offset, otps) = self.alloc_slice(values.len())?;
         let masked: Vec<F> = values
             .iter()
-            .zip(&otps)
+            .zip(otps)
             .map(|(&v, &r)| (v + r).canonicalized())
             .collect();
         Ok(BaseOtpSlot { offset, masked })
@@ -606,9 +624,9 @@ where
         shape: &PackedShape<F>,
     ) -> Result<(usize, PackedZeroMask<F>), Error> {
         let (_, _, total, _) = zk_mask::mask_geometry(shape).map_err(|e| err(e.to_string()))?;
-        let (off, slice) = self.alloc_base(total)?;
+        let (off, slice) = self.alloc_slice(total)?;
         let mask =
-            PackedZeroMask::from_base_slice(shape, &slice).map_err(|e| err(e.to_string()))?;
+            PackedZeroMask::from_base_slice(shape, slice).map_err(|e| err(e.to_string()))?;
         Ok((off, mask))
     }
 
@@ -682,8 +700,8 @@ where
         if total_r > self.usable_limit {
             return Err(err("multiplicity length exceeds aux usable limit"));
         }
-        let (r_off, r_slice) = self.alloc_base(total_r)?;
         let mut evals = Vec::with_capacity(self.full_len);
+        let (r_off, r_slice) = self.alloc_slice(total_r)?;
         for (&m, &r) in mult_base.iter().zip(&r_slice[..mult_base.len()]) {
             evals.push((m + r).canonicalized());
         }
@@ -779,8 +797,8 @@ where
 
         // Allocate HyperPlonk mask for the `gate_vars`-round scalar ZeroCheck from `aux_mask`.
         let gate_mask_ef_len = 1 + 3 * gate_vars;
-        let (gm_off, gm_slice) = self.alloc_base(gate_mask_ef_len * EF::D)?;
-        let (c0, terms, end) = decode_mask::<F, EF>(&gm_slice, 0, gate_vars);
+        let (gm_off, gm_slice) = self.alloc_slice(gate_mask_ef_len * EF::D)?;
+        let (c0, terms, end) = decode_mask::<F, EF>(gm_slice, 0, gate_vars);
         debug_assert_eq!(end, gm_slice.len());
         let gate_mask = ZkLayerMask { c0, terms };
 
