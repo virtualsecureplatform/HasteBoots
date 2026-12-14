@@ -3410,9 +3410,11 @@ same directory.
   in acceptance rates between two tables by the sum of two
   distinguishing advantages against the field sampler. Each test
   runs the same observer with one table fixed. The bound gives
-  no numerical guarantee for `StdRng`. Relating the concrete RNG
-  to that model and bounding those advantages for efficient tests
-  remain separate obligations.
+  no numerical guarantee for `StdRng`. We assume the concrete
+  sampler's pseudorandomness for these efficient tests. If each
+  advantage is at most ε, the resulting gap is at most 2ε.
+  The seed must be fresh and independent of the observer's coins.
+  The implementation still has to use the modeled seed and draw order.
 
   These results cover block values alone. They exclude Merkle
   roots and paths, other rounds and any transcript inputs that
@@ -4251,6 +4253,16 @@ models a shared byte stream. Applying its security estimate to the
 deployed hash requires a separate assumption about that implementation.
 The deterministic arithmetic and root checks above use neither the
 random-oracle law nor the protocol extraction guarantee.
+
+The prover's private randomness has a separate assumption. For
+efficient observers at the claimed work budget, we assume that
+the concrete RNG and field sampler, initialized with fresh independent
+seed material, produce draws computationally indistinguishable from
+the ideal draws used by the hiding proofs. This assumption supplies
+no numerical advantage by itself. It does not cover seed reuse,
+incorrect draw counts or a mismatch between the Rust and Lean
+samplers. The verifier's random-oracle law is independent of this
+prover-side assumption.
 
 `WhirPointwiseAudit.accepts_iff` and `Instance.deterministic` hold
 for every fixed response function. They use the shared byte-stream
