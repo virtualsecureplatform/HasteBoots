@@ -1,6 +1,6 @@
 use algebra::{AbstractExtensionField, Field};
 use helper::{FiatShamirTranscript, Transcript};
-use num_traits::{One, Zero};
+use num_traits::{Inv, One, Zero};
 use pcs::whir;
 use snarks::zk_aux::AuxZkProver;
 
@@ -698,13 +698,38 @@ fn check_adaptive_prefix(groups: &[usize], order: &[usize], shared_context: bool
                 .unwrap();
         }
     }
-    // The test has only the four terminal dummy gates. The first three
-    // allocations are u1, u2 and u3, followed by the four output pads.
-    // The only nonzero product is 1 * u3 in the third gate.
-    let mut gate = state.evals[pos + 12..pos + 28].to_vec();
-    for (word, &value) in gate[8..12].iter_mut().zip(&state.evals[pos + 8..pos + 12]) {
+    let mut gate = Vec::new();
+    // Exercise a fifth gate and padding in the shared-context fixture.
+    if shared_context {
+        use snarks::zk_aux::AuxExpr;
+        let two = E::one() + E::one();
+        let mut a = AuxExpr::constant(E::one());
+        a.add_raw_aux_ext::<F>(E::one(), 0);
+        let b = AuxExpr::constant(two);
+        let slot = prover.add_mul_gate(a.clone(), b.clone()).unwrap();
+        assert_eq!((slot.gate_idx, slot.r_offset), (0, pos));
+        let mut linear = AuxExpr::zero();
+        linear.add_gate_out::<F>(E::one(), slot);
+        linear.add_scaled(-two, &a);
+        prover.add_zero_eq(linear.clone());
+        for verifier in &mut verifiers {
+            let replay = verifier.add_mul_gate(a.clone(), b.clone()).unwrap();
+            assert_eq!((replay.gate_idx, replay.r_offset), (0, pos));
+            verifier.add_zero_eq(linear.clone());
+        }
+        let product = (E::one() + E::from_base_slice(&state.evals[..4])) * two;
+        assert!(!product.is_zero());
+        let masked = product + E::from_base_slice(&state.evals[pos..pos + 4]);
+        gate.extend(masked.as_base_slice().iter().map(|&v| v.canonicalized()));
+        pos += 4;
+    }
+    // Three dummy inputs followed by four output pads. Only gate 2 adds u3.
+    let mut dummy = state.evals[pos + 12..pos + 28].to_vec();
+    for (word, &value) in dummy[8..12].iter_mut().zip(&state.evals[pos + 8..pos + 12]) {
         *word = (*word + value).canonicalized();
     }
+    gate.extend(dummy);
+    gate.resize(gate.len().next_power_of_two(), F::zero());
     let (gate_root, gate_tree) = rebuild(3, gate);
     other_trees.push(gate_tree);
     let parent = || {
@@ -811,6 +836,7 @@ fn check_adaptive_prefix(groups: &[usize], order: &[usize], shared_context: bool
     check_cross_evaluations(
         parent(),
         pos,
+        shared_context,
         mult_claims,
         [&state, &other_trees[0], &other_trees[1], &other_trees[2]],
         &batch,
@@ -820,10 +846,11 @@ fn check_adaptive_prefix(groups: &[usize], order: &[usize], shared_context: bool
 }
 
 // Recompute the dense stage evaluations directly on the four reconstructed
-// tables. This fixture has no user gates or extra linear equations.
+// tables. The optional first gate enforces C = 2 * (1 + aux[0]).
 fn check_cross_evaluations(
     mut parent: Transcript<algebra::Goldilocks>,
     pos: usize,
+    user_gate: bool,
     mult: [algebra::GoldilocksExtension4; 2],
     tables: [&whir::State<algebra::Goldilocks, pcs::utils::hash::Shake256Hash>; 4],
     batch: &snarks::zk_aux::AuxBatchProof<
@@ -834,14 +861,17 @@ fn check_cross_evaluations(
 ) {
     use algebra::{Goldilocks as F, GoldilocksExtension4 as E};
     let roots = tables.map(|st| st.bound_root);
-    // Three dummy inputs, four output pads and seven mask coefficients.
-    let cursor = pos + 4 * (3 + 4 + 7);
+    let first = usize::from(user_gate);
+    let gates = first + 4;
+    let padded = gates.next_power_of_two();
+    let vars = padded.ilog2() as usize;
+    let cursor = pos + 28 + 4 * (1 + 3 * vars);
     parent.append_message(
         b"HasteBoots AuxZkBatch finish v1",
         &(
             15u64,
             cursor as u64,
-            4u64,
+            gates as u64,
             roots[0],
             roots[1],
             roots[2],
@@ -858,61 +888,119 @@ fn check_cross_evaluations(
         b"HasteBoots AuxZkBatch mult tilde claims v1",
         &(mult[0], mult[1]),
     );
-    let _: E = child.get_challenge(b"AuxZkBatch gamma_lin v1");
+    let linear: E = child.get_challenge(b"AuxZkBatch gamma_lin v1");
     child.append_message(b"AuxZkBatch y_lin_gate v1", &batch.y_lin_gate);
-    assert_eq!(batch.gate_sumcheck.len(), 2);
-    for _ in 0..2 {
-        let _: E = child.get_challenge(b"AuxZkBatch gate zerocheck r");
-    }
-    let _: E = child.get_challenge(b"AuxZkBatch gate zerocheck rho");
-    let [x, y]: [E; 2] = std::array::from_fn(|i| {
-        child.append_message(
-            b"AuxZkBatch gate sc poly v1",
-            &(i as u64, &batch.gate_sumcheck[i]),
-        );
-        child.get_challenge(b"AuxZkBatch gate sc z")
-    });
+    assert_eq!(batch.gate_sumcheck.len(), vars);
+    let r: Vec<E> = (0..vars)
+        .map(|_| child.get_challenge(b"AuxZkBatch gate zerocheck r"))
+        .collect();
+    let rho: E = child.get_challenge(b"AuxZkBatch gate zerocheck rho");
+    let z: Vec<E> = batch
+        .gate_sumcheck
+        .iter()
+        .enumerate()
+        .map(|(i, poly)| {
+            child.append_message(b"AuxZkBatch gate sc poly v1", &(i as u64, poly));
+            child.get_challenge(b"AuxZkBatch gate sc z")
+        })
+        .collect();
     child.append_message(b"AuxZkBatch gate terminal v1", &batch.gate_terminal);
     let gamma: E = child.get_challenge(b"AuxZkBatch root fold gamma v1");
     let one = E::one();
-    let eq = [(one - x) * (one - y), x * (one - y), (one - x) * y, x * y];
+    let two = one + one;
+    let eq = |p: &[E], j: usize| {
+        p.iter().enumerate().fold(one, |v, (i, &x)| {
+            v * if (j >> i) & 1 == 1 { x } else { one - x }
+        })
+    };
+    let cube = |j: usize| {
+        (0..vars)
+            .map(|i| if (j >> i) & 1 == 1 { one } else { E::zero() })
+            .collect::<Vec<_>>()
+    };
+    let dot = |p: &[E], values: &[E]| {
+        values
+            .iter()
+            .enumerate()
+            .fold(E::zero(), |a, (j, &v)| a + eq(p, j) * v)
+    };
+    let slot =
+        |row: usize, offset: usize| E::from_base_slice(&tables[row].evals[offset..offset + 4]);
+    let mask = |row: usize, p: &[E]| {
+        let coeff = |j: usize| slot(row, pos + 28 + 4 * j);
+        p.iter().enumerate().fold(coeff(0), |v, (j, &x)| {
+            let d = 1 + 3 * j;
+            v + x * (coeff(d) + x * (coeff(d + 1) + x * coeff(d + 2)))
+        })
+    };
+    let mut av = vec![E::zero(); gates];
+    let mut bv = av.clone();
+    if user_gate {
+        av[0] = one + slot(0, 0);
+        bv[0] = two;
+    }
+    av[first] = slot(0, pos);
+    bv[first + 1] = slot(0, pos + 4);
+    av[first + 2] = one;
+    bv[first + 2] = slot(0, pos + 8);
+    let pads = |row: usize| {
+        let mut v = Vec::new();
+        if user_gate {
+            v.push(slot(row, pos - 4));
+        }
+        v.extend((0..4).map(|j| slot(row, pos + 12 + 4 * j)));
+        v
+    };
+    let cv: Vec<_> = (0..padded).map(|j| slot(3, 4 * j)).collect();
+    let rv = pads(0);
+    let at = |p: &[E]| [dot(p, &av), dot(p, &bv), dot(p, &cv), dot(p, &rv)];
+    assert_eq!(at(&z), batch.gate_terminal);
+    let eq_rz = |p: &[E]| {
+        r.iter()
+            .zip(p)
+            .fold(one, |v, (&x, &y)| v * ((one - x) * (one - y) + x * y))
+    };
+    let masked = |p: &[E]| {
+        let [a, b, c, m] = at(p);
+        eq_rz(p) * (a * b - (c - m)) + rho * mask(0, p)
+    };
+    // Four distinct samples determine each cubic. Sum the Boolean suffix directly.
+    for (i, poly) in batch.gate_sumcheck.iter().enumerate() {
+        for sample in [E::zero(), one, two, two + one] {
+            let expected = (0..(1usize << (vars - i - 1))).fold(E::zero(), |acc, bits| {
+                let mut p = z[..i].to_vec();
+                p.push(sample);
+                p.extend_from_slice(&cube(bits)[..vars - i - 1]);
+                acc + masked(&p)
+            });
+            assert_eq!(poly.eval(sample), expected);
+        }
+    }
     let mut cross = Vec::new();
     let mut matrix = [[E::zero(); 4]; 4];
     for (i, st) in tables.iter().enumerate() {
         let ext = |offset: usize| E::from_base_slice(&st.evals[offset..offset + 4]);
-        let weighted = |start: usize| (0..4).fold(E::zero(), |a, j| a + eq[j] * ext(start + 4 * j));
         let mult_value = |n: usize| {
             st.evals[..n]
                 .iter()
                 .fold(ext(n), |a, &v| a + E::from_base(v))
         };
-        let coeff = |j: usize| ext(pos + 28 + 4 * j);
-        let mask = |a: E, b: E| {
-            coeff(0)
-                + a * (coeff(1) + a * (coeff(2) + a * coeff(3)))
-                + b * (coeff(4) + b * (coeff(5) + b * coeff(6)))
-        };
-        let mask_sum = mask(E::zero(), E::zero())
-            + mask(one, E::zero())
-            + mask(E::zero(), one)
-            + mask(one, one);
-        let aux = [
-            -ext(pos + 24),
-            eq[0] * ext(pos),
-            eq[1] * ext(pos + 4) + eq[2] * ext(pos + 8),
-            weighted(pos + 12),
-            mask(x, y),
-            mask_sum,
-        ]
-        .into_iter()
-        .rev()
-        .fold(E::zero(), |a, c| a * gamma + c);
-        let base = [
-            aux,
-            mult_value(8),
-            mult_value(16),
-            ext(12) + gamma * weighted(0),
-        ];
+        let mask_sum = (0..padded).fold(E::zero(), |v, j| v + mask(i, &cube(j)));
+        let mut w0 = -ext(pos + 24);
+        let mut w3 = ext(4 * (first + 3));
+        let mut wa = eq(&z, first) * ext(pos);
+        if user_gate {
+            w0 -= linear * (ext(pos - 4) + two * ext(0));
+            w3 += linear * ext(0);
+            wa += eq(&z, 0) * ext(0);
+        }
+        let wb = eq(&z, first + 1) * ext(pos + 4) + eq(&z, first + 2) * ext(pos + 8);
+        let aux = [w0, wa, wb, dot(&z, &pads(i)), mask(i, &z), mask_sum]
+            .into_iter()
+            .rev()
+            .fold(E::zero(), |a, c| a * gamma + c);
+        let gate_value = (0..padded).fold(E::zero(), |v, j| v + eq(&z, j) * ext(4 * j));
+        let base = [aux, mult_value(8), mult_value(16), w3 + gamma * gate_value];
         for (s, value) in base.into_iter().enumerate() {
             let slot = ext(32264 + 4 * s);
             matrix[i][s] = value + slot;
@@ -923,6 +1011,31 @@ fn check_cross_evaluations(
             }
         }
     }
+    // Recover the auxiliary and gate diagonals using only the transmitted claims.
+    let [a, b, c, m] = batch.gate_terminal;
+    let public_a = eq(&z, first + 2) + if user_gate { eq(&z, 0) } else { E::zero() };
+    let public_b = if user_gate {
+        two * eq(&z, 0)
+    } else {
+        E::zero()
+    };
+    let lin_aux = (if user_gate { linear * two } else { E::zero() }) - batch.y_lin_gate;
+    let current = batch.gate_sumcheck.last().unwrap().eval(z[vars - 1]);
+    let initial = batch.gate_sumcheck[0].eval(E::zero()) + batch.gate_sumcheck[0].eval(one);
+    let mask_z = (current - eq_rz(&z) * (a * b - (c - m))) * rho.inv();
+    let diag0 = [
+        lin_aux,
+        a - public_a,
+        b - public_b,
+        m,
+        mask_z,
+        initial * rho.inv(),
+    ]
+    .into_iter()
+    .rev()
+    .fold(E::zero(), |s, v| s * gamma + v);
+    assert_eq!(diag0, matrix[0][0]);
+    assert_eq!(batch.y_lin_gate + gamma * c, matrix[3][3]);
     assert_eq!(cross, batch.cross_evals);
     assert_eq!([matrix[1][1], matrix[2][2]], mult);
     child.append_message(b"AuxZkBatch cross evals v1", &cross);
