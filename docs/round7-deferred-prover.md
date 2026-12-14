@@ -1,0 +1,4359 @@
+# Round 7 deferred prover experiments
+
+The prover computes independent stage weights in parallel. For each table it
+collects only unqueried stages, evaluates their inner products together on
+each physical row, then returns results in table, stage, row order. Protocol 13
+borrows these claims during folding. Protocol 14 still assigns masks and
+writes the transcript serially. Indexed Rayon collection preserves order.
+
+Packed ZeroCheck now stores the equality weights for an n-bit suffix as two
+tables of sizes 2^ceil(n/2) and 2^floor(n/2) per lane. For 20 bits this is
+2,048 field elements in place of 1,048,576 per lane. Recovering a weight
+takes one multiplication. The mixed table after the first challenge still
+has full size. This storage calculation applies only to the unmixed weights.
+
+## Security scope
+
+The default stays at 106 initial queries and 18 grinding bits. The benchmark
+accepts `--pow17` for classical Protocol 13. Halving expected nonce attempts
+per grinding step does not imply a comparable change in total proving time.
+The exact rational comparison in FormalProof4FHE places 17 bits below the
+2^-129 error cutoff. At 16 bits the bound exceeds that cutoff, which alone
+does not imply an attack.
+
+The parameter comparison above is distinct from the probability of
+failure across repeated oracle queries. [Extraction using one
+execution](#extraction-using-one-execution) describes the `2^-81`
+bound, the size limits and the prelude check for that theorem.
+
+In the sibling FormalProof4FHE checkout, run
+
+```sh
+scripts/in-container lake build FormalProof4FHETest.HasteBootsWhirRoundsAudit FormalProof4FHETest.HasteBootsWhirMachineAudit FormalProof4FHETest.HasteBootsDeferredAudit FormalProof4FHETest.HasteBootsNoPow
+```
+
+* `HasteBoots/DeferredProver.lean` proves the field identities for split
+  weights, mixing, and transposed batched sums with masks.
+* `HasteBoots/WhirRoundState.lean` follows the state-function approach of
+  [ePrint 2025/1993](https://eprint.iacr.org/2025/1993). It derives global
+  coverage and per-observation bounds from endpoints and disjoint prefix
+  histories with bounded bad-answer sets. Only distinct unseen byte
+  coordinates contribute entropy.
+* `FormalProof4FHETest/HasteBootsNoPow.lean` checks the parameter ledger and
+  conditional random-oracle work bounds. The 17-bit result requires its own
+  coverage and flip estimates.
+
+## Machine reduction and remaining obligations
+
+`FormalProof4FHE/HasteBoots/WhirMachinePrefixes.lean` derives the partition
+from the actual execution logs of `OracleMachine.take` for a countable tape
+space with measurable singletons. The observation budget Q counts start,
+read and hash commands. A suspended run has no accepting decision. A
+completed run retains its decision. The label on suspended states must be
+supplied for the protocol under analysis.
+
+The two work theorems use the Round 7 error ledgers. For a false statement
+the initial label must be negative and the machine must exclude immediate
+acceptance. Each reachable negative prefix needs one of three proofs.
+
+* A cached or deterministic step preserves the negative label.
+* A fresh hash can flip the label only by matching a previously observed
+  digest. The number of targets is bounded by the prefix length.
+* The count of fresh answers that can flip the label is small enough for
+  the protocol ledger. The answer space excludes every cached coordinate.
+
+## What the round proofs establish
+
+The Lean files below are in `FormalProof4FHE/HasteBoots` inside the
+FormalProof4FHE checkout. The rounds audit checks their axiom dependencies.
+
+### Grinding and queries
+
+`WhirJointQueries` models the raw little-endian nonce in the grinding input
+and the variable-length encoded nonce in the transcript. It counts the
+joint event of passing the grinding test and drawing only allowed indices.
+The sampler draws with replacement, masks each 64-bit word and sorts and
+deduplicates the results. Repeated indices do not reduce the exponent in
+the probability bound for this event.
+
+`WhirNonceSearch` charges each nonce on first access to either relevant
+input, including partial reads in either order. `WhirSharedShake` proves
+the result for a single ideal XOF shared by grinding and transcript queries.
+The 51-byte grinding input and longer framed query input are distinct.
+For one fixed transcript and 32-byte seed, a fixed agreement set of
+fraction at most a, t draws and b in {17, 18}, the probability of passing
+grinding and sampling only fully agreeing blocks is at most
+
+    (Q + 1) × a^t / 2^b.
+
+Q counts machine observations. The extra trial covers the final output
+nonce even if neither input was observed. This adaptive bound fixes the
+seed before the search. A separate fresh-trial result handles seed
+sampling. Combining searches across adaptive transcript prefixes remains
+open.
+
+### Interpolation and folding
+
+`WhirInterpolation` proves the first-order interpolation step in
+Proposition C.2 of `refs/2026-2056.pdf` from the certificate inequalities.
+`WhirLine` extends the construction to received words affine in a challenge,
+removing common factors so the coefficient vector stays nonzero at every
+challenge. Every sufficiently close low-degree polynomial satisfies the
+resulting equation.
+
+`WhirClassicalRounds` checks all 17 classical schedule entries, including
+the Protocol 14 masked first round and final auxiliary round. It checks
+the numerical inequalities for Lemma C.1. The arithmetic helpers `list_cap` and
+`exceptional_cap` accept the corresponding mathematical estimates.
+For candidates outside the interpolation solutions,
+`outside_search` derives the whole-block sampling bound above using the
+schedule's query count, block layout and 18-bit grinding.
+
+### Fixed-word list size
+
+`WhirCounting.gold_list` derives the fixed-word list cap from a geometric
+property of regular solutions. It constructs the polynomial in X, Y₀ and
+Y₁ from the interpolation vector and proves that the vector can be recovered.
+It splits the solutions by successive Hasse derivatives in Y₁, counts the
+ordinary tail by polynomial roots and adds the regular-stage contributions.
+`limits` checks that all 17 entries have derivative degree at most 21,
+so Goldilocks characteristic suffices for the derivative split.
+
+`WhirTaylor.gold_list` discharges the `Geometry` hypothesis for the
+Goldilocks schedules. This hypothesis asks for a cover of the regular
+solutions by families of bounded total degree. For each family of weight
+w, a condition P(x) = y must hold everywhere on the family or at most
+w times. `incidence` proves the agreement count from that property for
+any received word at distinct evaluation points. The cover construction
+is proved below. For lines of received words, `WhirOrdinary.gold_full`
+also bounds the number of exceptional challenges for all 17 schedules.
+
+For the final auxiliary round, `aux_last_list` bypasses the cover entirely.
+At 16,384 distinct points, at most 163 polynomials of degree below 128 can
+each agree with a fixed word in at least 1,489 positions. The proof counts
+pairwise intersections of agreement sets and applies Cauchy–Schwarz.
+This shorter argument applies only to a fixed word.
+
+### Correlated agreement across rows and folds
+
+`WhirAgreement` derives the transfers in Sections 6.1–6.3 of
+`refs/2026-2056.pdf` from a scalar line estimate. For each eligible
+set of columns, membership in a submodule means some degree-bounded
+polynomial agrees on those columns. The exceptional set works for all
+column sets and candidate polynomials at once.
+
+* `interleaved` selects one projection that preserves every bad challenge.
+  The exceptional count is independent of the interleaving width.
+* `gold_affine_full` treats an offset plus an arbitrary number of rows
+  with independent uniform coefficients. With q the field size, the
+  line-to-affine transfer costs a factor q/(q−1). The strict inequalities
+  checked by `all_spare` for all 17 entries leave room for this factor
+  within `errBeyondJohnson`.
+* `gold_tensor_full` treats h successive binary multilinear folds, with
+  a shared scalar at each layer. The resulting bound is at most h times
+  `errBeyondJohnson`. Both full-agreement theorems reconstruct the
+  polynomial and prove equality of the entire agreement set with the
+  simultaneous agreement set of the witnesses.
+
+`scalar_of_graphs` connects the normalized first-order interpolant to
+the scalar line estimate. Each position outside a graph's common
+agreement set produces at most one accidental scalar. Lean counts these
+scalars and combines the three error terms with exact denominators.
+
+### Finite incidence and ordinary solutions
+
+`WhirIncidence.graphs_of_sections` derives `GraphEstimate` from local
+geometric conditions in `Sections`. For a family of solutions, a proper
+slice consists of the members satisfying a column equation that fails
+somewhere in the family. Lean counts incidences between members and
+columns, allowing overlapping families with a total degree budget.
+
+* `reconstruct` shows that two distinct solutions sharing more than D
+  column equations determine an affine graph containing every solution
+  of degree at most D satisfying those equations.
+* `graph_count` bounds the number of regular witness graphs from proper
+  column slices. `off_count` bounds the number of remaining challenges
+  by applying the incidence argument twice, to surfaces and their curves.
+* `peak` bounds the exceptional specializations of the leading coefficient
+  by Z. `split` sends solutions to a regular derivative stage or to the
+  ordinary equation, including when specialization lowers the degree.
+* `ordinary_graph_count` separates any b+1 distinct affine graphs at a
+  single challenge and applies the polynomial root bound. For ordinary
+  degree bound b = 0, `ordinary_bound` needs no geometric input.
+  `sizes` verifies Z + (J+1)² is below the quartic Goldilocks field size
+  for all 17 schedule entries.
+
+`WhirIncidence.gold_scalar` takes `Sections`, which includes a separate
+cover of regular witness graphs. The following reduction removes that
+cover when the fixed-word geometry is available.
+
+### Counting witness graphs with the fixed-word proof
+
+`WhirFiber.gold_scalar` uses `WhirCounting.Geometry` and
+`WhirFiber.Residual`. The former is the same hypothesis used for
+fixed-word lists. Lean constructs the partition into eligible solution
+graphs and remaining points in both the ordinary and regular cases.
+
+For a derivative stage i, an eligible regular graph solves the stage
+equation at every challenge and is regular somewhere. Restricting the
+derivative of this equation to the graph gives a nonzero polynomial in
+the challenge of degree at most Z. For t such graphs, at most tZ + t²
+challenges can cause a singularity or a collision. If there were too
+many graphs, `branch_count` could pick a subset just one above the
+allowed count and specialize it at a single challenge avoiding all
+these exceptions. The resulting distinct polynomials agree with one
+word on at least L columns each, contradicting the fixed-word bound.
+
+The fixed-word degree allowance uses the certificate order B. When the
+actual order d is smaller, `WhirIncidence.allocate` charges the preliminary
+exceptions against unused capacity in the joint bound at B.
+`WhirFiber.sizes` checks the field size and this inequality for every
+d < B in all 17 schedule entries. These steps preserve the existing
+exceptional-challenge bound.
+
+The fixed-word curve cover is proved below. The sharper estimate in
+`WhirFiber` takes two hypotheses. For positive ordinary degree b, `Tail`
+requires a degeneracy set of size at most (2b−1)Z and a curve cover
+outside that set and the ordinary solution graphs. For d > 0, `Joint`
+requires a surface cover outside the regular solution graphs. The
+degree budgets, bounds on proper slices and bounds for pieces contained
+in high-agreement graphs (`thin`) are part of those hypotheses.
+`WhirOrdinary` bypasses both hypotheses for the scheduled bounds.
+
+### Plane intersections and fixed-word covers
+
+`WhirPlane.intersection` bounds the number of distinct common zeros
+of a prime plane polynomial and a second polynomial it does not divide.
+The two degree conventions give the following bounds.
+
+| Bounds on the two polynomials | Maximum number of common zeros |
+| --- | --- |
+| Separate variable degrees (a,r) and (b,c) | ac + rb |
+| Total and second-variable degrees (a,r) and (b,c), with c ≤ b | ac + r(b−c) |
+
+The proof uses interpolation on a finite set of distinct points and
+rank–nullity for the linear map (u,v) ↦ pu−qv. Primality identifies
+the kernel as multiples of (q,p). Counting the allowed monomials gives
+the bounds over the original field. `cover_chart` factors a nonzero
+equation and adds the costs of the prime factors. On each factor, a
+test polynomial either vanishes everywhere or passes the intersection
+bound.
+
+`WhirPlane.geometry` applies the second bound to the fixed-word proof.
+For an embedding φ of F[X] into a field E, the candidate P maps to
+(φ(P), φ(P′)). Lean proves injectivity, constructs the equation from
+the Hasse derivative of the interpolant and proves its nonvanishing
+and degree bounds. At stage i the resulting intersection allowance is
+exactly `WhirCounting.fiber`.
+
+`WhirPlane.Taylor` asks for a polynomial in
+these two coordinates testing P(x) = y on regular solutions. With
+τ = 2D−3, it must have total degree at most b = 1 + τ(J−i−1) and
+second-variable degree at most min(b, τ(B−i−1) + D).
+
+### Taylor reconstruction on regular solutions
+
+`WhirTaylor.reconstruction` proves the required test exists. The two
+coordinates are the polynomials P and P′, embedded in the fraction
+field of F[X]. Write S for the partial derivative of the stage equation
+with respect to the second coordinate. Regularity gives S ≠ 0 after
+substitution. Differentiating the equation expresses S P″ in terms of
+the two coordinates.
+
+`scaled` implements differentiation along a solution while clearing one
+factor of S. For each l ≥ 2, `numerator` constructs an expression for
+S^(2l−3) P^(l), where P^(l) denotes the l-th derivative. `padded`
+brings all derivatives to the same denominator S^τ. The Taylor sum
+about X, evaluated at x, then tests P(x) = y with the degree bounds
+above. `sizes` and `factorial` justify every factorial inverse for all
+17 entries, including the 228 extra coefficients in the masked round.
+
+`WhirTaylor.gold_geometry` supplies the cover for fixed words and for
+the regular graph count. `WhirTaylor.gold_scalar` retains the two parts
+of `WhirFiber.Residual`.
+
+### Ordinary solutions without a geometric hypothesis
+
+`WhirOrdinary.ordinary` handles the leading equation in the message
+variable. The exceptional set from `peak` covers at most Z challenges
+where the equation can vanish identically. At every other challenge,
+`split` puts each root into a regular Hasse derivative stage. This uses
+J below the field characteristic, verified by `sizes`.
+
+The two plane coordinates are now the constant challenge z and the
+polynomial P. For S the derivative of the stage equation in P, Taylor
+reconstruction of the l-th derivative of P uses the denominator S^(2l−1)
+for l ≥ 1. Write t = Z + J and M = 1 + (2D−1)(t−1). The equation
+has total degree at most t and the test P(x) = f(x) + z g(x) has
+total degree at most M. The plane intersection argument gives a
+cover of cost at most tM per stage.
+
+`thin_of_off` restricts the original equation to an affine graph. Its
+degree in z is at most t, so a graph that does not solve the equation
+identically contains at most t of the remaining points. The cover
+assigns at least M ≥ t to each prime factor. This proves the required
+bound even for pieces contained in a high-agreement graph.
+
+### Joint solutions and the scheduled line bound
+
+`WhirSpace` works with separate degree bounds for three variables.
+For degree boxes a, b and c, write mix(a,b,c) for the sum of
+aᵢ bⱼ cₖ over the six permutations (i,j,k) of the coordinates.
+For a prime polynomial p and a polynomial q not divisible by p,
+`section_bound` bounds the total number of selected points on proper
+sections of the components of p = q = 0 by mix(a,b,c). Here a and b
+bound p and q, and each component can use its own test of degree box c.
+
+The proof compares two dimension bounds. Multiples of p and q, with
+their common multiples counted once, give an upper bound on the
+quotient dimension in a degree box. Interpolation at the selected
+points, component separators and powers of the tests give a lower
+bound. Comparing growth rates gives the section bound. `line_test`
+handles components contained in affine graphs.
+
+`WhirJointGeometry.stage_cover` maps (z,P) to (z,P,P′) over the
+fraction field of F[X]. At derivative stage i the equation has degree
+box a = (Z,J−i,B−i). With τ = 2D−3, Taylor reconstruction gives the
+test P(x) = f(x) + z g(x) degree box
+c = (1+τZ,1+τ(J−i−1),τ(B−i−1)+D). The stage costs mix(a,c,c).
+`joint` sums these costs over i < d to bound the exceptional challenges
+outside the witness graphs.
+
+`WhirOrdinary.gold_extra` combines this bound with the ordinary exceptions
+and accidental agreements on witness graphs. The budget reserves one
+additional exceptional challenge per graph for a linear claim check.
+`gold_full` specializes to empty additional sets. `all_checked` verifies
+the strict bound below n²·2³² for all 228 schedule and derivative-order
+combinations across the 17 schedules. This suffices for the existing
+budget without proving the sharper estimates of Lemmas 4.3 and C.1.
+`gold_line`, `affine` and `folds` need no geometric hypothesis.
+For arbitrary evaluation points they require distinctness.
+
+### Bit-reversed evaluation domains
+
+`WhirDomain.checked` derives distinctness from the half-power check in
+`pcs/src/whir.rs`. For a round with b domain bits after s squarings,
+the check w^(2^(b+s−1)) = −1 gives initial order 2^(b+s). Squaring s
+times gives order 2^b. The 64-bit index reversal permutes the exponents
+below 2^b, and the embedding into the quartic field preserves distinctness.
+
+`WhirDomain.scheduled` proves the line bound for every scheduled round
+both for the checked Goldilocks root tower and for any initial root
+passing the half-power check with the corresponding domain size.
+The latter avoids assuming that the Rust backend chooses a particular
+primitive root. The arithmetic proof does not verify execution of the
+Rust parameter checks or the FFT.
+
+### Sequential LiftWHIR row challenges
+
+Rust requests one scalar per row using `LiftWHIR row fold r` or
+`LiftWHIR multi-root row fold r`. For a fixed label and profile,
+`WhirRowSearch.correlated` bounds the probability of any failed row
+agreement transfer in Q mixed-oracle observations by
+
+    Q × (n²·2³² − 1) / goldExt4Size.
+
+This bound covers every row count and every close polynomial for one
+fixed domain, certificate and mapping from transcript prefixes to
+accumulator and next row. The mapping must be fixed before sampling
+the oracle. At a particular prefix the next scalar can affect all
+agreement sets simultaneously. If a final accumulator belongs to a
+code subspace and a row does not, consider the last such row. The
+subsequent rows lie in that subspace, so the accumulator immediately
+after that row already belonged to it. This gives a scalar line
+exception at that request. If all rows belong, the initial offset must
+also belong. This argument avoids assuming independent uniform
+challenges after conditioning on the final transcript.
+
+`Chain` passes each completed typed request's returned transcript to
+the next draw. It requires each request's observations to occur in
+the machine log. `read` proves that completion entails a positive read.
+`charge` counts the first exposure of each stream, including earlier
+digest probes and reads at other offsets. No extra row-count factor
+is needed because Q already counts the observations of the execution
+including verification.
+
+### Recovering the row accumulator
+
+`WhirRowReplay.correlated` proves the same bound for a zero initial
+accumulator given a fixed initial transcript length L and a table of
+rows indexed by the initial transcript bytes. It removes the need for
+an accumulator supplied at every prefix. The initial bytes, number of
+rows and polynomial candidate can vary within the same event.
+
+Every completed typed request extends the transcript by a fixed number
+of bytes. The receipt contains a 16-byte length and 64-byte digest
+regardless of how many coefficients were rejected. Removing successive
+extensions recovers the earlier stream inputs. The auxiliary execution
+replays their coefficient reads to rebuild the partial sum. It never
+inverts a digest or reads a receipt stream. All replayed stream inputs
+are strictly shorter than the current input. This preserves freshness
+at first exposure, even if the machine probes later requests first.
+The extra reads belong to the probability proof and do not increase Q.
+
+`reconstruct` proves that for each completed chain, all sufficiently
+large replay budgets recover the actual partial sums. `bound` takes
+an increasing union over the budget at which recovery stabilizes.
+No common retry cap is required. `transfer` proves that the recovered
+polynomials combine to the candidate itself, and that their simultaneous
+agreement set is exactly the candidate's agreement set.
+
+`WhirRowReplay.affine` allows an initial offset word determined by the
+initial transcript. It recovers a polynomial for that word as well as
+for each row. The offset must be fixed before the draws. In particular,
+this theorem alone does not handle the blinded OTP or combined tail
+appended after the multi-root challenges in the masked verifier.
+
+### False row claims and Boolean tables
+
+`WhirRowClaims.checked` augments each word with a vector of claims.
+One polynomial must both agree on the selected positions and satisfy
+every claim under a linear map T. On a graph u + z v, suppose the
+claimed vector is a + z b and T(v) ≠ b. Two distinct successful z
+would give (z₁ − z₂)(T(v) − b) = 0, a contradiction. Thus the one
+additional exception in `gold_extra` suffices for the entire vector.
+This keeps the previous n²·2³² bound even with multiple evaluations.
+
+`WhirRowReplay.bound` permits the subspaces to depend on the initial
+transcript bytes. During replay the first L bytes select the original
+linear map. `WhirRowClaims.correlated` recovers witnesses for the
+offset and all rows with the correct individual claims, the same
+simultaneous agreement set, and the specified polynomial combination.
+
+`WhirBooleanRows` models the low-half/high-half subtraction in
+`evals_to_monomial_coeffs_serial`. Both inverse identities hold on
+the first 2^d entries. The dot product of a decoded row with the
+Boolean equality weights at (z,z²,z⁴,…) is the monomial polynomial
+evaluated at z when its degree is below 2^d. `batch` proves the
+corresponding identity for adding a scaled DEEP table to the weights.
+These are algebraic identities. The Rust memory layout, parallel
+implementation and FFT still need refinement proofs.
+
+`WhirBooleanRows.false_row` applies to certificates with k = 2^d.
+Outside the same exceptional event, if any row or the initial offset
+has no close polynomial satisfying its weighted claim and all its
+DEEP claims, the folded word has no such polynomial either. This
+conclusion concerns the simultaneous claims before gamma batching.
+
+### Gamma batching and the masked tail
+
+`WhirGamma.two` handles both adaptive DEEP batching challenges. For
+each candidate let a, b and c be the differences between its weighted
+and two DEEP evaluations and the corresponding claims. If
+a + g b + h c = 0 despite a false claim, either c is nonzero and h
+is uniquely determined by the earlier values, or c is zero and b is
+nonzero and g is uniquely determined. There are at most 2³⁶ close
+candidates. Each challenge contributes at most Q·2³⁶ / goldExt4Size.
+
+The proof reconstructs the folded word at the first exposure of the
+relevant stream. For the second gamma it also replays the first gamma.
+These reads touch strictly shorter stream inputs and preserve freshness
+even for out-of-order prequeries. The row chain fixes the first part
+of the input. An arbitrary suffix can follow the rows before the first
+gamma, including the combined tail and aggregate OTP.
+
+For row length N = 2^d, `WhirMaskedTail` maps an inner candidate p
+and a tail T of degree below j to P = p + X^N T. It proves that P
+has degree below N+j, matches the original folded word at exactly the
+positions where p matches the corrected word, and has the same weighted
+Boolean evaluation. At a DEEP point z, adding z^N T(z) restores the
+original equation. This accounts for both tail subtractions in sigma.
+The candidate list bounds P directly, so the proof allows the tail
+to depend on the row challenges. The case j = 0 requires T = 0.
+
+`WhirLiftBatch.sound` combines these results. If the mask or any row
+lacks a close polynomial satisfying all three claims, the corrected
+word has no close polynomial satisfying the scalar sumcheck target
+outside an event of probability at most
+
+    Q × (n²·2³² − 1 + 2·2³⁶) / goldExt4Size ≤ Q / 2¹⁸³.
+
+`scheduled` instantiates the multi-root implication at the initial
+entries of the five schedules, including j = 228 for the masked main
+entry. `single` covers the single-root path with one gamma charge.
+These are per-instance bounds for fixed public dimensions and a fixed
+mapping from initial transcript bytes to rows, claims, weights and
+DEEP points. They cover the transition into the initial sumcheck.
+
+`blinded` allows a supplied aggregate OTP after the row draws.
+It isolates a precise alternative to a false inner claim. The supplied
+OTP must differ from the mask pad plus the same linear combination of
+row pads.
+
+`WhirOtp` models the deferred linear check emitted in
+`pcs/src/matrix_weighted/whir.rs`. The four mask coordinates are
+followed by the terms for each physical row and stage. A term in row
+i and stage s has its coefficient multiplied by tᵢ βˢ. Repeated
+offsets are preserved. `recorded` proves that the expression formed
+by reconstructing the coefficients and subtracting the right-hand side
+as in `snarks/src/zk_aux.rs` vanishes exactly when all four coordinate
+equations hold. `check_iff` identifies these equations with the required
+aggregate OTP equality.
+
+`authenticated` uses a zero residual to eliminate the OTP mismatch
+alternative. The memory assignment, offsets and stage terms must be
+fixed by the initial prefix.
+
+### Auxiliary batch and OTP authentication
+
+`WhirAuxBatch.sound` recovers all n linear equations, the masked gate
+sumcheck endpoints and all sixteen cross evaluations from four correct
+combined openings. `opened_checked` distributes the shared weight vector
+over the four base-field rows to obtain these checks. The proof requires
+the nonzero gate multiplier checked in `zk_aux.rs` and the two diagonal
+identities in `Cross.Bound`. The blind slots and dummy anchor
+contribute to the constant coefficient, so extracting the n higher
+coefficients requires no promise that these slots vanish.
+
+`WhirPriorScalars.charge` replays earlier scalar requests from the same
+oracle at specified transcript positions. For fixed prefix lengths,
+read plan and prefix-dependent data, the three challenges contribute
+at most Q(n + 5 + 3)/|K| in total. The root fold and stage bounds use
+one incorrect coordinate as a witness. For n ≤ 2048, `numeric` bounds
+this contribution by Q/2^244.
+
+`WhirAuxBatch.combined` uses the same query log for the auxiliary and
+masked lift proofs. It derives the zero residual when the ledger contains
+the OTP equation on the same memory. The lift adds Q/2^183. Applying
+this result to Rust still requires proving the ledger and pad layout,
+the diagonal identities, correctness of the combined openings and the
+equation count for the numeric bound. The masked gate sumcheck below
+uses the extracted rows. Actual tail openings still require verification.
+
+Applying this theorem to the Rust verifier still requires binding the
+committed rows to the initial transcript, establishing initial lengths
+and log coverage, and budgeting the different labels and domains. Relating
+the multilinear folds to the verifier's polynomial representation also
+remains open.
+
+### Shared multi-root sumcheck
+
+`WhirSharedSumcheck.combined` replaces the four opening equalities
+in the masked lift proof with a shared transcript and row binding
+conditions. It covers the auxiliary caller with no blinded sigma
+subtraction. The ZK mask occupies index four, including its claim.
+
+* `unbatch` recovers each claim from the powers of eta.
+* `rounds` handles the quadratic Boolean sum, Horner evaluation and
+  adjacent-pair folding of both the row and its weights.
+* `shift_back` recovers the previous weighted claim and all point
+  equations. The OOD claim has exponent one. Repeated queries retain
+  their own exponents.
+* `suffix` proves the weight update for a shift term through the
+  remaining alphas, using the squared point and accumulated equality
+  factors in the final weight loop.
+
+For one fixed replay plan and prefix-dependent state functions the
+additional algebraic error is bounded by Q(4 + 2 + M)/|K|, where M
+bounds the number of points in each shift. Each challenge label is
+charged across the entire log. The auxiliary schedule has at most
+106 queries per round, so M = 107 includes the OOD point. The
+resulting contribution is at most Q/2^249.
+
+The proof requires `Bridge` to identify consecutive rows once all
+point equations hold and `Final` to identify the final polynomial
+with the last folded row in addition to the verifier's dot-product
+check. The fixed-seed reduction below supplies these identities under
+explicit hypotheses on the opened blocks. The Rust instantiation must
+derive the prefix data, including query indices and committed row
+representatives, and show that the trace and weight reconstruction
+match the verifier. The bound above excludes these remaining steps.
+
+### Folded comparisons
+
+`WhirCosetEvaluation.exact_fold` uses the low-bit reversal identity
+for the 64-bit index to pair x with −x in each contiguous block.
+The masked inverse exponent yields the reciprocal. The coset butterfly
+on those evaluations gives the adjacent-pair Boolean fold at x².
+Iteration gives the final evaluation at the bit-reversed block index
+with the generator raised to the block size. `batch_shift` and
+`batch_test` distribute eta batching across the block fold, including
+the extension-field mask. `pow_eval` checks the final evaluation loop.
+
+For fixed rows, challenges, seed and exceptional block set,
+`WhirCosetEvaluation.bridge` and `terminal` derive `Bridge` and `Final`
+from sampled block checks and the corresponding sumcheck trace.
+The shift table may depend on the sampled indices. Outside the
+exceptional blocks each queried block must open the chosen encoding.
+For E exceptional blocks, 2^b blocks, d remaining variables, t draws
+and grinding cutoff C, the error per search is bounded by
+(Q+1)(C/2^24)((E+2^d−1)/2^b)^t. This includes adaptive nonce selection
+and deduplication. A wrong candidate can agree on at most 2^d−1
+of the other blocks by the polynomial root bound.
+
+For example, `scheduled_bound` gives (Q+1)/2^200 for each of the four
+auxiliary rounds if E ≤ 2^b/64 and C ≤ 2^7. This example does not
+establish that arbitrary commitments meet that distance threshold.
+The separate reduction below handles arbitrary received words.
+
+`WhirCosetFold.folded_search` separately handles equality after folding.
+Fix both block arrays before the challenges, with nonzero inverse points
+and 2 invertible in the field F. For N blocks and k binary folds, at most
+a fraction N × k / |F| of challenge vectors can hide any differing block.
+Outside that set, the same search bound applies to folded comparisons.
+This fraction is a probability bound for uniform challenge vectors.
+Rust draws the scalars sequentially, with a new sumcheck message before
+each draw. The following proof handles those steps separately.
+
+### Proximity extraction from arbitrary words
+
+`WhirFoldTransfer.combined` starts from an arbitrary received word
+partitioned into blocks of 2^k entries. It proves the existence of a
+Boolean row whose encoding agrees with that word at the certificate
+threshold and whose k folds equal the proposed target on its entire
+remaining cube. There is no input bound on corrupted blocks. This is
+an existence guarantee. It does not single out a unique original row.
+
+The proof transfers the full-domain line theorem to the folded
+domain. Raising the points in a contiguous block to 2^k gives one
+point. Interpolating on 2^d such points and lifting by substitution
+identifies the full polynomial on 2^(d+k) nodes. The Boolean corner
+values of the k folds then recover each matching block through the
+invertible butterflies. Interleaving the recovered rows gives the
+witness for the original word.
+
+For one auxiliary round, the bound is Q/2^189 + (Q+1)/2^130.
+`scheduled` checks the four parameter sets against their existing
+certificates. The first term charges sequential sumcheck challenges
+across the log. The second charges joint grinding and sampled positions
+at 17 or 18 grinding bits, including a possible unqueried output.
+The two terms use the same oracle. The proof requires the generator
+half-power identity and the following links to an execution.
+
+* `Draws` ties each remaining Boolean fold table to replay of the
+  prefix and earlier scalar receipts at that alpha request.
+* `covered` requires a fixed selector to recover the attempt at
+  the last instant before the first digest or index probe, or at
+  output if both remain unread. Recovery must hold for all sufficiently
+  large finite auxiliary logs as described below. This includes the
+  seed, nonce, received word, folding challenges and candidate target.
+* `valid` checks grinding and equality on the sampled blocks of
+  that word. The Rust instantiation must authenticate those blocks.
+
+The per-round bound alone does not give an end-to-end security level.
+
+### Candidate selection and the four auxiliary rounds
+
+`WhirOodBinding.chain` runs backward from the final polynomial check
+through the four auxiliary rounds with folding factors 2, 3, 3 and 1.
+All rounds share one machine and oracle. `WhirFoldTransfer.fixed`
+allows adjacent rounds to use the same list certificate at their
+common commitment. The intermediate nodes carry a committed word,
+weights and a claim. The proof chooses a witness for each node.
+
+The out-of-domain (OOD) point follows the next root in
+`verify_shared_multi_root_inner`. The list of close polynomials for
+that root has at most 2^36 entries. With d remaining variables, at
+most 2^72(2^d−1) points can make different list entries agree. For
+d ≤ 13 the contribution is at most Q/2^170 per OOD draw label in
+one transition. After excluding collisions, the OOD answer selects a
+single target. The first-probe selector therefore only supplies the
+ticket data, including that answer, the prefix, the earlier scalar
+view and the previous word. The proof derives the target. The list
+size multiplies the algebraic sumcheck and shift errors but does not
+multiply the sampled query error.
+
+`chain_numeric` bounds the four-round contribution by
+Q/2^168 + (Q+1)/2^128. The conclusion is a close polynomial for the
+initial combined word whose decoded row has the claimed weighted
+sum. It is conditional on the block and shift traces for all close
+candidates, replay and first-probe coverage, and the sampled values
+coming from the specified words. The Rust instantiation still needs
+to prove those links, including Merkle authentication and generator
+selection. This bound excludes the authentication and eta reductions
+below.
+
+### Multiproof binding
+
+`WhirMultiProof` models the ordered sibling scan, level and index
+tags, and exact consumption of auxiliary hashes. The checker requires
+strictly increasing indices and a single final root. Kernel examples
+exercise paired leaves, a right sibling, missing and surplus hashes,
+swapped leaves, duplicate indices and an incorrect root.
+
+Given a root and a cache at commitment time, the proof fixes a word
+before seeing the sample. At depth d there are at most 2^(d+1)−1
+target digests. An accepted opening that disagrees with this word
+implies a collision in the old cache or a new input hitting one of
+those targets. The proof covers WHB1, WHG1 and WHE1 with fixed
+shapes, retaining the raw 64-bit storage of field elements.
+`bound_descriptor` handles the additional commitment to the grouped
+tree, slot and size. `base_linked`, `ext_linked` and `ext_final` use
+these opening checks to establish the sampled word relations.
+
+`WhirMerkleCache.adaptive_openings` bounds the probability that any
+accepted opening violates either the recovered descriptor or the
+fixed word. For one commitment at positive depth d and Q machine
+commands the bound is Q · max(Q, 2^(d+1)) / 2^512. The checkpoint
+is the first prefix satisfying a predicate on the machine history,
+defaulting to the final prefix. The context and public commitment
+may depend on that prefix. No union over possible checkpoint times
+or sampled leaves is needed.
+
+The analysis reveals the first 64 bytes of each input at its first
+nonempty stream read or hash, even for a partial read at an offset.
+These extra bytes are available only to the proof. They leave the
+machine history unchanged. Before the checkpoint, each fresh input
+is charged against earlier digests. Afterwards it is charged against
+the public commitment and the recovered tree. Both use the same
+ideal SHAKE stream as transcript challenges.
+
+`WhirAuthenticatedChain.combined` includes the authentication cost
+for n checkpoints of depths 1 through 15 in the four-round bound.
+It adds n · Q · max(Q, 2^16) / 2^512. For up to eight checkpoints
+and Q ≤ 2^128, `auxiliary` bounds this addition by Q / 2^381.
+The resulting event gives both the cache guarantees for all slots
+and the four-round implication. `group_accept` and `ext_accept`
+derive the opening premises from the corresponding verified proofs.
+
+The query ordering, lookup and shared opening shapes are covered
+below. Connecting the Rust execution still requires proofs about
+serde correspondence, commitment checkpoints and actual hash
+invocations. The four-round implication still requires its
+transcript and algebraic premises.
+
+### Ranking repeated WHIR queries
+
+The multi-root WHIR and LiftWHIR prover and verifier use
+`ranked_queries` in `pcs/src/whir.rs`. Each intermediate query
+gets a draw number before sorting. The scan appends each distinct
+block once and writes the position of that block back at the draw
+number. The gamma loop reads the folded values through these ranks.
+A repeated block shares its opening but contributes separately for
+each draw. The final round only needs the sorted unique leaves.
+
+For at most 256 draws with block numbers below `2^24`, the sort key
+uses the high 24 bits of a `u32` for the block and the low eight bits
+for the draw number. The fallback sorts full-width pairs.
+`WhirRankedQueries.profile` checks the compact bounds for successful
+draws with widths up to 24 and counts up to 256. This covers the
+intermediate pairs (15, 106), (13, 78) and (12, 47).
+
+`key_eq` and `decode_eq` check the bit-vector operations.
+`sorted` and `compact_sort` prove correctness for any sorted
+permutation. `correct` instantiates both branches with a concrete
+sort. `rows` and `extension` connect the ranks to the authenticated
+base rows, mask and extension openings. `found` rules out a missing
+folded value on a successful exchange. `shift` proves equality with
+the update used by the WHIR proof, including duplicate draws.
+
+The proof models the algorithm and uses the order and permutation
+properties of sorting. It does not verify the Rust standard library,
+compiler, allocation or parallel execution. The Rust test
+`ranked_queries_preserve_all_draws` compares both branches to the
+previous sort, deduplication and binary search.
+
+### Shared opening payloads
+
+`WhirOpeningPayload` starts after decoding individual field elements
+and digests. It models the four-root masked shared WHIR profile.
+`parse_iff` checks that there are four base rows, each with one
+four-element block per unique leaf, and one 16-element mask block
+per unique leaf. `decode` checks the corresponding outer count and
+width of `2^k` quartic elements for extension openings. The proofs
+cover empty lists, duplicates in the original query sequence and
+incorrect inner lengths.
+
+`read_rows` and `read_extension` connect each draw to its original
+nested list entry. `mask_lane` verifies the slice from `4*d` to
+`4*(d+1)` used for each basis lane. The checks operate on lists
+and leave path verification to the typed verifier. For each world
+and observation log, `base_iff` and `ext_iff` equate successful
+checks on nested lists with success on their typed openings.
+This does not characterize the log on rejection. Rust serde,
+allocation and the distinct physical row layout of LiftWHIR still
+need separate correspondence proofs.
+
+### Canonical shared proof bytes
+
+`WhirProofBytes.codec` models the complete inner
+`SharedMultiRootProof<Goldilocks, GoldilocksExtension4, Digest512>`
+for the masked four-root profile. The outer protocol provides
+multiplicities, gate messages, cross terms and flags separately.
+The codec follows the Rust field order, including the mask before
+the initial sumcheck and the final nonce after the last opening.
+It tracks both eight-element intermediate extension openings and
+the two-element final opening. The first intermediate round carries
+no extension opening. Its sumcheck belongs to the next stage in the
+Lean verifier.
+
+Goldilocks uses the raw eight-byte little-endian word. The codec
+preserves words above the modulus. Quartic elements have a length
+prefix of four, whereas a sumcheck polynomial has three consecutive
+quartic fields without an extra count. Digests take 64 bytes.
+`read_prefix` leaves the caller's suffix untouched on encoded inputs.
+`exact_read` additionally requires full consumption and identical
+re-encoding, including minimal length headers.
+
+`WhirWireRecovery.recover` and `inverse` relate these fields to the
+typed verifier input. `WhirWireBounds.machine` proves that every
+successful execution of the modeled continuation has a unique
+canonical shared proof segment. This holds with any initial PCS
+fields in the decoder template. The argument bounds all variable
+vector lengths from the verification checks. There are at most
+four base paths. Each Merkle level uses at most one auxiliary
+digest per current entry and never increases the entry count.
+The depth and distinct in-range leaves give a bound of
+`32 * 2^32` auxiliary digests per proof, which fits a 64-bit count.
+
+### Auxiliary batch and matrix proof bytes
+
+The auxiliary caller in `snarks/src/zk_aux.rs` reads an untagged
+`AuxBatchProof`. Its two roots also appear in the parent's finish
+frame. `WhirEnvelope.batch` encodes those roots, the linear gate
+claim, a vector of cubics, a fixed terminal array, 12 cross terms
+and the shared proof. Each cubic and the terminal array have four
+consecutive quartic elements. Only the vector has a count.
+
+`WhirEnvelope.parent_machine` proves that an accepted modeled
+execution has exactly one canonical auxiliary batch for its parent
+if and only if the gate round count equals
+`ceil(log2(max(4, num_gates)))`. The reader checks both roots and
+the round count. The parent supplies a 64-bit gate count, so the
+round count is at most 64. This describes mathematical padding.
+The theorem does not justify overflowing native size arithmetic.
+Earlier multiplicity messages and representation flags remain
+external to this batch.
+
+Separately, `WhirEnvelope.codec` handles all six matrix-weighted
+`MultiRootProof` tags with runtime vector lengths. It preserves both
+LiftWHIR DEEP matrices, optional extension openings, the optional
+ZK opening and its tail quotient. Tag 4 carries an aggregate OTP
+that the matrix verifier subtracts after eta. The auxiliary batch
+has no such subtraction. The enum result covers serialization only.
+
+From FormalProof4FHE run `scripts/check-whir-proof-bytes` with
+HasteBoots in the sibling directory or pass its path as an argument.
+The Rust example serializes and decodes a 5,607-byte shared proof,
+six matrix proofs and a 6,562-byte auxiliary batch. Lean independently
+encodes the same data, compares all 30,721 bytes and checks boundaries
+and rejection cases. The examples exercise integer width transitions
+and raw field words near the 64-bit limit. They are serialization
+fixtures with no claim of cryptographic validity.
+
+The unique spelling result concerns the exact Lean reader. Ordinary
+serde prefix decoding can consume a different amount of input.
+Equivalence for all native deserializer inputs, resource behavior,
+the enclosing SNARK and LiftWHIR verification remain outside this theorem.
+
+### From one eta batch to five polynomials
+
+The shared verifier uses the coefficients 1, η, η², η³ and η⁴ for
+four base words and the mask. The challenge is a single extension
+field element. The independent-coefficient affine theorem would not
+justify this step.
+
+`WhirEtaInterpolation.quartic_interpolant` allocates four times as
+many coefficients to each source and constraint in the line
+certificate. A jet of order r costs 4r. This scales both sides of
+the strict dimension inequality by four and gives challenge-degree
+budget 4Z+3. Normalization keeps the interpolant nonzero at every
+specialization.
+
+`WhirEtaAgreement.common_bound` handles families with more than D
+common columns. If one word lies outside the restricted code, a
+linear functional that vanishes on the code gives a nonzero quartic.
+Otherwise each word has a unique witness on those columns. Each
+additional column can cause at most four accidental agreements.
+Four more exceptional values suffice for checking the weighted claims.
+The total allowance is 4n+4. For families with fewer common columns,
+`WhirEtaGeometry` and `WhirEtaCounting` use the plane and space
+section bounds with quartic column tests, then apply incidence once
+or twice. The initial schedule satisfies n−D ≤ 4(A−D).
+
+For n = 131072, D = 32767 and A = 62259, `WhirEtaCounting.auxiliary`
+gives fewer than 2^85 exceptional values. Outside them, every close
+combined polynomial has five witnesses with the same simultaneous
+agreement set. Each has degree below 32768. A correct combined
+weighted claim implies all five separate weighted claims.
+
+`WhirStoppedCache` replays the machine up to the first observation
+of the challenge input. It proves that the cache and the replay of
+prior scalars leave that input untouched. The frame can depend on
+that cache, the transcript prefix and recovered earlier scalars.
+`WhirEtaTransfer.sound` adds Q/2^170 for eta to the authenticated
+four-round bound. `grouped_link` instantiates the word layout for
+the four grouped roots and the mask.
+
+`WhirEtaBase.authenticated` specializes this implication to the
+shared weight vector and four rows of claimed evaluations. The
+generator's half-order equation implies that Frobenius fixes every
+domain point. For a base word, the extracted polynomial and its
+Frobenius image agree on more points than their degree, so their
+coefficients and decoded rows lie in Goldilocks. The mask remains
+extension-valued. The result includes the four-by-four matrix opening
+in `WhirAuxBatch.Opened`, with actual entries computed from the
+extracted rows.
+
+The caller still has to relate the transcript to this frame, including
+the commitments at the first probe, the weights and claims. The
+result requires the four-round chain and its replay conditions.
+
+### Binding the extracted matrix to beta
+
+`WhirBetaCandidates` accounts for the possibility that the prover
+selects a different close polynomial after observing beta. Each
+of the four base words has at most 2^36 candidates. A wrong row of
+the claimed matrix gives a nonzero polynomial of degree at most
+three. A union over rows and their individual lists therefore costs
+at most 4 · 2^36 · 3 exceptional beta values. No enumeration of
+tuples of four polynomials is needed. The shared-machine charge is
+at most Q/2^215.
+
+`WhirCacheAgreement` compares two caches by extending each to the
+final cache. If no new input reaches a protected target, the entire
+recovered word stays the same, including positions never opened.
+The same argument applies to the group descriptor. For both beta
+and eta, `four` protects the four commitments selected from every
+observed challenge prefix. Each of these two charges is at most
+Q/2^254 for Q ≤ 2^128. The argument permits either order of first
+observation.
+
+`WhirBatchBridge.sound` concludes that all 16 claimed matrix entries
+match the entries computed from the extracted Goldilocks rows. Its
+total bound for the steps above is
+
+    (Q+1)/2^128 + Q · (2^-168 + 2^-381 + 2^-170 + 2^-215 + 2·2^-254).
+
+This implication assumes completed receipts, replay of the prior
+scalars, matching public commitments and recovery of the same beta,
+weights and claimed matrix from the eta prefix. The chain must use
+the resulting combined word, initial state and agreement threshold.
+The next step connects this matrix to the earlier ledger and pads.
+
+### From the batch opening to auxiliary equations
+
+`WhirStageReplay` replays gamma_lin, gamma_fold and beta from the
+eta prefix and completed challenge receipts. `WhirStageWeights`
+models accumulation at repeated offsets and assignment of four blind
+coordinates per row. The usable prefix ends at index 32264 (exclusive).
+The assignment preserves all contributions in that prefix, regardless
+of the contents of the blind slots.
+
+`WhirLedgerCandidates` considers both extracted rows together.
+For each gamma observation it takes the two lists from the stopped
+cache and covers all 2^72 pairs. This lets the extraction select rows
+after the challenges. `WhirLedgerTransfer.sound` recovers every
+linear equation, the four terminal openings and the initial and final
+masked claim equations for the same extraction. For Q ≤ 2^128 and
+at most 2048 equations, `numeric` bounds the additional cost by
+
+    Q · (2^-172 + 2^-180 + 2·2^-254).
+
+The general bound takes the equation count as a parameter. The 2048
+limit is a sufficient condition for this estimate and remains to be
+checked for the generated ledger.
+
+`WhirGateLayout.valid` derives the weight bounds from the modeled
+allocation and index checks in `zk_aux.rs`. The capacity allows at
+most 12 gate rounds. `concrete` expands the terminal identities with
+all padded gate-C slots included. `pad_check` recovers the four
+coordinate checks and the pad identity for each registered OTP equation.
+`WhirLedgerPads` models the loop that registers a list of blinded
+checks between two blocks of other equations. For each encoded wire
+in the list, the proof handles conversion of the four coordinates and
+the omission of zero coefficients by `add_raw_aux`. It permits repeated
+offsets.
+
+`WhirGateMask.initial` proves that the initial claim equals rho times
+the sum of the extracted mask over the Boolean cube. Pairing each
+point with its complement gives the weight 2^(k-1) for each positive
+power of a coordinate. The constant coefficient has weight 2^k.
+
+### Masked gate sumcheck
+
+`WhirGateCubic` uses the little-endian bit order of `build_eq_table`.
+For extracted rows a and g, define the gate discrepancy at y by
+
+    D(y) = A(y) B(y) - (C(y) - M(y)).
+
+A and B evaluate the affine gate inputs from a. C reads the padded
+gate output from g and M reads its mask from a. At the Boolean point
+for gate j, each term selects its own row j. The masked expression
+
+    eq(r,y) D(y) + rho · mask(y)
+
+has degree at most three in each coordinate of y. This follows from
+the two affine factors in the product, the linear equality factor and
+the cubic powers in the mask. The proof includes coordinates whose
+mask coefficients are zero.
+
+`WhirGateSteps` follows the four-coefficient Horner evaluation and
+Boolean sum in `CubicPoly`. After fixing i coordinates, summing over
+the full cube counts each suffix 2^i times. The proof carries this
+factor through the recurrence and cancels it using the nonzero field
+element 2. A false round can agree with the honest polynomial at
+most three challenges. Reversing the rounds and subtracting the
+initial mask sum gives a zero weighted sum of gate discrepancies.
+This sum is affine in each coordinate of r. At each r request, a
+single nonzero suffix polynomial bounds the exceptional set by one
+value. Reversing those requests proves D vanishes at every gate.
+
+`WhirGateTransfer.sound` charges both challenge labels for the same
+2^72 candidate pairs used in the ledger proof. For Q ≤ 2^128 its
+additional cost over `WhirLedgerTransfer.budget` is at most
+
+    Q · (2^-183 + 2^-182 + 2·2^-254).
+
+Q already counts all machine commands. The bound uses a fixed reader
+that identifies the round and its inputs from each observed prefix.
+`WhirGateReplay.sound` constructs the reader from a layout and proves
+the earlier views agree with the final view on every completed draw.
+Given ordered receipts, the verifier recurrence and the opening chain,
+one extraction satisfies all linear equations, the terminal checks
+and every multiplication gate, including the dummy gates.
+
+### Auxiliary transcript bytes and mask opening
+
+`WhirGateWire` models the standard bincode payloads in the classical
+transcript. Each Goldilocks word uses the eight bytes of its raw
+representative, including lazy representatives. A quartic scalar has
+a one-byte sequence length and four such words. The Merkle leaf format
+uses a different length encoding. Each gate polynomial payload has a
+one-byte round ordinal and four quartic coefficients, for 133 bytes.
+The ordinal fits this branch because gate capacity limits the loop to
+12 rounds.
+
+`WhirGateLoop` reconstructs the gate challenge positions from the
+completed draws and the frames absorbed between them. `WhirGatePlan`
+recovers the raw polynomial coefficients, linear gate claim, terminal
+values and sampled challenges at the root fold. It also derives the
+initial and final claims from the verifier's loop. Its checks are the
+nonzero rho test and the Boolean-sum comparison at each step.
+
+`WhirAuxWire.sound` starts from a child transcript of known length.
+It reads both multiplication claims and all twelve cross evaluations,
+derives the request positions through beta, and constructs the matrix
+used by the extraction. The two multiplication claims form a tuple.
+The cross evaluations form a vector with a count byte.
+
+`WhirAuxMask.sound` recovers the 64-byte mask root and 33-byte claim
+from the final frame before eta. Outside the charged event, every
+block verified against that root at depth 15 agrees with the word
+recovered from the cache at the first eta observation. The added cost
+is one `WhirCacheAgreement.risk Q`, equal to
+
+    Q² · max(Q, 2^16) / 2^512.
+
+### Shared instance and authenticated openings
+
+`WhirGroupSlots` models the four-row group resolver. Each singleton
+gets its own entry, even when two singleton roots coincide. Joint
+groups use the tree root as their key. Inserting a member checks the
+slot range, group width and vacancy. Once every slot is filled, each
+slot maps back to a distinct row, so all group sizes are at most four.
+The proof uses the order of first insertion for group multiproofs and
+slot order within each leaf.
+
+`WhirInstanceFrame` encodes the context, commitment roots, tree roots,
+slot indices, group sizes and four claims in the shared instance frame.
+For accepted groups the payload is 721 bytes. The two root vectors
+take 257 bytes each, the index and size vectors take five bytes each,
+the context takes 64 bytes, and the claims take 133 bytes. Equal
+framed prefixes determine all these fields, including raw field
+representatives, and leave identical suffixes.
+
+`WhirOpeningRows` proves that folding the combined row agrees with
+folding the four authenticated base blocks and four mask lanes
+separately. The shift starts with the out-of-domain point and includes
+every sampled query in order. Repeated queries share a Merkle opening
+but retain their own powers of gamma.
+
+`WhirSharedPath.sound` takes the instance and mask frames immediately
+after beta. It derives the initial weight, sigma, and all four opening
+chain links from the modeled checks, with the same error budget as
+`WhirAuxMask.sound`. The result also identifies the descriptor for
+each commitment in the cache at the first eta observation.
+
+`WhirFinalPath.scheduled` specializes this result to the four auxiliary
+rounds. It uses the checked agreement certificates, derives the eta
+threshold by equality and obtains the three later domain roots by
+squaring the initial root. The setup takes the half-order check from
+the parameter constructor and a grinding width of 17 or 18 bits.
+
+`WhirPublicRounds` decodes the three coefficients of each framed
+sumcheck polynomial. One public replay supplies both the fold draws
+and the traces for every candidate row. The same construction derives
+candidate shifts from a public shift record. `WhirFinalWeights` proves
+that compacting the initial weights in place and adding saved constraints
+at offsets 2, 5 and 8 gives the sequential weights on all 64 entries.
+The final dot-product comparison then implies the required state invariant.
+
+`WhirClaimWords.scheduled` also computes the four beta-weighted claims
+from the stage data. Goldilocks serialization writes the raw 64-bit
+word, so a coefficient may have two encodings. One bit per coefficient
+selects the higher representative when it fits. `WhirClaimWords.complete`
+proves that this covers exactly the raw claim arrays satisfying the
+field equations. The transcript still has to contain those exact bytes.
+
+### Classical parent fork and auxiliary verifier
+
+`WhirAuxFork` models the finish tuple in Rust order, with three variable
+length integers followed by the aux, BR, KS and gate_c digests. The
+seed request identifies the complete valid parent frame list and tuple
+for a fixed profile. The typed extension fork preserves the seed header
+through the zero-count identity request.
+
+`WhirSeedOrder` charges at most `2 q² / 2^512` for digest collisions
+and premature seed guesses in the shared ideal stream model. The guess
+set includes the pending key itself. Outside these events, a child
+challenge with an observed fork has a unique parent in the cache
+immediately before the challenge's first exposure. `WhirForkCache`
+protects all four roots together across challenge labels. Its numerical
+bound fits the existing beta and eta cache allowance for `q ≤ 2^128`.
+
+`WhirForkVerifier.machine` permits an adaptive prelude and a continuation
+after eta. The prelude fixes the round messages, positional block arrays
+and authentication paths. The verifier checks the group layout, number
+of multiproofs and root bindings after beta and before eta. The continuation
+uses the checked slot table. Completion of the modeled pipeline supplies the fork log,
+the typed scalar requests, both gate loops, the nonzero rho check,
+the cubic recurrence, and the instance and mask frames. It uses the
+same error bound as `WhirClaimWords.scheduled`. Suspended requests
+cannot count as successful draws. The theorem does not bound retries
+or show that a fixed fuel suffices.
+
+`WhirMultiplicity.machine` specializes this to two registered multiplicity
+openings. It fills the BR and KS equation positions in the circuit,
+uses the same registered claims in the child transcript, and derives
+both weighted lookup identities from the same extraction. Group weights
+start at delta¹, including when repetitions reuse a table segment. The
+constant term retains the multiplicity pad and stage blind minus the
+auxiliary pad.
+
+`WhirLookupGroups.machine` separates both batched identities using the
+same extracted words. The constant coefficient must vanish, and each
+group's reciprocal sum must equal the sum over its unmasked slots.
+For each lookup, `WhirDeltaParent` recovers the auxiliary and multiplicity
+commitments before delta. `WhirDeltaGroups` bounds the exceptional delta
+values over all pairs of candidate words by 2^72 times the group count.
+This allows the extraction to select a pair after seeing delta.
+`WhirDeltaTransfer` relates that selection to the earlier cache.
+For q ≤ 2^128 and at most 2^16 groups per lookup including repetitions,
+`WhirLookupGroups.numeric` bounds the additional error by q / 2^165.
+The group limits are hypotheses. The full bound also includes the
+earlier gate and cache terms.
+
+`WhirLookupWeights.generated` starts from table rows, hash challenges
+and lists of reciprocal draws. Given a successful first acceptable draw
+for each registered group, the modeled prefix product and reverse scan
+succeed. Scatter addition followed by multiplication by delta gives
+the installed vector on the table segment, even for overlapping offsets.
+`WhirLookupWeights.rejected` characterizes batch inversion failure exactly
+by the presence of a zero denominator.
+
+For a fixed plan of scalar labels and byte positions per branch,
+`WhirDeltaExecution.machine` derives both `WhirDeltaTransfer.Receipt`
+proofs from successful execution. The model checks the positions,
+executes the typed child fork and scalar draws through delta, and runs
+the weight builder. The KS branch may depend on the BR result.
+`WhirDeltaExecution.Linked` requires the finish step to preserve both
+registrations, the commitment roots, the upfront frame index and the
+group limits. The circuit template and lookup registrations must be
+fixed functions of the recovered parent record.
+
+### Lookup registration with reciprocal retries
+
+`WhirLookupRegistration.machine` derives both receipts with variable
+retry counts. Its inputs include the public request keys, multiplicity
+offset and layer count for each branch. Both lookups use the same
+upfront auxiliary commitment and frame index. The auxiliary finish
+tuple uses that commitment and both multiplicity roots.
+
+- `WhirLookupLayout` scans requests in order, retaining the first
+  occurrence of each pair of table contents and repetition count.
+  It computes the flattened group and row offsets and maps each request
+  repetition back to its representative.
+- `WhirLookupRetry` executes the typed hash draw and repeats the typed
+  reciprocal draw until the value and all shifted table entries are
+  nonzero. For any successful execution, replay recovers the same
+  values and the end position. Exhausting the attempt budget fails.
+  The theorem works for any fixed finite budget and gives no guarantee
+  of completion within that budget.
+- `WhirDeltaTransfer` allows the replay plan to depend on the bytes
+  before delta. The proof considers both labels at candidate positions
+  and reads only requests that fit. Only the reconstructed registration
+  must stabilize. Unused streams need no termination assumption.
+  This scan is part of the proof and adds no Rust verifier work.
+- `WhirLookupTop` recovers the masked sums from the top frame at the
+  position found by replay. The auxiliary allocation reserves the
+  multiplicity segment and pad, then the layer masks. Each repetition
+  allocates seven quartic slots with the sum at base offset 16.
+
+For a layout fitting the 32,264 usable base elements, deduplication
+cannot increase the number of repetitions. Each repetition consumes
+28 elements. `WhirLookupRegistration.group_limit` thus bounds each
+branch by 1,152 groups. `WhirLookupRegistration.numeric` bounds the
+additional error by q / 2^172 for q ≤ 2^128 with no separate group cap.
+The earlier gate and cache terms still apply.
+
+### GKR fraction gates and inner layers
+
+`WhirGkrLink.machine` specializes the lookup theorem to a circuit with
+both sets of GKR gates. It returns the typed layer checks, the top
+fraction identities and the two endpoint equations of every inner
+layer. Both branches use the same extracted auxiliary and gate words.
+
+- `WhirAuxBuilder` constructs linear equations and multiplication gates
+  from masked values and four-coefficient pads. `WhirTopCircuit` and
+  `WhirGkrCircuit` prove that the installed BR and KS rows occupy
+  distinct positions and preserve both multiplicity equations for
+  the specified allocation order.
+- `WhirTopFraction` derives the product denominator, its inverse and
+  the nonzero factors from five gates and three equations per request
+  repetition. Its unmasked sum equals p₀/q₀ + p₁/q₁. Grouping these
+  fractions gives the reciprocal sum for the extracted multiplicities.
+- `WhirGkrLayout` and `WhirGkrLayer` account for three product gates
+  per inner row, the alternating powers of alpha, the folded parent
+  values, the equality polynomial and the mask coefficients. The
+  first claim equals the batched parent value plus the scaled Boolean
+  mask sum. The last claim equals the equality-weighted child products
+  plus the scaled mask evaluation.
+- `WhirGkrExecution` runs the first fold, mask challenge and ordered
+  layers. Each cubic's Boolean sum must equal the current claim before
+  the typed rho request. The last fold follows the child evaluations.
+  `WhirGkrLink.recorded` recovers the exact prefix at delta, including
+  the bytes supplied by the terminal source continuation.
+
+The circuit fits at most 4,096 gates. Each top repetition uses five
+gates even when requests share a table. `WhirTopCircuit.combined_limit`
+therefore bounds the sum of BR and KS group counts by 819.
+`WhirTopCircuit.numeric` bounds the **additional lookup error** by
+q / 2^174 for q ≤ 2^128. The gate and cache terms remain in the bound.
+
+`WhirGkrLink.Connected` requires each successful branch to use the
+modeled layer program and its observed top data, table challenges,
+layer data and delta to agree with the circuit plan reconstructed
+from the parent. This implies `WhirLookupRegistration.Agrees`.
+It still needs a proof for the Rust verifier, including public inputs,
+row widths, allocation bounds and parent and child transcript links.
+
+### Checking the prelude link
+
+`WhirTerminalMachine.Link` relates both completed lookup branches to
+the job reconstructed from the final parent. The prelude type accepts
+arbitrary programs for the two branches and the finish step, so its
+type alone cannot guarantee this relationship.
+
+`WhirPreludeAudit.checked` keeps both branches and the original
+finish step. Before releasing a successful result it checks that
+the two layer programs match the registered terminal sessions and
+replays the table, layer, terminal and delta requests against the
+same shared oracle. It compares each recovered tuple with the plan
+selected by the actual parent. `linked` proves the link for this
+construction. `reflects` shows that every successful return value was
+already a result of the original prelude in the same world.
+
+The optional release condition on `Prelude` defaults to `none`.
+In that case `before` is the original `rawBefore` program. With a
+condition, `monitor` records the observations and tests the condition
+at the end. The link obligation applies only to worlds the condition
+allows.
+
+The earlier extraction theorems cover four cases. For the bounds
+using a single execution, see [Extraction using one execution](#extraction-using-one-execution).
+
+- `WhirCheckedMachine.machine` needs no link hypothesis. Its
+  program includes the checks, and its query limit and disagreement
+  term refer to that program. It may reject a result accepted by
+  an inconsistent prelude.
+- `WhirCheckedMachine.certified` applies directly to the original
+  program with its original query budget. It requires a finite
+  certificate for the particular prelude and job assignment.
+  `WhirPreludeCases.exact_link` proves that this certificate is
+  necessary and sufficient for the raw link.
+- `WhirLocalMachine.machine` evaluates the check on the recorded
+  transcript, preserving any existing condition. It requires no link
+  certificate. The prelude makes exactly the same oracle calls even
+  when the check rejects. Rejection can stop later verifier stages.
+- `WhirMachineTransfer.machine` keeps the original pipeline and
+  adds the probability of `loss` to the bound. This event requires
+  both acceptance within the query limit and a failed transcript
+  check. The auxiliary reader and cache disagreement term still use
+  the locally checked distribution. `no_loss` proves the event empty
+  given the finite certificate. Without further restrictions on the
+  programs this probability could be large.
+
+`WhirLossMass.exact_mass` expresses the extra probability as a
+finite sum. For each distinct failing log accepted within the budget,
+count the distinct shared byte coordinates it reads, say `d`. Its
+contribution is `256^(-d)`. Hash requests use offsets 0 through 63
+of the same stream, so overlaps count once. The proof partitions
+worlds by truncated transcript and replays one representative per
+log. `zero_iff` gives a narrower certificate for zero loss. It only
+needs to exclude failures on accepted runs of the full pipeline.
+
+The raw link certificate checks one replay per distinct successful
+original log. `WhirPreludeCases.candidates` branches over all answers of the
+declared length. `tape` reconstructs the oracle from returned bytes,
+mapping a hash to offsets 0 through 63 and filling unused coordinates
+with zero. Replaying the original prelude filters out impossible logs,
+including inconsistent responses on overlapping reads. `realized`
+proves that the remaining logs are exactly those of successful runs.
+`WhirPreludeAudit.stable` shows why one representative suffices even
+for adaptive branches.
+
+`WhirPreludeReplay.overhead` proves that a successful checked prelude
+appends a sublist of the original log. Thus the number of calls is at
+most doubled, and the set of shared oracle coordinates is unchanged.
+`local_result` gives a second, local evaluation of the check with
+exactly the original log and the guarded return value. On runs
+passing the local check, `WhirMachineTransfer.same` extends equality to the full execution.
+`WhirPrefixCongruence` recovers the truncated logs, next requests,
+and final and frozen caches from the complete observation log.
+These facts allow extraction to use the original machine history.
+
+These are proof constructions. Exhaustive enumeration can be enormous,
+and equality of arbitrary program-valued functions uses classical
+logic. No native verifier change or certificate for a specific Rust
+execution is claimed. The cache disagreement term remains in all four
+machine bounds.
+
+### Terminal sources and lifted physical rows
+
+`WhirLiftTerminal.machine` uses the same extraction and exceptional
+set as the terminal verifier. Its `Link` requires the terminal session
+and observed inputs to agree with the reconstructed plan. Given this
+link and the final path conditions, the following checks hold in both
+BR and KS.
+
+- `WhirTerminalWire` frames the source message, including unused zero
+  entries and raw Goldilocks representatives. The recorded delta
+  request uses the prefix ending in this frame.
+- `WhirTerminalCircuit` installs projection, alias, numerator and
+  denominator equations between the layer and multiplicity checks.
+  `WhirGkrTerminal` evaluates the prefix mask and compressed columns at
+  the final point, including when there are no inner layers.
+- `WhirUsedSources` selects the first used source per digest within
+  one parameter context. The equations imply that repeated sources
+  agree after unmasking. `WhirPulled` recovers scalar evaluations from
+  the lane projection and row fold.
+- `WhirLiftSource` combines matrix weights for repeated physical rows.
+  `WhirLiftTerminal` proves the registered equations survive the other
+  circuit updates. A false terminal denominator implies a logical row
+  mismatch for a representative source.
+- `WhirLiftPhysical.transfer` constructs logical tables from physical
+  rows and the layout. A mismatch requires a wrong physical lane,
+  even when some addresses are mapped to zero.
+
+For the deferred gamma challenge, `WhirLiftPhysical.trials` bounds
+the probability of cancellation by q b h / |K| for b candidate rows
+with at most h + 1 coefficients each, allowing zero padding. It requires
+a replayable candidate reconstruction that avoids the challenged stream
+and stabilizes on the relevant data. `denominator` requires coverage of
+each row by a candidate whose batched values agree. The joint list proof
+below supplies a replayable reconstruction for one main batch. Its
+application requires matching the verifier weights and claims to the
+coefficient arrays and checking the dimensions.
+
+### Propagation through the LogUp-GKR layers
+
+`WhirGkrRewind` builds the numerator and denominator tree from the
+leaves. At a layer it evaluates the two child halves, forms the
+cross products and multiplies by the equality polynomial. Adding the
+ZK mask preserves degree at most three in each sumcheck coordinate.
+Rewinding the recorded cubic recurrence recovers the parent sum.
+The Boolean mask sum cancels against the initial equation. Alpha
+separates the alternating numerator and denominator terms, and mu
+separates the two halves. The induction includes the initial mu when
+there are zero inner layers.
+
+`WhirGkrTree` uses the packed scalar address order for the leaf table.
+Both tuple compression and affine columns commute with evaluation.
+The top inverse checks force every leaf denominator to be nonzero.
+The grouped identity equates the registered multiplicity expression
+with the sum of the active leaf fractions for that group.
+
+For a fixed candidate the number of challenges that conceal an error
+is at most one for mu, twice the request repetition count for alpha,
+and three for rho. The gate capacity bounds twice the combined
+repetition count by 1,638. `WhirGkrTrials.machine` applies the three
+bounds to observed transcript requests for both branches. With B
+candidate sets per prefix and tag, it adds at most
+q B (1 + 1,638 + 3) / |K| to the previous machine bound. Outside
+the exceptional set, a false grouped identity for covered physical
+tables implies an incorrect physical lane.
+
+### Reconstructing GKR candidates at each request
+
+`WhirGkrBooks.machine` constructs the readers used in the probability
+argument. It takes one source table list per branch. A list can depend
+on the decoded parent, the hash cache before the request and the
+earlier lookup table challenges. The proof includes the following
+steps for both branches.
+
+- `WhirGkrMemory` recovers the parent from the child seed and freezes
+  the auxiliary commitment. Outside the charged cache events the
+  extracted auxiliary memory occurs in a list of at most 2^36 entries.
+  Earlier scalar reads avoid the current stream. Even speculative
+  reads that never finish eventually stabilize in their scalar value.
+- `WhirGkrSchedule` derives the byte offsets from the successful
+  program, including variable-length ordinals. Each challenge tag
+  and position selects at most one round.
+- `WhirGkrTape` decodes the retry challenges, top evaluations, child
+  messages and cubic coefficients. It recovers the cancellation tests
+  from these bytes and prior draws. For rho only the coordinates
+  preceding the current round are needed.
+- `WhirGkrBooks.cached_source` reduces coverage to matching the public
+  schema and one joint assignment of scalar tables for the distinct
+  used digests at each required prefix. The list index may change
+  between prefixes. `fixed_source` removes the list condition for a
+  schema and table assignment fixed before sampling, provided they
+  agree with the physical tables being compared.
+
+For L and R source assignments in the two lists, the **additional**
+GKR term is bounded by four fork cache budgets plus
+q (L + R) 2^36 × 1,642 / |K|. This replaces the abstract reader term
+above. For q ≤ 2^128, Lean checks q / 2^207 when L = R = 1 and
+q / 2^172 when L + R ≤ 2^36. The earlier gate, cache and lookup terms
+remain. These estimates alone do not give an end-to-end security level.
+
+### Joint lists for committed LiftWHIR sources
+
+`WhirLiftFreeze.machine` constructs both source lists and removes the
+cache stability premise from the reduction. For each branch, it fixes
+the schema, digest layout and commitment groups as functions of the
+decoded parent. The following steps apply to any number of rows.
+
+- `WhirJointList` packs the rows as coefficients of a formal
+  indeterminate over the quartic field. The resulting polynomial in
+  the code variable retains the degree bound. Packing is injective and
+  commutes with evaluation, so the scalar list theorem applies to all
+  rows together when they agree on a common set of positions.
+- `WhirJointSource` decodes the low coefficients below the VEIL tail,
+  places physical rows and lanes, and covers every used representative
+  with the same list index.
+- `WhirLiftCache` proves injectivity of the modeled single and grouped
+  root encodings and the fixed-shape block encoding. Under cache
+  protection, verified multiproofs recover the sampled cells.
+- `WhirLiftFreeze` bounds changes to the reconstructed words for every
+  relevant challenge prefix. It charges the first request for each key,
+  including speculative requests. An unrequested key uses the final
+  cache by definition.
+
+For a 2^20-point domain, depth 19 and two entries per block,
+`mainDomain` uses 2^18 low coefficients and 228 tail coefficients.
+Agreement on at least 498,073 **common** positions yields at most 2^36
+joint assignments per branch. For q ≤ 2^128 and at most 2^64 commitment
+groups per branch, `WhirLiftFreeze.numeric` bounds the additional GKR
+and source cache terms together by q / 2^171. The gate, earlier cache
+and lookup terms still apply.
+
+For a single batch, `WhirJointBatch.from_inner` derives the common
+agreement and tail bounds from `WhirLiftBatch.inner` and the completed
+challenge draws. It retains the shared positions in the correlated
+row proof. Interpolation over Goldilocks shows that each selected
+polynomial has base-field coefficients. Division by X^(2^18) separates
+the VEIL tail. The extracted rows meet the unblinded weighted claims
+and the two DEEP claims. This uses the existing row and gamma budget
+of q / 2^183 for one batch with fixed prefix length and prefix-indexed
+inputs. The theorem covers rows in that same batch. Combining rows
+from separate batches needs its own common agreement argument.
+
+`WhirJointWeights.verify` connects this result to the physical lane
+check. It expands the matrix weights into scalar addresses and proves
+that one weighted dot product equals the gamma combination of lane
+evaluations. For r rows with h + 1 coefficients per row it checks all
+2^36 × r candidate rows. `protect` constructs the list using the cache
+before the deferred gamma request and proves stability. The additional
+gamma term is q × 2^36 × r × h / |K|, plus the explicit parent and
+cache costs in `WhirJointWeights.cost`. For q ≤ 2^128, g ≤ 2^64 groups
+and r × h ≤ 2^64, `numeric` bounds this cost together with the inner
+batch term by q / 2^155 per application. This includes the q / 2^183
+charge above. It is additional to the machine bound. These caps are
+hypotheses on the instance.
+
+For a branch satisfying `WhirLiftFreeze.Result`, the conclusion now
+includes the GKR identity for the extracted physical rows. Applying
+it to the verifier still requires all of the following.
+
+- Establish the inner claim and the completed draws, including the
+  deferred gamma request on a prefix extending the parent transcript.
+- Match the prefix-indexed rows to the reconstructed cache words
+  and the public schema, groups and physical placement to the verifier.
+- Recover the coefficient arrays and unblinded claims from the parent,
+  gamma prefix and earlier cache. Prove the compressed weights and
+  claims match the batch and that every required lane occurs at the
+  correct coefficient (`Covers`).
+
+### Deferred multi-stage LiftWHIR
+
+`WhirStageWire.finish` gives a second route to the GKR identity for
+one full main batch. This route treats gamma and beta as separate
+draws. It permits a cross evaluation for an unqueried table to be
+supplied after gamma. The proof follows the row and cross frames in
+`pcs/src/matrix_weighted/whir.rs`.
+
+- `WhirStageRows` indexes the gamma coefficients in query-major,
+  lane-minor order. A queried row uses the pad address
+  `off + row * width + lane`. Missing rows have quartic cross
+  claims. Beta separates stages before gamma separates the queried
+  lanes. Only the selected stage must have identity transpose.
+- `WhirStageTrial.safe` protects both draws, including when the
+  auxiliary memory is recovered later. It enumerates at most 2^36
+  candidate memories together with at most 2^36 source assignments.
+  The beta reader replays gamma from the preceding transcript.
+- `WhirStageWire` proves injectivity and length independence of the
+  modeled nested vectors at fixed public shape. It decodes the rows
+  and cross claims and recovers the gamma position from the beta
+  prefix. The registered query, physical row numbers and pad offsets
+  determine lane coverage. The digest layout is independent of the
+  masked values. The four recorded OTP equations imply that unblinding
+  after mixing gives the same row as mixing the unblinded inputs.
+
+For r rows, h + 1 gamma coefficients and t + 1 stages, the two
+cancellation terms together are q × 2^72 × r × (h + t) / |K|.
+`WhirStageTrial.numeric` bounds these terms, the charged cache events
+and the inner batch term together by q / 2^135 when q ≤ 2^128,
+g ≤ 2^64 groups and r × (h + t) ≤ 2^48. This is a conditional
+per-application estimate. It replaces the single-stage gamma and
+inner-batch estimate above for this route. The machine budget still
+applies.
+
+The construction takes a fixed public shape, stage book, registration,
+and a fixed map from the row-fold prefix to the batch inputs. It uses
+one registered schema and digest layout across the relevant parents.
+The actual verifier still has to justify these choices, the size caps,
+the location and completion of the draws, and the match of the batch
+packet, beta, auxiliary memory and cache words. It also has to supply
+the recorded OTP equation and the masked inner claim. For the cache and
+extraction premises, see [Extraction using one execution](#extraction-using-one-execution).
+The stage payloads now have explicit byte readers. The Rust proof
+parser and the serde implementation still require separate verification.
+
+### Auxiliary WHIR continuation
+
+`WhirContinuation.machine` instantiates the post-eta continuation in
+the two-branch machine theorem. For this program it replaces the
+`WhirFinalPath.Run` premise with `WhirContinuation.Reads` on the
+successful trace. The reduction preserves the existing machine budget.
+
+- `WhirProofProgram` hashes the leaves and internal nodes through the
+  shared oracle. A successful tree check consumes the entire sibling
+  list and terminates at the single expected root. The logged hashes
+  imply `WhirMultiProof.Verified` in the final cache. The base check
+  validates the row lengths before grouped openings and the mask length
+  before authenticating the four mask lanes.
+- `WhirBindingOrder.machine` splits the actual machine log into the
+  prefix through commitment validation, the eta draw and the continuation.
+  The prefix cache alone suffices for all four root bindings. This is the
+  verifier's eta draw. An adaptive prelude can query the same key earlier,
+  so the first-exposure argument still needs the cache protection bound.
+- `WhirProofRounds` frames each root and out-of-domain evaluation and
+  requests the point, PoW seed, nonce digest, query bytes and shift
+  challenge. The last round checks the extension opening, each unique
+  coset and the accumulated product against sigma over all 64 entries.
+- `WhirProofLoop` derives the Boolean sum checks, alpha draws and Horner
+  updates from the sumcheck program. The constraint update uses the
+  ordered draws including repetitions. Authentication uses the sorted,
+  deduplicated indices.
+- `WhirAlphaPlan` computes a block's alpha request positions from the
+  starting byte length and public counters. Successful execution gives
+  `Ready` for that plan on the completed transcript and every extension.
+  At earlier prefixes, `earlier` gives the view with unfinished requests
+  zeroed.
+- `WhirAlphaReader.scan` decodes each completed polynomial from the
+  transcript, folds the word and updates the state with the corresponding
+  challenge. It stops before the pending challenge. `install` appends a
+  block's alpha requests to a prior plan. For this configuration, `block`
+  derives the full sumcheck trace from successful execution, a completed
+  prior plan and an initializer that recovers the starting word and state.
+- `WhirBlockAccess` also supports a plan that interleaves the alpha slots
+  with other requests. It proves uniqueness of a ready view and derives
+  the point view by truncating the post-query view. Its `Start` predicate
+  specifies the slot mapping, offset, reader wiring and initializer at
+  the start of a block.
+- `WhirContinuation` chains the four rounds from the post-eta transcript.
+  It selects the three intermediate tree roots from the completed
+  pipeline result and uses final-cache snapshots at depths 13, 12 and
+  13. This removes the independent snapshot registration premise.
+  Showing that the earlier readers recover the same words is still
+  required.
+
+`WhirBoundaryMachine.machine` derives `Reads` from `Boundaries` and the
+successful program trace with the same error bound. It uses one ready
+scalar view after each of the three query phases and one at the end of
+the last sumcheck. It derives replay at every intermediate polynomial.
+
+`WhirViewMachine.machine` removes the four scalar view premises.
+`WhirTotalView.bound` bounds the probability of fewer than four accepted
+Goldilocks coefficients in the first `n + 4` candidate positions at
+a fixed key by `16 * (1/8)^n`. Taking the limit and a countable union
+over finite byte strings gives a single null set. Outside it, every
+scalar request has an eventual result, including requests selected
+adaptively. The canonical view uses these results for completed slots
+and zero for unfinished slots. The proof supplies no uniform finite fuel
+cap. The actual verifier still has to finish within its configured fuel.
+
+`WhirShiftMachine.machine` also derives the three shift updates.
+`WhirShiftBytes` recovers the sampled point from its scalar slot, the
+out-of-domain evaluation from its frame and the ordered query indices
+from the final query receipt. It runs the sumcheck reader to completion
+to recover the shift's base state. `WhirShiftMachine.build` reconstructs
+the destination and update from the transcript, scalar view and a
+response reader. Only the responses at queried indices need to agree
+with the openings. The machine error bound is unchanged.
+
+`WhirAnswerMachine.machine` derives response agreement from the checked
+openings. `WhirFoldAnswers` folds the initial word at the recovered
+alphas. Every ordered draw belongs to the authenticated index set,
+including repeated draws. The first round uses the four protected
+commitments and mask at eta. The next two rounds use binding against
+the collision-free final cache. The proof separately charges those
+events, so its conservative bound adds `WhirAnswerCache.cost q` to
+the shift theorem's budget. `WhirAnswerCache.numeric` bounds the
+increase by `3 * q / 2^254` when `q ≤ 2^128`. This is at most
+`3 / 2^126` at the upper limit. The proof has not merged potentially
+overlapping charges with the earlier cache argument.
+
+`WhirSchedule.machine` uses that same conservative bound. It constructs
+the four readers from the round geometry and each block's starting
+offset, prior requests and initializer. It generates the alpha and
+point slots, proves the point position using the lengths of the actual
+sumcheck receipts, and installs the folded response and shift readers.
+The terminal block only uses its alpha slots and prior requests.
+
+`WhirNonceOffsets.start` derives the first block offset from an accepted
+prefix. This uses the child size, gate trace, beta receipt, 721-byte
+instance payload for validated groups, mask frame and eta receipt.
+`advanced` derives the next offset from the sumcheck frames and receipts,
+round root, point, evaluation, seed, nonce, queries and gamma receipt.
+The nonce in the transcript uses the variable integer encoding with
+length 1, 3, 5 or 9 bytes. The PoW hash input uses eight nonce bytes.
+
+`WhirNonceSchedule.machine` removes the four starting offset premises.
+The first three nonces determine all later block offsets. The final
+nonce has no subsequent sumcheck. The proof takes a union over all
+64 length combinations before selecting the one for the accepted proof.
+`same_program`, `same_check` and `same_frame` show that these choices
+preserve the modeled continuation, verifier check and extraction frame.
+Only the proof readers change. The variable-offset theorem charges
+**64 times the entire fixed-schedule bound**, including the cache term.
+The fixed-schedule union costs six bits in the bound.
+
+`WhirDynamicSchedule.machine` removes that factor using a single
+schedule. `WhirNonceLocator.advance` reads the first byte of the framed
+nonce at the position determined by the previous offset. It proves
+that this selects the right width on every extension of the accepted
+round transcript. The four blocks have 1, 4, 16 and 64 candidate
+offsets respectively. `WhirDynamicPlan` places the scalar requests for
+these candidates in one plan per block. `WhirDynamicAccess` proves
+that the selected reader agrees with the fixed-offset reader on the
+prefixes used by the sumcheck and shift proofs. The extra slots are
+part of the mathematical view and add no verifier calls.
+
+The dynamic theorem charges the same bound as `WhirAnswerMachine.machine`,
+including one `WhirAnswerCache.cost q` term. It covers all nonce widths.
+This improves the proof bound without establishing a concrete security
+level or changing the Rust implementation.
+
+`WhirCarrySchedule.machine` further removes three of the four
+initialization premises in `WhirDynamicSchedule.Steps`. The schedule
+constructor supplies the second, third and terminal initializers.
+Each inherits the preceding scalar plan and adds gamma slots for
+the possible offsets. `WhirCarry.init` locates the query receipt by
+subtracting the gamma receipt length, restricts the scalar view to
+that prefix and replays the preceding shift reader. The destination
+supplies the next word. Applying the recorded gamma to the shift
+gives the next state. The proof uses the same error bound.
+
+`WhirCarrySchedule.Steps` still requires the first initializer to
+recover the mixed source word and starting state, the three destination
+readers to agree with the next source roots, and the four attempt
+selectors to cover first exposure. Destination agreement is substantive.
+The reader uses the point prefix and its scalar view, while the
+reference word uses the final cache. The carry proof uses this
+agreement to propagate the word without assuming it again.
+
+`WhirFirstMachine.machine` constructs the first initializer.
+`WhirInitialReplay` recovers the gate challenges, linear and fold
+challenges, beta and eta from the scalar plan. At the prefix before
+eta, `WhirFirstReader` uses the child seed to recover the parent,
+replays the stage data, reads the mask frame and computes the weights
+and claim. It mixes the four base rows and the mask at eta. This
+reconstruction requires access to selected hash preimages.
+
+`WhirRootReader.machine` also constructs the three destination readers.
+Each takes the last 64 bytes of the framed round root at the point
+request, resolves the extension word for that round and builds the
+next source root with the scheduled geometry. The theorem has two
+remaining kinds of reader obligations.
+
+- At the prefix before eta and at each of the three point prefixes,
+  a function of the prefix and its scalar view must return a cache
+  agreeing with the final cache on the required digests.
+  `WhirDigestReads.Same` requires the same set of preimages for each
+  such digest, including the empty set. Other entries may differ.
+  The first set covers the child seed, four commitments and their
+  trees, and the mask tree. `WhirFirstReader.limit` bounds it by
+  `5 * 2^16` digests. The three extension trees use depths 13, 12
+  and 13, with at most `2^(depth+1)-1` digests apiece. These are
+  cardinality bounds. They do not prove availability at the prefix.
+- The four selectors must still cover first exposure of the
+  corresponding attempts.
+
+The initial word in the extraction theorem uses the cache frozen at
+eta. `WhirDigestReads.stable` proves agreement on the base and mask
+digests between that cache and the final one outside the charged
+events. `WhirFirstCache` preserves the mask tree stability conclusion
+and charges the final cache collision separately at `q^2 / 2^512`.
+For `q ≤ 2^128`, its `numeric` theorem bounds the extra cache term
+by `2 * q / 2^254`. This term is only one part of the machine bound.
+
+`WhirHistorySchedule.machine` constructs all four attempt selectors.
+It keeps the same error bound. `WhirDecodedReader` reduces the cache
+conditions to the selected parent, the mixed source word at the actual
+eta and the three decoded extension words. In particular, two caches
+can disagree on a preimage if the decoded results agree. The lemmas
+`base_of_on` and `extension_of_on` recover these equalities under the
+earlier digest conditions. The first cache bound already gives the
+correct parent and mixed word in the final cache outside its charged
+events. The initial reader only needs to preserve that result.
+The selector reads the next request from the machine state just before
+the first observation of a PoW or query coordinate. `WhirFirstTouch`
+proves that a successful draw exposes a PoW coordinate within the
+budget, ruling out the fallback at the end of the log.
+
+`WhirAttemptKey` proves that both request forms uniquely determine
+the 32 seed bytes and the nonce. The query form also determines the
+transcript through the seed response. In particular, two proposed
+nonce frames ending at the same position cannot have different
+starting positions. Their lengths differ by at most eight bytes and
+the frame kind cannot occur inside the following label length.
+
+The proof reconstructs the attempt at the first probe. If a query
+comes first, its input determines the transcript directly. For a
+PoW-first attempt the input supplies the seed and nonce. The selector
+can use the immediately preceding seed response, a unique earlier
+response, or observations that determine a unique matching seed prefix.
+
+`WhirCompletion` augments the history for the probability argument.
+It completes the first 32 bytes of previously touched inputs when
+their length differs from 51 and they cannot be query inputs for
+the current round. This includes actual seed requests, even when
+only an offset far into the stream was read. These extra observations
+are prepended so the last actual observation stays available.
+
+A separate finite log supplies scalar reads. At size `m`, it covers
+the first `m` bytes of eligible inputs among the first `m` entries
+of an enumeration. Here eligibility excludes query inputs for every
+round count. A delimiter keeps these observations out of the search
+for an earlier seed response. `WhirScalarPool.separate` proves that
+scalar streams qualify. Their inputs are longer than 51 bytes and end
+in a little-endian count of 4. Query counts are multiples of 8.
+`WhirScalarPool.sampled_again` proves that each finished sample
+replays for all sufficiently large log sizes. The size may depend on
+the oracle world, including the number of rejected samples.
+
+`WhirCompletion.replay` and `free` preserve replayability and the
+freshness of the upcoming PoW and query coordinates. For every
+finite size, `WhirFoldTransfer.finite_trial` gives the same trial
+bound. For each starting size the event of success at every larger
+size is contained in the success event at that starting size.
+These intersections increase with the starting size, so continuity
+from below proves the same bound for eventual success in
+`WhirFoldTransfer.trial`. This step adds no union cost.
+
+`WhirHistoryView.pooled` applies the scalar argument to a finite
+plan outside the existing null event `WhirTotalView.bad`.
+`WhirTicketReplay` reconstructs the source word, alphas, evaluation
+and point. At the terminal round it recovers all 64 polynomial
+coefficients. The extra observations and classical choices belong
+only to the proof. The verifier makes no additional requests.
+
+`WhirActiveSchedule.machine` specializes the four cache lookups to
+functions of transcript bytes alone. `WhirOrderedSchedule.machine`
+permits ordinary verifier order or an earlier identifiable seed
+for each round. `WhirSeedCut.locate` proves that the last response
+suffices in ordinary order even if earlier outputs agree with it.
+`WhirScalarEvidence.visible` remains a separate sufficient criterion
+for replay from the actual log alone.
+
+`WhirRepresentative.machine` constructs all four cache readers. Its
+`independent` and `fixed` lemmas show that changing these readers while
+keeping the evaluation generator fixed preserves both the continuation
+and the whole verifier program. This allows the proof to use a verifier
+with empty readers to define the set of successful executions. For each
+prefix and round it chooses one such execution and reads its final
+cache. This is a classical construction internal to the proof.
+
+The comparison set of oracle worlds `G` is fixed before the exceptional
+set is chosen. The result applies to runs in `G` outside that exceptional
+set. For a statement covering all worlds one can take `G = Set.univ`.
+Restricting `G` requires separate accounting for excluded worlds.
+Two obligations remain for this construction.
+
+- `Stable` and `Consistent` require agreement between successful runs
+  in `G` with the same relevant prefix. Before eta the caches must
+  select the same parent and yield the same mixed word when evaluated
+  on the current instance and eta. At each point prefix only the
+  corresponding extension word must agree.
+- `Timing` requires ordinary ordering or an earlier identifiable seed
+  for each draw. The timing bound below accounts for failures.
+
+The representative theorem assumes both conditions. In particular,
+collision control within a single run does not prove agreement across
+different oracle worlds. The earlier theorems remain available for
+readers that can establish the decoded values directly.
+
+### Accounting for reader and timing failures
+
+`WhirReaderRisk.machine` removes the comparison set, reader agreement
+and query timing premises from the extraction statement. It adds
+`WhirReaderRisk.risk` to the previous bound. The other inputs, including
+the registered stages, link, geometry, sources and query limit, remain.
+This is a quantitative reduction. The new term has no small numerical
+bound yet and could make the combined bound vacuous.
+
+For fixed parameters, let `late` be the accepted runs that fail
+`Timing` and let `miss r` be the accepted runs where the four readers
+`r` disagree with the final cache on the selected parent, the mixed word
+at eta or a decoded extension word. The additional term is
+
+```text
+min over r of law (late ∪ miss r)
+```
+
+The union counts any overlap once. The term is at least `law late`.
+`WhirFiniteExecution` proves finite range for the execution history
+and the digest observations completing its cache. A read can return
+only byte lists of its declared length. A hash returns 64 bytes.
+Equal completed histories give the same accepted trace and cache, so
+the possible mismatch events form a finite family even though the
+reader functions range over an infinite class. The minimum is attained.
+The minimizing readers are chosen once before the run. They are proof
+objects and add no verifier work.
+
+`WhirPrefixRisk.bound` gives a second way to estimate the extra cost.
+Index a slot by a reader location and the exact transcript prefix.
+For each slot, sample a comparison cache from an independent successful
+run conditioned on reaching that slot. Measure how often the first run
+reaches the slot and disagrees with this cache on the values it needs.
+The first run keeps its original probability mass. The sum of these
+terms plus `law late` bounds the joint cost. Only finitely many slots
+are reachable. In each of the four locations, the events for distinct
+prefixes are disjoint and their masses sum to at most one.
+
+Consequently, if every slot's disagreement term is at most its reach
+probability times `ε`, `WhirPrefixRisk.rate` gives an additional cost
+of at most `law late + 4 * ε`. The remaining numerical question is
+cache disagreement. Controlling collisions in one world alone does
+not establish agreement between two independent runs.
+
+### Finite bounds for cache disagreement
+
+The earlier checked, certified, local and transfer theorems use
+`WhirJointReader.joint`. It replaces the sum of conditional
+disagreement probabilities in the earlier comparison bound.
+
+1. `WhirPacketMass.logs` enumerates budgeted request logs and
+   completes the first 64 bytes of every observed stream needed by
+   the cache. Replay removes inconsistent answers. `restore` proves
+   that the reconstructed world has the same execution packet.
+   `mass` assigns each packet weight `256^(-d)` for its `d` distinct
+   byte coordinates, including any completion bytes. Repeated reads
+   and overlaps between hashes and streams count once.
+2. `WhirFiniteReader.slots` collects the reader locations and
+   transcript prefixes from successful replays. For each slot,
+   `least` minimizes the weight of mismatches over all realized
+   caches, including those from other prefixes. `comparison` proves
+   that this minimum is at most the old conditional average, even
+   for a slot of zero probability. `total` sums the minima.
+3. `WhirJointReader.Plan` fixes one realized cache per reachable
+   slot before the run. `exact_charge` proves that the sum of packet
+   weights failing any reader check is the mismatch probability for
+   this plan. A packet failing multiple checks contributes once.
+   `joint` minimizes this charge over the finite set of plans.
+
+The two `improves` theorems give
+
+```text
+joint ≤ total ≤ sum over slots x of WhirPrefixRisk.pair(x)
+```
+
+At `q ≤ 2^46`, `WhirJointReader.timing` bounds the reader risk by
+`2^-163 + joint`. By `certificate`, proving `joint ≤ e` is equivalent
+to exhibiting one plan with charge at most `e`. The minimizing plan
+need never be computed to use a witness. The proof restricts the
+candidate caches to realized ones, so this upper bound may exceed
+the optimum over arbitrary readers.
+
+These are finite mathematical expressions. Enumeration grows with
+the possible oracle responses and reader assignments. The Lean
+definitions use classical decisions. No small numerical value for
+the concrete verifier or efficient enumeration algorithm follows
+from finiteness alone.
+
+### Same-execution cache bounds for scalar checks
+
+`WhirCausalMachine.machine` proves two parts of extraction directly
+on the budgeted verifier in `WhirRepresentative.Reached`. At
+`q ≤ 2^46` they hold simultaneously outside an event of probability
+at most `2^-131`. Both use the actual final cache of the same execution.
+Neither conclusion requires agreement across oracle worlds.
+
+* For all three out-of-domain points, every close polynomial matching
+  the claimed evaluation is the polynomial selected by that evaluation.
+* For all four folding stages, every target whose agreeing cosets
+  cover at least the certificate threshold (counting all positions
+  per coset) comes from a close source row by the recorded folds.
+
+The proof uses the following steps.
+
+1. `WhirKeyCache.simultaneous` stops the machine before its first
+   contact with each key, including partial reads. It protects the
+   parent seed, the four commitments selected by that seed, the mask
+   and three extension roots. Fixed selectors read the root digests
+   from the key. The combined charge over all touched keys is at most
+   `9 * WhirCacheAgreement.risk q ≤ 2^-370`. This controls decoded
+   values, including the mixed word for every eta. It allows unrelated
+   cache entries to change.
+2. `WhirCausalTrace.frozen` uses the actual transcript offsets and
+   nonce widths. Once a frame is present, every touched key extending
+   that frame yields the corresponding final word. The proof handles
+   the parent commitment selected by the child seed. Including final
+   cache collisions costs at most `2^-369` in total for this step.
+3. `WhirCausalOod` charges the sampled point using the extension word
+   available before the point stream was touched. The candidate list
+   bound uses the individual domain widths 16, 15 and 14. For domain
+   width `m` and degree bound `2^d`, the collision count is at most
+   `2^(2*(m+16)) * (2^d-1)`. Together the three checks cost at most
+   `2^-132`, including their own cache protection.
+4. `WhirCausalFold` reconstructs each remaining Boolean cube from the
+   word and earlier scalar responses. The current challenge stays
+   hidden until the next reduction. Charging the four stages costs
+   at most `2^-140` including the common cache event. The probability
+   that the prior scalar view is undefined is zero.
+
+`WhirCausalMachine.recover` combines the two conclusions when the
+selected target meets the agreement threshold and the destination
+row is close and matches the OOD claim. The threshold concerns the
+full domain. Successful verification checks only sampled positions.
+
+### From sampled comparisons to the initial mixed row
+
+`WhirCausalTrial` stops the machine before its first nonempty read
+of either stream for a given attempt. This includes reads at nonzero
+offsets. `WhirTrialReplay` and `WhirTrialBuilder` reconstruct the
+attempt from this prefix and earlier oracle values. The argument
+covers both orders of the PoW and query reads. `WhirTrialCoverage`
+matches all four reconstructed attempts to one accepted trace and
+derives the terminal comparisons from its authenticated opening.
+
+For grinding parameter `g`, the price per possible first read is
+`2^(-g) * (floor((A-1)/2^k) / 2^b)^t`. Here `A` counts domain
+elements and each coset accounts for `2^k` elements.
+
+| Round | Index bits b | Fold bits k | Draws t | Threshold A |
+| --- | ---: | ---: | ---: | ---: |
+| First | 15 | 2 | 106 | 62259 |
+| Second | 13 | 3 | 78 | 21626 |
+| Third | 12 | 3 | 47 | 5570 |
+| Terminal | 13 | 1 | 34 | 1489 |
+
+`WhirCausalQueries.machine` charges `2^-130 + q * sumPrice g`,
+where the sum includes all four rows and the fixed term includes
+the scalar and cache exceptions. Multiplication by `q` accounts for
+repeated attempts. For `q ≤ 2^46`, `WhirCausalQueries.numeric`
+proves bounds of `2^-84` at `g = 17` and `2^-85` at `g = 18`.
+These are upper bounds for this part of the argument. They give
+neither an attack probability estimate nor a 128-bit guarantee.
+
+`WhirCausalPull.machine` obtains a nearby source row in the terminal
+round. In each of the other three rounds, a nearby destination row
+satisfying the shift equations gives a nearby source row that folds
+to it. The proof relates the ordered draws, including repeats, to the
+deduplicated Merkle openings. It uses the grouped opening and mask
+in the first round and the extension openings in rounds two and three.
+
+`WhirCausalBack.correct` derives the terminal dot product from the
+accepted verifier checks and proves that the rebuilt weights match
+the sequential folds. `WhirCausalBack.machine` then transports
+correctness through the four blocks and three shifts to obtain a
+nearby initial mixed row satisfying the initial dot product.
+
+### Extraction using one execution
+
+`WhirCausalAlpha` replays the sumcheck messages up to the current
+alpha request. `WhirCausalGamma` reconstructs the shift from the
+authenticated responses, prior scalars, query order and OOD claim
+and carries the state into the next block. Both use the cache from
+the same execution. The current scalar stays hidden while its
+difference polynomial is determined.
+
+`WhirCausalSafety.safe` discharges `WhirCausalBack.Safe` outside
+an event of probability at most
+
+```text
+2^-369 + 2^36 * q * (4 * 2 + 3 * 107) / |K| ≤ 2^-163
+```
+
+for `q ≤ 2^46`. Each block uses one adaptive bound over the
+possible first reads of its alpha keys. The factor `2^36` covers
+the candidate slots. The three shifts have at most 107 points each.
+`WhirCausalSafety.machine` includes this cost in the bounds of
+`2^-84` and `2^-85` for recovery of the initial mixed row.
+
+`WhirCausalExtraction.machine` shows that every completed accepting
+run supplies that row at the cache frozen before eta and the
+authenticated group openings. `WhirForkPath.Evidence` lets the
+existing batching, multiplicity, lookup, GKR and lift proofs consume
+this evidence. Its other alternative retains the original
+`WhirFinalPath.Run` proof. The older theorems using
+`WhirJointReader.joint` remain available.
+
+`WhirCausalVerifier.Report` includes the BR and KS checks, commitment
+metadata, extracted base rows, cross claims, gate equations,
+separated multiplicities and the two `WhirLiftFreeze.Result`
+implications. No agreement between independent oracle worlds
+appears in the bound. The choice of prelude still matters.
+
+| Theorem in `WhirCausalVerifier` | Prelude and extra requirement |
+| --- | --- |
+| `linked` | A supplied link for the specified prelude |
+| `certified` | The original prelude with its finite certificate |
+| `machine` | A checked prelude with two proof-side replays charged to the query count |
+| `localMachine` | A local transcript check with the original prelude calls. The check can reject a run. |
+| `unchanged` | The original pipeline with the probability of accepting and failing that check added to the bound |
+
+`WhirCausalVerifier.localBound` bounds the probability of acceptance
+without the report by **`2^-81`** for both grinding profiles under
+these limits.
+
+* The modeled verifier executes at most `2^46` commands.
+* The equation count is at most `2^48`. Each lift has at most
+  `2^64` groups.
+* Both sources have 18 row variables, tail bound 228, 19 index bits
+  and one fold bit.
+
+The combined bound includes the earlier auxiliary chain allowance
+`(q+1) / 2^128` inside `WhirGateTransfer.budget` as well as the new
+sampling bound. This conservative accounting leaves room for a
+tighter proof. The estimate concerns a modeled extraction failure.
+It does not establish 128-bit security or quantify an attack.
+
+`WhirCausalStages.localBound` and `WhirCausalStages.certified`
+include cache agreement at eta and the two `WhirStageTrial.Safe`
+events in the same `2^-81` bound. Fix one public stage plan and its
+prefix reader per branch before sampling. Each plan must satisfy
+`r * (h + t) ≤ 2^48` for its number of rows, gamma degree and beta
+degree. This supplies the cache and sampling premises for
+`WhirStageWire.finish`. It still takes a matching registration,
+schema, physical layout, actual draw receipts, batch data, OTP
+equation and masked inner claim to apply that theorem. No Rust
+acceptance equivalence or concrete instance of those plans is
+assumed by the numerical calculation.
+
+### From extracted equations to both stage identities
+
+`WhirStageAcceptance.Joint` uses one extraction for the circuit
+report and the BR and KS stage conclusions. Both branches use
+base row 0 for pads. Their auxiliary rows are 1 and 2 respectively.
+For each matching stage, the conclusion gives measured rows and a
+GKR identity for the resulting physical tables.
+
+* `WhirStageExecution.receipts` derives the gamma, beta, row fold
+  and two DEEP challenge records from one successful sampling run
+  whose observations occur in order in the verifier history. The
+  row fold starts from the beta output with the intervening bytes
+  appended.
+* `WhirStageLedger.installed` proves that a template equation
+  survives the lift, terminal, GKR and multiplicity updates if its
+  index lies between BR and KS or after KS and avoids the lift
+  positions. For a registered mask equation in such a slot,
+  `discharged` derives its zero residual from the circuit equations.
+* `WhirStageAcceptance.Pads` compares just the initial pad and one
+  weighted pad per physical row. By `support`, matching the four
+  initial cells and the addresses with nonzero term coefficients
+  suffices. The reader can differ elsewhere. Schema and layout
+  need only match at the located parent.
+
+`WhirStageAcceptance.localBound` and `certified` preserve the
+`2^-81` bound and the limits above. For the original prelude
+without a certificate, `unchanged` adds the probability of an
+accepted execution failing the local check.
+
+The stage conclusions remain conditional. Applying them requires
+the configured main domain, matching registration and lift, an
+identity transpose, the local schema and layout, the child prefix,
+and evidence of the sampling run. The fixed reader must match the
+prefix length, packet, beta, pads and cached words. The mask
+equation must occupy a surviving slot and the masked inner WHIR
+claim must hold. The proof does not yet derive these facts from
+Rust acceptance or construct the concrete plans.
+
+### Constructed stage layouts and transcript readers
+
+`WhirStageReader.localBound`, `certified` and `unchanged` specialize
+the preceding bounds to a pair of constructed stages. They use one
+fixed reader specification per branch. The public shapes, books,
+reader functions and byte counts must be chosen before sampling.
+Messages and registrations can depend on the parent. The code
+domain on both sides must be `WhirJointBatch.main`.
+
+* `WhirStageAllocation.build` numbers representatives in registry
+  order and lanes within a representative. It puts each mask check
+  immediately after the corresponding lift rows. The BR block must
+  fit after BR multiplicity and before the KS equations. The KS
+  block must fit after KS multiplicity and within the equation
+  count. The caller chooses the two block starts and reserves
+  that space. `installed` proves that each mask occupies a distinct
+  surviving slot. `retained` covers unrelated rows in the gaps.
+* `WhirStageReader.parsed` uses two transcript cuts to recover the
+  row and cross frames. The proof derives the row-fold prefix
+  length and reconstructs the packet given the gamma scalar. The
+  batch reader's original packet and offset are ignored.
+* `WhirStageOffsets` computes the auxiliary addresses in the order
+  of the blinded LiftWHIR verifier in
+  `pcs/src/matrix_weighted/whir.rs`. It reserves the row cells by
+  stage, table and query, then four cells per cross evaluation and
+  four for the final mask. The order lemmas separate these ranges.
+  `success` reduces successful modeled cursor advancement to one
+  capacity check and the computed final cursor. The modeled usable
+  limit is 32,264 cells. `branch` and `address` give the registration
+  and its lane addresses from the same offsets used by the reader.
+  `pads` needs agreement only within the allocated interval.
+
+These constructions choose a layout. Using them for a specific
+Rust instance requires checking that its shape, ordering, offsets
+and available slots agree with those choices. The fixed book still
+needs physical routing and an identity transpose for the selected
+part. Each branch implication requires the located schema and
+layout, child prefix, successful sampling trace, matching gamma
+and beta, pad and cached word agreement, and the masked inner WHIR
+claim. The probability estimate covers failure to obtain the
+conditional report. It does not bound the probability of missing
+any of these inputs.
+
+### Checking stage challenges against the prelude log
+
+`WhirStageAudit` replays the modeled prelude and stage sampling
+programs on a tape filled from the recorded observations. The stage
+program must reproduce the expected trace using the selected fuel,
+and its observations must form a sublist of the prelude log.
+`replay` proves that a replay satisfying this check also passes in
+the original world. A value supplied by the tape for an unobserved
+query cannot justify a new observation. The test also compares the
+reader's gamma and beta with the recovered scalars.
+
+`localBound` combines this test with the existing prelude check.
+It obtains the report and both sets of sampling records under the
+same `2^-81` estimate and parameter limits. `calls` and
+`WhirLocalMachine.same_calls` show that these checks preserve the
+prelude's oracle observations. Either check can reject. Local
+replay work still costs computation.
+
+For the unchanged verifier, `original` uses two finite certificates.
+The new certificate covers only successful logs from the original
+prelude, including its existing release condition. `certified` and
+`complete` prove equivalence with coverage of all those prelude
+runs. `preserves` proves equality of the prelude result and log
+when the certificate holds. The certificates have not been
+instantiated for Rust. Without them, `unchanged` adds the two
+probabilities of accepted runs failing the corresponding checks.
+They may overlap.
+
+`recover` removes the sampling, gamma and beta premises from the
+branch conclusion. The local schema, layout, child prefix, pad and
+word agreement, and inner WHIR claim still need verification.
+
+### Main WHIR rounds and the VEIL tail
+
+`WhirMainFold`, `WhirMainInner` and `WhirMainStages` replace the inner
+claim above with a sufficient condition on four rounds of the same
+oracle execution. For the BR and KS branches the schedule is
+
+| Domain bits | Fold bits | Queries | Variables left |
+| ---: | ---: | ---: | ---: |
+| 20 | 1 | 106 | 17 |
+| 19 | 4 | 106 | 13 |
+| 17 | 4 | 59 | 9 |
+| 15 | 3 | 39 | 6 |
+
+The initial word subtracts `x^(2^18) T(x)` at every domain point.
+The two DEEP values use the same correction. Here `T` has 228
+coefficients from the combined tail frame. The low polynomial
+certificate applies after subtraction. Its agreement threshold
+matches the one used for the extended first word. The proof covers
+both 17 and 18 PoW bits. The charge per branch is at most
+`q / 2^166 + (q + 1) * 7 / 2^131`.
+
+`WhirVeilBatch` proves the reverse pass of batch inversion and
+clears the denominators of the quotient check. At distinct points,
+one incorrect evaluation makes the cleared polynomial nonzero.
+For `m` evaluations its degree is at most `226 + m`. Zero
+denominators must be rejected. An empty batch has no false entry.
+
+`WhirVeilWire` derives the points from the 106 draws. Sorting and
+deduplicating blocks, then using both cells per block, gives at most
+212 distinct points. `WhirVeilFirst.connects` uses every original
+draw in the shift, including repetitions. The shift challenge comes
+before the batch proof. Its reader uses the earlier word, so the
+later evaluations cannot influence that reader.
+
+`WhirVeilOffsets` derives the end of the combined tail from the stage
+length, row challenges and encoded OTP and tail frames. It locates
+the query bytes backwards from the batch challenge input. This
+avoids fixing the encoded PoW nonce length. A union bound over
+the 213 possible evaluation counts costs at most
+`213 * q * 438 / goldExt4Size` per branch. The count enumeration
+is only in the proof. `first` converts the shift, query and batch
+checks into the first transition given the earlier transcript,
+reader and authentication conditions.
+
+`WhirMainColumns` derives the raw cells used by the first fold
+from the group and mask multiproofs. It reconstructs the quartic
+mask from four lanes and adds the weighted physical rows. This
+uses a collision-free final cache and the reader's agreement with
+the cached row and mask words.
+
+`WhirMainOpenings` verifies the extension-field openings on the
+later rounds. The last check absorbs a 64-coefficient polynomial,
+checks PoW, authenticates the blocks, compares the folded values
+at the sampled points and checks the weighted sum. The cache
+argument covers six adaptive snapshots, three per branch, and
+collisions in the final cache. At
+`q ≤ 2^46` the additional charge is at most `q / 2^381`.
+
+`WhirMainEvidence.chain` assembles these checks and the VEIL
+transition. The `Checks` predicate lists the remaining execution
+evidence for each round. It includes the links between successive
+roots and states. The final check takes its weights and sum from
+the last sumcheck state.
+
+The audit also accepts a path built from successful verifier
+operations. `WhirMainReplay` reads the sumcheck frames and derives
+the state, the folded word and the challenge records.
+`WhirMainExchange` recovers the OOD point, evaluation and ordered
+indices. `WhirMainSegment` combines these operations.
+`WhirMainChecks` checks the group commitments, multiproofs, mask
+and batch equation against the observation log.
+
+`WhirMainPath` starts at the second DEEP challenge output. Each
+later round uses the preceding transcript and root. The first
+transition includes the batch challenge. `WhirMainLocator` reads
+the nonce width and deduplicated query count to locate the next
+sumcheck. `WhirMainRouting` installs readers for the possible
+positions before the execution. The number of candidate offsets
+is 1, 852, 3,408 and 13,632 respectively. These are proof
+indices, with no corresponding enumeration in Rust.
+
+`WhirMainTickets` recovers the query attempts from the history
+at the first probe, including the final polynomial. It checks
+the seed and query domains for counts 106, 59 and 39. A single
+exceptional event covers premature seed guesses and collisions
+in the first 32 bytes of touched inputs across both branches.
+Its probability is at most `2^-163` for `q ≤ 2^46`. The event
+that some scalar stream never completes has measure zero.
+
+`WhirMainConfigured.path` combines the installed readers with
+the observed operations. The inputs still specify how to recover
+the word and state at each round start and which cache to read
+at each OOD root. The template in `configured` supplies public
+geometry. `independent` proves that replacing it with any other
+template gives exactly the same readers.
+
+`WhirMainInitial.install` supplies the first round reader from the
+public stage description. `rows` locates each row challenge by
+induction on the logged draws. `replay` also recovers the two DEEP
+challenges, decodes the blinded OTP frame and reads the combined
+tail before those challenges. Completed draws suffice for these
+reads, with no extra probability charge. Given the stage draws,
+the suffix encoding and `msg.rhs = extValue otp`, `init` proves
+the first reader equality in `WhirMainConfigured.Begin`. The OTP
+equality still needs to follow from the concrete stage parser.
+
+`WhirMainCache.rounds` uses the first reader above and reconstructs
+all three subsequent words. `locate` recovers the prefix ending at
+the previous root frame from the transcript. The first such prefix
+survives the variable-length VEIL batch. `readWord` uses that prefix
+to select a cache and decode the root. The proof derives all three
+root links, the state sizes and the zero rows. At this step the
+`Claims` equalities are the weight function and sigma in each state.
+
+The cache reader is fixed before the execution. For each selected
+snapshot, `Window` requires agreement on the tree's target digests
+with a cache between the snapshot and the final log. `ofHistory`
+handles a complete cache at any such step. For a sparse cache,
+`ofSparse` uses final collision freedom, sound entries and coverage
+of the target digests present in the final cache. `stable` uses the
+snapshot safety already charged by `WhirVeilAudit` to transport
+agreement back to the snapshot. This adds no probability term.
+Constructing the cache readers and matching snapshots for the
+concrete execution remain obligations.
+
+`WhirMainCarry` reconstructs the weight and sigma at all three
+transitions. It recovers the gamma request from the end of the
+preceding round and restricts the earlier challenge view to the
+query prefix. The shift reader computes both values from the
+previous state, the OOD response and the ordered query list.
+The proof uses the VEIL batch check at the first transition and
+authenticated extension openings at the other two. Only weight
+and sigma are taken from this calculation. Both are independent
+of the candidate row chosen by the shift reader.
+
+`WhirMainReconstruct.chain` constructs the readers successively.
+The second and third rounds keep their original readers when the
+later blocks are filled in. Each branch now takes three fixed
+cache functions on transcript prefixes. Its execution predicate
+has no separate round-start state or word equalities. The audit
+exposes the existing scalar sampling and seed timing exclusions
+to this proof on the same event.
+
+`WhirVeilAudit.localBound` retains both sampling records and the
+shared extraction. It combines the earlier `2^-81` estimate with
+both main chains, both batch checks, seed timing and cache safety for the
+six snapshots and final cache, giving **at most 2^-80**
+under the same size and plan restrictions. This is a bound for
+the stated conditional report in the oracle model. The previous
+estimate covers fewer events. No independence is required.
+`original` still requires the two prelude certificates.
+`unchanged` retains both additional loss probabilities.
+
+`WhirReconstructedAudit.localBound` specializes the report to the
+constructed readers for both BR and KS. Both branches use the same
+event and extraction. Each branch implication takes
+`WhirMainReconstruct.Execution` and produces the chain needed by
+`WhirMainStages.Conclusion`. The context digests and the three
+cache functions per branch are fixed before sampling. The same
+certificate and loss conditions apply to `original` and `unchanged`.
+
+To apply the report to a concrete verifier, one must still link the
+schema, layout, child prefix, pads and cached words, establish the
+OTP and tail encoding, and match the mask word. Each branch also
+needs the snapshot matches, cache coverage and passing verifier
+operations on the actual log. The reconstruction derives ticket
+coverage, all reader equalities and all root links from this evidence.
+These lemmas do not establish Rust equivalence or a 128-bit
+end-to-end guarantee.
+
+### Main WHIR cache coverage
+
+`WhirMainHits` restricts coverage to the blocks actually queried.
+`spine` visits the root and the path down to a single leaf. For a
+list of indices `js` at depth `b`, `neededSize` bounds the union by
+`js.length * (b + 1)` digests. The following counts use the number
+of draws before deduplication.
+
+| Round | Depth | Draws | Maximum path digests |
+| ---: | ---: | ---: | ---: |
+| 1 | 15 | 106 | 1,696 |
+| 2 | 13 | 59 | 826 |
+| 3 | 12 | 39 | 507 |
+
+`Hits` compares the reader and final cache only at the queried
+blocks. `sparse` proves it for a sound subcache containing a preimage
+for every observed digest in the path union, given final collision
+freedom. No coverage is required outside these paths. Authentication
+in the actual log still runs for every opening.
+
+`WhirMainObserved.chain` derives the four-round chain with these
+local checks. `WhirObservedAudit.localBound` removes all six snapshot
+matches and charges final collision freedom once for both branches.
+It retains the conditional `2^-80` bound with the same parameter and
+plan restrictions. Each cache function is fixed before sampling.
+The queried blocks must agree with its predictions.
+
+### Choosing readers before execution
+
+`WhirMainRaw.Execution` describes the operations using the actual
+final cache. `complete` shows how this supplies the local block checks
+for that execution. The final cache depends on the oracle world,
+so substituting it directly into the security theorem would leave
+the choice of readers dependent on future responses.
+
+`WhirReaderChoice` selects a joint plan for BR and KS before sampling.
+It charges a completed observation log if some world producing that
+log has an accepted raw branch without the corresponding execution
+under the plan. The charged mass is the sum of the log weights.
+There are finitely many subsets of completed logs, so a minimum
+exists even though the space of reader functions can be infinite.
+The selection is noncomputable. It is a proof device and does not
+run in the Rust verifier.
+
+`WhirChosenAudit.localBound` removes the fixed reader coverage premise
+at the cost of an explicit `penalty`. Its bound is **`2^-80 + penalty`**.
+`WhirReaderChoice.zero_iff` proves that the penalty vanishes exactly
+when some fixed plan misses no execution in the specified event.
+No small numerical bound on this penalty has been established for
+the concrete verifier. `original` still needs both certificates and
+`unchanged` still charges both additional prelude losses. The stage
+links and actual verifier operations described above remain required.
+
+### Exact reader loss and the 80-bit budget
+
+`WhirLogReplay` proves that a completed machine log determines both
+the raw and the fixed-reader execution predicates. The transition
+uses the ordered query list returned by the exchange. It does not
+need a new oracle draw. Replaying the final draw recovers its seed
+and ordered queries too.
+
+`WhirExactReader.exactCost` identifies the charged mass of a fixed
+plan with its actual failure probability. `minimum` proves the
+selected penalty is the minimum of those probabilities. `tested`
+sums the weights of completed logs whose canonical replay fails.
+This lets a proof use any candidate plan as an upper bound on the
+selected penalty. A finite sum alone does not make the test
+practical at the target query count.
+
+`WhirReaderBudget` keeps the stage estimate and the subsequent
+charges separate until the last step. For `q ≤ 2^46`, Lean proves
+
+```text
+2^-81 + WhirObservedAudit.extra(q) + 63 / 2^90 ≤ 2^-80
+```
+
+Thus a single joint candidate plan with tested loss at most
+`63 / 2^90` suffices for `localBound` under the existing size and
+plan restrictions. The exact budget condition can allow more at
+smaller query counts. This is a sufficient threshold. The concrete
+verifier's tested loss is still unknown.
+
+### Bounding reader loss by conflicting logs
+
+`WhirMainDemand.requests` extracts three requests from a raw branch.
+Each records the input, root and ordered query indices. Lean proves
+that the input determines the root. Replaying with replacement
+answers preserves the arithmetic states when the requested blocks
+match. The original verifier still authenticates the openings against
+the actual oracle history.
+
+For fixed extracted requests, `WhirBlockReader.criterion` proves an
+exact condition for one fixed reader to cover them all. Within each
+branch and round, two requests with the same input must agree on
+every index queried by both. Disjoint index sets impose no constraint
+on one another. Equality compares decoded field blocks.
+
+The proof selects a representative answer separately for each
+input and index. It encodes those answers in a mathematical table
+with no internal Merkle nodes. Lean checks the separation of node
+and leaf encodings and the injectivity of the encoded index. The
+table represents a function in the reader proof. It provides no
+authentication evidence and never replaces the verifier's cache.
+
+There are three ways to account for exceptions.
+
+* `WhirDemandConflict` selects a lighter log from each conflicting
+  pair. The selection is symmetric even for equal weights. Taking
+  the union across both branches charges a log at most once.
+  `obstruction` proves that no fixed reader can cover both extracted
+  demands of a pair responsible for a charge.
+* `WhirJointCover.best` minimizes the weight of a common exception
+  set across all six readers for those fixed requests. Lean proves
+  this costs at most the pairwise rule. Either estimate suffices
+  when it is at most `63 / 2^90` and `q ≤ 2^46`.
+* `WhirFlexibleCover` allows a different valid demand for each
+  active replay. A valid demand has roots determined by its inputs
+  and guarantees replay under every reader covering it.
+  `WhirMainDemand.characterize` extracts such a demand from any
+  successful fixed-reader execution. `minimum` proves that the
+  least feasible exception weight is exactly the reader penalty.
+  `budget_iff` keeps the full query-dependent budget, including
+  any slack beyond the uniform allowance.
+
+These constructions use classical choice. They leave the concrete
+numerical estimate open. The original program also needs the prelude
+and stage certificates for `original`, or pays the two additional
+loss terms in `unchanged`.
+
+### Charging only false polynomial conclusions
+
+`WhirFalseOpening.bad` requires a returned packet, both stage
+traces and a raw execution on at least one branch whose opening
+has no `WhirMainInner.Inner` witness. A log with valid openings
+contributes nothing even when a fixed reader cannot replay it.
+Missing stage traces remain covered by the stage theorem.
+
+For each plan, `observed` is the event that a fixed reader
+replays a false opening. `forget` proves that every such execution
+is also raw. `partition` proves the exact equality
+
+```text
+law bad = law observed + law residual
+```
+
+Each probability equals a sum over completed logs. The residual
+is contained in the old joint reader failure event. If both
+branches have false openings, replaying either one suffices to
+exclude the log from the residual.
+
+`WhirRawAudit` pairs the original stage extraction with the two
+implications from raw execution to polynomial witnesses. It does
+not require reconstructing a fixed-reader chain for a valid
+opening. The earlier chain theorem remains available when the
+chain itself is needed. `previous` proves the earlier reader
+budget suffices here too.
+
+For `q ≤ 2^46`, `WhirFalseOpening.price` and `numeric` give
+
+```text
+9 × law observed ≤ 9 × WhirObservedAudit.extra(q) ≤ 8 × 2^-81
+```
+
+Thus `8 × law bad ≤ 9 × law observed` for one fixed joint plan
+suffices for `law bad ≤ 2^-81`. Together with the stage charge
+of `2^-81` this gives `2^-80`. This is a probability-weighted
+coverage test. It also works when the bad event is empty. The
+coverage fraction for the concrete verifier remains unproved.
+
+### Registration by auxiliary root
+
+`WhirRootRegistration.Registry` chooses a job and both public
+registrations from the auxiliary digest. Each payload can still
+depend on the entire outer parent. The source uses the main code
+and reads the schema and public layout using the located delta
+parent's auxiliary digest. `resolve` uses the proven equality
+with commitment root zero to align these two lookups.
+
+`WhirRegisteredAudit` carries both resulting identity implications
+on the same extraction as the circuit checks. This specialization
+discharges the code, schema and layout equalities by construction.
+It applies when the auxiliary root fixes the template. For arbitrary
+packet families the general theorem remains available. No Rust
+correspondence is assumed to follow from this specialization.
+
+The identity implications still require raw executions, child
+transcript prefixes, pad agreement and word agreement with the
+registered groups. The query, size, plan and false-opening bounds
+remain explicit. For the original program, `original` requires
+the two certificates and `unchanged` instead includes the two
+additional loss terms.
+
+### Recovering the child prefix from the first GKR challenge
+
+`WhirUniqueScalar.bound` proves that, outside an event of probability
+at most `q² / goldExt4Size`, two completed challenges with the same
+profile, tag and value must have the same input prefix. The argument
+stops at the first exposure of the later stream. It can replay an
+earlier coefficient collector without reading the target stream.
+The union bound ranges over the earlier request index and the
+first exposure of the target. The theorem needs no independence
+assumption on the prover’s choice of transcript prefixes.
+
+`WhirMuAnchor` uses this result with the first GKR mu tag. A stage
+head must contain a prefix with a logged receipt for the registered
+mu value. The located GKR path has a receipt for the same value,
+so its prefix coincides with the one inside the stage head. The
+lookup trace proves that the delta child starts that prefix.
+`appended` supplies the receipt whenever the stage head extends
+the transcript of a successful matching GKR execution.
+
+`WhirMuGate.search_iff` reduces each receipt test to at most one
+candidate offset per log entry, obtained from exposed key lengths.
+A candidate succeeds only if replay yields the required value and
+its observations are a sublist of the log. `finite` characterizes
+the prelude certificate by these tests on successful replay logs.
+The total number of possible logs can still be large.
+
+`WhirLinkedAudit` removes the child-prefix premise from both
+registered identity implications. A single collision charge covers
+both branches. The three versions have different scopes.
+
+* `localBound` adds the receipt test to the local Lean verifier.
+  Its prelude makes the same oracle calls and can reject more inputs.
+* `original` keeps the original program and uses a receipt certificate
+  alongside the prelude and stage certificates. `WhirMuGate.preserves`
+  proves equality of prelude outputs and logs under this certificate.
+* `unchanged` keeps the program and accounts explicitly for the
+  probability of accepting without the required receipts in addition
+  to the earlier two losses.
+
+For `q ≤ 2^46`, the checked inequality is
+
+```text
+9 × WhirObservedAudit.extra(q) + 8 × q² / goldExt4Size ≤ 8 × 2^-81
+```
+
+Thus the earlier eight-ninths coverage condition still suffices.
+That version still requires pad and source-word agreement.
+
+### Recovering the pads from the same extraction
+
+`WhirAdaptiveAudit.localBound` removes the `Pads` premise from both
+branches. Each branch uses the same extracted auxiliary memory
+`e.base 0` that satisfies the circuit equations. The measurement
+statement now refers to `unmasked { d with mem := e.base 0 }`.
+The reader's memory can be arbitrary. The proof does not assert
+that this memory equals the extracted one.
+
+The ledger fixes a single linear combination of the pad values.
+To justify using the extracted pads throughout the batch, the
+proof accounts for the fact that extraction can finish after the
+challenge has been sampled.
+
+* `WhirAdaptiveMemory.protect` stops the cache before exposure of the
+  target stream and enumerates at most `2^36` candidate memories.
+  The auxiliary root and cache agreement place the actual extracted
+  memory on this list. A test with at most `E` bad values per memory
+  costs at most `WhirForkCache.budget q + q × 2^36 × E / goldExt4Size`.
+* `WhirAdaptiveRows` replays the earlier coefficients with an
+  accumulator that is a function of memory. `WhirAdaptiveGamma`
+  handles both DEEP challenges. `WhirAdaptiveJoint` combines the
+  three bounds into a common agreement set for the rows.
+* `WhirAdaptiveStage` substitutes the extracted memory on eligible
+  prefixes. The child prefix and the logged draws prove eligibility
+  for the accepted stage. The ledger equation now suffices for
+  unblinding. `WhirAdaptiveLink` uses the registered layout and mu
+  receipt to obtain the circuit identity.
+
+For `q ≤ 2^46`, `WhirAdaptiveAudit.numeric` and `relative` prove
+
+```text
+9 × WhirObservedAudit.extra(q) + 8 × WhirAdaptiveAudit.penalty(q) ≤ 8 × 2^-81
+```
+
+The penalty includes the mu collision, cache protection and both
+stage bounds. The same eight-ninths coverage condition therefore
+suffices for the conditional 80-bit result. The `original` and
+`unchanged` variants retain the certificate and loss accounting
+described above. This proof adds no verifier checks or oracle calls
+to the corresponding versions in `WhirLinkedAudit`.
+
+Concrete coverage, raw execution evidence, agreement of the reader's
+words with the committed words and correspondence with Rust remain open.
+
+### Identifying the word source by row address
+
+The first-round witness in `WhirMainCache.FirstRound` already states
+that the reader gets its words from a particular set of groups in
+the final cache. The old execution predicate hides which groups.
+`WhirRowAddress.Execution` retains their physical row addresses.
+An address consists of the context digest, commitment digest, row
+count and row index. `exact_range` proves that existentially hiding
+the address map recovers precisely `WhirMainRaw.Execution`.
+
+The same addresses yield identical words for every cache, even if
+the groups have different numbering or include extra unused groups.
+`WhirAddressAudit` specializes the group layout to a function of the
+auxiliary root. Its two circuit identities follow directly from
+executions with the registered addresses. No separate comparison of
+the `2^20` field values per row is required. This specialization adds
+no probability cost and has the same three verifier variants.
+
+The address restriction matters. An arbitrary raw execution only
+provides *some* address map. Applying this result to Rust still
+requires showing that the first-round witness uses the registered
+addresses and constructing the execution evidence. The next result
+discharges the coverage obligation from this earlier argument.
+
+### Bounding every false opening with the execution cache
+
+`WhirProbeAudit.localBound` gives the same conditional circuit
+identities at error at most `2^-80` without a coverage hypothesis.
+In particular, it requires no fixed reader plan, estimate of the
+fraction of false openings observed by a plan, or separate proof
+of `WhirAdaptiveAudit.Budget`.
+
+The issue is that the cache at the end of execution can depend on
+the very challenge being bounded. The proof handles two kinds of
+challenge separately.
+
+* For query positions, `WhirShortCache` retains the inputs needed
+  to read extension words. It excludes the 51-byte proof-of-work
+  inputs and all inputs longer than 728 bytes. `WhirProbeLength`
+  proves the query inputs exceed that cutoff from the stage
+  transcripts and the final polynomial commitment. At the first
+  relevant probe, `WhirProbeCache` uses the earlier cache and
+  charges for a later change to any selected word.
+* For field challenges, `WhirScalarRoots` bounds the probability
+  that a reader changes when it replays earlier scalar requests
+  with the final cache. `WhirScheduleRoots` proves the respective
+  root counts are 0, 2, 4 and 6 for the four fold and sumcheck
+  readers, and 1, 3 and 5 for the shifts. Each out-of-domain
+  evaluation needs one destination root.
+
+`WhirProbeObserved.chain` keeps the length proof with each ticket.
+`WhirProbeBack.sound` then transports correctness from the final
+polynomial through all four rounds. `WhirProbePrice.price` bounds the
+entire false-opening event on both branches. For `q ≤ 2^46`,
+`WhirProbeAudit.numeric` proves
+
+```text
+WhirProbePrice.extra(q) + WhirAdaptiveAudit.penalty(q) ≤ 2^-81
+```
+
+The other half of the error budget covers the existing stage audit.
+The parameter bounds remain `n ≤ 2^48`, at most `2^64` groups per
+side and `r × (degree + t) ≤ 2^48` on each stage plan.
+
+The local theorem uses the Lean verifier with enforced prelude,
+draw and mu checks. For the original verifier, `WhirProbeAudit.original`
+requires certificates for those three checks. `unchanged` instead
+adds the three explicit failure probabilities. All three results
+still condition each circuit identity on execution with the registered
+row addresses. They do not establish that Rust produces these traces.
+
+### Deriving both executions in a checked Lean verifier
+
+`WhirFinishedAudit.verified` gives a verifier whose successful result
+implies **both** circuit identities for the same extraction, outside
+an event of probability at most `2^-80`. The parameter bounds above
+still apply. This is a soundness result for an extended Lean oracle
+program. It includes the following checks.
+
+1. `WhirWirePrelude.extend` runs the two main openings after the
+   prelude constructs the parent. The auxiliary root selects each
+   branch's registered group layout. Any existing prelude gate sees
+   the extended log. The program also enforces the prelude, stage
+   draw and mu checks.
+2. `WhirMainWire.verify` checks the OTP and tail encoding, executes
+   the sumchecks and exchanges, authenticates the columns and later
+   openings, and checks the final polynomial. Each round passes its
+   updated sumcheck state, transcript and commitment to the next.
+   `WhirMainWire.execution` constructs the intermediate witnesses
+   from a successful run and the final cache comparisons.
+3. `WhirWireAudit.binding` compares the two stage readers' words and
+   masks with the registered columns and mask trees in the cache.
+   The release rule rejects a mismatch. `WhirWireAudit.receipts`
+   supplies both executions with their registered addresses, so
+   neither execution is a premise of the final circuit conclusions.
+
+There are two ways to obtain the cache for the comparisons. The
+distinction matters because a short transcript read can expose a key
+without returning its full 64-byte digest.
+
+* `WhirLoggedAudit.verified` uses just the bounded machine log.
+  It rejects if an exposed key matching a Merkle node, column or
+  descriptor encoding lacks a complete response. The encoding
+  tests are conservative prefix and length tests. The monitor adds
+  no oracle requests.
+* `WhirFinishedAudit.verified` requests the missing digests after
+  the bounded run. `WhirDigestFinish` deduplicates the relevant keys
+  and proves the extra list is empty exactly when the log is complete.
+  `WhirFinishedAudit.run_eq` proves equality with release on the
+  full digest cache and identifies the exact appended observations.
+  The primary run, including both main openings, uses at most
+  `q ≤ 2^46` observations. Completion brings the total to at most
+  `2q`. It cannot change any earlier challenge or the primary log.
+
+Both versions model supplied Lean proof data and use noncomputable
+definitions, including whole-word equality. Soundness alone does
+not prove honest proofs pass these checks. The work still needed for
+the deployed verifier includes mapping Rust bytes and grouping to
+these inputs, establishing the reader and mask bindings for honest
+executions, and proving that Rust acceptance entails the same checks.
+The request bounds count observations in the oracle model.
+
+### Physical tables, shared trees and slot allocation
+
+`WhirTableAudit.verified` specializes the completed-digest verifier to
+registered table layouts. The two separate group-count hypotheses drop
+out. Every table has a positive number of physical rows, and the stage
+width equation implies positive degree. The plan bound thus gives
+
+```text
+number of tables ≤ physical rows ≤ physical rows × (degree + t) ≤ 2^48.
+```
+
+The remaining numerical premises are the two plan bounds, `n ≤ 2^48`
+for the circuit parameter and `q ≤ 2^46` for the primary run. The
+theorem takes well-formed layouts. `WhirTableWire.parsed` characterizes
+success of the Lean layout check by the physical row total, nonempty
+tables, row and slot bounds, matching counts, distinct slots and
+complete membership.
+
+The ordering rules follow `resolve_lift_groups` and the LiftWHIR
+multi-root verifier in `pcs/src/whir.rs`.
+
+* A singleton has its own table key even if its digest repeats. Joint
+  trees use the tree digest as key. Multiproofs follow first occurrence.
+* Challenges use table order and physical row order within each table.
+  A Merkle leaf uses slot order, then row order, then block lane.
+  `WhirTableRows.combined` proves the two indexing schemes produce the
+  intended weighted sum including the mask. `WhirTableBytes.encoded`
+  derives the fixed-width column preimage with the flattened element
+  count and little-endian field words.
+* The Lean layout keeps one descriptor binding per table. At the cache
+  predicate level, `WhirTableProof.exact_check` proves equivalence to
+  checking one concatenated opening per shared tree together with all
+  descriptor bindings and the mask opening. This equivalence covers
+  acceptance of the column checks. It does not identify the two
+  programs' oracle request sequences or running times.
+* `WhirFlatOpening.checked_iff` starts with lists of raw field words
+  per queried block, as supplied by the grouped opening. It checks
+  the distinct query count, two lanes per physical row and eight
+  words per mask block. The proof recovers each submitted list at
+  its query position, so the defaults used for unqueried positions
+  cannot affect the checked leaves. `authenticated` connects the
+  weighted sum over these lists to the first-round opening under
+  the cache bindings and collision exclusion used above.
+
+Rust now charges each newly allocated slot vector against the number
+of input tables before allocating it. `WhirSlotScan` models this
+accounting step. Successful prefixes reserve at most the table count,
+and a complete valid layout exhausts the budget exactly. Invalid
+layouts can consequently fail earlier with a different error.
+
+From FormalProof4FHE, run `scripts/check-hasteboots-lift-slots` with
+the Aeneas toolchain installed. It extracts `reserve_lift_slots` from
+`pcs/src/whir.rs`. The Lean theorem `lift_slots.reserve_exact` checks
+both outcomes for arbitrary machine words. The helper returns `None`
+exactly when the request exceeds the budget. On success it returns
+the exact natural-number difference. For a valid layout and one
+representative per previously seen group, `lift_slots.reserve_valid`
+proves that charging a new group succeeds and preserves the remaining
+budget formula. This step assumes the inputs represent that budget
+and the new group's size. The script checks the call site textually.
+The caller's error handling, group lookup and allocation remain outside
+the extracted proof.
+
+The Rust partition test compares all 168,421 layouts of zero through
+four tables over two roots with declared counts one through four and
+in-range slots against an independent sort-by-slot implementation.
+Separate cases exercise invalid slots and lengths. The SHAKE256-512
+test constructs descriptor and column bytes independently, including
+nonuniform row counts, permuted slots and both serialization buffer
+paths. These are regression checks. A proof that the Rust parser and
+loops implement the Lean definitions is still needed.
+
+The targeted Rust checks can be repeated from HasteBoots with
+`cargo test --locked -p pcs --lib whir::` and
+`cargo test --locked -p vfhe --test packed_whir_pbs`.
+
+### Checking the public dimensions and selected layouts
+
+`WhirCheckedAudit.verified` gives the same exceptional-set bound
+of `2^-80` for a Lean verifier that checks the four numerical limits
+and the selected table metadata. The theorem no longer asks the caller
+to supply proofs of those limits or a valid layout for every digest.
+It still uses the ideal shared oracle, typed stage specifications,
+registry, machines, payloads and a nonzero batch parameter.
+
+* `WhirPlanBudget.preflight_iff` proves that the public check is
+  equivalent to the primary command and equation bounds and both
+  plan bounds. For positive row count `r`, set `limit = 2^48 / r`
+  using integer division. Check `t ≤ limit` and compare `4 + extra`
+  to `(limit - t + 1) / queries`. The stage width equation supplies
+  the positive query count and relates this comparison to the degree.
+  A zero row count always satisfies the product bound. An accepted
+  layout still needs at least one table with positive row count.
+* `WhirCheckedAudit.run_eq` rejects a failed preflight with an empty
+  log. `WhirCheckedAudit.calls` bounds the full log including digest
+  completion by `2^47` entries.
+* `WhirTableInput.test_iff` relates the finite metadata test to
+  `Valid` and the row total. Empty table families reject immediately
+  after preflight. For nonempty families the machine is defined even
+  on malformed metadata using placeholder columns. The final screen
+  checks both sides at the returned parent's auxiliary digest.
+  `WhirInputAudit.accepted` proves an exact acceptance equivalence.
+  A malformed selected layout can never be released. No validity
+  condition is imposed on an unselected digest.
+* `WhirCheckedAudit.unchanged` compares the checked verifier with
+  `WhirFinishedAudit.verifier` on the corresponding parsed layouts.
+  When preflight and all layouts pass, their return values and full
+  observation lists agree in every oracle world, even on rejection.
+
+### Rust checks for stage and linear batching
+
+Both deferred LiftWHIR provers and both verifiers now use
+`deferred_lift_layouts` in `pcs/src/matrix_weighted/whir.rs`.
+The row count is the sum of physical row counts across tables, including
+tables missing from an individual stage. Dense layouts use the checked
+product of the table and row counts. Custom layouts go through
+`LiftRowLayout::new` to check row dimensions, indices and coverage.
+No bytes are added to the transcript.
+
+For each stage the adapter calls `lift_stage_fits` with that physical
+total, the canonical query count, the matrix width and the number of
+stages. All four dimensions must be positive. The check is equivalent to
+
+```text
+rows × ((queries × width − 1) + (stages − 1)) ≤ 2^48.
+```
+
+This also covers generic matrix widths below four. The Lean stage
+specialization uses `width = 4 + extra`. Checking every stage can reject
+a configuration even if one selected stage fits. In `snarks/src/zk_aux.rs`
+the auxiliary prover and verifier also check that the number of recorded
+linear identities is at most `2^48`. The extra anchor contributes degree
+zero. These changes can reject oversized configurations and malformed
+custom layouts previously passed to the deferred adapter.
+
+The matrix adapter canonicalizes each shared query list once per stage
+or multi-root batch. It still checks each table's response count and
+width. The blinded prover also checks that the real and masked stages
+agree on their ordered queries and virtual NTT size. If the query
+representations differ, it compares the canonical forms. Mismatched
+stages now fail before allocating masks. Validation order can change
+which error is reported for invalid inputs.
+
+From FormalProof4FHE, run `scripts/check-hasteboots-lift-budget`.
+It extracts the Rust arithmetic helpers, the query mapping and budget
+loops, physical row loop, row layout structure, Goldilocks
+conversion helpers, allocation block builders, shape scans, offset loops and
+auxiliary cursor with Charon and Aeneas.
+The proofs are in
+`interop/aeneas/calibrated-statement/LiftBudgetProof.lean.in`,
+`LiftCanonicalProof.lean.in`, `LiftPositionsProof.lean.in`,
+`LiftCursorProof.lean.in`, `LiftOtpSequenceProof.lean.in`,
+`LiftBlockProof.lean.in`, `LiftShapeScan.lean.in`,
+`LiftRegistrationProof.lean.in` and `LiftCheckedOffsets.lean.in` in the
+same directory.
+
+* `map_exact` covers the extracted mapping loop, including early exit
+  on a callback error. `map_success` relates every output to its input
+  at the same position. `ordered_counts` applies this to both levels
+  of the adapter, preserving the list of query counts even for repeated
+  queries and stages of different lengths.
+* `scalar_exact` and `norm_value` cover every 64-bit input. The result
+  is below the Goldilocks modulus and represents the same field value.
+  `entries_exact` lifts this conversion to a whole slice in order.
+  `pair_exact` checks both selector matrices against the native shape
+  predicate, including zero width and overflow of the squared width.
+* `query_exact` characterizes both errors and success for one query.
+  `stages_ok` relates each successful stage, query and matrix pair
+  to its original position. `responses_ok` checks the response count,
+  row widths and each converted row on success.
+* `read_normalized` and `read_both` prove that the native matrix
+  and pair readers return the same result before and after conversion,
+  including failure. `query_meaning` ties this equality to successful
+  execution of the modeled query callback.
+* `cost_exact` covers all machine inputs. `stages_exact` proves that
+  the Rust loop on a slice of query vectors returns the same result
+  as the Lean list check. This includes the first failed check and
+  the empty slice. The enclosing Rust adapter rejects an empty slice
+  before calling the loop. For matching inputs, `all_stages_exact`
+  characterizes success by a positive row count and the product
+  bound for every part of the registered stage book.
+* `dense_exact` and `total_exact` prove that each row total returns
+  the exact natural number when it fits in a machine word, and
+  `None` on overflow. `layout_total` derives equality with the
+  registered row count from the individual table sizes. On a 64-bit
+  target, `layout_complete` proves that a matching layout satisfying
+  the selected plan bound cannot overflow this computation.
+* `registered_of_layout` and `preflight_of_loops` connect the
+  extracted computations to Lean preflight. They use the physical
+  sizes per table, matrix width and lengths of the canonical query
+  vectors. The cast to `u64` preserves these sizes on both 32-bit
+  and 64-bit targets.
+* `input_registered` derives the canonical query dimensions from
+  the original stage shapes on successful conversion. On a 64-bit
+  target, `input_budget_iff` combines this with row counting and
+  proves that the row and stage budget checks pass exactly for a
+  positive registered row count with every stage in budget.
+* `Accepted.query_at` identifies the low-variable prefix of each
+  canonical query by stage and query index. `Accepted.query_read`
+  proves that each selector in the constructed stage query has the
+  same field matrix as the canonical reader. The construction uses
+  a nonempty stage list, successful conversion, width at least four,
+  a valid lift split and a low-variable cube of at most `2^18` lanes.
+  It derives the query counts, polynomial degrees and stage count.
+* Both deferred verifiers call `stage_positions` for each stage before
+  processing its responses. The lookup now uses `queried_pos[s][u]`
+  for stage `s` and table `u`. The prover retains its table-first
+  lookup. Invalid indices can now be reported before a malformed
+  response in an earlier stage.
+* `slots_total` covers both rejection and success. `slots_iff` proves
+  that the lookup succeeds exactly for nonempty lists of distinct,
+  in-range indices. `position_map_iff` lifts this criterion to every
+  stage in the input slice. The caller checks that the slice itself
+  is nonempty. `slots_success` proves that the result has one slot per
+  table. A slot contains position `j` exactly when the stage requests
+  that table at `j`. `Routes.indexed` uses the extracted mapping
+  loop over the original stages. `Routes.missing_order`
+  proves that traversing the absent slots in table-first order yields
+  the missing claims in the order used by the wire reader.
+* `Instance` uses the same dense or custom physical sizes for the row
+  scan and the table metadata reader. The ordered table indices
+  determine the row lengths and the missing claims, with tables
+  outermost and stages innermost. `Instance.cells_exact` and
+  `Instance.cross_exact` prove that these lengths fit the 64-bit
+  wire representation on successful checks.
+* `Routes.route_at` maps a global physical row to its table and
+  local row. `lookup_pos` identifies the requested table position.
+  `pair_distinct` and `pair_rank` identify each missing table-stage
+  pair by its unique vector index. `Routes.pair_length` derives the
+  64-bit bound from the length of the actual cross-block vector.
+  The reader uses successful row and stage scans. It no longer
+  needs a separate positivity hypothesis for every table.
+  The verifier still checks table validity on acceptance.
+* Both auxiliary allocators call `reserve_aux`. `reserve_exact` covers
+  all machine inputs, including arithmetic overflow and capacity
+  rejection. Either error leaves the cursor unchanged. For the
+  audited profile with 32,768 cells, 106 initial queries and extension
+  degree four, `calibrated_limit` derives the usable limit of 32,264
+  from the Rust tail and blinding-slot functions.
+* `trace_shape` characterizes a successful sequence of translated
+  allocations on the modeled requests by its capacity check and
+  final cursor. `issued_row`, `issued_cross` and `issued_mask`
+  locate the individual calls returning the offsets used by
+  `WhirStageOffsets.reader`.
+* The blinded LiftWHIR verifier passes the actual masked vectors to
+  `checked_lift_offsets`. This extracted Rust function checks the stage
+  count, constructs the row blocks, checks the row lengths, constructs
+  the cross blocks and checks the cross lengths. Only then does it
+  call `lift_otp_offsets` once, with
+  one block per queried table in stage order, one block per missing
+  pair in table-first order and a final mask request. Each block
+  specifies the request count and length. The verifier stores the
+  returned offsets for later use.
+* `CheckedLift.classify` covers any allocator in the extracted interface.
+  A block construction or shape error returns the incoming allocator
+  state unchanged. `success` and `allocation_error` characterize both
+  results after validation. The outgoing state is the one returned by
+  the allocation loop even if a reservation fails. Earlier reservations
+  remain in effect. The Rust test
+  `checked_lift_offsets_validate_before_reserving` checks invalid plans
+  and forces a failure at each reservation in a small valid plan.
+* `ShapeScan.visit` proves that an indexed scan of equal-length slices
+  returns the first mismatch or the success value after the last entry.
+  It accounts for both bounds checks and the checked increment.
+  `cells`, `tables`, `rows` and `crosses` apply it to the four extracted
+  loops. The row scan distinguishes mismatches in stage count, table
+  count, query count and cell count. The cross scan checks the number
+  of missing claims and the physical row count of each claim.
+  `rows_iff` and `cross_iff` prove equivalence with the corresponding
+  nested list checks for arbitrary payloads, including empty lists.
+* `Blocks.rows` and `Blocks.crosses` characterize successful runs
+  of the four extracted block builders. `Routes.rows_eq` derives
+  each request count from canonical queries and its length from
+  checked multiplication in claim order. `Routes.cross_eq` uses
+  the position vectors to recover missing pairs in table-first
+  order. These proofs cover custom layouts and the dense layout
+  modeled in Lean. They do not establish that every input succeeds.
+  Invalid row or cross plans now return a block construction error
+  before allocation.
+* `Otp.sequence` checks all three extracted allocation loops against
+  the translated cursor callback. It proves that the nested output
+  lengths match the block counts and that the flattened offsets
+  follow the successful calls in order. `Otp.plan` identifies the
+  block expansion with `WhirStageOffsets.requests` for the 64-bit
+  quartic profile. `Routes.Replay.allocated` derives execution on
+  this plan from successful construction and allocation on the
+  returned blocks. `Routes.Replay.reserved` derives the trace.
+  `Otp.indexed` proves equality of the nested return values with
+  `rowStart` at each stage, table position and query, and with
+  `crossStart` at each missing vector and row. `Instance.offsets`
+  includes both array equalities, the flattened offset sequence
+  and the final mask position in the report.
+* `Instance.exact_shape` holds before the transcript and table tests.
+  `Instance.preflight` derives the two plan bounds from the extracted
+  guards without independent dimension equalities.
+* `WhirVirtualNTT.Plan` specifies polynomial sizes and the GKR stage
+  position. The script reads these fields from the masked stage
+  literals in the two canonical builders and checks that the real
+  stages use the same tags. It generates `role0Plan` with six stages
+  and `role2Plan` with seven. Their zero-based GKR positions are 3
+  and 5 respectively. Lean checks both positions and derives the
+  identity transform from each direct tag. The reader takes its
+  selected position and weight functions from this plan.
+* `WhirVirtualNTT` proves both inverse identities at field level,
+  including the native bit-reversed order. Scaling the first entry
+  by N and the reversed tail by -N in each of the four coordinates
+  yields the transpose. `Instance.virtual_dot` proves the dot product
+  identity for every block of a virtual stage using the scalar
+  Goldilocks forward kernel and a table in a reachable cache.
+  The theorem requires the matching power-of-two tag and input length.
+  The total Lean function uses zero outside its supported parameters.
+  This convention makes no claim about Rust error handling.
+* `NativeGoldNttInverse` models the scalar inverse on functional buffers.
+  It reads the stored inverse twiddles and normalization constant from
+  the constructed plan. `word_reverse` connects the plan's 64-bit
+  reversal and shift to the recursive forward-kernel permutation.
+  `reciprocal` uses the complementary write index to show that each
+  inverse lookup cancels the forward multiplier. `cancel_stage`
+  accounts for the factor of two in each butterfly. The breadth-first
+  and depth-first proofs cover the 1024-element cutoff and both
+  recursive halves. The proof of `inverse_exact` constructs a forward
+  preimage for arbitrary weights and cancels all factors with
+  `plan.nInverse`. `canonical_input` also covers input u64 reduction.
+* `NativeGoldSimdInverse` checks both AVX2 and AVX-512 inverse
+  kernels against this scalar model. The inverse butterfly multiplies
+  the difference by its twiddle. The stages visit increasing strides
+  and halve the twiddle offset before each read. Above 1024 words
+  the recursive halves run before the final butterfly stage.
+  `stage_layout` bounds the initial cursor, the two data slots and
+  the inverse twiddle slot. `stored_words` and `scale_word` identify
+  the raw inverse array and normalization factor in the constructed
+  table. The Goldilocks wrapper uses scalar normalization after both
+  vector paths. `run_exact` gives equality of the output words.
+  `inverse_words_match_odd_root_interpolation` tests every coefficient
+  at sizes 16, 32, 512, 1024, 2048 and 4096. It starts from arbitrary
+  evaluation words and uses direct interpolation with u128 arithmetic.
+* `Instance.virtual_inverse` connects both scalar weight paths to the
+  installed reader for each tagged block and reachable cached table.
+  The functional models describe a direct formula and symmetric swaps
+  with a separate midpoint update. Both give `WhirVirtualNTT.lane`.
+* Both Rust paths call `transpose_lane` after the native inverse.
+  The extension path reuses one scratch lane for all four coordinates.
+  `LiftTranspose.lean.in` checks the extracted loop for every nonempty
+  slice and total multiplication callback. `Transpose.finish` tracks
+  the untouched interval and bounds both cursor updates. At the
+  midpoint both reads precede either write, so the stored result
+  contains one scale factor. `Transpose.gold_lane` specializes this
+  to the Solinas multiplication model and proves equality with
+  `WhirVirtualNTT.lane` given the scalar inverse model's output.
+* The Rust transpose uses lazy Goldilocks products. The lift checker
+  runs `GoldArithmeticProof.lean.in` on the working tree's scalar
+  operations and extracts the scale conversion from `From<usize>`.
+  On a 64-bit target, `Transpose.finish64_exact` checks scaling,
+  negation and reversal on every raw word of a nonempty lane of
+  the specified length. `Transpose.lazy_lane` identifies the result
+  with `WhirVirtualNTT.lane` when the input agrees with the scalar
+  inverse in the field. The theorem permits different stored words
+  for the same field element. The Rust regression compares these
+  results with independent 128-bit modular reduction at the modulus,
+  the largest u64 and other boundary values.
+* The arithmetic extraction uses the portable carry correction.
+  `gold_arithmetic.carry_exact` proves that a bit-vector model of
+  the x86-64 ADD and 32-bit SBB sequence gives the same correction.
+  Source checks guard the assembly and field trait bindings. The
+  proof assumes the modeled instruction semantics and register
+  behavior. Compiled code remains outside this extraction.
+* The 64-bit concrete table now requires `TransparentWrapper<u64>`.
+  Goldilocks derives it on its transparent u64 representation.
+  The forward, inverse and monomial operations use the checked
+  bytemuck slice interface. Forward and inverse share the extracted
+  `canonicalize_chunk` with packed tables. `Transpose.kernel_input`
+  proves exact equality of the resulting raw words with the canonical
+  encoding of the input field elements.
+* In `LiftInversePipeline.lean.in`, `Transpose.Kernel` specifies the
+  effect of `inv` followed by `normalize` on canonical inputs.
+  `scalar_output` discharges this interface for the functional scalar
+  model. `scalar_pipeline` composes the extracted canonicalization and
+  lazy transpose with that model, given a constructed table, matching
+  length and 64-bit target. `extension_pipeline` proves the transpose
+  after recombining four coordinate lanes. It assumes the input lanes
+  represent the extension coordinates and uses the same kernel
+  interface.
+* `LiftCoordinates.lean.in` discharges that coordinate premise for
+  packed rows of four raw words. The forward and transpose paths both
+  call `ntt_coordinates`, which gathers one coordinate, transforms it
+  and writes it back. The checker extracts the shared `copy_coordinate`
+  loop. `Coordinates.sweep_prefix` proves that arbitrary initial
+  scratch contents are overwritten and that each writeback leaves
+  unprocessed coordinates intact. `Coordinates.packed_pipeline`
+  derives the transpose of the decoded rows under the kernel interface.
+  `Coordinates.scalar_coordinates` supplies the scalar model for that
+  interface.
+* `LiftCoordinateDriver.lean.in` connects the extracted driver to that
+  model. `Coordinates.extracted_eq` checks the outer loop and both
+  copy callbacks against the four-step sweep for any lane transform.
+  `Coordinates.allocated` derives the scratch length and initial words
+  from the driver's allocation. `Coordinates.driver` gives the
+  transpose under the kernel interface and `Coordinates.scalar_driver`
+  instantiates it with the scalar model. `Transpose.simd_output`
+  discharges the kernel interface for both vector models, and
+  `Coordinates.simd_driver` supplies them to the extracted driver.
+* `LiftSimdAdjoint.lean.in` ties the forward and inverse models to
+  the registered verifier. For one full block with a matching tag,
+  a reachable cached table and a 64-bit target, `Instance.virtual_simd`
+  identifies the decoded driver output with the installed transpose.
+  For every coefficient row of that length, its inner product with
+  this output equals the inner product of the forward transform with
+  the input weights. The forward and inverse backends can be chosen
+  independently. Both use stored words from the same plan.
+* The checker extracts the binomial field's fixed-size array and the
+  three members of the extension trait used by the driver. It drops
+  unused trait bounds. `Coordinates.degree` verifies the degree for
+  the four-word specialization. `read_component` checks the slice
+  access for every valid index. `write_component` proves that updating
+  the array replaces exactly the selected raw word. The driver proof
+  uses these extracted methods on `BinomialExtensionField U64 4`.
+  Source checks guard the GoldilocksExtension4 type alias and the
+  forwarding adapter from Rust closures to `LaneTransform`. The CPU
+  dispatch, intrinsics, physical in-place memory operations and
+  bytemuck implementation remain outside the proof.
+* `WhirNttBlocks.execute_block` proves that each completed chunk
+  update preserves every other block in the current buffer.
+  `Instance.virtual_dispatch` proves rejection of incomplete chunks
+  and equality to the registered weights for both paths given a
+  matching power-of-two tag and reachable table. Below 4096 elements
+  the schedule is sequential. At and above 4096 the theorem permits
+  any permutation of the complete block indices.
+* `LiftWeightBlocks.lean.in` derives that permutation for a model
+  of Rayon's indexed split tree. Each internal node halves the
+  chunk count. Its choices interleave the two child completion
+  lists while preserving each child's order. `jobs_perm` proves
+  that no block is duplicated or dropped, including uneven splits.
+  The serial path visits the range in order. `run_exact` reads
+  each slice from the current raw buffer, calls the transform
+  and writes back only that slice. `reject` stops an incomplete
+  buffer before any transform.
+* `WeightBlocks.registered` starts with the registered stage
+  geometry, a matching virtual tag and a reachable cache. It
+  supplies a table through the modeled initialization path,
+  even on a cache miss. For a 64-bit target and whole blocks,
+  the packed coordinate driver and four independently scheduled
+  base-field pipelines agree at every output index. The decoded
+  output equals the installed transpose. The forward inner-product
+  identity holds on each block for arbitrary coefficient words.
+  `WeightBlocks.independent` proves equality of the raw result for
+  any two split trees and any two per-block AVX2 or AVX-512 choices.
+  This holds separately for packed rows and for each base lane,
+  including empty inputs and rejection of incomplete chunks.
+  The model uses the extracted coordinate and transpose code with
+  the functional SIMD kernels. Rust and Rayon must implement the
+  modeled disjoint slice accesses and successfully finish their work.
+  The checker guards Rayon's slice producer and fallible reduction
+  sources for review.
+* Both weight paths call `weight_block_plan` before table initialization.
+  The extension path reuses its logarithm across all chunks.
+  `LiftWeightPlan.lean.in` proves the extracted Rust helper's result for
+  every pair of machine sizes, including zero and the largest power of
+  two. `reject_checked` returns before the model runs any transform on
+  a zero size, non-power of two or partial block. `dispatch_power`
+  connects the returned logarithm and parallel flag to the schedule
+  above. `stage_complete` derives divisibility from the registered
+  geometry for a row of length `2^low * width`. `registered_checked`
+  then gives the packed and base-field identities for that row.
+  The caller still has to supply the matching stage tag and row length.
+  The checker pins the Rust wrappers for review. The wrapper control
+  flow and Rayon execution remain modeled.
+* For the base-field path, `LiftQueryLane.lean.in` extracts the
+  per-lane builder through Aeneas. `QueryLane.build_exact` proves
+  the allocation length, unit-vector initialization, reverse order
+  of query pairs, doubling of the active prefix and buffer swaps.
+  The output is a right fold over the pairs with zero padding up
+  to the full logical row length. The proof covers shorter queries
+  and an empty query. It uses the registered bound of at most
+  `2^18` words per row.
+  `QueryLane.registered_lane` feeds that buffer into the checked
+  base-field dispatch and proves each output block equals the
+  table's field transpose. It needs the registered depth and tag,
+  a lane below the width and a query no longer than the depth.
+  `QueryLane.Implements` requires the arithmetic callback to
+  overwrite the doubled prefix with the specified expansion,
+  independently of the previous scratch contents.
+* `LiftQueryRows.lean.in` discharges that callback condition for
+  a sequence of selected kernels. `dense_exact` proves that
+  `query_dot_pair` evaluates both row-by-column products using
+  the extracted Goldilocks multiply and add reductions. It needs
+  two square matrices with the row's width. `scalar_exact` gives
+  the two scaled words. `inner` and `outer` verify the extracted
+  `expand_query_rows` loops, including row boundaries, the two
+  output positions and independence from old scratch contents.
+  `registered_rows` composes these results with the extracted lane
+  builder and the checked base transpose.
+  The proof represents a zero fill by a replicated list.
+* `LiftQuerySelect.lean.in` verifies the extracted row scan and
+  matrix-pair selector for positive width and two square matrices.
+  `diagonal_exact` checks the entire scalar-identity condition in
+  the Goldilocks field, including noncanonical input words.
+  `select_exact` chooses dense multiplication as soon as either
+  matrix fails the test. It chooses zero fill only if both scalars
+  are zero. The base builder stores one selected kernel per pair
+  before launching the lanes, sharing the decisions across lanes.
+  `fold_same` proves that the full sequence of optimized expansions
+  agrees with dense multiplication after decoding the words.
+  `registered_pairs` connects the ordered map of extracted selectors,
+  the padded lane and the checked transpose for each lane index.
+  The Rust iterator collection, closure bindings, slice fill
+  implementation and outer Rayon collection remain source review
+  boundaries.
+* The extension builder now uses the same `query_kernel` selector.
+  `LiftExtensionRows.lean.in` verifies the extracted `extension_work`
+  branch decisions and `extension_side_into` loops. Both zero checks
+  happen before chunk processing. The dense branch requests parallel
+  execution at 1024 cells and the scalar branch at 2048 cells.
+  `dispatch_exact` proves both side results for a complete input
+  row and two output slices of the registered width, independently
+  of their previous contents. Each of the four Goldilocks coordinates
+  equals the corresponding row-by-column product. `bulk_zero` covers
+  the separate whole-buffer fill for two zero matrices.
+  `arithmetic` checks coordinate addition and scaling against the
+  extracted Goldilocks reductions. The checker pins the Rust binomial
+  operations and wrapper for review. The proof still relies on the
+  wrapper and iterators supplying the intended disjoint row slices,
+  the binding of the coordinate operations and the surrounding
+  batched query accumulation.
+
+Run `cargo test --locked -p pcs --lib whir::tests` in HasteBoots to
+compare the Rust paths on all four coordinates and check the adjoint
+identity per block. The cases cross both the recursion cutoff and
+the 4096-element parallel dispatch threshold. They also check that
+invalid sizes and incomplete chunks leave both inputs untouched.
+The extension-row regression compares scalar, dense, mixed and
+all-zero pairs against direct multiplication on both sides of the
+1024- and 2048-cell cutoffs.
+The scratch regression checks the degree-three and degree-four
+extensions with lazy words and a distinct rotation per coordinate.
+Run `cargo test --locked -p algebra --lib goldilocks_ntt` to check
+raw forward and inverse outputs on lazy inputs, allocation reuse and
+the three monomial operations against full transforms.
+
+### Final weights on the remaining Boolean cube
+
+`Instance.combined_cube` proves that combining the clipped stage
+outputs with successive powers of beta gives exactly the first
+`2^m` entries of the folded, compressed weights of the registered
+packet. It works for arbitrary challenges and decoded row and cross
+payloads. The proof uses no random-oracle assumption.
+
+* `WhirFinalCube.compressed` identifies the expanded rows with the
+  registered query weights at every flat address. The exponent for
+  lane j of query a is `a * width + j`. Rows outside the logical
+  table are zero.
+* For a virtual stage with enough challenges, `adjoint_fold`
+  exchanges the transpose on the weights for a single forward NTT
+  on the equality vector. `forward_eq` proves this forward pass
+  using four scalar transforms. `contract` folds adjacent cells
+  through the low matrix pairs. `finish_eq` handles the rest of the
+  challenge prefix and expansion over the remaining Boolean suffix.
+  Direct stages start from the lane equality vector. `scale_eq`
+  derives the blinding factor for challenges beyond the logical row.
+* For shorter challenge lists, `shared_eq` derives a common prefix
+  from the minimum pairwise match length against the first query.
+  `flat_eq` proves that expanding this prefix once after summing the
+  suffixes preserves the weights. `fallback` proves the repeated
+  adjacent-pair folds and buffer truncation.
+
+The theorem requires the power-of-two width, matching stage tags,
+successful table construction for virtual stages and a block size
+between the width and the logical row length. Without blinding the
+challenge count must fit the active row. The functional model packs
+the fallback input at size `2^(m + alphas.length)`. The main verifier
+proof fixes this exponent at 18. Matching the Rust caller's total
+variable count to this profile remains open.
+
+Run `cargo test --locked -p pcs --lib matrix_weighted::whir::tests`.
+The final-cube test compares every fold depth with a fully materialized
+weight vector at widths 4 and 8, with and without blinding, for
+direct stages and three virtual block sizes.
+
+The proof script checks the locked `concrete-ntt` revision and
+SHA-256 digests of the u64 inverse wrapper, virtual transpose paths,
+final-cube evaluator and its arithmetic helpers. These checks detect
+source changes, including formatting changes. Review changed bodies
+against the Lean models before updating `check_inverse_sources`.
+These functions are modeled by hand.
+
+### Byte readers for the blinded stage frames
+
+`WhirStageWire.read_concat` computes a child's byte offset by summing
+the encoded widths of the preceding children. The public shape
+determines these widths, including the length headers. Base values
+use eight little-endian bytes. Quartic values use a sequence of four
+base values. The veil reader splits a pair at its first child's width.
+
+`parsePayload_iff` and `parseFrame_iff` characterize successful reads
+by exact equality with the canonical encoding. This includes every
+nested length, the frame kind, label, both outer lengths and the lack
+of trailing data. Canonical encoding here concerns bytes. A raw field
+word can still exceed the Goldilocks modulus. The internal replay
+function `decode` reads a payload suffix and returns the codec's zero
+value on malformed payloads. Use `parseFrame` to validate a whole frame.
+
+`WhirStageReader.parseStages_sampled` recovers both complete frames
+from a sampled transcript. `checkedPacket` proves that successful
+frame reads determine the packet even without sampling hypotheses.
+Only the two slices are checked. This operation does not validate the
+surrounding transcript or the random challenges.
+
+`LayoutCheck.exact_check` characterizes success of the extracted
+`check_lift_layouts` on canonical stages. Both dimensions must be
+positive. Custom tables must match the declared count and every
+logical row count. The physical total must fit in a machine word and
+every stage must pass the budget check. The equivalence covers dense
+and custom inputs, including overflow. `LiftCall.ready` and
+`LiftCall.count` recover the budget and table count from that return.
+
+After the budget check Rust validates each custom map and borrows the
+same slice. This avoids cloning row maps. The extracted bitmap loop
+maintains a bit for each physical index used in the logical prefix.
+`RowMap.mark` proves the exact bitmap contents or an out-of-range
+index. `RowMap.exact_check` characterizes success on the whole slice.
+Physical counts must be positive and fit the logical length, every
+index must be in range and every stored row must occur. Repeated
+indices and zero rows are allowed.
+
+`LayoutCheck.admission` combines both checks in the extracted
+`admit_lift_layouts`. `LiftCall.maps` gives validity and the logical
+length of every table, including the modeled dense case.
+`LiftCall.expanded` proves that two tables expand to the same logical
+rows exactly when they agree at all stored indices.
+
+`LiftCopyProof.lean.in` verifies the extracted `lift_read`, `lift_write`,
+`lift_extract` and `lift_expand` functions on flat slices. A write
+replaces one whole block and preserves every other block. The write
+bitmap prevents overwriting earlier rows during extraction.
+`RowCopy.extract_iff` characterizes successful extraction of a specified
+physical table by its length and agreement with every logical block.
+`LiftCall.unpack` proves that expanding a successful extraction gives
+back the input. `LiftCall.pack` proves that expanding and then extracting
+returns the physical table when its length is correct and the logical
+length times the width fits in a machine word. Both include width zero.
+
+`LiftGoldRows.lean.in` connects the generic proof to raw Goldilocks
+words. The extraction includes the Rust canonical representative,
+equality, zero and zero-test methods and both row comparison loops.
+The script exposes the two methods from `Zero` on the reduced `Field`
+interface and checks the wrapper arguments and modulus alias.
+`GoldRows.extraction` proves that interpreting the raw result in the
+field gives exactly the generic result, including the error variant.
+It covers every u64 input, including noncanonical representatives.
+
+The direction of the round trip matters. `LiftCall.gold_unpack`
+recovers the logical table as field values. For example, a row omitted
+as zero may contain the modulus, and expansion writes zero. Repeated
+rows may also use different words for the same values.
+`LiftCall.gold_pack` recovers every original physical word exactly
+after expansion and extraction, under the same size bounds as
+`LiftCall.pack`. The Rust regression checks that the first occurrence
+survives even when a later row uses different representatives. These
+proofs concern the translated operations. Compiler trait resolution,
+allocation and serialization remain outside this extraction.
+
+`LiftRepresentatives.lean.in` verifies the lookup shared by blinded
+and ordinary deferred provers. For an admitted layout,
+`Representatives.build` returns one index per physical row. Each
+index is the earliest logical occurrence and cannot be the unset
+sentinel. `Representatives.copied` proves that successful extraction
+copies that occurrence exactly, even when later duplicates compare
+equal with different raw words. `LiftCall.representative` verifies
+the source slice and its bounds. For a successful direct packing
+of the same table, `LiftCall.gold_source` identifies the slice with
+the raw stored block.
+
+For padded widths, `LiftPadding.lean.in` verifies the per-cell copy
+in `lift_pad_cells`. `LiftCall.gold_padded_source` links the logical
+slice to the stored block when the input cell count is the number
+of logical rows times the cells per row. Given successful padding
+and extraction, each active lane contains its source word and every
+additional lane is zero. The proof derives the padded row width
+from the returned lengths.
+
+Owned layout commitments use the extracted `canonicalize_chunk` for
+both serial and parallel normalization. `LiftCanonicalChunk.lean.in`
+proves that running this loop on any slice succeeds and gives the
+wordwise Goldilocks normalization. `chunks_exact` composes the result
+for any ordered partition. `owned_borrowed` proves equality of the
+resulting raw word vector with the borrowed `canonical_entries`
+output, assuming the chunks cover the original slice in order and
+their results occupy the corresponding locations. The checker guards
+the dispatch to the loop. Rayon partitioning and writeback remain
+outside the extraction. The algebra regression exercises lazy words
+around the 4096-word chunk size and 16384-word parallel threshold,
+including partial final chunks and allocation reuse.
+
+Both borrowed and owned layout commitments pass a canonical table
+by value to `prepare_lift_input`. The extracted function returns
+the table together with its physical evaluation buffer. In
+`LiftRetained.lean.in`, `Retained.prepared` characterizes successful
+direct and padded preparation and `Retained.lengths` proves table
+identity and buffer dimensions. For an admitted layout, given the
+accepted table width and power-of-two cell and row counts,
+`LiftCall.retained_count` and `LiftCall.retained_source` connect
+successful preparation to the reader. Each physical row contains
+the active words of the earliest corresponding logical row of the
+returned table, with zeroes in any extra lanes.
+
+After preparation, `lift_commit_group_retaining` keeps each owner
+paired with its buffer through group encoding. `commit_lift_inputs`
+consumes the resulting pairs directly. Both single and grouped
+commitments use `finish_lift_slot` and the matrix layer uses
+`wrap_lift_slot`. The checker extracts both constructors.
+
+`LiftSlotState.lean.in` proves the exact acceptance condition for
+each slot given a total root callback. The index must be below the
+group size, the group size must fit u32, both dimensions must be
+positive and their product must equal the buffer length without
+overflow. `SlotState.handoff` shows that successful preparation
+and construction with the same row width preserve the table, raw
+evaluations, physical row count, tree handle, supplied tails and
+both contexts. The commitment and state contain the same callback
+result with the exact group index and size. `SlotState.opening_source`
+relates the wrapped table to the retained physical block, including
+padding and the earliest logical occurrence.
+
+For grouped commitments, `plan_lift_group` traverses the input buffers
+in order. `GroupPlan.plan_exact` in `LiftGroupPlan.lean.in` proves
+the result of this extracted Rust loop. The width must be nonzero,
+each buffer length must be positive and divisible by that width,
+each height must fit the configured row limit and their sum must
+fit in a machine word. On success, the ranges start at successive
+prefix sums of the heights. The flattened map lists each group
+index with its physical rows in order. The caller handles the empty
+and singleton cases before invoking this planner.
+
+`GroupPlan.table_masks` uses a successful plan for an arbitrary
+table, including when the preceding tables have different heights.
+It connects the actual range entry and corresponding row map slice
+to the mask move, given a flat buffer containing correctly sized
+masks at the expected position. The Rust regression uses heights
+3, 1 and 2, plus malformed second tables. A seeded commitment
+regression covers heights (3), (3, 1, 2), (3, 13), (1, 16) and
+(3, 16, 2). It reconstructs all 128 mask words for each global row
+in masked mode and checks for empty tails in unmasked mode. Both
+modes check the next RNG word and compare every commitment root
+from the SHAKE backend against a scalar SHAKE wrapper that always
+uses the fallback. These groups straddle the 16-row batch threshold.
+Use of the streaming path also depends on backend support.
+
+Within the planner, `append_lift_rows` records the current row
+map length before appending the physical rows of one table. After
+encoding, `take_lift_tails` uses that offset and row count to move
+the corresponding masks into the state. It checks the range before
+moving any masks and checks each width as it moves. A width error
+aborts the commitment and discards the partially consumed buffer.
+
+`LiftTailPartition.lean.in` proves that the extracted row builder
+preserves the prior entries and appends exactly the pairs
+`(group, 0)` through `(group, rows - 1)` in order for a nonempty
+table with room in the map. `TailPartition.aligned` relates the
+returned range to the mask move. Given an encoded buffer with a
+prefix as long as the prior map, one correctly sized mask per new
+row and any suffix, the result contains those masks in order.
+The prefix and suffix are unchanged and the moved slots are empty.
+`TailPartition.partition` also covers malformed widths within an
+in-bounds range. `TailPartition.disabled` proves that zero masking
+width accepts exactly an empty flat buffer. The regression uses
+unequal group members and consumes the second range first.
+
+`Assembly.group` in `LiftAssembly.lean.in` proves the outputs of
+the extracted `assemble_lift_group` loop using the extracted
+`finish_lift_slot` constructor. The theorem takes a positive row
+width, a group size that fits u32 and an ordered list of slots
+with matching evaluation lengths, consecutive physical ranges and
+correctly sized masks. The input vector, range plan and flat masks
+must be the corresponding projections of that list. With masking
+disabled the flat vector and every slot's mask vector are empty.
+The proof tracks the consumed mask prefix and both output lengths
+through each iteration. The resulting commitments and retained
+states match the slot list in order, including each owner, buffer,
+mask block, shared tree, group tag and bound root. The checker
+guards the Rust closure binding at the call site.
+
+`Assembly.planned_group` derives the ordered slots and all three
+projections from a successful `plan_lift_group` on the same input
+vector. It requires the group size to fit u32. For positive masking
+width it needs one mask vector per planned physical row, each of
+that width. For zero width it needs an empty flat buffer. It
+derives the row counts, offsets, slot indices, evaluation lengths
+and per-table mask partitions without a separate layout premise.
+
+The Rust regression `lift_assembly_orders_slots_and_stops_at_first_error`
+checks both masking modes and callback counts for a mismatched
+plan length, missing masks and a rejected slot. The group theorem
+covers well-formed inputs.
+
+For masked groups the streaming and fallback paths both use
+`place_lift_batch`. The fallback reuses the flat mask buffer
+already allocated for streaming. `LiftBatchPlacement.lean.in`
+proves that the extracted helper returns the codewords in order
+and replaces exactly the corresponding interval of masks.
+`BatchPlacement.same_as_full` shows that consecutive batches of
+any sizes give the same codeword list and mask buffer as one
+full batch, given the same ordered pairs and a buffer of the
+correct length. `BatchPlacement.scheduled_table` combines this
+placement with the group planner and mask move. A table can span
+multiple batches. Its masks come from the second components of
+the encoded rows for that table, assuming each has the requested
+width. This theorem starts from the encoded pairs and makes no
+assumption about the initial contents of the flat buffer.
+
+`LiftBatchDriver.lean.in` checks the SHAKE backend's extracted
+`visit_hash_batches` loop and the LiftWHIR batch count and range
+functions. `BatchDriver.callback_order` proves that the loop has
+the same effect as visiting the ordered windows for any stateful
+callback. `range_exact` proves that each window is nonempty and
+within bounds. `cover` proves that concatenating them gives precisely
+the row indices from zero up to the total, excluding the total.
+This includes partial final batches and machine-word endpoints.
+`stream_equivalent` gives identical codewords and mask buffers to a
+single full batch when parallel collection returns the ordered
+encodings of each window. The caller checks guard the SHAKE closure
+that prepares a batch, feeds all hash groups and drops the batch.
+
+`LiftIndexedCollect.lean.in` models Rayon's indexed `Range<usize>`,
+map and Vec collection. Each fork divides the producer and the
+reserved output slice at the same midpoint. Each leaf records a
+checked write offset and mapped value per input. Reduction joins
+adjacent initialized regions, and collection checks the final count.
+`IndexedCollect.drive_exact` proves that every finite split tree
+produces consecutive write offsets and the mapped range in order.
+The left and right subtrees can have different shapes. The model
+uses element offsets and assumes the semantics of disjoint writes
+and ordered join results. It does not verify unsafe pointer operations,
+thread scheduling or the Rust allocator. The checker uses offline
+Cargo metadata and checks the resolved Rayon 1.12.0 sources for
+changes to the modeled path.
+
+`IndexedCollect.encoded_group` applies this result to independent
+split trees for the 16-row windows and the full fallback. For the
+same deterministic row encoder, both produce the same codewords
+and flat masks. In masked mode, successful extracted tail draws
+with room for the appended coefficients imply the required mask
+widths. In unmasked mode the flat mask vector stays empty.
+With a successful plan and a group size that fits u32, the theorem
+derives the input to `Assembly.planned_group` and its ordered outputs
+for a supplied tree and root function. It does not require a
+probability law for the seeds or a random oracle.
+
+Masked LiftWHIR commitments draw one 32-byte seed for each physical
+row in global row order before parallel encoding. The plain and lifted
+opening masks draw one such seed per extension component. This replaces
+the previous XOR of a public row index into a shared seed and avoids
+relying on the behavior of row generators under those related keys.
+The parent generator supplies 32 bytes per row or component, previously
+32 per operation. The seed buffer uses the same number of bytes.
+Deterministic test vectors and the position of the parent RNG after a
+masked operation can change. The verifier and wire format are unchanged.
+Unmasked commitments consume no seed bytes. Tests check the next RNG
+output against a reference after both masked and unmasked commitments.
+
+`LiftMaskDraws.lean.in` proves that the two extracted sampling loops
+replay a stateful callback in order, including its final state. Given
+room in the coefficient vector, `MaskDraws.retained` proves that a
+successful tail draw appends exactly the retained values and preserves
+the coefficient prefix. `MaskDraws.opening` combines a message and
+its tail into one consecutive sequence of draws. A field draw may
+consume multiple raw RNG outputs. The checker guards the Rust bindings
+to seed filling and field sampling. These draw-order theorems do not
+assert seed uniqueness, independence or cryptographic RNG security.
+
+For Goldilocks and BabyBear, `Field::random` uses the multiply-and-reject
+algorithm from the locked rand 0.9.5 uniform integer sampler. Its two
+candidate functions and retry loop are extracted from
+`algebra/src/random.rs`. For a word radix M and modulus p, the sampler
+multiplies a word by p and rejects when the low word is below M mod p.
+Otherwise it returns the high word. `LiftFieldDraw.lean.in` proves
+the machine arithmetic and counts the accepted preimages of every
+residue. There is one for Goldilocks and two for BabyBear.
+
+`FieldDraw.gold_uniform` and `FieldDraw.baby_uniform` give the exact
+probability of any residue event under independent uniform 64-bit
+and 32-bit words respectively. They use the limiting law of the
+unbounded rejection loop. `FieldDraw.prefix_run` connects a supported
+successful prefix of that model to the extracted loop given a callback
+supplying its recorded words, including rejected attempts. For
+successful candidates, `gold_value` and `baby_value` prove that
+the native field representations denote the accepted residue.
+This includes the extracted BabyBear Montgomery conversion.
+The bindings to the RNG and constructors are source checked.
+The probability result assumes ideal words and does not prove
+the behavior of `StdRng` or other field samplers.
+
+The algebra test `uniform_words` compares 65,536 outputs per field
+and the next RNG word with the previous sampler. It also forces two
+rejections followed by the maximum input word for each field and
+checks low products just below and exactly at the rejection threshold.
+
+Both binomial extension `random` entry points now call the base
+field's `Field::random` for each coordinate. Custom base fields that
+override this method can therefore change the sampled sequence.
+The `StandardUniform` path shares the fixed-array writer and keeps
+its own base distribution. The regression compares 1,024 samples
+from each `random` entry point and the next RNG word with the prior
+sampler for all nine exported Goldilocks and BabyBear extensions.
+
+In `LiftExtensionDraw.lean.in`, `ExtensionDraw.exact_draw` proves
+that the extracted writer agrees with `MaskDraws.replay` for any
+degree and stateful callback, including coordinate order, final
+state, failure and divergence. Under the independent product of
+the ideal base draw laws above, `gold_extension` and `baby_extension`
+give probability `|event| / p^D` for any event on the D coordinates.
+This accounts for BabyBear's Montgomery encoding. The argument
+needs no random oracle. It does not establish independence for a
+concrete RNG, uniformity of an arbitrary `StandardUniform` instance,
+or irreducibility of the extension polynomial.
+
+The slot constructor treats the tree and digest types as opaque.
+It takes the prepared pair and supplied metadata at its boundary.
+The FFT inside the row encoder, the correspondence between Rayon
+and the collection model, random generator behavior and the hash
+backends remain outside these theorems.
+
+Both Boolean evaluation-to-coefficient routines use the same
+`visit_monomial_stages` driver. For a row of length 2^k,
+`LiftMobius.lean.in` checks the extracted loop through all k doublings,
+including the last increment and the single-element case.
+`Mobius.stage_exact` derives the stage from the action on each
+aligned pair of half-chunks. The low lane is unchanged and the high
+lane subtracts its low partner. `Mobius.gold_stage` obtains this
+field relation from the extracted Goldilocks scalar subtraction
+or a model of the two unsigned AVX-512 masked corrections, including
+noncanonical representatives.
+
+For any two input rows agreeing strictly before position i, the
+output difference at i equals the input difference there.
+`Mobius.triangular` proves this invariant for the entire schedule.
+`Mobius.suffix_permutation` derives bijectivity on every suffix
+over a finite additive commutative group with the prefix held fixed.
+No triangular matrix or coefficients have to be supplied.
+`Mobius.uniform` connects this to the extracted driver. For any
+event on the output suffix, exactly as many input suffixes reach
+the event as there are elements in it. Thus a uniformly random
+suffix remains uniform for each fixed prefix. This argument uses
+no random oracle. It concerns randomness in the evaluations before
+the transform. The LiftWHIR masks appended afterwards are separate.
+
+The callback still has to read and write the indicated pairs.
+The checker pins both Rust loops, dispatch and SIMD code for review.
+It does not verify Rayon, vector loads and stores, or the hardware
+implementation of the intrinsics. The regression
+`monomial_stages_recover_evaluations` compares serial and parallel
+outputs and checks an independent scalar inverse at both parallel
+cutovers. The result about suffixes alone does not establish the
+FFT evaluations or the distribution of the original masks.
+
+The serial cyclic FFT reuses a buffer whose inactive suffix can
+contain arbitrary old field words. `LiftSparseFFT.lean.in` checks the
+extracted `fft_split_active` loop, range copies and zero fill. When
+the live prefix fits in the left half, the right half receives that
+prefix and explicit zeros. Otherwise only the overlap needs sums and
+differences. The rest of the right half copies the corresponding left
+lanes. The live count on the left becomes the minimum of the previous
+count and half the length. Its remaining words may still be stale.
+
+`SparseFFT.gold_ops` identifies the pair of words returned by the
+extracted scalar Goldilocks addition and subtraction. `gold_law`
+proves the field equations for those words. `SparseFFT.stage`
+proves that both resulting branches, interpreting
+the inactive left suffix as zeros, agree with `NTTButterfly.reduced`.
+`run_exact` composes the extracted splits in a model of the serial
+driver. Each step uses a negacyclic transform for the odd branch and
+recurses on the even branch with the squared root. It permits a
+fallback at any depth. `prepared` includes copying the original
+coefficients into arbitrary storage and gives polynomial evaluation
+at the bit-reversed powers of the primitive root. This covers an
+empty coefficient list and uses no random oracle.
+
+For Goldilocks, `LiftDomainRoot.lean.in` supplies the primitive-root
+premise. WHIR requests a candidate for log size `max(bits, 5)`.
+The extracted validator rejects zero bits and squares the candidate
+`max(bits, 5) + 1 - bits` times. It then squares the resulting root
+`bits - 1` times and tests for minus one. In odd characteristic the
+last test implies that squaring once more gives one and rules out
+every smaller order. `DomainRoot.previous_checks` proves equivalence
+to the former pair of power checks. Setup uses exactly
+`max(bits, 5)` squarings after the lookup for positive bit counts.
+
+`DomainRoot.gold_accepted` obtains the exact order from the successful
+Rust check for any candidate word. This uses extracted multiplication,
+negation and equality. A bad root provider can still cause setup to
+fail. The same squaring loop supplies every round generator.
+`generator` proves its order equals the initial size shifted right by
+the cumulative shift, provided that shift is at most the initial bit
+count. `gold_fft` and `round_fft` apply these results to the serial FFT
+model. They require an accepted setup root and the matching buffer
+size. A caller that overwrites the public parameters must establish
+these conditions again. The surrounding setup, bit count and shift
+calculation are guarded Rust source, outside the extraction.
+
+The Rust regression `checked_domain_root_matches_both_order_checks`
+compares the old and new tests on Goldilocks and BabyBear, including
+zero, one, minus one and candidates of smaller order. It also checks
+the squaring count. `round_generators_have_the_scheduled_order` tests
+the initial, intermediate and final domains for three schedules.
+
+The fallback uses radix-two decimation in frequency (DIF).
+`LiftDIFModel.lean.in` defines the recursive computation on the two
+halves. The even branch takes sums and the odd branch multiplies each
+difference by its twiddle before recursion. `DIF.twist` proves that
+this is equivalent to carrying the twiddle in the base of the
+reference transform. `SparseFFT.run` uses this recursion whenever
+the cached path stops.
+
+`LiftDIF.lean.in` checks the extracted table builder, lane loop and
+stage driver. `DIF.table` and `powers_value` establish the successive
+powers of the root. `lanes_exact` checks each table index
+`(base + j) * stride`, the two updated slices and their lengths.
+`stages` proves the order of the passes and that halving the length
+while doubling the stride preserves the domain size. `checked_round`
+combines these results with the checked Goldilocks round root to give
+polynomial evaluation at the bit-reversed powers of that root.
+The result is relative to the input array at the start of the passes.
+The Rust wrapper copies the coefficients into a zero-initialized
+array and returns immediately at size one.
+
+`LiftDIFRouting.lean.in` derives `Dispatch` for a model of the three
+Rust scheduling paths. `DIF.Routing.partition` checks the extracted
+choice of whole halves or 2048-element subchunks. The stride equals
+the number of complete chunks in the array, so the Rust decision
+uses that count directly. For each chunk and subchunk, `work_ok`
+checks the extracted offset multiplication and executes the lane
+loop on slices of the input to the pass. `collect_exact` records
+the results by chunk and subchunk index. `halves` proves that the
+two destination positions read the corresponding pair of outputs.
+
+`DIF.Routing.checked` starts with a successful Goldilocks root
+check, a bounded shift, the corresponding buffer length and a
+coefficient slice that fits. It includes zero initialization, the
+coefficient copy and the size-one return. For any permutation of
+the jobs in each pass it gives polynomial evaluation in bit-reversed
+order. This result no longer requires a caller to supply `Dispatch`.
+The model reads each pass from a snapshot. The implementation still
+relies on Rust and Rayon to give disjoint mutable chunks, pair them
+in index order, and finish the pass before starting the next one.
+
+`LiftNativeFFT.lean.in` specializes the serial model to Goldilocks.
+`SparseFFT.nativeRun` takes the cached branch for a matching plan
+only at domain logs 6 through 28. It runs `NativeGoldNtt.forward`
+on the difference half at log one smaller. `nativeOdd_exact` proves
+that the size and log checks succeed and that the scalar output
+gives the required odd evaluations. `nativeRun_exact` extends this
+to every level, squaring the root for the sum half and using the
+recursive DIF model where the cached path stops.
+`DomainRoot.native_round_fft` connects the accepted setup root,
+bounded round shift and coefficient copy to this computation.
+
+`LiftPlanSelection.lean.in` replaces the Boolean cache choice in
+the Goldilocks driver model with `fft_matching_plan`, extracted
+from the helper shared by both Rust serial drivers. For any
+representable power-of-two length, `DomainRoot.selectPlan_exact`
+checks the leading-zero count, both subtractions for the log,
+the size limits and the lookup key. `selectPlan_iff` proves that
+a plan is returned exactly when the domain log is in 6 through
+28, the lookup at one log smaller succeeds and the advertised
+root equals the current root in the field. The extracted
+Goldilocks equality allows different representations of the
+same residue.
+
+`selected_odd` uses the advertised root for the scalar transform.
+`driver_exact` applies the selection at every level and squares
+the current root with the extracted Goldilocks multiplication.
+`driver_round_fft` covers an arbitrary lookup function, including
+misses and wrong roots, starting with an accepted setup root and
+a bounded round shift. The Rust test
+`fft_matching_plan_checks_size_lookup_and_root` covers each
+power-of-two length representable by the host and checks the
+lookup count, key and result for all three outcomes.
+
+`LiftCachedFFT.lean.in` connects that selection to the Goldilocks
+cache and constructor models. `CachedFFT.get_exact` proves that
+both hits and misses in a valid cache return the constructed table
+and leave a valid cache for all requested plan logs 5 through 27.
+`stored_exact` proves equality of the entire forward twiddle array
+with the scalar transform's raw words, including their bit-reversed
+positions. `stored_odd` runs the scalar kernel on the stored array.
+
+`snapshot_agrees` proves that a hit on a retained snapshot gives
+the same table as a serial lookup, including a lookup that must
+first construct the plan. `CachedFFT.round_fft` starts with a
+reachable cache state. After each successful selection the next
+level can use the updated state or a fresh view from any reachable
+publication history. The result holds for every such schedule.
+
+`NativeGoldSimd.lean` models the AVX2 and AVX-512 Goldilocks
+forward kernels in the locked `concrete-ntt` dependency. Its
+`widening_exact` proves the low and high words of the product
+from four 32-bit products. `reduce_exact` checks the borrow and
+carry corrections, and `butterfly_exact` checks both results on
+canonical input words. `packed_exact` checks the input and output
+interleaves and the twiddle permutation for the last two AVX2
+stages and the last three AVX-512 stages. `blocks_fit` proves the
+register and twiddle counts divide evenly for a transform of size
+at least 16. `stage_exact`, `breadth_exact` and `depth_exact`
+derive equality to the scalar output words, including the switch
+to recursion above 1024 entries.
+
+`CachedFFT.round_fft` allows a scalar, AVX2 or AVX-512 forward
+kernel at each plan size. The checker guards the resolved source
+of the widening multiply, permutations, dispatch and transform
+against changes. The model describes lane values and buffer
+indices. It relies on the Rust intrinsics, casts, in-place loops
+and CPU dispatch implementing those operations. The inverse
+kernel is covered separately by `NativeGoldSimdInverse`. The Rust regression
+`forward_words_match_odd_root_evaluation` compares every output
+word against direct polynomial evaluation at the bit-reversed
+odd powers of the root at sizes 16, 32, 512, 1024, 2048 and 4096.
+
+The Rust wrappers must supply the indicated slices, lengths, lookup
+results and roots. Source checks cover both serial loops, the cache
+adapter, Goldilocks cache methods and the prime64 table wrapper.
+They flag changes for review. The actual memory behavior of ArcSwap,
+allocation, retry progress and the entire Rust driver are outside the
+proof. The fallback routing theorem above is separate from the
+recursive DIF model used here.
+
+`dif_partitions_cover_each_half_in_stage_order` checks all stages
+for power-of-two sizes from 2 through 2^20. On a dense 2^14 input,
+`dif_dense_outputs_agree_across_thread_counts` compares all outputs
+using one, two and four workers.
+`dif_fallback_matches_horner_across_parallel_cutovers` checks every
+twiddle on domains of sizes 2048 through 16384 for Goldilocks and
+BabyBear. It compares every output for 31 coefficients and samples
+dense outputs at block boundaries and regular intervals. The Rust test
+`sparse_fft_reused_storage_matches_direct_evaluation` compares the
+serial routine with Horner evaluation on domains of size 1 through
+512 using two root choices. It reuses the same output buffer while
+changing the number of coefficients.
+
+WHIR uses a field's optional `FIXED_LE_BYTES` view for direct copies.
+The default uses serialization. On little-endian targets, Goldilocks
+exposes the stored u64, including noncanonical representatives, and
+BabyBear exposes the stored Montgomery u32. Both use safe bytemuck
+views. Custom fields can opt in when the entire slice matches the
+concatenation of fixed-int bincode element encodings and each element
+occupies exactly its Rust size. The extension fields use serialization.
+The regression `lift_columns_match_scalar_for_each_byte_view` compares
+both base fields with scalar serialization and checks the fallback
+selection for extension fields.
+
+`LiftLeafBytes.lean.in` checks the extracted Rust helpers for selecting
+a byte range, copying it into a buffer and replacing the column index.
+`LeafBytes.word_block` derives the required range from a row of
+fixed-width little-endian words. Given matching rows, an initialized
+header and room for the data, `LeafBytes.packed_column` proves the
+modeled loop's exact byte output for any word width, including four
+bytes for BabyBear and eight for Goldilocks. Its 84-byte header contains
+`LWH1`, the 64-byte context, the index and the element count.
+`LeafBytes.column` specializes this to the verifier's 64-bit
+`WhirLiftCache.column` layout.
+For fixed dimensions, context and index, `WhirLiftCache.column_inj`
+then gives uniqueness of the encoded block before hashing.
+`LeafBytes.tile` relates the two slices in a 32-column tile to a
+direct slice. `LeafBytes.streamed` proves that concatenating ordered
+batches preserves the message. These statements need no random oracle.
+
+The checker pins the Rust dispatch, lane order and field codecs for
+review. These source checks do not verify the parallel loops, bincode,
+bytemuck, or equivalence of incremental and one-shot hashing.
+
+`LiftTaggedTree.lean.in` separately checks the current tagged Merkle
+builder. The checker extracts the helpers in
+`pcs/src/utils/merkle_tree.rs`, including `build_merkle_layers`.
+It reuses the size and root access proofs from `MerkleWindow.lean`
+against the live helpers. `TaggedTree.loop_exact` proves that
+each window splits into the current layer and its parent slots,
+that writing those slots preserves the other nodes, and that the
+level starts at one and advances once per layer. The proof shows
+that a layer with at least eight outputs always fills whole groups
+of eight.
+
+`TaggedTree.tagged_root` gives the complete flat tree and the digest
+read from its last slot. It takes a depth at most 32 with room for
+the allocation-size shift, leaves fitting the bottom layer, and a
+buffer initialized with those leaves followed by default padding.
+`TaggedTree.Writes` specifies each scalar or SIMD lane's output.
+`lane_order` proves the two child offsets and the u32 position tag
+agree with the scalar recurrence. The digest function is arbitrary.
+`verifier_parents` relates that recurrence to the verifier's
+`WhirMultiProof.node` and parent computation under a complete cache.
+No random oracle assumption is used for this relation. The parallel
+writes and hash backend implementations still have to satisfy
+`Writes`.
+
+`LiftTreeInit.lean.in` discharges the depth and storage premises.
+`TaggedTree.depth_exact` proves that taking the bit length of
+`n - 1` for more than one leaf and zero otherwise gives
+`Nat.clog 2 n`. `initialize_exact` proves the result of allocating
+the padding vector and copying the leaf prefix. `digest_builder`
+combines these operations with the extracted traversal and root
+read for arbitrary prior storage, using value-copy semantics for
+digests. It accepts at most `2^min(32, usize::BITS - 2)` leaves.
+This bound covers the node tags and the shift for the allocation
+size. As elsewhere, the model assumes successful allocation.
+The empty tree has a single padding slot and depth zero.
+
+`LiftRootBinding.lean.in` checks the extracted choice of the
+LiftWHIR v2 tag and tuple. Only slot zero of a one-member group
+uses the singleton tag. The fixed-width model encodes the tag
+length in eight little-endian bytes, each Digest512 as two 32-byte
+arrays, and the group index and count in four little-endian bytes
+each for the grouped format. `RootBinding.bind_exact` proves
+agreement with `WhirLiftCache.bound` for all u32 indices and counts.
+`TaggedTree.bound_tree` uses one digest function for the entire
+tree and its outer binding. `RootBinding.authenticated` derives
+the descriptor link from a successful binding lookup in the final
+cache, given the existing cache protection and opening premises.
+The checker guards the Rust wrappers and digest serializer. The
+proof models bincode's fixed-width encoding and leaves the digest
+implementation abstract. It adds no random oracle assumption.
+
+The Rust test `tagged_layers_match_scalar_framing_and_paths` compares
+every stored node with an independently framed scalar computation
+for SHA-256, SHA-512, SHAKE256 and BLAKE3. It reuses each tree across
+empty, singleton, padded and power-of-two inputs, and checks every
+real leaf's authentication path.
+The depth regression compares the previous formula at machine-word
+power-of-two boundaries. `lift_root_matches_fixed_width_descriptor`
+checks the binding bytes independently for SHA-512, SHAKE256 and
+BLAKE3, including a multi-byte index and the maximum u32 count.
+
+The checker guards caller bindings and a seeded
+regression compares roots against low-level
+commitments of independently assembled physical words. It checks
+the retained states and owned allocation reuse for widths 3 and 4
+and group sizes 1 and 2. The low-level reference shares the Merkle
+builder. A separate boundary test exercises the largest u32 group,
+invalid tags, zero dimensions, inconsistent lengths and overflow.
+
+The script checks the wrapper and dense constructor against the
+modeled layout operations. Rust regressions compare serialized bytes
+with the previous owned representation and check all 9,330 combinations
+of lengths 0 through 4, six entry choices and physical counts 0 through 5.
+For every valid combination they also compare the selected indices
+and slices with a linear search. The padding regression checks widths
+1, 3, 4, 5, 7 and 8 with eight lanes.
+
+`LiftCall.registered` constructs the reader from this preflight and
+the successful return of `checked_lift_offsets` with the translated
+auxiliary cursor.
+`LiftCall.evidence` derives the two block lists and the allocation
+result that the lower-level registration interface takes separately.
+`LiftCall.scanned` supplies the scan result to `Instance.scanned_shapes`.
+`LiftCall.indexed` and `mask` identify every returned row, cross and
+mask offset. `LiftCall.callback` uses this registration to evaluate
+the final cube given the transcript bytes and their public boundaries.
+This still requires the incoming cursor, the stage conversion and routing
+results, the plan, and the reader and table
+inputs. The reader receives raw base
+words and four-word extension coefficients. `WhirStageSerde.row_at` and `cross_at`
+prove that every index in the resulting shape retrieves an actual
+entry, including when other tables have different lengths.
+
+`WhirStageSerde.parse_input` starts with nested lists and their actual
+lengths. Given the row and cross shape checks, the public head length
+and the gamma exchange length, the parser returns the normalized row
+words and the original cross coefficients. `packet` connects those
+values to assembly and `Instance.callback_bytes` to the final cube.
+`wire_scalar` and `wire_row` connect the extracted scalar normalization
+and its pointwise application to the modeled row encoding.
+
+From FormalProof4FHE, run `scripts/check-hasteboots-lift-frames`.
+The Rust test uses the transcript audit feature to capture one synthetic
+SHAKE input. Lean compares the complete bytes, decodes the two frames,
+and checks rejection after corrupting lengths, labels, kinds, the
+quartic degree or frame boundaries. The fixture includes an empty
+vector and the bincode length transition at 251. It places the frames
+next to each other to exercise serialization in isolation. The formal
+transcript proof accounts for the intervening gamma exchange.
+
+### Main LiftWHIR final check
+
+For the blinded main opening, `WhirLiftFinal.program_eq` derives
+the 12 challenges from four sumcheck records of lengths 1, 4, 4 and 3.
+The final check uses the stage callback once to produce 64 weights
+on the remaining six variables. Both DEEP terms use all 12 challenges.
+The three saved constraints start at offsets 1, 5 and 9, so they use
+11, 7 and 3 challenges respectively. Each starts with the out-of-domain
+point and keeps the queried points in order, including repetitions.
+The first point has coefficient gamma and each successive coefficient
+gains one factor of the same round's gamma.
+
+`WhirLiftFinal.reconstructed` proves equality with sequential folding
+at each of the 64 indices. `Instance.callback_recorded` connects the
+decoded rows and challenges to the recorded values when the verifier
+has the corresponding draw receipts. `Instance.optimized_eq` proves
+equality of the two Lean oracle programs on both sides of the verifier,
+including oracle requests, continuations and rejection paths. This
+equality holds before choosing a distribution on oracle responses.
+
+The adapter derives the lane count and stage tags from the reader.
+`WhirPlanRange.tables` proves successful Goldilocks table construction
+for every power of two from 16 through 2^27. The kernel checks the
+root search at depth 27 and a prefix argument covers smaller depths.
+The row cap for the calibrated verifier remains 2^18.
+`Instance.plan_valid` uses the existing row cap, a power-of-two width
+and the block geometry to discharge the table premise of
+`Instance.combined_cube`. For either canonical role plan,
+`Instance.calibrated_ready` suffices given width 4, polynomial size
+1024 and at least eight low variables.
+
+`Instance.optimized_risk` transfers the single-stream failure bound
+of 2^-80 to this verifier given valid geometry on each side, the
+auxiliary equation fit check and the primary command budget
+`q ≤ 2^46`. The ROM assumption enters through the single-stream law
+described below. No extra oracle calls or Rust checks are required.
+
+Run `cargo test --locked -p pcs --lib whir::tests` for the Rust
+regressions. The blinded opening test compares the final allocator
+cursor, every sparse term and every right-hand side with the prover's
+output. Six malformed messages exercise the four row errors and both
+cross length errors with an allocator that panics if called. The test
+uses zero masks solely to make the fixture deterministic.
+
+The proof script's `check_final_sources` checks digests
+of the stage callback, point and challenge recording, final check,
+and three arithmetic and sumcheck helpers. These checks flag source
+changes for review. The Lean equality concerns the functional model.
+
+### Random-oracle boundary for the input verifier
+
+Concrete hash security and the underlying protocol extraction
+guarantees remain explicit assumptions. The random-oracle analysis
+models a shared byte stream. Applying its security estimate to the
+deployed hash requires a separate assumption about that implementation.
+The deterministic arithmetic and root checks above use neither the
+random-oracle law nor the protocol extraction guarantee.
+
+`WhirPointwiseAudit.accepts_iff` and `Instance.deterministic` hold
+for every fixed response function. They use the shared byte-stream
+addressing rules. They require no independence, uniformity or
+probability estimate. Acceptance is equivalent to the recorded
+machine result together with the table and digest checks, stage and
+mu draw coverage, terminal observations, both checked GKR traces
+and both main opening execution records. The adapter also supplies
+the exact stage shapes and offsets. Execution records alone do not
+prove that the opened words satisfy the circuit.
+
+`WhirPointwiseAudit.failure` contains exactly the response functions
+that admit an accepted result without `WhirWireAudit.ExtractionReport`.
+This remaining conclusion covers frozen metadata, extraction and
+the circuit and opening statements about the extracted memory.
+`Instance.guarantee_iff` proves for any measure and any error budget
+that the full report guarantee outside an exceptional set of that
+budget is equivalent to bounding the mass of this one event.
+
+`WhirExtractionReplay.same_failure` proves that fixing just the
+stream bytes in the completed log preserves failure in both directions.
+This log includes full 64-byte cache reveals for observed keys.
+`stream_only` proves that every coordinate in these logs belongs to
+the SHAKE stream. Digest reads use the same stream at offset zero.
+The distribution of an independent digest oracle is irrelevant.
+`Instance.stream_risk` states the 2^-80 failure bound directly on
+`WhirStreamLaw.Responses`. This space has one random byte for each
+input and offset. Repeated reads at the same address always agree.
+`WhirStreamLaw.cylinder` proves that expanding these responses
+preserves the probability of every finite stream assignment.
+
+For a fixed verifier, let `L` be its finite set of reachable completed
+logs. Write `C(l)` for the assignments matching log `l`, and `d(l)`
+for the number of distinct byte coordinates in that log. Under the
+preflight bounds, `Instance.risk` gives the following transfer bound
+for any distribution `μ` of response functions.
+
+```text
+μ(failure) ≤ 2^-80 + Σ[l in L] max(0, μ(C(l)) − 256^(-d(l)))
+```
+
+The ideal estimate enters through `WhirPointwiseAudit.risk`.
+`Instance.audit` recovers the original bound because the excess
+vanishes for the shared ideal law. `WhirExtractionReplay.limited`
+also proves zero excess from jointly uniform SHAKE bytes on finite
+sets up to the largest replay footprint. This is a sufficient
+condition. The primary command budget alone does not give that
+byte bound. The finite sum is a proof device and adds no verifier
+work. No small excess has been established for a concrete hash.
+
+`WhirExtractionReplay.accepted_transfer` and the adapter theorem
+`Instance.accepted_risk` let the comparison ignore rejected logs
+entirely. Let `A` contain the logs for which replay passes the input
+verifier. For any nonnegative factor ρ the bound is
+
+```text
+μ(failure) ≤ ρ · 2^-80 + Σ[l in A] max(0, μ(C(l)) − ρ · 256^(-d(l)))
+```
+
+For example, if every accepting log has at most twice its ideal
+probability, the bound is 2^-79. Checking this sufficient condition
+requires no classification of which accepting logs fail extraction.
+All probabilities here are unconditional. The event is acceptance
+together with failed extraction. Conditioning on acceptance would
+require accounting for the probability of acceptance.
+
+### Remaining Rust correspondence
+
+The script checks the enclosing call sites and closure bodies textually.
+Lean models the closures. Extraction uses a reduced `Field` interface
+with the Rust Goldilocks implementation of `canonicalized`. The
+conversion proofs cover the base field only.
+The registration theorem constructs readers for the supplied inputs.
+The connection from the full Rust caller to those inputs remains open,
+including the projection of stage fields, transcript replay and
+the equation list used by the registry. The schedule projection is
+textual. The generic reader still needs the matching plan. The scalar
+inverse proof uses functional buffers and the Solinas multiplication
+model for normalization. Rust memory access, SIMD dispatch, the link
+from Rayon to the whole-chunk permutation and the refinement of the
+Rust final-cube loops to the functional model remain open. The script checks
+the enclosing call to `checked_lift_offsets`, callback wiring and uses
+of the returned offsets textually. Matching these call sites,
+the incoming cursor and the profile to the Lean inputs remains open.
+The command bound `q ≤ 2^46` concerns the primary oracle machine. A count of
+matrix queries does not measure that budget. The full Rust proof parser,
+serde implementation and honest acceptance remain separate obligations.
+
+### Timing cost for early seed queries
+
+`WhirSeedTiming.late_bound` proves, for any `l ≤ 32`,
+
+```text
+law late ≤ q² / 2^256 + q² / 2^(8*l)
+```
+
+The first term covers naming a full seed in a PoW request before the
+seed input has been touched. The second covers two distinct touched
+inputs sharing their first `l` bytes. Both charges apply across all
+four rounds and all nonces together. `WhirSeedTiming.domain` checks
+the actual seed and query encodings at counts 106, 78, 47 and 34.
+Taking `l = 32` works for arbitrary read offsets and lengths.
+
+At `q ≤ 2^46`, `WhirSeedTiming.full32` bounds timing loss by
+`2^-163`. No extra term for incomplete reads or missing scalar
+observations remains. `WhirSeedTiming.sum_bound` adds the sum of
+the prefix disagreement terms to this value. Under the conditional
+disagreement bound above, `WhirSeedTiming.rate` bounds the reader
+risk by `2^-163 + 4 * ε`. These are components of the extraction
+bound. They do not certify a concrete end-to-end security level.
+
+### Checked Goldilocks domain
+
+`WhirConcreteDomain.machine` instantiates the generator for the
+17-bit domain under either grinding profile. For the existing
+`q ≤ 2^128` query limit it adds the following reader cost to the
+other terms of `WhirReaderRisk.machine`.
+
+```text
+2 * q² / 2^256 + sum over slots x of WhirPrefixRisk.pair(x)
+```
+
+The theorem requires the registered stages, the two sources and the
+machine link. It takes no separate generator, timing, reader or
+conditional disagreement hypothesis. The sum still needs a useful
+numerical bound before drawing a concrete security conclusion.
+
+A local probe of `Goldilocks::get_ntt_root(17)` in a locked release
+build returned `9306717745644682924`. The constructor in
+`pcs/src/whir.rs` squares it once to get `12380578893860276750`.
+Lean checks the first literal against the existing root tower, the
+squaring, the exact order of the result, the half-power identity in
+the extension field and the repeated squarings for later domains.
+The native plan and cache returning this literal remain outside
+the arithmetic proof.
+
+The input types already fix the round counts, block widths and polynomial
+sizes. The base rows, mask and extension blocks use positional lists.
+`WhirProofProgram.positions`
+and `WhirProofRounds.position` derive strict query ordering and the
+required lengths from successful checks. At each requested position the
+decoder returns the corresponding list entry without using its default.
+
+The model uses mathematical field comparisons. Equivalence to Rust,
+including parsing, rejection paths and the full sequence of oracle
+observations, is a separate obligation.
+The link from PCS output wires to the registered equations remains open.
+
+### Quartic challenges and sumcheck
+
+`WhirGoldFour` proves irreducibility of X⁴ − 7 over Goldilocks, constructs
+the power basis and checks the cardinality against `goldExt4Size`. Its
+`conditional_uniform` theorem uses the native field-vector collector.
+For a finite byte budget the event probability is the uniform probability
+times the probability of completing all requested coefficients. The
+`eventual` bound allows arbitrary retries on that stream.
+
+For each prefix, `schedule_search` lets the machine select a field phase,
+a claim, two quadratic messages and up to N pairs of live blocks.
+It checks the sent message's Boolean sum against the claim. At the first
+positive read of the selected stream, the probability that a false claim
+becomes correct at the sampled point or that unequal blocks collapse in
+one folding layer is at most (2 + N) / |F|. The proof counts both events
+on the same scalar. It includes block collisions when the claim is true.
+With N at most 2¹⁹ in these schedules, the bound over Q observations is
+Q × 2⁻²³⁶. The shared-oracle ledger below also covers an unqueried output.
+
+### Shared SHAKE and prequeries
+
+`WhirSharedMachine.simulation` translates a digest request to a read of
+bytes 0 through 63 at the same full input. At every observation budget
+the translated machine preserves the returned value or suspended state,
+the original request tags and the observation count. A digest request or
+a positive read at any offset exposes the input. Starts and empty reads
+leave it unexposed.
+
+`typed_schedule` covers the scalar request labeled
+`WHIR sumcheck alpha v1`. The request binds the scalar kind, extension
+kind, quartic basis table, modulus and four coefficients. Lean checks
+the basis descriptor against multiplication in the quartic field. Fixed
+request framing lets the proof recover the preceding transcript bytes
+from the stream input. The event uses the scalar assembled from a
+completed typed request, with no fixed cap on rejected draws.
+
+For a fixed profile and a fixed function assigning one comparison to
+each preceding transcript, a machine may select its output transcript
+after Q mixed observations. The chance of a false checked claim becoming
+correct or unequal blocks collapsing is at most (Q + 1) × 2⁻²³⁶ under
+the schedule's block limit and nonzero inverse points. The proof charges
+any queried input on its first exposure. The extra term covers an output
+input that was never queried. This bound allows prequeries, partial reads
+and digest probes, including multiple accesses to the same input.
+
+### Candidate comparisons in the security ledger
+
+`WhirCandidateLedger` combines the shared-SHAKE result with the classical
+Protocol 13 and 14 error budgets. It enumerates every polynomial accepted
+by each of two prefix-dependent predicates, each with at most 2³⁶ solutions.
+The certificate constructor gets this cap from the domain sizes and
+`WhirTaylor.gold_list`. For every received word at distinct evaluation
+points, `all_listed` constructs a predicate using the configured
+agreement fraction and message dimension. It proves slot coverage
+for all 17 schedule entries. The final auxiliary constructor also has
+the tighter bound of 163. No additional list completeness assumption
+is needed. The candidate pair can be selected after the challenge.
+
+The sums of the configured folding factors give 17 scalar checks for one
+pass over the Protocol 13 schedules and 27 for Protocol 14. For positive Q,
+the following inequality covers up to 32 such checks, each with its own
+output transcript and one comparison per ordered candidate pair.
+
+    32 × 2⁷² × (Q + 1) × 2⁻²³⁶ ≤ Q × 2⁻¹⁵⁸
+
+Theorems `p13` and `p14` show that adding 2⁻¹⁵⁸ to the respective original
+error budgets keeps both below the 2⁻¹²⁹ cutoff. This is a conservative
+additional charge. It requires no independence between checks.
+The `candidate_ledgers` test verifies the same arithmetic for the experimental
+17-bit Protocol 13 schedule and the 122-query no-grinding schedule.
+`checked_work` gives the conditional 128-bit work bound for a fixed
+machine and initial state, including Q = 0 under the no-immediate-acceptance
+condition. Its `Local` hypothesis asks for deterministic counts on each
+negative prefix, excluding flips covered by the candidate events. Fresh
+coordinates exclude all prior reads, including overlapping hash probes.
+
+The concrete verifier still needs to identify the comparison data from
+the preceding transcript and pair, map its executions to the modeled
+checks, prove that actual losses are covered and discharge the residual
+counts. The arithmetic alone does not justify changing default parameters.
+
+### Remaining obligations
+
+The earlier `WhirCandidateLedger` and `WhirMachinePrefixes.Checks`
+approaches still require a false-claim invariant. The separate
+`WhirFinishedAudit.verified` result above proves the two measured
+circuit identities for its extended verifier. Applying that result to
+HasteBoots requires establishing the intended circuit semantics and
+connecting Rust serialization, acceptance and work accounting to the
+Lean program. In particular, the extra checks need a justification
+for the deployed verifier. A physical hash-call budget does not
+automatically bound Q. The proofs assume ideal oracle outputs and
+do not establish hiding, simulation or quantum security.
+
+## Reproduction
+
+From HasteBoots, run the same release build on each source revision. Use
+`--pow17` only on the updated revision.
+
+```sh
+cargo build --locked --release -p vfhe --example native_whir_pbs_benchmark
+export RAYON_NUM_THREADS=16
+target/release/examples/native_whir_pbs_benchmark
+target/release/examples/native_whir_pbs_benchmark --zk
+target/release/examples/native_whir_pbs_benchmark --pow17
+```
+
+## Compatibility checks
+
+The targeted Rust suites passed 124 PCS tests, 12 sumcheck tests and 11
+packed WHIR integration tests. Four profiling tests were ignored. An
+isolated comparison reused the seeded N=32, LWE=21 Goldilocks extension
+degree four integration fixtures. All four Protocol 13 NAND input pairs
+produced identical proof bytes across revisions and thread counts (1 and
+16). For Protocol 14, fresh masks make the bytes vary even on a repeat of
+the baseline. Both revisions decoded and verified the other revision's
+proof for the (1, 1) fixture.
+
+## Native measurements
+
+These whole-program measurements predate the ranked query change.
+
+Medians of five runs per configuration on an Intel Core i9-9900X, 16 Rayon
+threads, native release builds, SHAKE256-512, N=1024, LWE=728, width 4,
+106 initial queries. Baseline and updated execution order alternated by
+trial. Each invocation produced a proof, decoded it and verified it.
+
+| Protocol and build | Prove (s) | Role 0 opening (s) | Verify (s) | Peak RSS (MiB) |
+| --- | ---: | ---: | ---: | ---: |
+| 13 baseline | 2.65 | 1.01 | 0.04 | 2832.9 |
+| 13 updated | 2.62 | 0.99 | 0.04 | 2808.2 |
+| 13 updated with 17 bits | 2.62 | 0.98 | 0.05 | 2806.0 |
+| 14 baseline | 3.27 | 1.17 | 0.08 | 3072.0 |
+| 14 updated | 3.21 | 1.09 | 0.08 | 3041.1 |
+
+Protocol 14 improved in all five pairs. Protocol 13 improved in three
+pairs, tied in one and regressed in one. Its small median change is
+inconclusive. The 17-bit option did not improve the median further.
+These measurements cover the combined changes. They do not isolate the
+effect of each optimization. Local raw results are in
+`target/performance/round7-exploration/paired.csv` and `paired.log`.
