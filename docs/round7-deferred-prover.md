@@ -3291,6 +3291,16 @@ same directory.
   power update and arbitrary initial scratch contents. The Rust
   wrapper still supplies query/value pairing, closure bindings,
   buffer slicing and swaps, matrix equality and final padding.
+* Run `scripts/check-hasteboots-whir-check` in FormalProof4FHE for
+  the quartic multiplication used to advance the power. The checker
+  extracts the four wide accumulation sequences from
+  `goldilocks_ext4_mul` and checks their input and output order.
+  `whir_check.ext4_mul_exact` proves that evaluating the four reduced
+  coefficients at a root of `X^4 - 7` gives the product of the two
+  input evaluations. The carry conversion, disjoint bit packing,
+  modular subtraction and dispatch to the specialized kernel use
+  source checks and reviewed models. This arithmetic audit runs
+  separately from the seed loop proof.
 
 Run `cargo test --locked -p pcs --lib whir::tests` in HasteBoots to
 compare the Rust paths on all four coordinates and check the adjoint
