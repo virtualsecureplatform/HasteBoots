@@ -371,20 +371,64 @@ fn eq_scalar<EF: Field>(a: EF, b: EF) -> EF {
     (EF::one() - a) * (EF::one() - b) + a * b
 }
 
-fn build_eq_table<EF: Field>(point: &[EF]) -> Vec<EF> {
-    let mut tbl = vec![EF::zero(); 1usize << point.len()];
-    tbl[0] = EF::one();
-    let mut sz = 1usize;
-    for &p in point.iter().rev() {
-        let omp = EF::one() - p;
-        for i in (0..sz).rev() {
+// Visit low bits first. Each old weight splits between its existing
+// position and the new upper half, using a single field multiplication.
+fn build_eq_table<T>(point: &[T], one: T) -> Vec<T>
+where
+    T: Copy + core::ops::Sub<Output = T> + core::ops::Mul<Output = T>,
+{
+    let mut tbl = Vec::with_capacity(1usize << point.len());
+    tbl.push(one);
+    let mut j = 0;
+    while j < point.len() {
+        let p = point[j];
+        let size = tbl.len();
+        let mut i = 0;
+        while i < size {
             let v = tbl[i];
-            tbl[2 * i] = v * omp;
-            tbl[2 * i + 1] = v * p;
+            let high = v * p;
+            tbl[i] = v - high;
+            tbl.push(high);
+            i += 1;
         }
-        sz *= 2;
+        j += 1;
     }
     tbl
+}
+
+#[test]
+fn equality_table_matches_boolean_weights() {
+    use algebra::GoldilocksExtension4 as E;
+    use num_traits::{One, Zero};
+    use rand::{SeedableRng, rngs::StdRng};
+
+    let mut rng = StdRng::seed_from_u64(1809);
+    let mut point = Vec::new();
+    for k in 0..=12 {
+        let tbl = build_eq_table(&point, E::one());
+        assert_eq!(tbl.len(), 1 << k);
+        for (j, &weight) in tbl.iter().enumerate() {
+            let expected = point.iter().enumerate().fold(E::one(), |v, (i, &x)| {
+                v * if j & (1 << i) == 0 { E::one() - x } else { x }
+            });
+            assert_eq!(weight, expected);
+        }
+        point.push(E::random(&mut rng));
+    }
+    for j in 0..64 {
+        let point: Vec<_> = (0..6)
+            .map(|i| {
+                if j & (1 << i) == 0 {
+                    E::zero()
+                } else {
+                    E::one()
+                }
+            })
+            .collect();
+        for (i, &weight) in build_eq_table(&point, E::one()).iter().enumerate() {
+            assert_eq!(weight, if i == j { E::one() } else { E::zero() });
+        }
+    }
 }
 
 // Accumulate E(X) * (A(X) * B(X) - (TC(X) - RC(X))) at X = 0, 1, 2, 3.
@@ -1023,7 +1067,7 @@ where
         if rho_gate.is_zero() {
             return Err(err("AuxZkBatch degenerate zero rho_gate"));
         }
-        let mut eq_tbl = build_eq_table(&r_gate);
+        let mut eq_tbl = build_eq_table(&r_gate, EF::one());
         let mut eq = eq_tbl.as_mut_slice();
         let mut cur_a = a_vals.as_mut_slice();
         let mut cur_b = b_vals.as_mut_slice();
@@ -1060,7 +1104,7 @@ where
 
         // 4. Fold all claims on `aux_mask` (root 0) and `gate_c` (root 3) using `gamma_fold`.
         let gamma_fold: EF = child.get_challenge(b"AuxZkBatch root fold gamma v1");
-        let eq_z = build_eq_table(&z_gate);
+        let eq_z = build_eq_table(&z_gate, EF::one());
 
         // Root 0 (`aux_mask`): combine 6 claims:
         //   0: lin_aux_w == y_lin_aux
@@ -1538,7 +1582,7 @@ where
         child.append_message(b"AuxZkBatch gate terminal v1", &proof.gate_terminal);
 
         let gamma_fold: EF = child.get_challenge(b"AuxZkBatch root fold gamma v1");
-        let eq_z = build_eq_table(&z_gate);
+        let eq_z = build_eq_table(&z_gate, EF::one());
         let g1 = gamma_fold;
         let g2 = g1 * gamma_fold;
         let g3 = g2 * gamma_fold;
