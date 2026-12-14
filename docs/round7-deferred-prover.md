@@ -4362,10 +4362,52 @@ same directory.
   Run `cargo test --locked -p snarks --test aux_mask_pad --features transcript-audit`
   to replay the SHAKE queries and compare the prover and verifier
   draws for every auxiliary round. The test checks later opening
-  counts and block lengths. The general hiding argument still
-  needs the other three roots, later WHIR messages and the full
-  Rust execution schedule. Concrete RNG and hash security and
-  extraction remain assumptions.
+  counts and block lengths.
+* `LiftAuxFour.lean.in` treats the four separate auxiliary rows
+  together at the field level. In order, these are the auxiliary
+  mask, masked BR multiplicities, masked KS multiplicities and
+  masked gate outputs. Fix their first 32,264 values arbitrarily,
+  including any correlations between rows. Each row then has
+  four quartic slots and a fresh 488-word tail.
+
+  `AuxFour.rust` checks the extracted slot offset for **each**
+  stage against `WhirStageWeights.blind`. `stored` accounts for
+  clearing the diagonal slot. The stage weights consist of a
+  fixed active prefix, the four basis elements in that stage's
+  slot and zeros everywhere else. `extract` proves that the dot
+  product on that slot reads precisely one extension element.
+  `packet` and `wire` show that the twelve transmitted values
+  translate twelve distinct pads, in row order skipping the
+  diagonal. This derives the unit coefficients in the earlier
+  abstract cross-evaluation bijection. `fold_eq` proves the
+  four combined claims for any beta and `support` shows that the
+  combined weights vanish on every tail.
+
+  On the nonzero-eta branch, `AuxFour.gold` proves exact equality
+  of event counts for the field transcript with up to 106 adaptive
+  common openings. The simulator uses the four diagonal claims
+  and public weights, samples the twelve cross-evaluations and
+  replaces the private row prefixes by zeros for block reads.
+  The factor `|K|^4` counts the four erased slots in the original
+  sampling space. Beta may depend on the cross-evaluations and
+  eta may also depend on the mask claim. The observer receives
+  the combined table and joint row and mask openings.
+  `exceptional` counts exactly one zero-eta shift per mask under
+  an independent uniform shift. Applying that rate to SHAKE
+  requires transcript freshness.
+
+  The Rust regression replays the classical child through the
+  gate challenges, computes all twelve cross-evaluations from the
+  four reconstructed tables, and checks the beta and eta folds
+  against the first WHIR sumcheck polynomial. It uses only the
+  four dummy gates and no extra linear equations.
+
+  The field theorem starts with independent slot and tail coins.
+  Earlier Merkle roots and hash probes can depend on those same
+  coins. Composing this result with the earlier commitments still
+  requires a joint argument for the four trees. The complete Rust
+  schedule and later WHIR transcript also remain open. Concrete
+  RNG and hash security and extraction remain assumptions.
 * Both `scripts/check-hasteboots-lift-budget` and
   `scripts/check-hasteboots-whir-check` in FormalProof4FHE use
   `GoldQuarticProof.lean.in`. They extract the same four wide
