@@ -4134,6 +4134,41 @@ same directory.
   it checks all disclosed blocks against the codewords
   and reconstructs the mask using the simulated table and the
   witness blocks at that address.
+* `LiftAuxWorld.lean.in` lifts this finite count to a single
+  input-indexed SHAKE random oracle. `AuxWorld.gold` requires
+  different context digests, different block widths, or a layout
+  with no singleton witness tree. Under any of these conditions,
+  `joint` resamples the two disjoint sets of leaf bytes with the
+  exact product law. Each public leaf uses the first 64 bytes of
+  its stream. Private simulator labels use separate coordinates
+  inaccessible to public SHAKE queries.
+
+  The strategy, witness heads and sumcheck plan may depend on
+  the rest of the oracle. `outsideWorld` clears the two tables
+  before supplying that view, so access to their contents goes
+  through the modeled labels, probes and openings. `preserved`
+  keeps every byte of streams whose input does not start with
+  87 (ASCII W). In particular, `scalar` preserves the typed
+  transcript sampler for any fixed suffix and tag, including
+  retries. This uses the initial protocol frame of kind zero.
+
+  For each private draw the tested event must be measurable.
+  `fixed` proves this when the callbacks use only the modeled
+  tables and private inputs. For adaptive outside reads,
+  `replay_paths` suffices if each run giving the tested result
+  can be replayed from finitely many additional coordinates
+  with both tables held fixed. These coordinates can vary by
+  run. There is no uniform bound on transcript retries.
+
+  `transfer` sums its probability over ideal private draws and
+  integrates the simulated counts over the remaining oracle.
+  The inequality keeps the counting factors explicit. Normalizing
+  gives the same error bound as `AuxMixed.gold`. The concrete RNG
+  and field sampler still require the separate assumption below.
+  The proof leaves open the overlapping singleton case, later
+  access to auxiliary leaves, and the correspondence between
+  the modeled callbacks and the full Rust execution, including
+  Merkle hashing, draw order and later WHIR rounds.
 * Both `scripts/check-hasteboots-lift-budget` and
   `scripts/check-hasteboots-whir-check` in FormalProof4FHE use
   `GoldQuarticProof.lean.in`. They extract the same four wide
