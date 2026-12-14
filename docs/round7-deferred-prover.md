@@ -4418,6 +4418,15 @@ same directory.
   feeds the decoder candidates at and above the modulus because
   the fixed transcripts need not exercise rejection.
 
+  Starting with the SHAKE input for gamma_lin, `check_gate_chain`
+  reconstructs every subsequent request through eta without
+  calling the transcript API. It checks the consumed-byte receipt,
+  typed scalar request, extension basis for X⁴ − 7, raw field
+  words, polynomial order, terminal values and cross-evaluations.
+  For eta it reconstructs the WHIR instance from the four
+  commitments, group metadata and folded claims, then appends
+  the mask tree root and claim.
+
 * `LiftUnblinded.lean.in` adds a shared finite leaf table for
   four singleton commitments and their joint extension mask.
   The auxiliary batch sends the mask claim without an extra
@@ -4484,10 +4493,40 @@ same directory.
   cubic messages. The Rust tests check these inputs on the
   fixtures above.
 
-  The proof still needs to connect the Rust schedule to the
-  stage data, cubic messages and transcript challenges, compose
-  earlier commitment observations in the same SHAKE world, and
-  cover the later WHIR rounds. The finite counts use ideal draws.
+* `LiftGateFold.lean.in` discharges the linear, terminal and
+  four-sample hypotheses for a field model of the prover.
+  `linear_dot` evaluates the dense gate weights, including the
+  anchor. `built` derives the equality table from reverse
+  expansion. `folded` shows that adjacent pairs fix successive
+  low bits. `compressed` accounts for the repeated prefixes in
+  the Boolean sum, leaving one entry per remaining suffix.
+
+  `mask_line` derives the mask coefficients from the prefix and
+  suffix sums, including the empty suffix in the last round.
+  `forward` verifies Newton interpolation at the four samples.
+  `evaluation` then proves the emitted masked cubic agrees with
+  the line sum at those points. `replay` recovers the public
+  round for either permitted raw representation of each word.
+
+* `LiftGateOnline.lean.in` starts immediately after gamma_lin.
+  `GateFold.causal` proves that later challenges cannot change
+  the current polynomial. The prover appends each polynomial
+  before requesting its challenge from the shared transcript.
+  `receipt` derives the ordered draw record and all gate
+  recurrence checks from a successful execution. `online` uses
+  the generated public round in the standalone bound. It maps
+  exhausted scalar sampling fuel and zero rho to the same abort
+  observation. It makes no claim about the probability of
+  exhausting fuel.
+
+  The model takes the circuit, earlier transcript, linear
+  challenge, multiplicity data, representation choices and
+  oracle world as inputs. The lift audit checks source digests
+  for the Rust caller and its arithmetic helpers. A proof of the
+  Rust loops, indexing and memory updates against this field
+  model remains open. The proof also needs to compose earlier
+  commitment observations in one SHAKE world and cover the
+  later WHIR rounds. The finite counts use ideal draws.
   Applying them to the concrete RNG requires the separate
   indistinguishability assumption below. Concrete hash security
   and extraction also remain assumptions.
