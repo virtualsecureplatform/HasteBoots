@@ -669,6 +669,7 @@ fn check_adaptive_prefix(groups: &[usize], order: &[usize], shared_context: bool
         whir::commit::<F, E, Shake256Hash>(&aux_params, head).unwrap()
     };
     let mut other_trees = Vec::new();
+    let mut mult_claims = [E::zero(); 2];
     let mut pos = cursor + 4;
     for stage in [1, 2] {
         let values = vec![F::one(); 8 * stage];
@@ -684,6 +685,7 @@ fn check_adaptive_prefix(groups: &[usize], order: &[usize], shared_context: bool
         other_trees.push(tree);
         let weights = vec![E::one(); values.len()];
         let claim = prover.set_mult_weights(stage, weights.clone()).unwrap();
+        mult_claims[stage - 1] = claim;
         for verifier in &mut verifiers {
             assert_eq!(
                 verifier
@@ -806,6 +808,150 @@ fn check_adaptive_prefix(groups: &[usize], order: &[usize], shared_context: bool
             }
         }
     }
+    check_cross_evaluations(
+        parent(),
+        pos,
+        mult_claims,
+        [&state, &other_trees[0], &other_trees[1], &other_trees[2]],
+        &batch,
+    );
     batch.shared_proof.base_blocks[0][0][0] += F::one();
     assert!(replayed.verify(&mut parent(), &batch).is_err());
+}
+
+// Recompute the dense stage evaluations directly on the four reconstructed
+// tables. This fixture has no user gates or extra linear equations.
+fn check_cross_evaluations(
+    mut parent: Transcript<algebra::Goldilocks>,
+    pos: usize,
+    mult: [algebra::GoldilocksExtension4; 2],
+    tables: [&whir::State<algebra::Goldilocks, pcs::utils::hash::Shake256Hash>; 4],
+    batch: &snarks::zk_aux::AuxBatchProof<
+        algebra::Goldilocks,
+        algebra::GoldilocksExtension4,
+        pcs::utils::hash::Digest512,
+    >,
+) {
+    use algebra::{Goldilocks as F, GoldilocksExtension4 as E};
+    let roots = tables.map(|st| st.bound_root);
+    // Three dummy inputs, four output pads and seven mask coefficients.
+    let cursor = pos + 4 * (3 + 4 + 7);
+    parent.append_message(
+        b"HasteBoots AuxZkBatch finish v1",
+        &(
+            15u64,
+            cursor as u64,
+            4u64,
+            roots[0],
+            roots[1],
+            roots[2],
+            roots[3],
+        ),
+    );
+    let mut child = parent
+        .fork_classical_extension::<F, E>(
+            b"HasteBoots AuxZkBatch classical child v1",
+            b"AuxZkBatch",
+        )
+        .unwrap();
+    child.append_message(
+        b"HasteBoots AuxZkBatch mult tilde claims v1",
+        &(mult[0], mult[1]),
+    );
+    let _: E = child.get_challenge(b"AuxZkBatch gamma_lin v1");
+    child.append_message(b"AuxZkBatch y_lin_gate v1", &batch.y_lin_gate);
+    assert_eq!(batch.gate_sumcheck.len(), 2);
+    for _ in 0..2 {
+        let _: E = child.get_challenge(b"AuxZkBatch gate zerocheck r");
+    }
+    let _: E = child.get_challenge(b"AuxZkBatch gate zerocheck rho");
+    let [x, y]: [E; 2] = std::array::from_fn(|i| {
+        child.append_message(
+            b"AuxZkBatch gate sc poly v1",
+            &(i as u64, &batch.gate_sumcheck[i]),
+        );
+        child.get_challenge(b"AuxZkBatch gate sc z")
+    });
+    child.append_message(b"AuxZkBatch gate terminal v1", &batch.gate_terminal);
+    let gamma: E = child.get_challenge(b"AuxZkBatch root fold gamma v1");
+    let one = E::one();
+    let eq = [(one - x) * (one - y), x * (one - y), (one - x) * y, x * y];
+    let mut cross = Vec::new();
+    let mut matrix = [[E::zero(); 4]; 4];
+    for (i, st) in tables.iter().enumerate() {
+        let ext = |offset: usize| E::from_base_slice(&st.evals[offset..offset + 4]);
+        let weighted = |start: usize| (0..4).fold(E::zero(), |a, j| a + eq[j] * ext(start + 4 * j));
+        let mult_value = |n: usize| {
+            st.evals[..n]
+                .iter()
+                .fold(ext(n), |a, &v| a + E::from_base(v))
+        };
+        let coeff = |j: usize| ext(pos + 28 + 4 * j);
+        let mask = |a: E, b: E| {
+            coeff(0)
+                + a * (coeff(1) + a * (coeff(2) + a * coeff(3)))
+                + b * (coeff(4) + b * (coeff(5) + b * coeff(6)))
+        };
+        let mask_sum = mask(E::zero(), E::zero())
+            + mask(one, E::zero())
+            + mask(E::zero(), one)
+            + mask(one, one);
+        let aux = [
+            -ext(pos + 24),
+            eq[0] * ext(pos),
+            eq[1] * ext(pos + 4) + eq[2] * ext(pos + 8),
+            weighted(pos + 12),
+            mask(x, y),
+            mask_sum,
+        ]
+        .into_iter()
+        .rev()
+        .fold(E::zero(), |a, c| a * gamma + c);
+        let base = [
+            aux,
+            mult_value(8),
+            mult_value(16),
+            ext(12) + gamma * weighted(0),
+        ];
+        for (s, value) in base.into_iter().enumerate() {
+            let slot = ext(32264 + 4 * s);
+            matrix[i][s] = value + slot;
+            if i == s {
+                assert!(slot.is_zero());
+            } else {
+                cross.push(matrix[i][s]);
+            }
+        }
+    }
+    assert_eq!(cross, batch.cross_evals);
+    assert_eq!([matrix[1][1], matrix[2][2]], mult);
+    child.append_message(b"AuxZkBatch cross evals v1", &cross);
+    let beta: E = child.get_challenge(b"AuxZkBatch stage beta v1");
+    let claims: Vec<_> = matrix
+        .iter()
+        .map(|row| row.iter().rev().fold(E::zero(), |a, &v| a * beta + v))
+        .collect();
+    let proof = &batch.shared_proof;
+    child.append_message(
+        b"WHIR shared multi-root instance v2",
+        &(
+            tables[0].context,
+            roots.to_vec(),
+            &proof.tree_roots,
+            &proof.group_indices,
+            &proof.group_sizes,
+            &claims,
+        ),
+    );
+    let mask = proof.zk_mask.as_ref().unwrap();
+    child.append_message(
+        b"WHIR shared ZK mask v1",
+        &(mask.mask_tree_root, mask.mask_claim),
+    );
+    let eta: E = child.get_challenge(b"WHIR shared multi-root eta v1");
+    let target = claims
+        .iter()
+        .rev()
+        .fold(mask.mask_claim, |a, &v| a * eta + v);
+    assert_eq!(proof.initial_sumcheck[0].boolean_sum(), target);
 }
