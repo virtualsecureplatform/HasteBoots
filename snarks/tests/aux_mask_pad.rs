@@ -966,6 +966,16 @@ fn check_adaptive_prefix(groups: &[usize], order: &[usize], shared_context: bool
         let mut a = AuxExpr::constant(E::one());
         a.add_raw_aux_ext::<F>(E::one(), 0);
         let b = AuxExpr::constant(two);
+        // Gate evaluation reads only auxiliary terms. Reject either invalid operand
+        // before reserving a pad or incrementing the gate index on either side.
+        let mut invalid = a.clone();
+        invalid.gate_terms.push((0, E::one()));
+        for (lhs, rhs) in [(&invalid, &b), (&a, &invalid)] {
+            assert!(prover.add_mul_gate(lhs.clone(), rhs.clone()).is_err());
+            for verifier in &mut verifiers {
+                assert!(verifier.add_mul_gate(lhs.clone(), rhs.clone()).is_err());
+            }
+        }
         let slot = prover.add_mul_gate(a.clone(), b.clone()).unwrap();
         assert_eq!((slot.gate_idx, slot.r_offset), (0, pos));
         let mut linear = AuxExpr::zero();
