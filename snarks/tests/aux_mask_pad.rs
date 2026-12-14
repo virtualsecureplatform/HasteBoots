@@ -151,20 +151,25 @@ fn aux_committed_quartic_pad_at_limit() {
 
 #[test]
 fn adaptive_aux_prefix_keeps_prover_and_verifier_in_sync() {
-    check_adaptive_prefix(&[1], &[0]);
+    check_adaptive_prefix(&[1], &[0], false);
 }
 
 #[test]
 fn adaptive_aux_prefix_with_four_grouped_witness_rows() {
-    check_adaptive_prefix(&[4], &[0, 1, 2, 3]);
+    check_adaptive_prefix(&[4], &[0, 1, 2, 3], false);
 }
 
 #[test]
 fn adaptive_aux_prefix_with_interleaved_groups() {
-    check_adaptive_prefix(&[1, 2, 2, 4], &[8, 2, 3, 0, 5, 4, 7, 1, 6]);
+    check_adaptive_prefix(&[1, 2, 2, 4], &[8, 2, 3, 0, 5, 4, 7, 1, 6], false);
 }
 
-fn check_adaptive_prefix(groups: &[usize], order: &[usize]) {
+#[test]
+fn adaptive_aux_prefix_shares_singleton_leaf_domain() {
+    check_adaptive_prefix(&[1, 2], &[2, 0, 1], true);
+}
+
+fn check_adaptive_prefix(groups: &[usize], order: &[usize], shared_context: bool) {
     use algebra::{Goldilocks as F, GoldilocksExtension4 as E};
     use helper::classical_transcript::ClassicalTranscript;
     use pcs::utils::hash::{Hash, Shake256Hash};
@@ -298,7 +303,11 @@ fn check_adaptive_prefix(groups: &[usize], order: &[usize]) {
     assert_eq!(verifier.alloc_base(0).unwrap(), cursor + 4);
 
     // Continue the very same streams through the real shared proof.
-    let params = whir::Parameters::<F, E>::new_zk(9, 4, 16, 0).unwrap();
+    let params = if shared_context {
+        whir::Parameters::<F, E>::new_zk(14, 4, 106, 0).unwrap()
+    } else {
+        whir::Parameters::<F, E>::new_zk(9, 4, 16, 0).unwrap()
+    };
     let n = 1 << params.num_vars;
     let mut local = Vec::new();
     for &arity in groups {
@@ -311,7 +320,22 @@ fn check_adaptive_prefix(groups: &[usize], order: &[usize]) {
     // Eta powers follow global order. Merkle leaves use local slot order.
     let refs: Vec<_> = order.iter().map(|&i| &local[i]).collect();
     // Singleton witness leaves and auxiliary leaves both use WHB1.
-    assert_ne!(state.context, refs[0].context);
+    assert_eq!(state.context == refs[0].context, shared_context);
+    if shared_context {
+        let singleton = &local[0];
+        assert_eq!(singleton.group_size, 1);
+        assert_eq!(singleton.context, state.context);
+        assert_eq!(singleton.codeword.len(), state.codeword.len());
+        // At each common address the payload is the only varying part
+        // of the WHB1 input. Check every address for this seeded run.
+        for (aux, witness) in state
+            .codeword
+            .chunks_exact(4)
+            .zip(singleton.codeword.chunks_exact(4))
+        {
+            assert_ne!(aux, witness);
+        }
+    }
     let comms: Vec<_> = refs.iter().map(|s| s.commitment()).collect();
     let mut weights: Vec<_> = (0..n).map(|_| E::random(&mut rng)).collect();
     if width > 1 {

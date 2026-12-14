@@ -4238,6 +4238,36 @@ same directory.
   The shared-oracle bound still requires disjoint domains. It
   does not cover further auxiliary block disclosures or the
   complete schedule of later WHIR rounds.
+* `LiftAuxPrior.lean.in` handles the first simulation step even
+  when a singleton and the auxiliary tree have identical schedules.
+  `covered`, `shared` and `prefix_result` show that the mixed
+  table contains every auxiliary frame, including incorrect
+  guesses, and reproduces the allocator's result in the shared
+  SHAKE world. `prior` records all the inputs used to commit the
+  auxiliary codeword and all adaptive probes before the switch.
+
+  For fixed auxiliary randomness and a fixed mask, `padded`
+  replaces the witness and mask labels with fresh labels. The
+  exchange leaves every recorded input untouched. If any new
+  leaf uses an earlier input, or if two new leaves coincide, the
+  exchange leaves the table unchanged and charges that case to
+  the error. `involutive` proves that repeating the exchange
+  restores the original table, including when the earlier
+  replies determine the witness heads and reserved slot.
+
+  With `A_aux` auxiliary leaf addresses, the cost of this step is
+  at most `((A_aux + p) g + A g (g + 1)) / N`. Only witness
+  groups can hit an earlier WHB1 input. The mask uses WHG1.
+  The first term accounts for hits on the prior inputs and the
+  second for coincidences within the new commitments. This step
+  still uses the real pad and witness blocks. Combining it with
+  pad simulation and later adaptive openings on the overlapping
+  table remains open.
+
+  `adaptive_aux_prefix_shares_singleton_leaf_domain` exercises
+  the equal-context case with a singleton and a two-row tree.
+  It checks all common addresses for payload coincidences in
+  the seeded run and verifies the full blinded WHIR proof.
 * Both `scripts/check-hasteboots-lift-budget` and
   `scripts/check-hasteboots-whir-check` in FormalProof4FHE use
   `GoldQuarticProof.lean.in`. They extract the same four wide
