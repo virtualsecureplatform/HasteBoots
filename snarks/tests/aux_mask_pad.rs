@@ -169,6 +169,17 @@ fn adaptive_aux_prefix_shares_singleton_leaf_domain() {
     check_adaptive_prefix(&[1, 2], &[2, 0, 1], true);
 }
 
+fn distinct_blocks(bytes: &[u8], blocks: usize) -> Vec<usize> {
+    assert!(blocks.is_power_of_two());
+    assert_eq!(bytes.len() % 8, 0);
+    bytes
+        .chunks_exact(8)
+        .map(|chunk| u64::from_le_bytes(chunk.try_into().unwrap()) as usize % blocks)
+        .collect::<std::collections::BTreeSet<_>>()
+        .into_iter()
+        .collect()
+}
+
 fn check_adaptive_prefix(groups: &[usize], order: &[usize], shared_context: bool) {
     use algebra::{Goldilocks as F, GoldilocksExtension4 as E};
     use helper::classical_transcript::ClassicalTranscript;
@@ -586,6 +597,30 @@ fn check_adaptive_prefix(groups: &[usize], order: &[usize], shared_context: bool
             row.iter().zip(&w).fold(E::zero(), |s, (&f, &g)| s + f * g)
         );
     }
+    // Replay the first challenge independently of the prover's sorted keys.
+    assert_eq!(params.pow_bits, 0);
+    if let Some(round) = proof.rounds.first() {
+        native
+            .append_message(b"WHIR round root v1", &(1u64, round.root))
+            .unwrap();
+        native.append_bytes(b"typed request kind", b"scalar");
+        native
+            .challenge_extension::<F, E>(b"WHIR ood point v1", 1)
+            .unwrap();
+        native
+            .append_message(b"WHIR ood eval v1", &(1u64, round.ood_eval))
+            .unwrap();
+    } else {
+        native
+            .append_message(b"WHIR final poly v1", &proof.final_poly)
+            .unwrap();
+    }
+    let mut bytes = vec![0; params.queries[0] * 8];
+    native.challenge_bytes(b"WHIR coset queries v1", &mut bytes);
+    assert_eq!(
+        addresses,
+        distinct_blocks(&bytes, refs[0].codeword.len() / block)
+    );
     // A verifier can revisit an earlier auxiliary opening after it sees
     // the sumcheck challenges. Replay those probes without advancing the
     // transcript. A different payload at the same address has its own stream.
@@ -647,6 +682,37 @@ fn check_adaptive_prefix(groups: &[usize], order: &[usize], shared_context: bool
         t.append_message(b"test completed witness opening", &(root, eta, sigma));
         t
     };
+    #[cfg(feature = "transcript-audit")]
+    let aux_params = prover.params().clone();
+    #[cfg(feature = "transcript-audit")]
+    let draws = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    #[cfg(feature = "transcript-audit")]
+    let audit = {
+        let draws = draws.clone();
+        helper::classical_transcript::audit::observe_with_output_chunks(
+            |_| {},
+            |_| {},
+            move |input, offset, bytes| {
+                // Match the entire trailing challenge request frame.
+                let label = b"WHIR coset queries v1";
+                let mut frame = vec![2];
+                frame.extend_from_slice(&(label.len() as u64).to_le_bytes());
+                frame.extend_from_slice(label);
+                frame.extend_from_slice(&8u64.to_le_bytes());
+                frame.extend_from_slice(&(bytes.len() as u64).to_le_bytes());
+                if input.ends_with(&frame) {
+                    assert_eq!(offset, 0);
+                    let mut sponge = Shake256::default();
+                    sponge.update(input);
+                    let mut expected = vec![0; bytes.len()];
+                    sponge.finalize_xof().read(&mut expected);
+                    assert_eq!(expected, bytes);
+                    draws.lock().unwrap().push(expected);
+                }
+            },
+        )
+        .unwrap()
+    };
     let mut batch = prover.finish(&mut parent(), &mut rng).unwrap();
     assert_eq!(batch.aux_mask_root, root);
     assert_eq!(batch.shared_proof.base_blocks.len(), 4);
@@ -672,6 +738,40 @@ fn check_adaptive_prefix(groups: &[usize], order: &[usize], shared_context: bool
     );
     let [verifier, replayed] = verifiers;
     verifier.verify(&mut parent(), &batch).unwrap();
+    #[cfg(feature = "transcript-audit")]
+    {
+        drop(audit);
+        let draws = draws.lock().unwrap();
+        let proof = &batch.shared_proof;
+        let rounds = proof.rounds.len() + 1;
+        assert_eq!(draws.len(), 2 * rounds);
+        assert_eq!(draws[..rounds], draws[rounds..]);
+        for (i, bytes) in draws[..rounds].iter().enumerate() {
+            assert_eq!(bytes.len(), 8 * aux_params.queries[i]);
+            let size = 1 << aux_params.folding_factors[i];
+            let unique = distinct_blocks(bytes, aux_params.domain_len(i) / size);
+            if i == 0 {
+                assert_eq!(unique, indices);
+                for tree in &proof.base_blocks {
+                    assert_eq!(tree.len(), unique.len());
+                    assert!(tree.iter().all(|block| block.len() == size));
+                }
+                assert_eq!(
+                    proof.zk_mask.as_ref().unwrap().mask_blocks.len(),
+                    unique.len()
+                );
+            } else {
+                let opening = if i + 1 == rounds {
+                    proof.final_ext_opening.as_ref()
+                } else {
+                    proof.rounds[i].ext_opening.as_ref()
+                }
+                .unwrap();
+                assert_eq!(opening.blocks.len(), unique.len());
+                assert!(opening.blocks.iter().all(|block| block.len() == size));
+            }
+        }
+    }
     batch.shared_proof.base_blocks[0][0][0] += F::one();
     assert!(replayed.verify(&mut parent(), &batch).is_err());
 }
