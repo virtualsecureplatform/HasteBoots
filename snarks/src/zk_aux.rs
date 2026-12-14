@@ -332,6 +332,66 @@ fn build_eq_table<EF: Field>(point: &[EF]) -> Vec<EF> {
     tbl
 }
 
+// Fold in ascending order. At index b, all earlier writes are below 2*b.
+#[inline]
+fn fold_gate_pair<T>(row: &mut [T], b: usize, z: T)
+where
+    T: Copy + core::ops::Add<Output = T> + core::ops::Sub<Output = T> + core::ops::Mul<Output = T>,
+{
+    let lo = row[2 * b];
+    let hi = row[2 * b + 1];
+    row[b] = lo + z * (hi - lo);
+}
+
+#[inline]
+fn fold_gate_tables<T>(eq: &mut [T], a: &mut [T], b: &mut [T], tc: &mut [T], rc: &mut [T], z: T)
+where
+    T: Copy + core::ops::Add<Output = T> + core::ops::Sub<Output = T> + core::ops::Mul<Output = T>,
+{
+    let half = a.len() / 2;
+    let mut j = 0;
+    while j < half {
+        fold_gate_pair(eq, j, z);
+        fold_gate_pair(a, j, z);
+        fold_gate_pair(b, j, z);
+        fold_gate_pair(tc, j, z);
+        fold_gate_pair(rc, j, z);
+        j += 1;
+    }
+}
+
+#[test]
+fn gate_folds_preserve_unwritten_slots() {
+    use algebra::GoldilocksExtension4 as E;
+    use num_traits::{One, Zero};
+    use rand::{SeedableRng, rngs::StdRng};
+
+    let mut rng = StdRng::seed_from_u64(713);
+    let mut rows: [Vec<E>; 5] =
+        std::array::from_fn(|_| (0..4096).map(|_| E::random(&mut rng)).collect());
+    let mut round = 0;
+    while rows[0].len() > 1 {
+        let z = match round {
+            0 => E::zero(),
+            1 => E::one(),
+            _ => E::random(&mut rng),
+        };
+        let before = rows.clone();
+        let [eq, a, b, tc, rc] = &mut rows;
+        fold_gate_tables(eq, a, b, tc, rc, z);
+        for (row, old) in rows.iter_mut().zip(before) {
+            let half = old.len() / 2;
+            assert_eq!(row[half..], old[half..]);
+            row.truncate(half);
+            for (&out, pair) in row.iter().zip(old.chunks_exact(2)) {
+                assert_eq!(out, (E::one() - z) * pair[0] + z * pair[1]);
+            }
+        }
+        round += 1;
+    }
+    assert_eq!(round, 12);
+}
+
 struct RecordedGate<EF: Field> {
     a: AuxExpr<EF>,
     b: AuxExpr<EF>,
@@ -842,13 +902,14 @@ where
             mask_prefix += z_r * (ma + z_r * (mb + z_r * md));
             gate_sumcheck.push(emitted);
             z_gate.push(z_r);
-            for b in 0..half {
-                eq_tbl[b] = eq_tbl[2 * b] + z_r * (eq_tbl[2 * b + 1] - eq_tbl[2 * b]);
-                cur_a[b] = cur_a[2 * b] + z_r * (cur_a[2 * b + 1] - cur_a[2 * b]);
-                cur_b[b] = cur_b[2 * b] + z_r * (cur_b[2 * b + 1] - cur_b[2 * b]);
-                cur_tc[b] = cur_tc[2 * b] + z_r * (cur_tc[2 * b + 1] - cur_tc[2 * b]);
-                cur_rc[b] = cur_rc[2 * b] + z_r * (cur_rc[2 * b + 1] - cur_rc[2 * b]);
-            }
+            fold_gate_tables(
+                &mut eq_tbl,
+                &mut cur_a,
+                &mut cur_b,
+                &mut cur_tc,
+                &mut cur_rc,
+                z_r,
+            );
             eq_tbl.truncate(half);
             cur_a.truncate(half);
             cur_b.truncate(half);
