@@ -82,6 +82,7 @@ fn aux_committed_quartic_pad_at_limit() {
 #[test]
 fn adaptive_aux_prefix_keeps_prover_and_verifier_in_sync() {
     use algebra::{Goldilocks as F, GoldilocksExtension4 as E};
+    use helper::classical_transcript::ClassicalTranscript;
     use rand::{SeedableRng, rngs::StdRng};
     use sha2::Sha512;
     use snarks::zk_aux::AuxZkVerifier;
@@ -101,6 +102,17 @@ fn adaptive_aux_prefix_keeps_prover_and_verifier_in_sync() {
     };
     let mut sender = transcript();
     let mut receiver = transcript();
+    let mut native =
+        ClassicalTranscript::new(b"HasteBoots typed classical extension v1", &[38u8; 64]);
+    native
+        .challenge_extension::<F, E>(b"typed extension identity", 0)
+        .unwrap();
+    native
+        .append_message(
+            b"HasteBoots Protocol-14 HVZK aux_mask root v1",
+            &(15u64, root),
+        )
+        .unwrap();
     // A synthetic allocation policy for the test. Each masked vector enters
     // the transcript before either side chooses the next slice length.
     let length = |t: &mut Transcript<E>| {
@@ -112,6 +124,9 @@ fn adaptive_aux_prefix_keeps_prover_and_verifier_in_sync() {
     for _ in 0..8 {
         let n = length(&mut sender);
         assert_eq!(n, length(&mut receiver));
+        let mut bytes = [0u8; 2];
+        native.challenge_bytes(b"test auxiliary prefix length", &mut bytes);
+        assert_eq!(n, usize::from(u16::from_le_bytes(bytes) % 1024) + 1);
         let slot = prover.blind_base_vec(&vec![F::one(); n]).unwrap();
         let checked = verifier
             .register_blinded_base_vec(slot.masked.clone())
@@ -123,8 +138,17 @@ fn adaptive_aux_prefix_keeps_prover_and_verifier_in_sync() {
         }
         sender.append_message(b"test masked prefix", &slot.masked);
         receiver.append_message(b"test masked prefix", &checked.masked);
+        native
+            .append_message(b"test masked prefix", &checked.masked)
+            .unwrap();
         cursor += n;
     }
+    let (claim_offset, witness_pad) = prover.alloc_ext().unwrap();
+    assert_eq!(verifier.alloc_ext().unwrap(), claim_offset);
+    assert_eq!(claim_offset, cursor);
+    let prior: [F; 4] = std::array::from_fn(|_| F::random(&mut replay));
+    assert_eq!(witness_pad.as_base_slice(), &prior);
+    cursor += 4;
     let (offset, pad) = prover.alloc_ext().unwrap();
     assert_eq!(offset, cursor);
     assert_eq!(verifier.alloc_ext().unwrap(), cursor);
@@ -132,4 +156,61 @@ fn adaptive_aux_prefix_keeps_prover_and_verifier_in_sync() {
     assert_eq!(pad.as_base_slice(), &expected);
     assert_eq!(prover.alloc_base(0).unwrap().0, cursor + 4);
     assert_eq!(verifier.alloc_base(0).unwrap(), cursor + 4);
+
+    // Continue the very same streams through the real shared proof.
+    let params = whir::Parameters::<F, E>::new_zk(9, 4, 16, 0).unwrap();
+    let n = 1 << params.num_vars;
+    let row = (0..n).map(|_| F::random(&mut rng)).collect();
+    let (comm, state) = whir::commit::<F, E, Sha512>(&params, row).unwrap();
+    let weights = vec![E::one(); n];
+    let claim = E::dot_base(&weights, &state.evals);
+    let masked = vec![claim + witness_pad];
+    let (proof, eta, sigma) = whir::prove_shared_multi_root_zk_blinded::<F, E, Sha512, _>(
+        &params,
+        &mut sender,
+        &[&state],
+        weights,
+        &[claim],
+        &masked,
+        &[witness_pad],
+        pad,
+        &mut rng,
+    )
+    .unwrap();
+    native
+        .append_message(
+            b"WHIR shared multi-root instance v2",
+            &(
+                params.context::<Sha512>(),
+                vec![comm.root],
+                &proof.tree_roots,
+                &proof.group_indices,
+                &proof.group_sizes,
+                &masked,
+            ),
+        )
+        .unwrap();
+    let mask = proof.zk_mask.as_ref().unwrap();
+    native
+        .append_message(
+            b"WHIR shared ZK mask v1",
+            &(mask.mask_tree_root, mask.mask_claim),
+        )
+        .unwrap();
+    native.append_bytes(b"typed request kind", b"scalar");
+    let scalar = native
+        .challenge_extension::<F, E>(b"WHIR shared multi-root eta v1", 1)
+        .unwrap();
+    assert_eq!(eta, scalar[0]);
+    let checked = whir::verify_shared_multi_root_zk_blinded::<F, E, Sha512, _>(
+        &params,
+        &mut receiver,
+        &[comm],
+        &masked,
+        sigma,
+        &proof,
+        |_| Ok(vec![E::one(); 1 << params.final_vars]),
+    )
+    .unwrap();
+    assert_eq!(checked, eta);
 }

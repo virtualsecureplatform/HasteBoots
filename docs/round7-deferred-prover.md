@@ -3883,10 +3883,38 @@ same directory.
   The adaptive integration test in `snarks/tests/aux_mask_pad.rs`
   uses a synthetic policy whose slice lengths depend on the root
   and earlier masked vectors. It checks both cursors and replays
-  the base-field draws. A full session proof still needs to derive
-  the plan and its conditional oracle law from the Rust transcript,
-  account for other trees sharing the hash and handle the remaining
-  transcript after eta.
+  the base-field draws. It continues the prover and verifier
+  transcripts through a blinded shared opening and independently
+  replays the prefix and eta with the classical byte transcript.
+* `LiftAuxSession.lean.in` extends the bound to a zero eta in the
+  same SHAKE world that generated the earlier transcript. For fixed
+  auxiliary coins, `Linked` requires a replayable execution whose
+  result and log determine the slot, request and shift, or rejection.
+  The trial must refer to that execution on the current world.
+  `conditional` identifies its charge with the conditional measure
+  of the actual zero event. `average` sums over the countably many
+  histories. The proof uses an upper bound on the event's outer
+  measure, so it needs no separate measurability or termination
+  assumption for the rejection sampler. `combine` integrates the
+  pointwise bound across worlds and sums over the auxiliary coins.
+
+  `Flow.take`, `Flow.read` and `Flow.probe` preserve the replay
+  evidence. `Flow.finish` runs a finite prefix of a causal machine
+  and allows its entire recorded history to select the request and
+  additive shift. Hash calls and stream reads in the machine share
+  SHAKE inputs. `finish_zero` identifies the resulting event with a
+  completed typed scalar draw of zero on that same world. Each
+  machine step contributes at most one previously read input, so
+  a prefix of `L` steps suffices for the `L` term without a separate
+  freshness assumption. This prefix bound does not cap eta retries.
+
+  `automatic` gives the same `(L + q + 1) / |K|` bound for flows built
+  this way. It averages over the indexed leaf oracle, ideal tape
+  and SHAKE world. The general `gold` theorem also allows plans
+  depending on the world when they supply the replay evidence.
+  The indexed leaf table remains separate from the transcript
+  oracle in this result. Mapping the full Rust session to these
+  observations and covering the transcript after eta remain open.
 * Both `scripts/check-hasteboots-lift-budget` and
   `scripts/check-hasteboots-whir-check` in FormalProof4FHE use
   `GoldQuarticProof.lean.in`. They extract the same four wide
