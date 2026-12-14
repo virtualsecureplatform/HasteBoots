@@ -3643,6 +3643,32 @@ same directory.
   `blinded_combination_reconstructs_offset_sumcheck_and_mask_blocks`
   checks the offset, first sumcheck polynomial and opened mask
   coordinates against the prover.
+
+* `LiftMaskedProbe.lean.in` lets the observer see the wire mask
+  claim and normalized combined table. It may interleave round-zero
+  openings with `q` yes-or-no guesses. Each guess names an address
+  and targets either one witness row's block or the entire mask
+  block across all four coordinates. Opening an address reveals
+  all witness blocks there. The observer can reconstruct the mask
+  block using `actual_mask`.
+
+  For a nonempty batch and the same fixed public blinded claims
+  and ideal draws as above, `MaskedProbe.gold` bounds the difference
+  in acceptance probability by `q / |K|^b + Pr[eta = 0]`, where
+  `b` is the block width and `K` is the Goldilocks base field.
+  The simulator uses zero witness heads and answers guesses at
+  unopened addresses with “no”. At opened addresses it answers
+  consistently with the simulated blocks.
+
+  To see why the denominator uses one base-field block, fix all
+  witness rows except one. For nonzero `eta`, that row has a
+  nonzero coefficient in some mask coordinate. A correct guess
+  of the whole mask block determines the remaining witness block.
+  `pivot` counts these successes and `compare` bounds adaptive
+  probes without assuming independence after each missed guess.
+  This argument covers equality tests on decoded blocks. Relating
+  them to the shared byte oracle still requires accounting for
+  coincident leaf inputs and the challenge's dependence on roots.
 * Both `scripts/check-hasteboots-lift-budget` and
   `scripts/check-hasteboots-whir-check` in FormalProof4FHE use
   `GoldQuarticProof.lean.in`. They extract the same four wide
