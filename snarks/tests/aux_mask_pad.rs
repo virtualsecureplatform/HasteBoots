@@ -232,7 +232,9 @@ fn check_adaptive_prefix(groups: &[usize], order: &[usize], shared_context: bool
         assert_eq!(bytes, restarted);
         auxiliary_openings.push((i, block, bytes));
     }
-    let mut verifier = AuxZkVerifier::<F, E, Shake256Hash>::new(15, 4, 106, 0, root).unwrap();
+    // Verification consumes the state. Replay the same allocations for the tampered proof.
+    let mut verifiers =
+        [(); 2].map(|_| AuxZkVerifier::<F, E, Shake256Hash>::new(15, 4, 106, 0, root).unwrap());
     let transcript = || {
         let mut t = Transcript::<E>::new_classical_extension::<F>(&[38u8; 64]);
         t.append_message(
@@ -269,9 +271,10 @@ fn check_adaptive_prefix(groups: &[usize], order: &[usize], shared_context: bool
         native.challenge_bytes(b"test auxiliary prefix length", &mut bytes);
         assert_eq!(n, usize::from(u16::from_le_bytes(bytes) % 1024) + 1);
         let slot = prover.blind_base_vec(&vec![F::one(); n]).unwrap();
-        let checked = verifier
-            .register_blinded_base_vec(slot.masked.clone())
-            .unwrap();
+        let [checked, replayed] = verifiers
+            .each_mut()
+            .map(|v| v.register_blinded_base_vec(slot.masked.clone()).unwrap());
+        assert_eq!(replayed.offset, cursor);
         assert_eq!(slot.offset, cursor);
         assert_eq!(checked.offset, cursor);
         for &word in &slot.masked {
@@ -287,7 +290,9 @@ fn check_adaptive_prefix(groups: &[usize], order: &[usize], shared_context: bool
     let mut pads = Vec::with_capacity(width);
     for _ in 0..width {
         let (claim_offset, witness_pad) = prover.alloc_ext().unwrap();
-        assert_eq!(verifier.alloc_ext().unwrap(), claim_offset);
+        for verifier in &mut verifiers {
+            assert_eq!(verifier.alloc_ext().unwrap(), claim_offset);
+        }
         assert_eq!(claim_offset, cursor);
         let prior: [F; 4] = std::array::from_fn(|_| F::random(&mut replay));
         assert_eq!(witness_pad.as_base_slice(), &prior);
@@ -296,11 +301,15 @@ fn check_adaptive_prefix(groups: &[usize], order: &[usize], shared_context: bool
     }
     let (offset, pad) = prover.alloc_ext().unwrap();
     assert_eq!(offset, cursor);
-    assert_eq!(verifier.alloc_ext().unwrap(), cursor);
+    for verifier in &mut verifiers {
+        assert_eq!(verifier.alloc_ext().unwrap(), cursor);
+    }
     let expected: [F; 4] = std::array::from_fn(|_| F::random(&mut replay));
     assert_eq!(pad.as_base_slice(), &expected);
     assert_eq!(prover.alloc_base(0).unwrap().0, cursor + 4);
-    assert_eq!(verifier.alloc_base(0).unwrap(), cursor + 4);
+    for verifier in &mut verifiers {
+        assert_eq!(verifier.alloc_base(0).unwrap(), cursor + 4);
+    }
 
     // Continue the very same streams through the real shared proof.
     let params = if shared_context {
@@ -614,4 +623,55 @@ fn check_adaptive_prefix(groups: &[usize], order: &[usize], shared_context: bool
     )
     .unwrap();
     assert_eq!(checked, eta);
+    // Finish the same auxiliary session after the witness opening.
+    // Both multiplicity registrations consume the next unused slots.
+    for stage in [1, 2] {
+        let values = vec![F::one(); 8 * stage];
+        let (commitment, offset) = prover.commit_masked_mult(stage, &values, &mut rng).unwrap();
+        let weights = vec![E::one(); values.len()];
+        let claim = prover.set_mult_weights(stage, weights.clone()).unwrap();
+        for verifier in &mut verifiers {
+            assert_eq!(
+                verifier
+                    .register_masked_mult(stage, commitment, values.len())
+                    .unwrap(),
+                offset
+            );
+            verifier
+                .set_mult_weights(stage, weights.clone(), claim)
+                .unwrap();
+        }
+    }
+    let parent = || {
+        let mut t = Transcript::<F>::new_classical(&[38u8; 64]);
+        t.append_message(b"test completed witness opening", &(root, eta, sigma));
+        t
+    };
+    let mut batch = prover.finish(&mut parent(), &mut rng).unwrap();
+    assert_eq!(batch.aux_mask_root, root);
+    assert_eq!(batch.shared_proof.base_blocks.len(), 4);
+    let opened = &batch.shared_proof.base_blocks[0];
+    assert!(!opened.is_empty() && opened.len() <= 106);
+    let mut start = 0;
+    let mut indices = Vec::with_capacity(opened.len());
+    for block in opened {
+        let index = state
+            .codeword
+            .chunks_exact(4)
+            .skip(start)
+            .position(|words| words == block)
+            .unwrap()
+            + start;
+        indices.push(index);
+        start = index + 1;
+    }
+    assert_eq!(batch.shared_proof.tree_roots[0], state.tree.root);
+    assert_eq!(
+        batch.shared_proof.base_multiproofs[0].aux_hashes,
+        state.tree.query_multi(&indices).aux_hashes
+    );
+    let [verifier, replayed] = verifiers;
+    verifier.verify(&mut parent(), &batch).unwrap();
+    batch.shared_proof.base_blocks[0][0][0] += F::one();
+    assert!(replayed.verify(&mut parent(), &batch).is_err());
 }
