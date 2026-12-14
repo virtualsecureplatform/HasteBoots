@@ -99,6 +99,15 @@ fn aux_committed_quartic_pad_at_limit() {
 
 #[test]
 fn adaptive_aux_prefix_keeps_prover_and_verifier_in_sync() {
+    check_adaptive_prefix(1);
+}
+
+#[test]
+fn adaptive_aux_prefix_with_four_grouped_witness_rows() {
+    check_adaptive_prefix(4);
+}
+
+fn check_adaptive_prefix(width: usize) {
     use algebra::{Goldilocks as F, GoldilocksExtension4 as E};
     use helper::classical_transcript::ClassicalTranscript;
     use pcs::utils::hash::{Hash, Shake256Hash};
@@ -210,12 +219,16 @@ fn adaptive_aux_prefix_keeps_prover_and_verifier_in_sync() {
             .unwrap();
         cursor += n;
     }
-    let (claim_offset, witness_pad) = prover.alloc_ext().unwrap();
-    assert_eq!(verifier.alloc_ext().unwrap(), claim_offset);
-    assert_eq!(claim_offset, cursor);
-    let prior: [F; 4] = std::array::from_fn(|_| F::random(&mut replay));
-    assert_eq!(witness_pad.as_base_slice(), &prior);
-    cursor += 4;
+    let mut pads = Vec::with_capacity(width);
+    for _ in 0..width {
+        let (claim_offset, witness_pad) = prover.alloc_ext().unwrap();
+        assert_eq!(verifier.alloc_ext().unwrap(), claim_offset);
+        assert_eq!(claim_offset, cursor);
+        let prior: [F; 4] = std::array::from_fn(|_| F::random(&mut replay));
+        assert_eq!(witness_pad.as_base_slice(), &prior);
+        pads.push(witness_pad);
+        cursor += 4;
+    }
     let (offset, pad) = prover.alloc_ext().unwrap();
     assert_eq!(offset, cursor);
     assert_eq!(verifier.alloc_ext().unwrap(), cursor);
@@ -227,20 +240,34 @@ fn adaptive_aux_prefix_keeps_prover_and_verifier_in_sync() {
     // Continue the very same streams through the real shared proof.
     let params = whir::Parameters::<F, E>::new_zk(9, 4, 16, 0).unwrap();
     let n = 1 << params.num_vars;
-    let row = (0..n).map(|_| F::random(&mut rng)).collect();
-    let (comm, state) = whir::commit::<F, E, Shake256Hash>(&params, row).unwrap();
-    let weights: Vec<_> = (0..n).map(|_| E::random(&mut rng)).collect();
+    let rows = (0..width)
+        .map(|_| (0..n).map(|_| F::random(&mut rng)).collect())
+        .collect();
+    let (comms, states) = whir::commit_group::<F, E, Shake256Hash>(&params, rows).unwrap();
+    let refs: Vec<_> = states.iter().collect();
+    let mut weights: Vec<_> = (0..n).map(|_| E::random(&mut rng)).collect();
+    if width == 4 {
+        // Keep the masked claims independent of the random padding.
+        weights[n / 2..].fill(E::zero());
+    }
     let mut seeds = rng.clone();
-    let claim = E::dot_base(&weights, &state.evals);
-    let masked = vec![claim + witness_pad];
+    let claims: Vec<_> = states
+        .iter()
+        .map(|s| E::dot_base(&weights, &s.evals))
+        .collect();
+    let masked: Vec<_> = claims
+        .iter()
+        .zip(&pads)
+        .map(|(&c, &p)| (c + p).canonicalized())
+        .collect();
     let (proof, eta, sigma) = whir::prove_shared_multi_root_zk_blinded::<F, E, Shake256Hash, _>(
         &params,
         &mut sender,
-        &[&state],
+        &refs,
         weights.clone(),
-        &[claim],
+        &claims,
         &masked,
-        &[witness_pad],
+        &pads,
         pad,
         &mut rng,
     )
@@ -250,7 +277,7 @@ fn adaptive_aux_prefix_keeps_prover_and_verifier_in_sync() {
             b"WHIR shared multi-root instance v2",
             &(
                 params.context::<Shake256Hash>(),
-                vec![comm.root],
+                comms.iter().map(|c| c.root).collect::<Vec<_>>(),
                 &proof.tree_roots,
                 &proof.group_indices,
                 &proof.group_sizes,
@@ -272,34 +299,72 @@ fn adaptive_aux_prefix_keeps_prover_and_verifier_in_sync() {
         .unwrap();
     assert_eq!(eta, scalar[0]);
 
-    // Invert MaskedBatch.rerandomize for one witness. This constructs the
-    // coupled simulator coins for this particular real run.
+    // Regenerate the four independent mask streams and their grouped commitment.
+    let mask_rows: Vec<Vec<F>> = (0..4)
+        .map(|_| {
+            let mut seed = [0; 32];
+            seeds.fill_bytes(&mut seed);
+            let mut stream = StdRng::from_seed(seed);
+            (0..n).map(|_| F::random(&mut stream)).collect()
+        })
+        .collect();
+    let (_, rebuilt_mask) =
+        whir::commit_group::<F, E, Shake256Hash>(&params, mask_rows.clone()).unwrap();
+    assert_eq!(rebuilt_mask[0].tree.root, mask.mask_tree_root);
+    assert!(states.iter().all(|s| s.tree.root == states[0].tree.root));
+    assert_eq!(proof.tree_roots, vec![states[0].tree.root; width]);
+    if width == 4 {
+        // Both sets of four rows use WHG1, including at the same address.
+        let block = 1 << params.folding_factors[0];
+        for group in [&states, &rebuilt_mask] {
+            let first = &group[0];
+            for i in [0, 7, 8, first.codeword.len() / block - 1] {
+                let mut frame = b"WHG1".to_vec();
+                frame.extend_from_slice(first.context.as_ref());
+                frame.extend_from_slice(&(i as u64).to_le_bytes());
+                frame.extend_from_slice(&((4 * block) as u64).to_le_bytes());
+                for st in group {
+                    let words = &st.codeword[i * block..(i + 1) * block];
+                    frame.extend_from_slice(F::FIXED_LE_BYTES.unwrap()(words));
+                }
+                let mut sponge = Shake256::default();
+                sponge.update(&frame);
+                let mut digest = [0; 64];
+                sponge.finalize_xof().read(&mut digest);
+                assert_eq!(first.tree.tree[i].as_ref(), &digest);
+            }
+        }
+    }
+
+    // Invert the sumcheck permutation for the actual number of rows.
     assert!(!eta.is_zero());
-    let inv_eta = E::one() / eta;
-    let mut streams: [StdRng; 4] = std::array::from_fn(|_| {
-        let mut seed = [0; 32];
-        seeds.fill_bytes(&mut seed);
-        StdRng::from_seed(seed)
-    });
-    let simulated_mask: Vec<_> = state
-        .evals
-        .iter()
-        .map(|&v| {
-            let words: [F; 4] = std::array::from_fn(|d| F::random(&mut streams[d]));
+    let mask_factor = (0..width).fold(E::one(), |v, _| v * eta);
+    let inv_factor = E::one() / mask_factor;
+    let simulated_mask: Vec<_> = (0..n)
+        .map(|i| {
+            let words: [F; 4] = std::array::from_fn(|d| mask_rows[d][i]);
             let real_mask = E::from_base_slice(&words);
-            let coin = real_mask + inv_eta * E::from_base(v);
-            assert_eq!(coin - inv_eta * E::from_base(v), real_mask);
+            let mixed = states
+                .iter()
+                .rev()
+                .fold(E::zero(), |v, s| v * eta + E::from_base(s.evals[i]));
+            let coin = real_mask + inv_factor * mixed;
+            assert_eq!(coin - inv_factor * mixed, real_mask);
             coin
         })
         .collect();
     // From here the simulation uses only the masked claims, eta, public
     // weights and the coupled coins. Compare the actual wire messages.
-    let mut row: Vec<_> = simulated_mask.iter().map(|&z| eta * z).collect();
+    let mut row: Vec<_> = simulated_mask.iter().map(|&z| mask_factor * z).collect();
     let mut target = row
         .iter()
         .zip(&weights)
         .fold(E::zero(), |s, (&f, &w)| s + f * w);
-    let simulated_offset = (masked[0] + eta * mask.mask_claim - target).canonicalized();
+    let masked_target = masked
+        .iter()
+        .rev()
+        .fold(mask.mask_claim, |v, &c| v * eta + c);
+    let simulated_offset = (masked_target - target).canonicalized();
     assert_eq!(simulated_offset, sigma);
     let mut replay_alphas = Vec::new();
     let fold = |v: &[E], alpha: E| -> Vec<E> {
@@ -345,7 +410,7 @@ fn adaptive_aux_prefix_keeps_prover_and_verifier_in_sync() {
     let checked = whir::verify_shared_multi_root_zk_blinded::<F, E, Shake256Hash, _>(
         &params,
         &mut receiver,
-        &[comm],
+        &comms,
         &masked,
         sigma,
         &proof,

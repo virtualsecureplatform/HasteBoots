@@ -4039,6 +4039,45 @@ same directory.
   commitment and the witness roots to the simulated transcript,
   account for any further shared oracle reads by the callbacks,
   and cover subsequent openings and rounds.
+* `LiftAuxCommit.lean.in` handles one group of four padded witness
+  rows and a four-row extension mask. In `AuxCommit.gold` the real
+  mask table determines both the mask commitment and the masked
+  claim. The policy first runs the adaptive auxiliary allocation
+  experiment. At the selected slot it can choose the witness heads.
+  Each witness row gets a fresh independent suffix. The two vectors
+  of leaf digests can then determine the request, public masked
+  claims, weights, challenge callbacks and test.
+
+  Let `A` be the number of group leaf addresses and `B` the number of
+  possible four-row payloads at one address. The bound on the
+  difference in output probabilities is `q / |K| + A / B`, with
+  the same abort and zero-eta convention as `AuxRounds`. No extra
+  zero-eta probability is included. A claim about an execution
+  that continues at zero needs a separate charge for that event.
+
+  `hide` uses one hash table for both group trees. At each address
+  with distinct payloads a permutation exchanges the two active
+  entries with independent labels. A matching payload would force
+  the same digest in both trees. The witness suffix law bounds
+  the probability of any such match by `A / B`, even with the mask
+  fixed. `coupled` now applies the sumcheck permutation with the
+  labels held fixed. `independent` proves that changing the witness
+  rows leaves the simulated event unchanged.
+
+  `domains` exhibits one byte-indexed lookup for the earlier
+  `WHB1` auxiliary leaves and both sets of `WHG1` leaves, including
+  when the context digests differ. The count uses uniform finite
+  tables. It still needs integration with all shared transcript
+  reads, Merkle nodes, subsequent openings and the Rust schedule.
+  It does not cover arbitrary group layouts, earlier disclosures
+  of the witness tails or additional queries to the group table.
+
+  The adaptive four-row Rust test uses independent padding in the
+  second half of each row and zero weights there. It regenerates
+  the grouped mask commitment, reconstructs both trees' leaf frames
+  at the first and last indices and across an eight-lane boundary,
+  and replays the initial sumcheck with the fourth power of eta as
+  the mask coefficient.
 * Both `scripts/check-hasteboots-lift-budget` and
   `scripts/check-hasteboots-whir-check` in FormalProof4FHE use
   `GoldQuarticProof.lean.in`. They extract the same four wide
