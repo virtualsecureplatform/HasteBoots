@@ -4402,11 +4402,40 @@ same directory.
   against the first WHIR sumcheck polynomial. It uses only the
   four dummy gates and no extra linear equations.
 
-  The field theorem starts with independent slot and tail coins.
-  Earlier Merkle roots and hash probes can depend on those same
-  coins. Composing this result with the earlier commitments still
-  requires a joint argument for the four trees. The complete Rust
-  schedule and later WHIR transcript also remain open. Concrete
+* `LiftUnblinded.lean.in` adds a shared finite leaf table for
+  four singleton commitments and their joint extension mask.
+  The auxiliary batch sends the mask claim without an extra
+  one-time pad. `point` translates the mask while preserving
+  that claim. This lets the challenge depend on the claim.
+  The proof charges the zero-eta event explicitly.
+
+  The weights in `Unblinded.gold` can depend on all leaf labels.
+  Beta can then depend on the twelve cross-evaluations. The
+  controls in `Session` allow an observer to select 106 common
+  openings and make up to `q` adaptive byte-string hash probes.
+  `consistent` derives the folded claims for every choice of
+  labels. `localize` and `average` reindex the pads separately
+  at each fixed table. The simulator only needs the function
+  giving the four diagonal claims for those labels, together
+  with the public session and an independent wire vector.
+
+  Dividing the finite count inequality by the sampling space
+  gives the following additive error for either Boolean outcome.
+  Here `A` is the number of coset addresses, `N` is the number of
+  possible four-word blocks and the eta probability is taken
+  in the simulator with independent leaf labels.
+
+  ```text
+  (5 q + 20 A) / N + Pr[eta = 0]
+  ```
+
+  This is a standalone experiment. It fixes the four active
+  prefixes before sampling the slots, tails, mask and leaf table.
+  A preceding proof may already have used the same auxiliary
+  commitment or queried that table. Composing those observations
+  with this experiment in one SHAKE world, deriving the diagonal
+  claims from the preceding protocol, and covering the complete
+  Rust schedule and later WHIR transcript remain open. Concrete
   RNG and hash security and extraction remain assumptions.
 * Both `scripts/check-hasteboots-lift-budget` and
   `scripts/check-hasteboots-whir-check` in FormalProof4FHE use
