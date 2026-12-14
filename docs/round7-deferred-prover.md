@@ -3301,7 +3301,21 @@ same directory.
   at that generator. The loop carries the returned words into the
   next iteration, including noncanonical representations. The Rust
   wrapper still supplies query/value pairing, closure bindings,
-  buffer slicing and swaps, and final padding.
+  and the active slices and swaps used during expansion.
+* `LiftWeightLayout.lean.in` connects the seed and claim theorem to
+  the final table. `copy_exact` verifies the extracted
+  `copy_weight_lane` helper. The model returns the dense buffer
+  directly when both sizes match. Otherwise it copies each row
+  into a zero-filled table. `finish_exact` and `unique` cover
+  every modeled chunk schedule, including the parallel branch
+  at 4096 cells. The active words are preserved exactly. All
+  unused lanes and all words beyond the active rows remain zero.
+  `WeightLayout.build_exact` includes the empty batch and preserves
+  the weighted claim. `dimensions` checks machine shifts and products
+  when the variable counts fit the platform, each row fits its
+  lane allocation and the total variable count covers the logical
+  and lane variables. The model assumes successful allocation and
+  the correspondence of Rust chunk iterators to the schedule.
 * Both `scripts/check-hasteboots-lift-budget` and
   `scripts/check-hasteboots-whir-check` in FormalProof4FHE use
   `GoldQuarticProof.lean.in`. They extract the same four wide
@@ -3331,6 +3345,9 @@ weights and claim with independent dense expansions using a single
 sequence of gamma powers across queries. It tests zero, one and a
 non-base challenge and computes reference claim terms by embedding
 the value before multiplying in the extension.
+The weight layout regression compares widths three and four with
+dense expansion at 2048, 4096 and 8192 cells. Each case runs with
+and without an extra variable and checks the unused lanes and tail.
 The scratch regression checks the degree-three and degree-four
 extensions with lazy words and a distinct rotation per coordinate.
 Run `cargo test --locked -p algebra --lib goldilocks_ntt` to check

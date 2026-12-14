@@ -887,14 +887,14 @@ where
                 .par_chunks_exact_mut(padded_lanes)
                 .zip(buf_a.par_chunks_exact(w))
                 .for_each(|(dst, row)| {
-                    dst[..w].copy_from_slice(row);
+                    copy_weight_lane(dst, row);
                 });
         } else {
             for (dst, row) in weight_table[..active_len]
                 .chunks_exact_mut(padded_lanes)
                 .zip(buf_a.chunks_exact(w))
             {
-                dst[..w].copy_from_slice(row);
+                copy_weight_lane(dst, row);
             }
         }
         (weight_table, total_claim)
@@ -5012,6 +5012,11 @@ fn extension_side_into<F: Copy, E: Copy, M: Fn(E, F) -> E, A: Fn(E, E) -> E>(
 }
 
 #[inline]
+fn copy_weight_lane<E: Copy>(dst: &mut [E], row: &[E]) {
+    dst[..row.len()].copy_from_slice(row);
+}
+
+#[inline]
 fn batch_seed_into<F: Copy, E: Copy, S: Fn(E, F) -> E, A: Fn(E, E) -> E, M: Fn(E, E) -> E>(
     values: &[F],
     dst: &mut [E],
@@ -6184,6 +6189,52 @@ mod tests {
         assert!(params
             .verify_deferred_multi_root::<Sha512>(&mut vt_bad, &root_refs, &stages, &bad_tail_e)
             .is_err());
+    }
+
+    #[test]
+    fn batched_weight_layout_preserves_rows_and_zeros_all_padding() {
+        use algebra::GoldilocksExtension4 as E;
+        use num_traits::{One, Zero};
+
+        let gamma = E::from_base_fn(|d| F::new(37 + 17 * d as u64));
+        for logical in [11usize, 12, 13] {
+            for w in [3usize, 4] {
+                let lanes = w.next_power_of_two();
+                let params = Parameters::<F, E>::new(logical, w, 4, 32).unwrap();
+                let query: Vec<_> = (0..logical).map(|i| random_pair(w, 51 + i as u64)).collect();
+                let mut expected = vec![E::one(); w];
+                for j in 1..w {
+                    expected[j] = expected[j - 1] * gamma;
+                }
+                for pair in query.iter().rev() {
+                    let mut next = Vec::with_capacity(2 * expected.len());
+                    for row in expected.chunks_exact(w) {
+                        for m in [&pair.zero, &pair.one] {
+                            for j in 0..w {
+                                next.push((0..w).fold(E::zero(), |sum, i| {
+                                    sum + row[i] * m.values()[i * w + j]
+                                }));
+                            }
+                        }
+                    }
+                    expected = next;
+                }
+                for extra in [0, 1] {
+                    let total = logical + lanes.ilog2() as usize + extra;
+                    let (weights, claim) = params.build_batched_weights_for(
+                        logical, total, &[&query], &[vec![F::zero(); w]], gamma,
+                    );
+                    assert_eq!(claim, E::zero());
+                    assert_eq!(weights.len(), 1 << total);
+                    let (active, tail) = weights.split_at((1 << logical) * lanes);
+                    for (row, dense) in active.chunks_exact(lanes).zip(expected.chunks_exact(w)) {
+                        assert_eq!(&row[..w], dense);
+                        assert!(row[w..].iter().all(Zero::is_zero));
+                    }
+                    assert!(tail.iter().all(Zero::is_zero));
+                }
+            }
+        }
     }
 
     #[test]
