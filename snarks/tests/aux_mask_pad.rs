@@ -39,6 +39,21 @@ fn singleton_leaf_context_depends_on_schedule_and_not_on_role() {
     assert_eq!(encode(&aux), encode(&witness));
     assert_ne!(encode(&aux), encode(&smaller));
     assert_eq!(aux.folding_factors[0], witness.folding_factors[0]);
+
+    // Eleven variables is the last plain matrix layout. Five lanes
+    // round to eight, bringing the base exponent to fourteen.
+    for width in 1..=9 {
+        let matrix = pcs::matrix_weighted::whir::Parameters::<F, E>::new(11, width, 4, 106)
+            .unwrap()
+            .with_zk_blinding(true)
+            .unwrap();
+        let inner = matrix.whir();
+        assert_eq!(
+            inner.num_vars,
+            12 + width.next_power_of_two().ilog2() as usize
+        );
+        assert_eq!(encode(inner) == encode(&aux), (5..=8).contains(&width));
+    }
 }
 
 #[test]

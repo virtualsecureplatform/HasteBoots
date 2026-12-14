@@ -4169,6 +4169,45 @@ same directory.
   access to auxiliary leaves, and the correspondence between
   the modeled callbacks and the full Rust execution, including
   Merkle hashing, draw order and later WHIR rounds.
+* `LiftAuxContext.lean.in` accounts for how the two context
+  digests are sampled. For two distinct fixed WHIR parameter
+  encodings, `AuxContext.collision` gives the exact probability
+  of equal 64-byte SHAKE digests as `256⁻⁶⁴ = 2⁻⁵¹²`.
+  `localized` restricts both the real and simulated experiments
+  to the same digest pair. Leaf resampling preserves that choice
+  because the bincode parameter input starts with byte 29 and
+  both leaf formats start with byte 87.
+
+  `AuxContext.mixed` sums the distinct pairs using the finite
+  guarantee from `AuxMixed.gold`. Layouts and callbacks can depend
+  on the selected digests. After averaging over the private draws,
+  the extra error is at most `2⁻⁵¹²` for this pair. The tested
+  events on distinct pairs still need to be measurable. The proof
+  models the Goldilocks quartic header through the one-byte variable
+  count and leaves the remaining serialized schedule as an input.
+  `different` separates unequal counts below 251. For equal counts,
+  `schedule` reduces input equality to equality of the remaining bytes.
+
+  For plain ZK matrix setups with at most 106 initial queries,
+  `dimension` proves that padding reaches exactly 15 variables
+  if and only if the logical variable count plus the lane exponent
+  equals 14. The plain branch has fewer than 12 logical variables.
+  Consequently `plain` proves that widths one through four always
+  have a different parameter input from the 15-variable auxiliary
+  tree, for every choice of schedule bytes.
+
+  Identical parameter encodings select the same context with
+  probability one. The Rust regression
+  `singleton_leaf_context_depends_on_schedule_and_not_on_role`
+  reproduces this with 14 logical witness variables, 15 auxiliary
+  variables, blowup 4, 106 queries and no grinding. The witness
+  pads to 15 variables. In this case a singleton uses the same
+  WHB1 domain as the auxiliary tree, so a joint simulation is still
+  needed. The regression checks the encoded header and context hash
+  against Rust for both this case and a smaller witness. It also
+  checks the plain matrix constructor at 11 logical variables and
+  widths one through nine. Widths five through eight round to eight
+  lanes and reproduce the same schedule at these settings.
 * Both `scripts/check-hasteboots-lift-budget` and
   `scripts/check-hasteboots-whir-check` in FormalProof4FHE use
   `GoldQuarticProof.lean.in`. They extract the same four wide
