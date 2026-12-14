@@ -44,6 +44,8 @@ pub mod packed_relation;
 /// Repeated tuple lookups authenticating original canonical columns.
 pub mod packed_tuple_lookup;
 pub mod sparse_matrix_eval;
+/// Batched auxiliary ZK-WHIR oracle & full-transcript HVZK (`z_IP = 0`) engine for Protocol-14.
+pub mod zk_aux;
 
 #[derive(Default, Debug)]
 pub struct SnarkStatistics {

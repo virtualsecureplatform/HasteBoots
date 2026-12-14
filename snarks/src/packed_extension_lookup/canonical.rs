@@ -575,5 +575,8 @@ pub mod shared;
 /// Zero-helper-commitment batched LogUp-GKR (`refs/2023-1284.pdf`).
 pub mod gkr;
 
+/// Plaintext-RHS Multiplicative-GKR ("Celer-GKR", `refs/2026-1453.pdf`) with constant-padding shortcut.
+pub mod mult_gkr;
+
 #[cfg(test)]
 pub(crate) mod audit;

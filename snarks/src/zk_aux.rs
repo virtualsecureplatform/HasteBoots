@@ -1,0 +1,1570 @@
+//! Batched Auxiliary ZK-WHIR Oracle & Full-Transcript HVZK (`z_IP = 0`) Engine for `Protocol-14`.
+//!
+//! Replaces all 8 separate auxiliary ZK-WHIR openings (`4` `PackedZeroMask`s, `2` `ZkLayerMask`s,
+//! and `2` committed-RHS multiplicity vectors) PLUS blinds all 19 cleartext evaluation fields
+//! via a single upfront uniform `aux_mask` commitment (`m_pad = 15..16`), a 3-gate-blinded
+//! scalar ZeroCheck (`A(x)B(x) - (tilde_C(x) - R_C(x)) = 0`) with an exact triangular HVZK
+//! simulator bijection, and ONE single 4-root `whir::prove_shared_multi_root_zk` proof
+//! (`[aux_mask, tilde_br_mult, tilde_ks_mult, tilde_gate_c]`) with disjoint-slot uniform cross-evals.
+
+use crate::packed_extension_lookup::canonical::gkr::{CubicPoly, zk::ZkLayerMask};
+use algebra::{AbstractExtensionField, Field, NTTField};
+use helper::{FiatShamirTranscript, Transcript};
+use pcs::{
+    matrix_weighted::backend::BlindedLinearCheck,
+    utils::hash::Hash,
+    whir::{self, Commitment, Parameters as WhirParams, SharedMultiRootProof, State as WhirState},
+};
+use rand::{CryptoRng, Rng};
+use serde::{Deserialize, Serialize};
+use sumcheck::{
+    packed::PackedShape,
+    packed_zero::zk_mask::{self, MaskTranscriptChallenges, PackedZeroMask},
+};
+
+/// Error produced by the batched auxiliary HVZK engine.
+#[derive(Debug, thiserror::Error)]
+#[error("zk_aux: {0}")]
+pub struct Error(pub String);
+
+fn err(msg: impl Into<String>) -> Error {
+    Error(msg.into())
+}
+
+// gamma_lin starts at power one. The separate anchor has degree zero.
+// Extracted by check-hasteboots-lift-budget for WhirPlanBudget.preflight.
+fn aux_equations_fit(equations: u64) -> bool {
+    equations <= 281_474_976_710_656 // 2^48
+}
+
+enum AuxCursorError {
+    Overflow,
+    Capacity(usize),
+}
+
+// Return the old offset and advance only after both checks pass.
+// Extracted by check-hasteboots-lift-budget for both allocation paths.
+fn reserve_aux(cursor: &mut usize, len: usize, limit: usize) -> Result<usize, AuxCursorError> {
+    let off = *cursor;
+    let Some(end) = off.checked_add(len) else {
+        return Err(AuxCursorError::Overflow);
+    };
+    if end > limit {
+        return Err(AuxCursorError::Capacity(end));
+    }
+    *cursor = end;
+    Ok(off)
+}
+
+#[test]
+fn aux_cursor_boundaries() {
+    let mut cursor = 32260;
+    assert!(matches!(reserve_aux(&mut cursor, 4, 32264), Ok(32260)));
+    assert!(matches!(reserve_aux(&mut cursor, 0, 32264), Ok(32264)));
+    assert!(matches!(
+        reserve_aux(&mut cursor, 1, 32264),
+        Err(AuxCursorError::Capacity(32265))
+    ));
+    assert_eq!(cursor, 32264);
+    assert!(matches!(
+        reserve_aux(&mut cursor, usize::MAX, usize::MAX),
+        Err(AuxCursorError::Overflow)
+    ));
+    assert_eq!(cursor, 32264);
+    assert!(matches!(
+        reserve_aux(&mut cursor, usize::MAX - 32264, usize::MAX),
+        Ok(32264)
+    ));
+    assert_eq!(cursor, usize::MAX);
+}
+
+#[test]
+fn aux_equation_degree_limit() {
+    assert!(aux_equations_fit(0));
+    assert!(aux_equations_fit(1 << 48));
+    assert!(!aux_equations_fit((1 << 48) + 1));
+    assert!(!aux_equations_fit(u64::MAX));
+}
+
+/// Public base-field OTP slot representing a blinded vector `v[i] = masked[i] - aux_mask[offset + i]`.
+#[derive(Clone, Debug)]
+pub struct BaseOtpSlot<F> {
+    /// Starting base-field index in `aux_mask`.
+    pub offset: usize,
+    /// Blinded vector `v + r` sent on the wire.
+    pub masked: Vec<F>,
+}
+
+/// Public extension-field OTP slot representing `v = masked - sum_d monomial(d) * aux_mask[offset + d]`.
+#[derive(Clone, Copy, Debug)]
+pub struct ExtOtpSlot<EF> {
+    /// Starting base-field index in `aux_mask` (`EF::D` consecutive base elements).
+    pub offset: usize,
+    /// Blinded value `v + r` sent on the wire.
+    pub masked: EF,
+}
+
+/// Output wire of a degree-2 multiplication gate `c = a * b`, committed as
+/// `tilde_c = c + r_C` at `gate_c[gate_idx * D .. (gate_idx + 1) * D]` with `r_C` at `aux_mask[r_offset..]`.
+#[derive(Clone, Copy, Debug)]
+pub struct GateOutSlot {
+    /// Index of this gate (`0..num_real_gates`).
+    pub gate_idx: usize,
+    /// Base-field offset of `r_C` in `aux_mask` (`EF::D` consecutive base elements).
+    pub r_offset: usize,
+}
+
+/// Sparse affine expression over `aux_mask` and `gate_c` base-field slots:
+/// `val = constant + sum_{(i, c)} c * aux_mask[i] + sum_{(j, d)} d * gate_c[j]`.
+#[derive(Clone, Debug, Default)]
+pub struct AuxExpr<EF: Field> {
+    pub constant: EF,
+    pub aux_terms: Vec<(usize, EF)>,
+    pub gate_terms: Vec<(usize, EF)>,
+}
+
+impl<EF: Field> AuxExpr<EF> {
+    /// Zero expression.
+    pub fn zero() -> Self {
+        Self {
+            constant: EF::zero(),
+            aux_terms: Vec::new(),
+            gate_terms: Vec::new(),
+        }
+    }
+
+    /// Constant expression.
+    pub fn constant(c: EF) -> Self {
+        Self {
+            constant: c,
+            aux_terms: Vec::new(),
+            gate_terms: Vec::new(),
+        }
+    }
+
+    /// Add `scale * (masked - aux_mask[offset])` for a single base-field OTP slot entry.
+    pub fn add_unmasked_base<F: Field>(&mut self, scale: EF, masked_val: F, aux_offset: usize)
+    where
+        EF: AbstractExtensionField<F>,
+    {
+        if scale.is_zero() {
+            return;
+        }
+        self.constant += scale * masked_val;
+        self.aux_terms.push((aux_offset, -scale));
+    }
+
+    /// Add `scale * (masked - r_ext)` for an extension-field OTP slot (`EF::D` base elements).
+    pub fn add_unmasked_ext<F: Field>(&mut self, scale: EF, slot: ExtOtpSlot<EF>)
+    where
+        EF: AbstractExtensionField<F>,
+    {
+        if scale.is_zero() {
+            return;
+        }
+        self.constant += scale * slot.masked;
+        for d in 0..EF::D {
+            self.aux_terms
+                .push((slot.offset + d, -(scale * EF::monomial(d))));
+        }
+    }
+
+    /// Add `scale * aux_mask[offset]` directly (e.g., for sumcheck mask coefficients or raw OTPs).
+    pub fn add_raw_aux(&mut self, scale: EF, aux_offset: usize) {
+        if !scale.is_zero() {
+            self.aux_terms.push((aux_offset, scale));
+        }
+    }
+
+    /// Add `scale * sum_d monomial(d) * aux_mask[offset + d]` directly.
+    pub fn add_raw_aux_ext<F: Field>(&mut self, scale: EF, aux_offset: usize)
+    where
+        EF: AbstractExtensionField<F>,
+    {
+        if scale.is_zero() {
+            return;
+        }
+        for d in 0..EF::D {
+            self.aux_terms.push((aux_offset + d, scale * EF::monomial(d)));
+        }
+    }
+
+    /// Add `scale * c = scale * (tilde_c - r_C)` for a degree-2 gate output wire.
+    pub fn add_gate_out<F: Field>(&mut self, scale: EF, gate: GateOutSlot)
+    where
+        EF: AbstractExtensionField<F>,
+    {
+        if scale.is_zero() {
+            return;
+        }
+        let g_base = gate.gate_idx * EF::D;
+        for d in 0..EF::D {
+            let coeff = scale * EF::monomial(d);
+            self.gate_terms.push((g_base + d, coeff));
+            self.aux_terms.push((gate.r_offset + d, -coeff));
+        }
+    }
+
+    /// Add a scaled copy of another `AuxExpr`.
+    pub fn add_scaled(&mut self, scale: EF, other: &AuxExpr<EF>) {
+        if scale.is_zero() {
+            return;
+        }
+        self.constant += scale * other.constant;
+        for &(idx, c) in &other.aux_terms {
+            self.aux_terms.push((idx, scale * c));
+        }
+        for &(idx, c) in &other.gate_terms {
+            self.gate_terms.push((idx, scale * c));
+        }
+    }
+
+    /// Evaluate `self` against concrete `aux_evals` and `gate_evals` slices.
+    pub fn eval<F: Field>(&self, aux_evals: &[F], gate_evals: &[F]) -> EF
+    where
+        EF: AbstractExtensionField<F>,
+    {
+        let mut acc = self.constant;
+        for &(idx, c) in &self.aux_terms {
+            acc += c * aux_evals[idx];
+        }
+        for &(idx, c) in &self.gate_terms {
+            acc += c * gate_evals[idx];
+        }
+        acc
+    }
+}
+
+/// Complete batched auxiliary HVZK proof serialized once at the end of `Protocol-14`:
+/// authenticates all 6 sumcheck masks, both committed-RHS multiplicities, all 19 blinded
+/// evaluation fields' linear identities, and all ~1,600 degree-2 terminal gates via ONE
+/// single 4-root `SharedMultiRootProof`!
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct AuxBatchProof<F: Field, EF: Field, O> {
+    /// Upfront uniform `aux_mask` WHIR commitment root (committed before Stage 1).
+    pub aux_mask_root: O,
+    /// `tilde_gate_c = gate_c + r_C` WHIR commitment root (committed after Role-2).
+    pub gate_c_root: O,
+    /// Claimed linear combination `<gate_c, lin_gate_w>` (100% uniform via `r_C`).
+    pub y_lin_gate: EF,
+    /// `gate_vars`-round HyperPlonk-masked scalar ZeroCheck polynomials for `A*B - (tilde_C - R_C) = 0`.
+    pub gate_sumcheck: Vec<CubicPoly<EF>>,
+    /// Terminal ZeroCheck evaluations `(A(z), B(z), tilde_C(z), R_C(z))`
+    /// (100% jointly uniform in `EF^4` with `y_lin_gate` via the 4-gate triangular bijection!).
+    pub gate_terminal: [EF; 4],
+    /// Uniform cross-evaluations `c_{u, s}` for `u != s` across the 4 roots (`12` `EF` elements),
+    /// each independently blinded by its dedicated uniform slot `B_s`.
+    pub cross_evals: Vec<EF>,
+    /// ONE single 4-root ZK-WHIR proof opening `[aux_mask, tilde_br_mult, tilde_ks_mult, tilde_gate_c]`.
+    pub shared_proof: SharedMultiRootProof<F, EF, O>,
+}
+
+/// Compute the deterministic padded variable count `m_pad` for the 4-root batched Aux ZK-WHIR
+/// oracle (`k_0 = 2, k_next = 3, fv = 6`), guaranteeing Shamir hiding margin
+/// `>= initial_queries * 4 + 64` beyond `max_active_slots + 4 * ext_deg`.
+pub fn compute_aux_pad_vars(
+    max_active_slots: usize,
+    initial_queries: usize,
+    ext_deg: usize,
+) -> usize {
+    let min_len = max_active_slots + 4 * ext_deg + initial_queries * 4 + 64;
+    (min_len.next_power_of_two().ilog2() as usize).max(10)
+}
+
+/// Build the uniform WHIR parameters for all 4 batched auxiliary ZK-WHIR polynomials.
+pub fn aux_whir_params<F, EF>(
+    m_pad: usize,
+    blowup: usize,
+    initial_queries: usize,
+    pow_bits: usize,
+) -> Result<WhirParams<F, EF>, Error>
+where
+    F: NTTField + Serialize,
+    EF: AbstractExtensionField<F> + Serialize,
+{
+    let mut p = WhirParams::<F, EF>::with_first_folding(
+        m_pad,
+        blowup,
+        initial_queries,
+        2,
+        3,
+        6,
+    )
+    .map_err(|e| err(e.to_string()))?;
+    if pow_bits > 0 {
+        p = p.with_pow_bits(pow_bits).map_err(|e| err(e.to_string()))?;
+    }
+    Ok(p)
+}
+
+#[inline]
+fn shamir_tail_len(initial_queries: usize) -> usize {
+    initial_queries * 4 + 64
+}
+
+/// Cross-eval blinding slot offset `B_stage` (`stage ∈ {0,1,2,3}`), placed STRICTLY BELOW
+/// the top `shamir_min` uniform random entries `[full_len - shamir_min .. full_len)` so that
+/// lower-triangular `evals_to_monomial_coeffs` preserves i.i.d. uniform top-`shamir_min`
+/// monomial coefficients (full Vandermonde-MDS Shamir `q`-query hiding on ALL blocks including Block 0!).
+#[inline]
+fn blind_slot_offset(full_len: usize, shamir_min: usize, ext_deg: usize, stage: usize) -> usize {
+    full_len - shamir_min - (4 - stage) * ext_deg
+}
+
+#[inline]
+fn eq_scalar<EF: Field>(a: EF, b: EF) -> EF {
+    (EF::one() - a) * (EF::one() - b) + a * b
+}
+
+fn build_eq_table<EF: Field>(point: &[EF]) -> Vec<EF> {
+    let mut tbl = vec![EF::zero(); 1usize << point.len()];
+    tbl[0] = EF::one();
+    let mut sz = 1usize;
+    for &p in point.iter().rev() {
+        let omp = EF::one() - p;
+        for i in (0..sz).rev() {
+            let v = tbl[i];
+            tbl[2 * i] = v * omp;
+            tbl[2 * i + 1] = v * p;
+        }
+        sz *= 2;
+    }
+    tbl
+}
+
+struct RecordedGate<EF: Field> {
+    a: AuxExpr<EF>,
+    b: AuxExpr<EF>,
+    r_c_offset: usize,
+}
+
+struct MultRegistration<F, EF: Field, H: Hash + Send + Sync> {
+    state: Option<WhirState<F, H>>,
+    root: H::Output,
+    expected_len: usize,
+    weights: Vec<EF>,
+    tilde_claim: EF,
+}
+
+/// Prover-side batched auxiliary HVZK session for `Protocol-14`.
+pub struct AuxZkProver<F: Field, EF: Field, H: Hash + Send + Sync> {
+    params: WhirParams<F, EF>,
+    m_pad: usize,
+    full_len: usize,
+    shamir_min: usize,
+    usable_limit: usize,
+    cursor: usize,
+    aux_state: WhirState<F, H>,
+    aux_root: H::Output,
+    linear_eqs: Vec<AuxExpr<EF>>,
+    gates: Vec<RecordedGate<EF>>,
+    br_mult: Option<MultRegistration<F, EF, H>>,
+    ks_mult: Option<MultRegistration<F, EF, H>>,
+}
+
+impl<F, EF, H> AuxZkProver<F, EF, H>
+where
+    F: NTTField + Serialize,
+    EF: AbstractExtensionField<F> + Serialize,
+    H: Hash + Send + Sync,
+{
+    /// Commit a fresh uniform `aux_mask` polynomial of length `2^{m_pad}` BEFORE Stage 1,
+    /// setting cross-eval blinding slot `B_0 = 0` and `B_1, B_2, B_3` to uniform random `EF`.
+    pub fn new<R: Rng + CryptoRng>(
+        m_pad: usize,
+        blowup: usize,
+        initial_queries: usize,
+        pow_bits: usize,
+        rng: &mut R,
+    ) -> Result<Self, Error> {
+        let params = aux_whir_params::<F, EF>(m_pad, blowup, initial_queries, pow_bits)?;
+        let full_len = 1usize << m_pad;
+        let shamir_min = shamir_tail_len(initial_queries);
+        if full_len <= shamir_min + 4 * EF::D {
+            return Err(err("aux m_pad too small for Shamir hiding tail"));
+        }
+        let b0 = blind_slot_offset(full_len, shamir_min, EF::D, 0);
+        let usable_limit = b0;
+        let mut evals = Vec::with_capacity(full_len);
+        for _ in 0..full_len {
+            evals.push(F::random(rng));
+        }
+        // Stage 0 blinding slot `B_0 = 0` so `<aux_mask, w_0>` is unchanged;
+        // `B_1, B_2, B_3` AND the top Shamir suffix `[full_len - shamir_min .. full_len)`
+        // remain i.i.d. uniform random!
+        for d in 0..EF::D {
+            evals[b0 + d] = F::zero();
+        }
+        let (comm, state) =
+            whir::commit::<F, EF, H>(&params, evals).map_err(|e| err(e.to_string()))?;
+        Ok(Self {
+            params,
+            m_pad,
+            full_len,
+            shamir_min,
+            usable_limit,
+            cursor: 0,
+            aux_state: state,
+            aux_root: comm.root,
+            linear_eqs: Vec::new(),
+            gates: Vec::new(),
+            br_mult: None,
+            ks_mult: None,
+        })
+    }
+
+    /// Upfront commitment root of `aux_mask` (must be absorbed into the transcript before Stage 1).
+    pub fn aux_mask_root(&self) -> H::Output {
+        self.aux_root
+    }
+
+    /// Padded variable count `m_pad`.
+    pub fn m_pad(&self) -> usize {
+        self.m_pad
+    }
+
+    /// Underlying WHIR parameters shared by all 4 auxiliary roots.
+    pub fn params(&self) -> &WhirParams<F, EF> {
+        &self.params
+    }
+
+    /// Allocate `len` consecutive uniform base-field elements from `aux_mask`.
+    pub fn alloc_base(&mut self, len: usize) -> Result<(usize, Vec<F>), Error> {
+        let off = reserve_aux(&mut self.cursor, len, self.usable_limit).map_err(|e| match e {
+            AuxCursorError::Overflow => err("aux_mask cursor overflow"),
+            AuxCursorError::Capacity(end) => err(format!(
+                "aux_mask capacity exceeded: need {} > usable_limit {} (m_pad={})",
+                end, self.usable_limit, self.m_pad
+            )),
+        })?;
+        Ok((off, self.aux_state.evals[off..self.cursor].to_vec()))
+    }
+
+    /// Allocate one uniform extension-field element (`EF::D` base elements) from `aux_mask`.
+    pub fn alloc_ext(&mut self) -> Result<(usize, EF), Error> {
+        let (off, slice) = self.alloc_base(EF::D)?;
+        Ok((off, EF::from_base_slice(&slice)))
+    }
+
+    /// Blind a base-field vector `values` with fresh OTPs from `aux_mask`, returning `BaseOtpSlot`.
+    pub fn blind_base_vec(&mut self, values: &[F]) -> Result<BaseOtpSlot<F>, Error> {
+        let (offset, otps) = self.alloc_base(values.len())?;
+        let masked: Vec<F> = values
+            .iter()
+            .zip(&otps)
+            .map(|(&v, &r)| (v + r).canonicalized())
+            .collect();
+        Ok(BaseOtpSlot { offset, masked })
+    }
+
+    /// Blind an extension-field element `value` with a fresh OTP from `aux_mask`.
+    pub fn blind_ext(&mut self, value: EF) -> Result<ExtOtpSlot<EF>, Error> {
+        let (offset, r) = self.alloc_ext()?;
+        Ok(ExtOtpSlot {
+            offset,
+            masked: value + r,
+        })
+    }
+
+    /// Slice a pre-committed `PackedZeroMask<F>` directly from `aux_mask`.
+    pub fn alloc_packed_zero_mask(
+        &mut self,
+        shape: &PackedShape<F>,
+    ) -> Result<(usize, PackedZeroMask<F>), Error> {
+        let (_, _, total, _) = zk_mask::mask_geometry(shape).map_err(|e| err(e.to_string()))?;
+        let (off, slice) = self.alloc_base(total)?;
+        let mask =
+            PackedZeroMask::from_base_slice(shape, &slice).map_err(|e| err(e.to_string()))?;
+        Ok((off, mask))
+    }
+
+    /// Slice `num_layers` pre-committed `ZkLayerMask<EF>`s (`layers 1..=num_layers`) from `aux_mask`.
+    pub fn alloc_gkr_layer_masks(
+        &mut self,
+        num_layers: usize,
+    ) -> Result<(usize, Vec<ZkLayerMask<EF>>), Error> {
+        let total_ef: usize = (1..=num_layers).map(|k| 1 + 3 * k).sum();
+        let (off, slice) = self.alloc_base(total_ef * EF::D)?;
+        let mut masks = Vec::with_capacity(num_layers);
+        let mut pos = 0usize;
+        for k in 1..=num_layers {
+            let c0 = EF::from_base_slice(&slice[pos..pos + EF::D]);
+            pos += EF::D;
+            let mut terms = Vec::with_capacity(k);
+            for _ in 0..k {
+                let a = EF::from_base_slice(&slice[pos..pos + EF::D]);
+                pos += EF::D;
+                let b = EF::from_base_slice(&slice[pos..pos + EF::D]);
+                pos += EF::D;
+                let d = EF::from_base_slice(&slice[pos..pos + EF::D]);
+                pos += EF::D;
+                terms.push([a, b, d]);
+            }
+            masks.push(ZkLayerMask { c0, terms });
+        }
+        Ok((off, masks))
+    }
+
+    /// Record a linear identity `expr == 0`.
+    pub fn add_zero_eq(&mut self, expr: AuxExpr<EF>) {
+        self.linear_eqs.push(expr);
+    }
+
+    /// Record a `BlindedLinearCheck` emitted by a blinded deferred PCS opening:
+    /// `sum_{(idx, coeff)} coeff * aux_mask[idx] == rhs`.
+    pub fn add_blinded_linear_check(&mut self, chk: BlindedLinearCheck<F>) -> Result<(), Error> {
+        if chk.rhs.len() != EF::D {
+            return Err(err("BlindedLinearCheck rhs dimension mismatch"));
+        }
+        let mut expr = AuxExpr::constant(-EF::from_base_slice(&chk.rhs));
+        for (idx, coeff_base) in chk.terms {
+            if coeff_base.len() != EF::D {
+                return Err(err("BlindedLinearCheck term dimension mismatch"));
+            }
+            expr.add_raw_aux(EF::from_base_slice(&coeff_base), idx);
+        }
+        self.linear_eqs.push(expr);
+        Ok(())
+    }
+
+    /// Record a degree-2 multiplication gate `c = a * b` (where `a, b` depend only on `aux_mask`
+    /// and public constants), returning its `GateOutSlot`.
+    pub fn add_mul_gate(&mut self, a: AuxExpr<EF>, b: AuxExpr<EF>) -> Result<GateOutSlot, Error> {
+        if !a.gate_terms.is_empty() || !b.gate_terms.is_empty() {
+            return Err(err("mul gate inputs must not reference gate outputs"));
+        }
+        let gate_idx = self.gates.len();
+        let (r_c_offset, _) = self.alloc_ext()?;
+        self.gates.push(RecordedGate { a, b, r_c_offset });
+        Ok(GateOutSlot {
+            gate_idx,
+            r_offset: r_c_offset,
+        })
+    }
+
+    /// Commit a masked multiplicity polynomial `tilde_mult = mult + r_mult` (slot `stage` in `{1, 2}`:
+    /// `1 = BR`, `2 = KS`), allocating `r_mult` (`mult_base.len()` base elements) PLUS `EF::D`
+    /// unconditional extension-blinding elements from `aux_mask`, returning `(mult_root, r_mult_offset)`.
+    pub fn commit_masked_mult<R: Rng + CryptoRng>(
+        &mut self,
+        stage: usize,
+        mult_base: &[F],
+        rng: &mut R,
+    ) -> Result<(H::Output, usize), Error> {
+        if stage != 1 && stage != 2 {
+            return Err(err("multiplicity stage must be 1 (BR) or 2 (KS)"));
+        }
+        let total_r = mult_base.len() + EF::D;
+        if total_r > self.usable_limit {
+            return Err(err("multiplicity length exceeds aux usable limit"));
+        }
+        let (r_off, r_slice) = self.alloc_base(total_r)?;
+        let mut evals = Vec::with_capacity(self.full_len);
+        for (&m, &r) in mult_base.iter().zip(&r_slice[..mult_base.len()]) {
+            evals.push((m + r).canonicalized());
+        }
+        // Unconditional `EF::D` blinding slot (`mult = 0`, `tilde_mult = r_extra`) so
+        // `tilde_claim = <mult, w> + <r_mult, w> + r_extra_ef` is 100% unconditionally uniform!
+        for &r in &r_slice[mult_base.len()..] {
+            evals.push(r.canonicalized());
+        }
+        for _ in total_r..self.full_len {
+            evals.push(F::random(rng));
+        }
+        let b_self = blind_slot_offset(self.full_len, self.shamir_min, EF::D, stage);
+        for d in 0..EF::D {
+            evals[b_self + d] = F::zero();
+        }
+        let (comm, state) =
+            whir::commit::<F, EF, H>(&self.params, evals).map_err(|e| err(e.to_string()))?;
+        let reg = MultRegistration {
+            state: Some(state),
+            root: comm.root,
+            expected_len: total_r,
+            weights: Vec::new(),
+            tilde_claim: EF::zero(),
+        };
+        if stage == 1 {
+            self.br_mult = Some(reg);
+        } else {
+            self.ks_mult = Some(reg);
+        }
+        Ok((comm.root, r_off))
+    }
+
+    /// Finalize the evaluation weights for `tilde_br_mult` (`stage = 1`) or `tilde_ks_mult` (`stage = 2`),
+    /// appending the unconditional `EF::monomial(d)` blinding weights and returning
+    /// `tilde_claim = <tilde_mult, ext_weights>` (100% unconditionally uniform in `EF`!).
+    pub fn set_mult_weights(&mut self, stage: usize, mut weights: Vec<EF>) -> Result<EF, Error> {
+        let reg = match stage {
+            1 => self.br_mult.as_mut().ok_or_else(|| err("missing br_mult"))?,
+            2 => self.ks_mult.as_mut().ok_or_else(|| err("missing ks_mult"))?,
+            _ => return Err(err("invalid mult stage")),
+        };
+        let st = reg.state.as_ref().ok_or_else(|| err("missing mult state"))?;
+        for d in 0..EF::D {
+            weights.push(EF::monomial(d));
+        }
+        if weights.len() != reg.expected_len || weights.len() > self.usable_limit {
+            return Err(err("mult weights length mismatch or exceeds usable limit"));
+        }
+        let tilde_claim = EF::dot_base(&weights, &st.evals[..weights.len()]);
+        reg.weights = weights;
+        reg.tilde_claim = tilde_claim;
+        Ok(tilde_claim)
+    }
+
+    /// Conclude the entire `Protocol-14` auxiliary HVZK batch:
+    /// 1. Append the 3 perfect-HVZK triangular dummy gates and commit `tilde_gate_c = gate_c + r_C`.
+    /// 2. Batch all recorded linear identities (`<gate_c, lin_gate_w> + <aux, lin_aux_w> + C = 0`).
+    /// 3. Run the HyperPlonk-masked scalar ZeroCheck on `A*B - (tilde_C - R_C) = 0`.
+    /// 4. Open `[aux_mask, tilde_br_mult, tilde_ks_mult, tilde_gate_c]` in ONE 4-root ZK-WHIR proof.
+    pub fn finish<R: Rng + CryptoRng>(
+        mut self,
+        parent: &mut Transcript<F>,
+        rng: &mut R,
+    ) -> Result<AuxBatchProof<F, EF, H::Output>, Error> {
+        if !aux_equations_fit(self.linear_eqs.len() as u64) {
+            return Err(err("AuxZkBatch linear equation budget exceeded"));
+        }
+        // 1. Append 4 perfect-HVZK triangular dummy gates:
+        //    j1: (u1, 0, 0), j2: (0, u2, 0), j3: (1, u3, u3), j4: (0, 0, 0)
+        //    5x5 Jacobian of (y_lin_gate, A_z, B_z, tilde_C_z - R_C_z, R_C_z) wrt
+        //    (r_C[j4], u1, u2, u3, r_C[j3]) has det = eq(z,j1)*eq(z,j2)*eq(z,j3)^2 != 0!
+        let (u1_off, _) = self.alloc_ext()?;
+        let (u2_off, _) = self.alloc_ext()?;
+        let (u3_off, _) = self.alloc_ext()?;
+        let mut a1 = AuxExpr::zero();
+        a1.add_raw_aux_ext::<F>(EF::one(), u1_off);
+        self.add_mul_gate(a1, AuxExpr::zero())?;
+        let mut b2 = AuxExpr::zero();
+        b2.add_raw_aux_ext::<F>(EF::one(), u2_off);
+        self.add_mul_gate(AuxExpr::zero(), b2)?;
+        let mut b3 = AuxExpr::zero();
+        b3.add_raw_aux_ext::<F>(EF::one(), u3_off);
+        self.add_mul_gate(AuxExpr::constant(EF::one()), b3)?;
+        let j4_slot = self.add_mul_gate(AuxExpr::zero(), AuxExpr::zero())?;
+
+        let num_gates = self.gates.len();
+        let num_gates_pow2 = num_gates.next_power_of_two().max(4);
+        let gate_vars = num_gates_pow2.ilog2() as usize;
+        let gate_base_len = num_gates_pow2 * EF::D;
+        if gate_base_len > self.usable_limit {
+            return Err(err("gate_c exceeds aux usable limit"));
+        }
+
+        // Allocate HyperPlonk mask for the `gate_vars`-round scalar ZeroCheck from `aux_mask`.
+        let gate_mask_ef_len = 1 + 3 * gate_vars;
+        let (gm_off, gm_slice) = self.alloc_base(gate_mask_ef_len * EF::D)?;
+        let gate_mask = {
+            let c0 = EF::from_base_slice(&gm_slice[0..EF::D]);
+            let mut terms = Vec::with_capacity(gate_vars);
+            for j in 0..gate_vars {
+                let base = (1 + 3 * j) * EF::D;
+                terms.push([
+                    EF::from_base_slice(&gm_slice[base..base + EF::D]),
+                    EF::from_base_slice(&gm_slice[base + EF::D..base + 2 * EF::D]),
+                    EF::from_base_slice(&gm_slice[base + 2 * EF::D..base + 3 * EF::D]),
+                ]);
+            }
+            ZkLayerMask { c0, terms }
+        };
+
+        // Evaluate all gates and build `tilde_gate_c`.
+        let mut a_vals = vec![EF::zero(); num_gates_pow2];
+        let mut b_vals = vec![EF::zero(); num_gates_pow2];
+        let mut tilde_c_vals = vec![EF::zero(); num_gates_pow2];
+        let mut r_c_vals = vec![EF::zero(); num_gates_pow2];
+        let mut gate_c_evals = Vec::with_capacity(self.full_len);
+        for (j, g) in self.gates.iter().enumerate() {
+            let av = g.a.eval(&self.aux_state.evals, &[]);
+            let bv = g.b.eval(&self.aux_state.evals, &[]);
+            let cv = av * bv;
+            let rc = EF::from_base_slice(&self.aux_state.evals[g.r_c_offset..g.r_c_offset + EF::D]);
+            let tc = cv + rc;
+            a_vals[j] = av;
+            b_vals[j] = bv;
+            tilde_c_vals[j] = tc;
+            r_c_vals[j] = rc;
+            for &coord in tc.as_base_slice() {
+                gate_c_evals.push(coord.canonicalized());
+            }
+        }
+        gate_c_evals.resize(gate_base_len, F::zero());
+        for _ in gate_base_len..self.full_len {
+            gate_c_evals.push(F::random(rng));
+        }
+        let b3_off = blind_slot_offset(self.full_len, self.shamir_min, EF::D, 3);
+        for d in 0..EF::D {
+            gate_c_evals[b3_off + d] = F::zero();
+        }
+        let (gate_c_comm, gate_c_state) =
+            whir::commit::<F, EF, H>(&self.params, gate_c_evals).map_err(|e| err(e.to_string()))?;
+        let gate_c_root = gate_c_comm.root;
+
+        let br_reg = self.br_mult.take().ok_or_else(|| err("missing br_mult registration"))?;
+        let ks_reg = self.ks_mult.take().ok_or_else(|| err("missing ks_mult registration"))?;
+        let br_state = br_reg.state.ok_or_else(|| err("missing br_mult state"))?;
+        let ks_state = ks_reg.state.ok_or_else(|| err("missing ks_mult state"))?;
+
+        // Fork extension transcript bound to parent + all 4 roots + masked mult claims.
+        parent.append_message(
+            b"HasteBoots AuxZkBatch finish v1",
+            &(
+                self.m_pad as u64,
+                self.cursor as u64,
+                num_gates as u64,
+                self.aux_root,
+                br_reg.root,
+                ks_reg.root,
+                gate_c_root,
+            ),
+        );
+        let mut child = if parent.is_classical() {
+            parent
+                .fork_classical_extension::<F, EF>(
+                    b"HasteBoots AuxZkBatch classical child v1",
+                    b"AuxZkBatch",
+                )
+                .map_err(|_| err("AuxZkBatch classical fork failed"))?
+        } else {
+            let mut seed = [0u8; 32];
+            parent.get_challenge_bytes(b"HasteBoots AuxZkBatch child seed v1", &mut seed);
+            let mut c = Transcript::<EF>::new_direct_extension::<F>();
+            c.append_message(b"HasteBoots AuxZkBatch child seed v1", &seed);
+            c
+        };
+        child.append_message(
+            b"HasteBoots AuxZkBatch mult tilde claims v1",
+            &(br_reg.tilde_claim, ks_reg.tilde_claim),
+        );
+
+        // 2. Batch all recorded linear identities with powers of `gamma_lin`,
+        //    anchored by `1 * (tilde_c[j4] - r_C[j4]) == 0` so `y_lin_gate` is unconditionally uniform!
+        let gamma_lin: EF = child.get_challenge(b"AuxZkBatch gamma_lin v1");
+        let mut lin_aux_w = vec![EF::zero(); self.full_len];
+        let mut lin_gate_w = vec![EF::zero(); self.full_len];
+        for d in 0..EF::D {
+            lin_gate_w[j4_slot.gate_idx * EF::D + d] += EF::monomial(d);
+            lin_aux_w[j4_slot.r_offset + d] -= EF::monomial(d);
+        }
+        let mut lin_const = EF::zero();
+        let mut gp = gamma_lin;
+        let max_gate_base = num_gates * EF::D;
+        for eq in &self.linear_eqs {
+            lin_const += gp * eq.constant;
+            for &(idx, c) in &eq.aux_terms {
+                if idx >= self.usable_limit {
+                    return Err(err("AuxZkBatch linear eq aux_term index out of bounds"));
+                }
+                lin_aux_w[idx] += gp * c;
+            }
+            for &(idx, c) in &eq.gate_terms {
+                if idx >= max_gate_base {
+                    return Err(err("AuxZkBatch linear eq gate_term index out of bounds"));
+                }
+                lin_gate_w[idx] += gp * c;
+            }
+            gp *= gamma_lin;
+        }
+        let y_lin_gate = EF::dot_base(&lin_gate_w, &gate_c_state.evals);
+        let y_lin_aux = -(lin_const + y_lin_gate);
+        debug_assert_eq!(
+            EF::dot_base(&lin_aux_w, &self.aux_state.evals),
+            y_lin_aux,
+            "AuxZkBatch linear identity failed on prover!"
+        );
+        child.append_message(b"AuxZkBatch y_lin_gate v1", &y_lin_gate);
+
+        // 3. `gate_vars`-round HyperPlonk-masked scalar ZeroCheck:
+        //    sum_{x in {0,1}^{gate_vars}} eq(r_gate, x) * (A(x)*B(x) - (tilde_C(x) - R_C(x))) + rho_gate * M_gate(x).
+        let r_gate: Vec<EF> = (0..gate_vars)
+            .map(|_| child.get_challenge(b"AuxZkBatch gate zerocheck r"))
+            .collect();
+        let rho_gate: EF = child.get_challenge(b"AuxZkBatch gate zerocheck rho");
+        if rho_gate.is_zero() {
+            return Err(err("AuxZkBatch degenerate zero rho_gate"));
+        }
+        let mut eq_tbl = build_eq_table(&r_gate);
+        let mut cur_a = a_vals;
+        let mut cur_b = b_vals;
+        let mut cur_tc = tilde_c_vals;
+        let mut cur_rc = r_c_vals;
+
+        let mut mask_prefix = gate_mask.c0;
+        let mut mask_suffix = EF::zero();
+        for &[ma, mb, md] in &gate_mask.terms {
+            mask_suffix += ma + mb + md;
+        }
+        let mut gate_sumcheck = Vec::with_capacity(gate_vars);
+        let mut z_gate = Vec::with_capacity(gate_vars);
+        let mut cur_claim = rho_gate * gate_mask.hypercube_sum();
+        for round in 0..gate_vars {
+            let half = cur_a.len() / 2;
+            // Compute univariate cubic `S(X) = sum_{b < half} E(X) * (A(X)*B(X) - (TC(X) - RC(X)))`
+            // by evaluating at `X = 0, 1, 2, 3` (since `half <= 1024`, takes < 0.2ms!).
+            let mut evals = [EF::zero(); 4];
+            for b in 0..half {
+                let e0 = eq_tbl[2 * b];
+                let de = eq_tbl[2 * b + 1] - e0;
+                let a0 = cur_a[2 * b];
+                let da = cur_a[2 * b + 1] - a0;
+                let b0 = cur_b[2 * b];
+                let db = cur_b[2 * b + 1] - b0;
+                let c0 = cur_tc[2 * b] - cur_rc[2 * b];
+                let dc = (cur_tc[2 * b + 1] - cur_rc[2 * b + 1]) - c0;
+                let mut e_x = e0;
+                let mut a_x = a0;
+                let mut b_x = b0;
+                let mut c_x = c0;
+                for k in 0..4 {
+                    evals[k] += e_x * (a_x * b_x - c_x);
+                    e_x += de;
+                    a_x += da;
+                    b_x += db;
+                    c_x += dc;
+                }
+            }
+            let poly_unmasked = interpolate_cubic_0123(evals);
+            let [ma, mb, md] = gate_mask.terms[round];
+            mask_suffix -= ma + mb + md;
+            let mp = gate_mask.round_poly(round, mask_prefix, mask_suffix);
+            let emitted = CubicPoly {
+                c0: poly_unmasked.c0 + rho_gate * mp.c0,
+                c1: poly_unmasked.c1 + rho_gate * mp.c1,
+                c2: poly_unmasked.c2 + rho_gate * mp.c2,
+                c3: poly_unmasked.c3 + rho_gate * mp.c3,
+            };
+            debug_assert_eq!(emitted.boolean_sum(), cur_claim);
+            child.append_message(b"AuxZkBatch gate sc poly v1", &(round as u64, &emitted));
+            let z_r: EF = child.get_challenge(b"AuxZkBatch gate sc z");
+            cur_claim = emitted.eval(z_r);
+            mask_prefix += z_r * (ma + z_r * (mb + z_r * md));
+            gate_sumcheck.push(emitted);
+            z_gate.push(z_r);
+            for b in 0..half {
+                eq_tbl[b] = eq_tbl[2 * b] + z_r * (eq_tbl[2 * b + 1] - eq_tbl[2 * b]);
+                cur_a[b] = cur_a[2 * b] + z_r * (cur_a[2 * b + 1] - cur_a[2 * b]);
+                cur_b[b] = cur_b[2 * b] + z_r * (cur_b[2 * b + 1] - cur_b[2 * b]);
+                cur_tc[b] = cur_tc[2 * b] + z_r * (cur_tc[2 * b + 1] - cur_tc[2 * b]);
+                cur_rc[b] = cur_rc[2 * b] + z_r * (cur_rc[2 * b + 1] - cur_rc[2 * b]);
+            }
+            eq_tbl.truncate(half);
+            cur_a.truncate(half);
+            cur_b.truncate(half);
+            cur_tc.truncate(half);
+            cur_rc.truncate(half);
+        }
+        let gate_terminal = [cur_a[0], cur_b[0], cur_tc[0], cur_rc[0]];
+        child.append_message(b"AuxZkBatch gate terminal v1", &gate_terminal);
+
+        // 4. Fold all claims on `aux_mask` (root 0) and `gate_c` (root 3) using `gamma_fold`.
+        let gamma_fold: EF = child.get_challenge(b"AuxZkBatch root fold gamma v1");
+        let eq_z = build_eq_table(&z_gate);
+
+        // Root 0 (`aux_mask`): combine 6 claims:
+        //   0: lin_aux_w == y_lin_aux
+        //   1: w_A(z_gate) == A_z - A_pub(z_gate)
+        //   2: w_B(z_gate) == B_z - B_pub(z_gate)
+        //   3: w_R_C(z_gate) == R_C_z
+        //   4: w_M_gate(z_gate) == M_gate_z
+        //   5: w_M_sum_gate == claim_0 / rho_gate
+        let g1 = gamma_fold;
+        let g2 = g1 * gamma_fold;
+        let g3 = g2 * gamma_fold;
+        let g4 = g3 * gamma_fold;
+        let g5 = g4 * gamma_fold;
+
+        let mut w0 = lin_aux_w;
+        let mut a_pub_z = EF::zero();
+        let mut b_pub_z = EF::zero();
+        for (j, g) in self.gates.iter().enumerate() {
+            let ez = eq_z[j];
+            a_pub_z += ez * g.a.constant;
+            for &(idx, c) in &g.a.aux_terms {
+                if idx >= self.usable_limit {
+                    return Err(err("AuxZkBatch gate.a aux_term index out of bounds"));
+                }
+                w0[idx] += g1 * ez * c;
+            }
+            b_pub_z += ez * g.b.constant;
+            for &(idx, c) in &g.b.aux_terms {
+                if idx >= self.usable_limit {
+                    return Err(err("AuxZkBatch gate.b aux_term index out of bounds"));
+                }
+                w0[idx] += g2 * ez * c;
+            }
+            for d in 0..EF::D {
+                w0[g.r_c_offset + d] += g3 * ez * EF::monomial(d);
+            }
+        }
+        let m_eval_w = ZkLayerMask::<EF>::eval_weights(&z_gate);
+        let m_sum_w = ZkLayerMask::<EF>::sum_weights(gate_vars);
+        for (c_idx, (&ew, &sw)) in m_eval_w.iter().zip(&m_sum_w).enumerate() {
+            let base = gm_off + c_idx * EF::D;
+            let combined = g4 * ew + g5 * sw;
+            for d in 0..EF::D {
+                w0[base + d] += combined * EF::monomial(d);
+            }
+        }
+        let eq_rz: EF = r_gate
+            .iter()
+            .zip(&z_gate)
+            .fold(EF::one(), |acc, (&a, &b)| acc * eq_scalar(a, b));
+        let claim_0 = gate_sumcheck[0].boolean_sum();
+        let m_gate_z = (cur_claim - eq_rz * (gate_terminal[0] * gate_terminal[1] - (gate_terminal[2] - gate_terminal[3])))
+            * rho_gate.inv();
+        let c0 = y_lin_aux
+            + g1 * (gate_terminal[0] - a_pub_z)
+            + g2 * (gate_terminal[1] - b_pub_z)
+            + g3 * gate_terminal[3]
+            + g4 * m_gate_z
+            + g5 * (claim_0 * rho_gate.inv());
+
+        // Root 1 (`br_mult`) and Root 2 (`ks_mult`): pad weights to `full_len`.
+        let mut w1 = vec![EF::zero(); self.full_len];
+        w1[..br_reg.weights.len()].copy_from_slice(&br_reg.weights);
+        let c1 = br_reg.tilde_claim;
+
+        let mut w2 = vec![EF::zero(); self.full_len];
+        w2[..ks_reg.weights.len()].copy_from_slice(&ks_reg.weights);
+        let c2 = ks_reg.tilde_claim;
+
+        // Root 3 (`gate_c`): combine `lin_gate_w == y_lin_gate` + `gamma_fold * eq_gate(z) == tilde_C_z`.
+        let mut w3 = lin_gate_w;
+        for j in 0..num_gates_pow2 {
+            let scaled = g1 * eq_z[j];
+            for d in 0..EF::D {
+                w3[j * EF::D + d] += scaled * EF::monomial(d);
+            }
+        }
+        let c3 = y_lin_gate + g1 * gate_terminal[2];
+
+        // Put `1` (`EF::monomial(d)`) on each stage's dedicated cross-eval blinding slot `B_s`!
+        let mut stage_weights = [w0, w1, w2, w3];
+        for s in 0..4 {
+            let bo = blind_slot_offset(self.full_len, self.shamir_min, EF::D, s);
+            for d in 0..EF::D {
+                stage_weights[s][bo + d] = EF::monomial(d);
+            }
+        }
+        let diag_claims = [c0, c1, c2, c3];
+        let states: [&WhirState<F, H>; 4] = [&self.aux_state, &br_state, &ks_state, &gate_c_state];
+
+        // Compute the 12 off-diagonal uniform cross-evals `c_{u, s}` (`u != s`).
+        let mut cross_evals = Vec::with_capacity(12);
+        let mut full_cs = [[EF::zero(); 4]; 4];
+        for u in 0..4 {
+            for s in 0..4 {
+                if u == s {
+                    full_cs[u][s] = diag_claims[u];
+                } else {
+                    let cv = EF::dot_base(&stage_weights[s], &states[u].evals);
+                    full_cs[u][s] = cv;
+                    cross_evals.push(cv);
+                }
+            }
+        }
+        child.append_message(b"AuxZkBatch cross evals v1", &cross_evals);
+        let beta: EF = child.get_challenge(b"AuxZkBatch stage beta v1");
+        let b0_p = EF::one();
+        let b1_p = beta;
+        let b2_p = b1_p * beta;
+        let b3_p = b2_p * beta;
+
+        use rayon::prelude::*;
+        let mut combined_weights = vec![EF::zero(); self.full_len];
+        combined_weights
+            .par_iter_mut()
+            .enumerate()
+            .for_each(|(i, dst)| {
+                *dst = b0_p * stage_weights[0][i]
+                    + b1_p * stage_weights[1][i]
+                    + b2_p * stage_weights[2][i]
+                    + b3_p * stage_weights[3][i];
+            });
+        let combined_claims: Vec<EF> = (0..4)
+            .map(|u| {
+                b0_p * full_cs[u][0]
+                    + b1_p * full_cs[u][1]
+                    + b2_p * full_cs[u][2]
+                    + b3_p * full_cs[u][3]
+            })
+            .collect();
+
+        let shared_proof = whir::prove_shared_multi_root_zk::<F, EF, H, R>(
+            &self.params,
+            &mut child,
+            &states,
+            combined_weights,
+            &combined_claims,
+            rng,
+        )
+        .map_err(|e| err(e.to_string()))?;
+
+        if parent.is_classical() {
+            parent
+                .finish_classical_child(&mut child)
+                .map_err(|_| err("AuxZkBatch classical child finish failed"))?;
+        }
+
+        Ok(AuxBatchProof {
+            aux_mask_root: self.aux_root,
+            gate_c_root,
+            y_lin_gate,
+            gate_sumcheck,
+            gate_terminal,
+            cross_evals,
+            shared_proof,
+        })
+    }
+}
+
+/// Verifier-side batched auxiliary HVZK session mirroring `AuxZkProver` cursor-for-cursor.
+pub struct AuxZkVerifier<F: Field, EF: Field, H: Hash + Send + Sync> {
+    params: WhirParams<F, EF>,
+    m_pad: usize,
+    full_len: usize,
+    shamir_min: usize,
+    usable_limit: usize,
+    cursor: usize,
+    aux_root: H::Output,
+    linear_eqs: Vec<AuxExpr<EF>>,
+    gates: Vec<RecordedGate<EF>>,
+    br_mult: Option<(H::Output, usize, Vec<EF>, EF)>,
+    ks_mult: Option<(H::Output, usize, Vec<EF>, EF)>,
+}
+
+impl<F, EF, H> AuxZkVerifier<F, EF, H>
+where
+    F: NTTField + Serialize,
+    EF: AbstractExtensionField<F> + Serialize,
+    H: Hash + Send + Sync,
+{
+    /// Initialize verifier session bound to the upfront `aux_mask_root`.
+    pub fn new(
+        m_pad: usize,
+        blowup: usize,
+        initial_queries: usize,
+        pow_bits: usize,
+        aux_root: H::Output,
+    ) -> Result<Self, Error> {
+        let params = aux_whir_params::<F, EF>(m_pad, blowup, initial_queries, pow_bits)?;
+        let full_len = 1usize << m_pad;
+        let shamir_min = shamir_tail_len(initial_queries);
+        if full_len <= shamir_min + 4 * EF::D {
+            return Err(err("aux m_pad too small for Shamir hiding tail"));
+        }
+        let b0 = blind_slot_offset(full_len, shamir_min, EF::D, 0);
+        Ok(Self {
+            params,
+            m_pad,
+            full_len,
+            shamir_min,
+            usable_limit: b0,
+            cursor: 0,
+            aux_root,
+            linear_eqs: Vec::new(),
+            gates: Vec::new(),
+            br_mult: None,
+            ks_mult: None,
+        })
+    }
+
+    /// Allocate `len` base-field indices from `aux_mask` (must match prover's exact order).
+    pub fn alloc_base(&mut self, len: usize) -> Result<usize, Error> {
+        reserve_aux(&mut self.cursor, len, self.usable_limit).map_err(|e| match e {
+            AuxCursorError::Overflow => err("aux_mask cursor overflow"),
+            AuxCursorError::Capacity(_) => err("aux_mask verifier capacity exceeded"),
+        })
+    }
+
+    /// Allocate `EF::D` base-field indices for one extension-field OTP.
+    pub fn alloc_ext(&mut self) -> Result<usize, Error> {
+        self.alloc_base(EF::D)
+    }
+
+    /// Register a blinded base-field vector received on the wire.
+    pub fn register_blinded_base_vec(&mut self, masked: Vec<F>) -> Result<BaseOtpSlot<F>, Error> {
+        let offset = self.alloc_base(masked.len())?;
+        Ok(BaseOtpSlot { offset, masked })
+    }
+
+    /// Register a blinded extension-field element received on the wire.
+    pub fn register_blinded_ext(&mut self, masked: EF) -> Result<ExtOtpSlot<EF>, Error> {
+        let offset = self.alloc_ext()?;
+        Ok(ExtOtpSlot { offset, masked })
+    }
+
+    /// Reserve the exact `PackedZeroMask` offset for `shape`.
+    pub fn alloc_packed_zero_mask(&mut self, shape: &PackedShape<F>) -> Result<usize, Error> {
+        let (_, _, total, _) = zk_mask::mask_geometry(shape).map_err(|e| err(e.to_string()))?;
+        self.alloc_base(total)
+    }
+
+    /// Reserve the exact `ZkLayerMask` offset for `num_layers` layers (`1..=num_layers`).
+    pub fn alloc_gkr_layer_masks(&mut self, num_layers: usize) -> Result<usize, Error> {
+        let total_ef: usize = (1..=num_layers).map(|k| 1 + 3 * k).sum();
+        self.alloc_base(total_ef * EF::D)
+    }
+
+    /// Record a linear identity `expr == 0`.
+    pub fn add_zero_eq(&mut self, expr: AuxExpr<EF>) {
+        self.linear_eqs.push(expr);
+    }
+
+    /// Record a `BlindedLinearCheck` emitted by a blinded deferred PCS verifier.
+    pub fn add_blinded_linear_check(&mut self, chk: BlindedLinearCheck<F>) -> Result<(), Error> {
+        if chk.rhs.len() != EF::D {
+            return Err(err("BlindedLinearCheck rhs dimension mismatch"));
+        }
+        let mut expr = AuxExpr::constant(-EF::from_base_slice(&chk.rhs));
+        for (idx, coeff_base) in chk.terms {
+            if coeff_base.len() != EF::D {
+                return Err(err("BlindedLinearCheck term dimension mismatch"));
+            }
+            expr.add_raw_aux(EF::from_base_slice(&coeff_base), idx);
+        }
+        self.linear_eqs.push(expr);
+        Ok(())
+    }
+
+    /// Record a degree-2 multiplication gate `c = a * b`.
+    pub fn add_mul_gate(&mut self, a: AuxExpr<EF>, b: AuxExpr<EF>) -> Result<GateOutSlot, Error> {
+        if !a.gate_terms.is_empty() || !b.gate_terms.is_empty() {
+            return Err(err("mul gate inputs must not reference gate outputs"));
+        }
+        let gate_idx = self.gates.len();
+        let r_c_offset = self.alloc_ext()?;
+        self.gates.push(RecordedGate { a, b, r_c_offset });
+        Ok(GateOutSlot {
+            gate_idx,
+            r_offset: r_c_offset,
+        })
+    }
+
+    /// Register a committed masked multiplicity root (`stage = 1` BR, `2` KS), reserving its
+    /// `r_mult` (`mult_len + EF::D` base elements) OTP offset in `aux_mask`.
+    pub fn register_masked_mult(
+        &mut self,
+        stage: usize,
+        root: H::Output,
+        mult_len: usize,
+    ) -> Result<usize, Error> {
+        if stage != 1 && stage != 2 {
+            return Err(err("multiplicity stage must be 1 (BR) or 2 (KS)"));
+        }
+        let total_r = mult_len + EF::D;
+        if total_r > self.usable_limit {
+            return Err(err("multiplicity length exceeds aux usable limit"));
+        }
+        let r_off = self.alloc_base(total_r)?;
+        if stage == 1 {
+            self.br_mult = Some((root, total_r, Vec::new(), EF::zero()));
+        } else {
+            self.ks_mult = Some((root, total_r, Vec::new(), EF::zero()));
+        }
+        Ok(r_off)
+    }
+
+    /// Record the evaluation weights and claimed `tilde_claim` for `tilde_br_mult` (`stage = 1`)
+    /// or `tilde_ks_mult` (`stage = 2`), appending the unconditional `EF::monomial(d)` blinding weights.
+    pub fn set_mult_weights(
+        &mut self,
+        stage: usize,
+        mut weights: Vec<EF>,
+        tilde_claim: EF,
+    ) -> Result<(), Error> {
+        for d in 0..EF::D {
+            weights.push(EF::monomial(d));
+        }
+        if weights.len() > self.usable_limit {
+            return Err(err("mult weights exceed usable limit"));
+        }
+        match stage {
+            1 => {
+                let reg = self.br_mult.as_mut().ok_or_else(|| err("missing br_mult"))?;
+                if weights.len() != reg.1 {
+                    return Err(err("br_mult weights length mismatch"));
+                }
+                reg.2 = weights;
+                reg.3 = tilde_claim;
+            }
+            2 => {
+                let reg = self.ks_mult.as_mut().ok_or_else(|| err("missing ks_mult"))?;
+                if weights.len() != reg.1 {
+                    return Err(err("ks_mult weights length mismatch"));
+                }
+                reg.2 = weights;
+                reg.3 = tilde_claim;
+            }
+            _ => return Err(err("invalid mult stage")),
+        }
+        Ok(())
+    }
+
+    /// Verify the entire batched auxiliary HVZK proof (linear identities, 3-gate ZeroCheck,
+    /// and the single 4-root `SharedMultiRootProof`).
+    pub fn verify(
+        mut self,
+        parent: &mut Transcript<F>,
+        proof: &AuxBatchProof<F, EF, H::Output>,
+    ) -> Result<(), Error> {
+        if !aux_equations_fit(self.linear_eqs.len() as u64) {
+            return Err(err("AuxZkBatch linear equation budget exceeded"));
+        }
+        if proof.aux_mask_root != self.aux_root {
+            return Err(err("AuxZkBatch aux_mask_root mismatch"));
+        }
+        if proof.cross_evals.len() != 12 {
+            return Err(err("AuxZkBatch cross_evals length mismatch"));
+        }
+
+        // Append the exact same 4 triangular dummy gates.
+        let u1_off = self.alloc_ext()?;
+        let u2_off = self.alloc_ext()?;
+        let u3_off = self.alloc_ext()?;
+        let mut a1 = AuxExpr::zero();
+        a1.add_raw_aux_ext::<F>(EF::one(), u1_off);
+        self.add_mul_gate(a1, AuxExpr::zero())?;
+        let mut b2 = AuxExpr::zero();
+        b2.add_raw_aux_ext::<F>(EF::one(), u2_off);
+        self.add_mul_gate(AuxExpr::zero(), b2)?;
+        let mut b3 = AuxExpr::zero();
+        b3.add_raw_aux_ext::<F>(EF::one(), u3_off);
+        self.add_mul_gate(AuxExpr::constant(EF::one()), b3)?;
+        let j4_slot = self.add_mul_gate(AuxExpr::zero(), AuxExpr::zero())?;
+
+        let num_gates = self.gates.len();
+        let num_gates_pow2 = num_gates.next_power_of_two().max(4);
+        let gate_vars = num_gates_pow2.ilog2() as usize;
+        if num_gates_pow2 * EF::D > self.usable_limit {
+            return Err(err("gate_c exceeds aux usable limit"));
+        }
+        if proof.gate_sumcheck.len() != gate_vars {
+            return Err(err("AuxZkBatch gate sumcheck round count mismatch"));
+        }
+
+        let gm_off = self.alloc_base((1 + 3 * gate_vars) * EF::D)?;
+
+        let (br_root, br_exp_len, br_weights, br_tilde_claim) =
+            self.br_mult.take().ok_or_else(|| err("missing br_mult"))?;
+        let (ks_root, ks_exp_len, ks_weights, ks_tilde_claim) =
+            self.ks_mult.take().ok_or_else(|| err("missing ks_mult"))?;
+        if br_weights.len() != br_exp_len || ks_weights.len() != ks_exp_len {
+            return Err(err("AuxZkBatch mult weights not finalized"));
+        }
+
+        parent.append_message(
+            b"HasteBoots AuxZkBatch finish v1",
+            &(
+                self.m_pad as u64,
+                self.cursor as u64,
+                num_gates as u64,
+                self.aux_root,
+                br_root,
+                ks_root,
+                proof.gate_c_root,
+            ),
+        );
+        let mut child = if parent.is_classical() {
+            parent
+                .fork_classical_extension::<F, EF>(
+                    b"HasteBoots AuxZkBatch classical child v1",
+                    b"AuxZkBatch",
+                )
+                .map_err(|_| err("AuxZkBatch classical fork failed"))?
+        } else {
+            let mut seed = [0u8; 32];
+            parent.get_challenge_bytes(b"HasteBoots AuxZkBatch child seed v1", &mut seed);
+            let mut c = Transcript::<EF>::new_direct_extension::<F>();
+            c.append_message(b"HasteBoots AuxZkBatch child seed v1", &seed);
+            c
+        };
+        child.append_message(
+            b"HasteBoots AuxZkBatch mult tilde claims v1",
+            &(br_tilde_claim, ks_tilde_claim),
+        );
+
+        let gamma_lin: EF = child.get_challenge(b"AuxZkBatch gamma_lin v1");
+        let mut lin_aux_w = vec![EF::zero(); self.full_len];
+        let mut lin_gate_w = vec![EF::zero(); self.full_len];
+        for d in 0..EF::D {
+            lin_gate_w[j4_slot.gate_idx * EF::D + d] += EF::monomial(d);
+            lin_aux_w[j4_slot.r_offset + d] -= EF::monomial(d);
+        }
+        let mut lin_const = EF::zero();
+        let mut gp = gamma_lin;
+        let max_gate_base = num_gates * EF::D;
+        for eq in &self.linear_eqs {
+            lin_const += gp * eq.constant;
+            for &(idx, c) in &eq.aux_terms {
+                if idx >= self.usable_limit {
+                    return Err(err("AuxZkBatch linear eq aux_term index out of bounds"));
+                }
+                lin_aux_w[idx] += gp * c;
+            }
+            for &(idx, c) in &eq.gate_terms {
+                if idx >= max_gate_base {
+                    return Err(err("AuxZkBatch linear eq gate_term index out of bounds"));
+                }
+                lin_gate_w[idx] += gp * c;
+            }
+            gp *= gamma_lin;
+        }
+        let y_lin_aux = -(lin_const + proof.y_lin_gate);
+        child.append_message(b"AuxZkBatch y_lin_gate v1", &proof.y_lin_gate);
+
+        let r_gate: Vec<EF> = (0..gate_vars)
+            .map(|_| child.get_challenge(b"AuxZkBatch gate zerocheck r"))
+            .collect();
+        let rho_gate: EF = child.get_challenge(b"AuxZkBatch gate zerocheck rho");
+        if rho_gate.is_zero() {
+            return Err(err("AuxZkBatch degenerate zero rho_gate"));
+        }
+
+        let claim_0 = proof.gate_sumcheck[0].boolean_sum();
+        let mut cur_claim = claim_0;
+        let mut z_gate = Vec::with_capacity(gate_vars);
+        for (round, poly) in proof.gate_sumcheck.iter().enumerate() {
+            if poly.boolean_sum() != cur_claim {
+                return Err(err("AuxZkBatch gate sumcheck recurrence failed"));
+            }
+            child.append_message(b"AuxZkBatch gate sc poly v1", &(round as u64, poly));
+            let z_r: EF = child.get_challenge(b"AuxZkBatch gate sc z");
+            cur_claim = poly.eval(z_r);
+            z_gate.push(z_r);
+        }
+        child.append_message(b"AuxZkBatch gate terminal v1", &proof.gate_terminal);
+
+        let gamma_fold: EF = child.get_challenge(b"AuxZkBatch root fold gamma v1");
+        let eq_z = build_eq_table(&z_gate);
+        let g1 = gamma_fold;
+        let g2 = g1 * gamma_fold;
+        let g3 = g2 * gamma_fold;
+        let g4 = g3 * gamma_fold;
+        let g5 = g4 * gamma_fold;
+
+        let mut w0 = lin_aux_w;
+        let mut a_pub_z = EF::zero();
+        let mut b_pub_z = EF::zero();
+        for (j, g) in self.gates.iter().enumerate() {
+            let ez = eq_z[j];
+            a_pub_z += ez * g.a.constant;
+            for &(idx, c) in &g.a.aux_terms {
+                if idx >= self.usable_limit {
+                    return Err(err("AuxZkBatch gate.a aux_term index out of bounds"));
+                }
+                w0[idx] += g1 * ez * c;
+            }
+            b_pub_z += ez * g.b.constant;
+            for &(idx, c) in &g.b.aux_terms {
+                if idx >= self.usable_limit {
+                    return Err(err("AuxZkBatch gate.b aux_term index out of bounds"));
+                }
+                w0[idx] += g2 * ez * c;
+            }
+            for d in 0..EF::D {
+                w0[g.r_c_offset + d] += g3 * ez * EF::monomial(d);
+            }
+        }
+        let m_eval_w = ZkLayerMask::<EF>::eval_weights(&z_gate);
+        let m_sum_w = ZkLayerMask::<EF>::sum_weights(gate_vars);
+        for (c_idx, (&ew, &sw)) in m_eval_w.iter().zip(&m_sum_w).enumerate() {
+            let base = gm_off + c_idx * EF::D;
+            let combined = g4 * ew + g5 * sw;
+            for d in 0..EF::D {
+                w0[base + d] += combined * EF::monomial(d);
+            }
+        }
+        let eq_rz: EF = r_gate
+            .iter()
+            .zip(&z_gate)
+            .fold(EF::one(), |acc, (&a, &b)| acc * eq_scalar(a, b));
+        let m_gate_z = (cur_claim
+            - eq_rz
+                * (proof.gate_terminal[0] * proof.gate_terminal[1]
+                    - (proof.gate_terminal[2] - proof.gate_terminal[3])))
+            * rho_gate.inv();
+        let c0 = y_lin_aux
+            + g1 * (proof.gate_terminal[0] - a_pub_z)
+            + g2 * (proof.gate_terminal[1] - b_pub_z)
+            + g3 * proof.gate_terminal[3]
+            + g4 * m_gate_z
+            + g5 * (claim_0 * rho_gate.inv());
+
+        let mut w1 = vec![EF::zero(); self.full_len];
+        w1[..br_weights.len()].copy_from_slice(&br_weights);
+        let c1 = br_tilde_claim;
+
+        let mut w2 = vec![EF::zero(); self.full_len];
+        w2[..ks_weights.len()].copy_from_slice(&ks_weights);
+        let c2 = ks_tilde_claim;
+
+        let mut w3 = lin_gate_w;
+        for j in 0..num_gates_pow2 {
+            let scaled = g1 * eq_z[j];
+            for d in 0..EF::D {
+                w3[j * EF::D + d] += scaled * EF::monomial(d);
+            }
+        }
+        let c3 = proof.y_lin_gate + g1 * proof.gate_terminal[2];
+
+        let mut stage_weights = [w0, w1, w2, w3];
+        for s in 0..4 {
+            let bo = blind_slot_offset(self.full_len, self.shamir_min, EF::D, s);
+            for d in 0..EF::D {
+                stage_weights[s][bo + d] = EF::monomial(d);
+            }
+        }
+        let diag_claims = [c0, c1, c2, c3];
+        let mut full_cs = [[EF::zero(); 4]; 4];
+        let mut cursor_c = 0usize;
+        for u in 0..4 {
+            for s in 0..4 {
+                if u == s {
+                    full_cs[u][s] = diag_claims[u];
+                } else {
+                    full_cs[u][s] = proof.cross_evals[cursor_c];
+                    cursor_c += 1;
+                }
+            }
+        }
+        child.append_message(b"AuxZkBatch cross evals v1", &proof.cross_evals);
+        let beta: EF = child.get_challenge(b"AuxZkBatch stage beta v1");
+        let b0_p = EF::one();
+        let b1_p = beta;
+        let b2_p = b1_p * beta;
+        let b3_p = b2_p * beta;
+
+        use rayon::prelude::*;
+        let mut combined_weights = vec![EF::zero(); self.full_len];
+        combined_weights
+            .par_iter_mut()
+            .enumerate()
+            .for_each(|(i, dst)| {
+                *dst = b0_p * stage_weights[0][i]
+                    + b1_p * stage_weights[1][i]
+                    + b2_p * stage_weights[2][i]
+                    + b3_p * stage_weights[3][i];
+            });
+        let combined_claims: Vec<EF> = (0..4)
+            .map(|u| {
+                b0_p * full_cs[u][0]
+                    + b1_p * full_cs[u][1]
+                    + b2_p * full_cs[u][2]
+                    + b3_p * full_cs[u][3]
+            })
+            .collect();
+
+        let commitments = [
+            Commitment { root: self.aux_root },
+            Commitment { root: br_root },
+            Commitment { root: ks_root },
+            Commitment { root: proof.gate_c_root },
+        ];
+        whir::verify_shared_multi_root_zk::<F, EF, H, _>(
+            &self.params,
+            &mut child,
+            &commitments,
+            &combined_claims,
+            &proof.shared_proof,
+            |all_alphas| {
+                // Fold `combined_weights` over `all_alphas` (`m_pad - final_vars` rounds) -> `2^{final_vars}` cube.
+                let mut w = combined_weights.clone();
+                for &alpha in all_alphas {
+                    let half = w.len() / 2;
+                    for i in 0..half {
+                        w[i] = w[2 * i] + alpha * (w[2 * i + 1] - w[2 * i]);
+                    }
+                    w.truncate(half);
+                }
+                Ok(w)
+            },
+        )
+        .map_err(|e| err(e.to_string()))?;
+
+        if parent.is_classical() {
+            parent
+                .finish_classical_child(&mut child)
+                .map_err(|_| err("AuxZkBatch classical child finish failed"))?;
+        }
+        Ok(())
+    }
+}
+
+/// Interpolate a cubic polynomial `c0 + c1*X + c2*X^2 + c3*X^3` from its values at `0, 1, 2, 3`.
+fn interpolate_cubic_0123<EF: Field>(y: [EF; 4]) -> CubicPoly<EF> {
+    let two = EF::one() + EF::one();
+    let three = two + EF::one();
+    let six = three + three;
+    let inv2 = two.inv();
+    let inv6 = six.inv();
+    // Forward differences at 0:
+    let d1 = y[1] - y[0];
+    let d2 = (y[2] - y[1]) - d1;
+    let d3 = ((y[3] - y[2]) - (y[2] - y[1])) - d2;
+    // Newton form: y0 + d1*x + (d2/2)*x*(x-1) + (d3/6)*x*(x-1)*(x-2)
+    // = y0 + (d1 - d2/2 + d3/3)*x + (d2/2 - d3/2)*x^2 + (d3/6)*x^3
+    let c0 = y[0];
+    let c3 = d3 * inv6;
+    let d2_half = d2 * inv2;
+    let c2 = d2_half - d3 * inv2;
+    let c1 = d1 - d2_half + (d3 * three.inv());
+    CubicPoly { c0, c1, c2, c3 }
+}
+
+/// Helper: add a `PackedZeroMask` lane linear constraint into `AuxExpr`:
+/// adds `scale * mask_final[lane]` from `aux_mask[mask_off..mask_off+total]`.
+pub fn add_packed_zero_mask_lane<F: algebra::PrimeField, EF: AbstractExtensionField<F>>(
+    expr: &mut AuxExpr<EF>,
+    scale: EF,
+    mask_off: usize,
+    shape: &PackedShape<F>,
+    challenges: &MaskTranscriptChallenges<F>,
+    lane: usize,
+) -> Result<(), Error> {
+    let w = zk_mask::terminal_mask_weights_lane(shape, challenges, lane)
+        .map_err(|e| err(e.to_string()))?;
+    for (i, &wi) in w.iter().enumerate() {
+        if !wi.is_zero() {
+            expr.add_raw_aux(scale * wi, mask_off + i);
+        }
+    }
+    Ok(())
+}
+
+/// Helper: add `scale * g_k(rho)` (for layer `layer_idx` in `0..num_layers`, `k = layer_idx + 1`)
+/// from a contiguous `ZkLayerMask` block starting at `masks_off`.
+pub fn add_gkr_layer_mask_eval<F: Field, EF: AbstractExtensionField<F>>(
+    expr: &mut AuxExpr<EF>,
+    scale: EF,
+    masks_off: usize,
+    layer_idx: usize,
+    rho: &[EF],
+) {
+    let k = layer_idx + 1;
+    let prev_ef: usize = (1..k).map(|j| 1 + 3 * j).sum();
+    let base = masks_off + prev_ef * EF::D;
+    let w = ZkLayerMask::<EF>::eval_weights(rho);
+    for (i, &wi) in w.iter().enumerate() {
+        expr.add_raw_aux_ext::<F>(scale * wi, base + i * EF::D);
+    }
+}
+
+/// Helper: add `scale * sum_{x in {0,1}^k} g_k(x)` (for `layer_idx`, `k = layer_idx + 1`)
+/// from a contiguous `ZkLayerMask` block starting at `masks_off`.
+pub fn add_gkr_layer_mask_sum<F: Field, EF: AbstractExtensionField<F>>(
+    expr: &mut AuxExpr<EF>,
+    scale: EF,
+    masks_off: usize,
+    layer_idx: usize,
+) {
+    let k = layer_idx + 1;
+    let prev_ef: usize = (1..k).map(|j| 1 + 3 * j).sum();
+    let base = masks_off + prev_ef * EF::D;
+    let w = ZkLayerMask::<EF>::sum_weights(k);
+    for (i, &wi) in w.iter().enumerate() {
+        expr.add_raw_aux_ext::<F>(scale * wi, base + i * EF::D);
+    }
+}

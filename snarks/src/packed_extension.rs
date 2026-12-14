@@ -115,6 +115,110 @@ pub fn scalar_query<F: Field, EF: AbstractExtensionField<F>>(
     }
     Ok(result)
 }
+
+/// Fast direct extension-field MLE evaluation for `scalar_query` across multiple base-field
+/// `PackedTable`s sharing the same `point`: replaces `O(width^2)` dense companion-matrix folding
+/// with ONE parallel split-`eq` table + lazy 160-bit `EF::dot_base` (plus `half_dup` & active-prefix
+/// shortcuts), producing bit-for-bit identical results to `table.evaluate(&scalar_query(...).query)`
+/// for all `source_vars >= 1`.
+pub fn evaluate_many_scalar_direct<F: algebra::PrimeField, EF: AbstractExtensionField<F>>(
+    tables: &[&PackedTable<F>],
+    used: &[bool],
+    width: usize,
+    point: &[EF],
+) -> Result<Vec<Vec<F>>, ShapeError> {
+    use rayon::prelude::*;
+    dimensions::<F, EF>(width)?;
+    if !width.is_power_of_two() {
+        return Err(ShapeError("scalar source width must be a power of two"));
+    }
+    let lane_bits = width.ilog2() as usize;
+    let total_vars = point.len();
+    if total_vars <= lane_bits {
+        // `source_vars == 0`: caller uses standard `scalar_query` + `post_matrix`.
+        return Err(ShapeError("zero source_vars requires scalar_query"));
+    }
+
+    let build_small_eq = |pts: &[EF]| -> Vec<EF> {
+        let mut buf = vec![EF::zero(); 1usize << pts.len()];
+        buf[0] = EF::one();
+        let mut sz = 1usize;
+        for &p in pts.iter().rev() {
+            let one_m_p = EF::one() - p;
+            for i in (0..sz).rev() {
+                let v = buf[i];
+                buf[2 * i] = v * one_m_p;
+                buf[2 * i + 1] = v * p;
+            }
+            sz *= 2;
+        }
+        buf
+    };
+
+    // Build `eq_half` on `point[..total_vars - 1]` (length `half = 2^{total_vars - 1}`),
+    // which handles BOTH `half_dup` tables (top variable cancels: `(1-r)+r = 1`!) and
+    // general tables (`(1-r)*dot(eq_half, lo) + r*dot(eq_half, hi)`) with HALF the memory!
+    let half_vars = total_vars - 1;
+    let eq_half: Vec<EF> = if half_vars < 12 {
+        build_small_eq(&point[..half_vars])
+    } else {
+        let lo_m = half_vars / 2;
+        let lo_tbl = build_small_eq(&point[..lo_m]);
+        let hi_tbl = build_small_eq(&point[lo_m..half_vars]);
+        let lo_len = lo_tbl.len();
+        let mut buf = vec![EF::zero(); 1usize << half_vars];
+        buf.par_chunks_exact_mut(lo_len)
+            .zip(hi_tbl.par_iter())
+            .for_each(|(dst, &h)| {
+                for (d, &l) in dst.iter_mut().zip(&lo_tbl) {
+                    *d = h * l;
+                }
+            });
+        buf
+    };
+    let top_p = point[total_vars - 1];
+    let one_m_top = EF::one() - top_p;
+    let half_len = eq_half.len();
+
+    (0..tables.len())
+        .into_par_iter()
+        .map(|i| {
+            if !used[i] {
+                return Ok(vec![F::zero(); width]);
+            }
+            let vals = tables[i].values();
+            if vals.len() != 2 * half_len {
+                return Err(ShapeError("scalar direct table length mismatch"));
+            }
+            let lo = &vals[..half_len];
+            let hi = &vals[half_len..];
+            let ef_val = if lo == hi {
+                // `half_dup`: `(1 - top_p) * dot(eq_half, lo) + top_p * dot(eq_half, lo) = dot(eq_half, lo)`!
+                let active = lo.iter().rposition(|&v| !v.is_zero()).map_or(0, |p| p + 1);
+                if active == 0 {
+                    EF::zero()
+                } else {
+                    EF::dot_base(&eq_half[..active], &lo[..active])
+                }
+            } else {
+                let active_lo = lo.iter().rposition(|&v| !v.is_zero()).map_or(0, |p| p + 1);
+                let active_hi = hi.iter().rposition(|&v| !v.is_zero()).map_or(0, |p| p + 1);
+                let v_lo = if active_lo == 0 {
+                    EF::zero()
+                } else {
+                    EF::dot_base(&eq_half[..active_lo], &lo[..active_lo])
+                };
+                let v_hi = if active_hi == 0 {
+                    EF::zero()
+                } else {
+                    EF::dot_base(&eq_half[..active_hi], &hi[..active_hi])
+                };
+                one_m_top * v_lo + top_p * v_hi
+            };
+            vector::<F, EF>(width, ef_val)
+        })
+        .collect()
+}
 /// Build a base-field helper table from extension Boolean values.
 pub fn table<F: Field, EF: AbstractExtensionField<F>>(
     num_vars: usize,

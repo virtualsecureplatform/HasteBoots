@@ -62,6 +62,7 @@ pub struct Proof<F: Field, EF: Field, O> {
     /// Batched canonical openings for each original source root.
     pub source_openings: Vec<BatchOpening<F, O>>,
 }
+#[derive(Clone)]
 struct Challenge<EF> {
     powers: Vec<EF>,
     r: EF,
