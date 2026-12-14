@@ -4558,12 +4558,29 @@ same directory.
   twelve rounds starting at 4096 rows, including challenges
   zero and one.
 
+* `LiftGateMaskRun.lean.in` starts from the constant and triples
+  decoded at the gate mask offset. `start` proves the extracted
+  `gate_suffix` loop sums all triples. At each round, `remove`
+  subtracts the current triple before the message and `advance`
+  evaluates it at the new challenge after the message.
+
+  `powers` checks the doubling loop in the shared GKR helper
+  `mask_round`. With `r` variables left, it computes both weights
+  in `r` doublings, saving `max(r - 1, 0)` doublings. When `r = 0`
+  the weights are one and zero. `round` checks all four resulting
+  mask coefficients. `message` verifies term indexing and the
+  two subtractions that compute `r`, then composes the extracted
+  mask and interpolation helpers. `GateMaskRun.online` proves
+  these coefficients agree with every gate message in a
+  successful transcript run.
+
   The model takes the circuit, earlier transcript, linear
   challenge, multiplicity data, representation choices and
-  oracle world as inputs. The caller, initial table construction,
-  native arithmetic dispatch (including inversion), vector
-  truncation and construction of the round mask still need a
-  full Rust correspondence proof.
+  oracle world as inputs. The composition of the helpers is
+  written in Lean. The Rust caller, initial tables, decoding of
+  mask triples from the base slice, native arithmetic dispatch
+  (including inversion) and vector truncation still need a full
+  correspondence proof.
   The proof also needs to compose earlier
   commitment observations in one SHAKE world and cover the
   later WHIR rounds. The finite counts use ideal draws.
