@@ -10157,6 +10157,61 @@ mod tests {
     }
 
     #[test]
+    fn blinded_mask_and_group_share_exactly_one_leaf() {
+        use rand::{SeedableRng, rngs::StdRng};
+
+        let params = Parameters::<F, E4>::new_zk(10, 4, 16, 0).unwrap();
+        let n = 1 << params.num_vars;
+        let width = 1 << params.folding_factors[0];
+        let mut rng = StdRng::seed_from_u64(307);
+        // Correlate the witness with these mask draws only to force a collision.
+        let mut rows: Vec<Vec<F>> = mask_row_seeds(&mut rng.clone(), E4::D)
+            .into_iter()
+            .map(|seed| {
+                let mut local = StdRng::from_seed(seed);
+                (0..n).map(|_| F::random(&mut local)).collect()
+            })
+            .collect();
+        let (_, mask_states) = commit_group::<F, E4, Sha512>(&params, rows.clone()).unwrap();
+        // Add X^width - 1 to the first RS polynomial. Its roots are exactly
+        // the first coset in the bit-reversed codeword.
+        for (i, x) in rows[0].iter_mut().enumerate() {
+            if i & width == 0 {
+                *x -= F::one();
+            }
+        }
+        let weights = vec![E4::one(); n];
+        let claims: Vec<_> = rows.iter().map(|x| E4::dot_base(&weights, x)).collect();
+        let pads: Vec<_> = (0..E4::D).map(E4::monomial).collect();
+        let masked: Vec<_> = claims.iter().zip(&pads).map(|(&c, &p)| c + p).collect();
+        let (comms, states) = commit_group::<F, E4, Sha512>(&params, rows).unwrap();
+        let leaves = states[0].codeword.len() / width;
+        for i in 0..leaves {
+            let same = states.iter().zip(&mask_states).all(|(a, b)| {
+                a.codeword[i * width..(i + 1) * width] == b.codeword[i * width..(i + 1) * width]
+            });
+            assert_eq!(same, i == 0);
+            assert_eq!(states[0].tree.tree[i] == mask_states[0].tree.tree[i], same);
+        }
+        let refs: Vec<_> = states.iter().collect();
+        let mut prover = Transcript::<E4>::new_direct_extension::<F>();
+        let (proof, eta, offset) = prove_shared_multi_root_zk_blinded::<F, E4, Sha512, _>(
+            &params, &mut prover, &refs, weights, &claims, &masked, &pads, E4::one(), &mut rng,
+        )
+        .unwrap();
+        let root = proof.zk_mask.as_ref().unwrap().mask_tree_root;
+        assert_eq!(root, mask_states[0].tree.root);
+        assert_ne!(root, states[0].tree.root);
+        let mut verifier = Transcript::<E4>::new_direct_extension::<F>();
+        let checked = verify_shared_multi_root_zk_blinded::<F, E4, Sha512, _>(
+            &params, &mut verifier, &comms, &masked, offset, &proof,
+            |_| Ok(vec![E4::one(); 1 << params.final_vars]),
+        )
+        .unwrap();
+        assert_eq!(checked, eta);
+    }
+
+    #[test]
     fn shared_mask_and_group_use_the_same_leaf_table() {
         use rand::{SeedableRng, rngs::StdRng};
 

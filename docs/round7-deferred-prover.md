@@ -3691,11 +3691,32 @@ same directory.
   `shifted` gives the latter term as `1 / |E|` given an independent
   uniform additive shift.
 
-  This leaves the freshness of the transcript challenge, multiple
-  witness groups and the four-row case open. A four-row group and
-  the mask can have identical leaf inputs, so independently swapping
-  their labels would be unsound. The earlier shared-tree result
-  allows such collisions without revealing the combined table.
+* `LiftMaskedShared.lean.in` handles one four-row witness group
+  and the quartic mask with the same observer and ideal draws.
+  Both trees use the same `WHG1` frames and read one public oracle.
+  If the two payloads at an address coincide, both trees receive
+  the same label. The observer still sees the combined table.
+
+  For `q` byte queries, `A` leaf addresses and block width `b`,
+  `MaskedShared.gold` bounds the difference in acceptance probability
+  by `2*q / |K|^b + A / |K|^(4*b) + Pr[eta = 0]`. The zero challenge
+  term uses the independently sampled labels of the simulation.
+  Each byte query can test both a witness payload and a mask payload.
+  The simulator gives priority to the mask label on a double match.
+  `shuffle_read` proves this rule after permuting the oracle draws.
+  Replacing the two trees' labels with independent draws can change
+  the result only if some leaf inputs coincide. For each fixed mask,
+  `collisions` counts the witness tapes matching all four rows at one
+  address and sums over addresses. It needs no independence between
+  addresses.
+
+  The Rust test `blinded_mask_and_group_share_exactly_one_leaf`
+  deliberately correlates witness and mask values, adding
+  `X^b - 1` to one witness polynomial so only the first leaf matches.
+  It checks the leaf digests, distinct roots and blinded verification.
+  This exercises collision handling outside the independent sampling
+  model. Multiple witness groups and transcript freshness still need
+  separate arguments.
 * Both `scripts/check-hasteboots-lift-budget` and
   `scripts/check-hasteboots-whir-check` in FormalProof4FHE use
   `GoldQuarticProof.lean.in`. They extract the same four wide
