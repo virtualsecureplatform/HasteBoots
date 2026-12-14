@@ -4208,6 +4208,36 @@ same directory.
   checks the plain matrix constructor at 11 logical variables and
   widths one through nine. Widths five through eight round to eight
   lanes and reproduce the same schedule at these settings.
+* `LiftAuxResume.lean.in` allows auxiliary hash probes after
+  the pad reservation. `opened` records the addresses disclosed
+  by the allocator's policy. Translating the four reserved words
+  preserves this set and the stopping point. For an opened address
+  the simulator supplies its committed label when the payload
+  matches and uses the ordinary table entry for other payloads.
+  Unopened addresses continue to use the ordinary table.
+  The continuation can adapt to every reply. All auxiliary block
+  disclosures are still in the prefix, with a total budget of 106.
+
+  `LiftAuxQuery.lean.in` routes the mixed WHIR continuation's
+  queries back to this oracle. `lookup_eq` and `shared` identify
+  the real answers with SHAKE digests on disjoint leaf domains.
+  `gold` combines the finite simulations and `probability` lifts
+  the result to the shared oracle for measurable events. With
+  the notation of `AuxMixed.gold`, the resulting error bound is
+
+  ```text
+  (p + q) / |K| + ((g + 1) q + A g (g + 1)) / N
+  ```
+
+  Each of the `q` later queries costs one auxiliary probe even
+  when its answer comes from a witness or mask leaf. In the Rust
+  regression, sumcheck challenges select earlier auxiliary openings
+  for a second SHAKE read. The test compares the first 137 bytes
+  across the switch and checks a distinct payload at the same
+  address. The proof covers the 64-byte digest interface.
+  The shared-oracle bound still requires disjoint domains. It
+  does not cover further auxiliary block disclosures or the
+  complete schedule of later WHIR rounds.
 * Both `scripts/check-hasteboots-lift-budget` and
   `scripts/check-hasteboots-whir-check` in FormalProof4FHE use
   `GoldQuarticProof.lean.in`. They extract the same four wide

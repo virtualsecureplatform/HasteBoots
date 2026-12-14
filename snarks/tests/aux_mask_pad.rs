@@ -189,6 +189,7 @@ fn check_adaptive_prefix(groups: &[usize], order: &[usize]) {
     let (rebuilt, state) = whir::commit::<F, E, Shake256Hash>(prover.params(), table).unwrap();
     assert_eq!(root, rebuilt.root);
     assert_eq!(prover.params().folding_factors[0], 2);
+    let mut auxiliary_openings = Vec::new();
     for i in [0, 7, 8, state.codeword.len() / 4 - 1] {
         let block = &state.codeword[4 * i..4 * i + 4];
         let mut frame = Vec::with_capacity(120);
@@ -224,6 +225,7 @@ fn check_adaptive_prefix(groups: &[usize], order: &[usize]) {
         let mut restarted = [0u8; 137];
         sponge.finalize_xof().read(&mut restarted);
         assert_eq!(bytes, restarted);
+        auxiliary_openings.push((i, block, bytes));
     }
     let mut verifier = AuxZkVerifier::<F, E, Shake256Hash>::new(15, 4, 106, 0, root).unwrap();
     let transcript = || {
@@ -550,6 +552,29 @@ fn check_adaptive_prefix(groups: &[usize], order: &[usize]) {
             target,
             row.iter().zip(&w).fold(E::zero(), |s, (&f, &g)| s + f * g)
         );
+    }
+    // A verifier can revisit an earlier auxiliary opening after it sees
+    // the sumcheck challenges. Replay those probes without advancing the
+    // transcript. A different payload at the same address has its own stream.
+    for alpha in &replay_alphas {
+        let selector = F::FIXED_LE_BYTES.unwrap()(alpha.as_base_slice())[0] as usize;
+        let (index, opened, before) = &auxiliary_openings[selector % auxiliary_openings.len()];
+        let probe = |payload: &[F]| {
+            let frame = bincode::serde::encode_to_vec(
+                &(b"WHB1", state.context, 0u32, *index as u64, payload),
+                bincode::config::standard().with_fixed_int_encoding(),
+            )
+            .unwrap();
+            let mut hash = Shake256::default();
+            hash.update(&frame);
+            let mut bytes = [0u8; 137];
+            hash.finalize_xof().read(&mut bytes);
+            bytes
+        };
+        let mut other = opened.to_vec();
+        other[0] = (other[0] + F::one()).canonicalized();
+        assert_ne!(&probe(&other)[..64], &before[..64]);
+        assert_eq!(&probe(opened), before);
     }
     let checked = whir::verify_shared_multi_root_zk_blinded::<F, E, Shake256Hash, _>(
         &params,
