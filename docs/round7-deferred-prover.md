@@ -3308,9 +3308,7 @@ same directory.
   at that generator. The loop carries the returned words into the
   next iteration, including noncanonical representations.
   `pair_exact` proves that zipping equal-length lists preserves
-  query order and consumes every value row in order. The count
-  and shape checks, iterator behavior and closure bindings still
-  rely on correspondence with the Rust wrapper.
+  query order and consumes every value row in order.
 * `LiftWeightLayout.lean.in` connects the seed and claim theorem to
   the final table. `copy_exact` verifies the extracted
   `copy_weight_lane` helper. The model returns the dense buffer
@@ -3332,6 +3330,25 @@ same directory.
   element counts and initial contents assuming successful allocation.
   Memory availability and the correspondence of Rust chunk iterators
   to the schedule remain outside the proof.
+* `LiftCanonicalBatch.lean.in` connects the plain single-commitment
+  path to these results. After the modeled `canonical_claims`
+  succeeds, `checked`, `query_rows` and `rows_exact` derive the
+  matching row counts, query lengths, square matrix sizes and
+  response widths from the validated traversals. `build_exact`
+  specifies the padded table and weighted sum on the original
+  inputs, including noncanonical words. Positive width and the
+  layout bounds remain explicit premises.
+  `agree` shows that for the same gamma the plain verifier's
+  nested loop gives the same decoded claim as the prover's seed
+  loop. It checks the embedding into coefficient zero and uses
+  the extracted quartic multiplication for both products. This
+  result concerns the claim supplied to WHIR. It assumes a common
+  challenge and does not prove transcript security or acceptance.
+  The checker tracks the canonicalization wrappers, the plain
+  branches of `open_many` and `verify_many` through claim construction,
+  and the base-field embedding in Rust. Their correspondence to
+  the Lean control flow, iterators and field dispatch remains a
+  source review obligation.
 * Both `scripts/check-hasteboots-lift-budget` and
   `scripts/check-hasteboots-whir-check` in FormalProof4FHE use
   `GoldQuarticProof.lean.in`. They extract the same four wide
