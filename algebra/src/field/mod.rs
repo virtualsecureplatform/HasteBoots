@@ -16,8 +16,9 @@ mod prime_fields;
 pub use ntt_fields::NTTField;
 pub use prime_fields::PrimeField;
 
+/// Normalize stored field words in place before hashing or serialization.
 #[inline]
-pub(crate) fn canonicalize_chunk<F: Field>(chunk: &mut [F]) {
+pub fn canonicalize_chunk<F: Field>(chunk: &mut [F]) {
     let mut i = 0;
     while i < chunk.len() {
         chunk[i] = chunk[i].canonicalized();

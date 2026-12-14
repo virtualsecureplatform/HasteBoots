@@ -549,6 +549,19 @@ pub struct Proof<F, E, O> {
     pub pow_nonce: u64,
 }
 
+/// Plain WHIR hashes and opens slices of this same buffer. Lazy FFT words
+/// must have a unique encoding before either operation observes them.
+fn canonical_codeword<F: Field>(mut words: Vec<F>) -> Vec<F> {
+    if words.len() >= 1 << 16 {
+        words
+            .par_chunks_mut(4096)
+            .for_each(algebra::canonicalize_chunk);
+    } else {
+        algebra::canonicalize_chunk(&mut words);
+    }
+    words
+}
+
 /// Commit a multilinear polynomial given by its `2^{m_0}` Boolean evaluations.
 pub fn commit<F, E, H>(
     params: &Parameters<F, E>,
@@ -567,7 +580,8 @@ where
     let mut coeffs = evals.clone();
     evals_to_monomial_coeffs(&mut coeffs);
     let domain_len = params.domain_len(0);
-    let codeword = fft_bit_reversed_ntt(&coeffs, domain_len, params.domain_root);
+    let codeword =
+        canonical_codeword(fft_bit_reversed_ntt(&coeffs, domain_len, params.domain_root));
     let k0 = params.folding_factors[0];
     let block_size = 1usize << k0;
     let leaves = hash_base_blocks_8x::<F, H>(&context, 0, &codeword, block_size);
@@ -622,7 +636,9 @@ where
         .map(|evals| {
             let mut coeffs = evals.clone();
             evals_to_monomial_coeffs_serial(&mut coeffs);
-            fft_bit_reversed_ntt_serial_from_coeffs(&coeffs, domain_len, domain_root)
+            canonical_codeword(fft_bit_reversed_ntt_serial_from_coeffs(
+                &coeffs, domain_len, domain_root,
+            ))
         })
         .collect();
     let k0 = params.folding_factors[0];
@@ -3200,6 +3216,7 @@ where
                 let mut coeffs = ev.clone();
                 evals_to_monomial_coeffs_serial(&mut coeffs);
                 let cw = fft_bit_reversed_ntt_serial_from_coeffs(&coeffs, domain_len, domain_root);
+                let cw = canonical_codeword(cw);
                 (ev, cw)
             })
             .collect();
@@ -4552,7 +4569,7 @@ where
         .map(|evals| {
             let mut coeffs = evals.clone();
             evals_to_monomial_coeffs(&mut coeffs);
-            fft_bit_reversed_ntt(&coeffs, domain_len, params.domain_root)
+            canonical_codeword(fft_bit_reversed_ntt(&coeffs, domain_len, params.domain_root))
         })
         .collect();
     let k0 = params.folding_factors[0];
@@ -10436,6 +10453,56 @@ mod tests {
                         let expected = coeffs.iter().rev().fold(F::zero(), |acc, &c| acc * x + c);
                         assert_eq!(actual, expected, "n={n}, count={count}, i={i}");
                     }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn plain_codewords_have_unique_wire_bytes() {
+        let modulus = 0xffff_ffff_0000_0001u64;
+        let cfg = bincode::config::standard().with_fixed_int_encoding();
+        for n in [1, 65535, 65536, 65537] {
+            let raw: Vec<_> = (0..n).map(|i| F::new(modulus + i as u64)).collect();
+            assert!(!raw[0].is_canonical());
+            let normalized = canonical_codeword(raw);
+            for (i, word) in normalized.iter().enumerate() {
+                assert!(word.is_canonical());
+                assert_eq!(word.value(), i as u64);
+            }
+        }
+        for bits in [4, 8, 14] {
+            let params = Parameters::<F, E4>::new(bits, 4, 16).unwrap();
+            let lazy: Vec<_> = (0..1 << bits).map(|i| F::new(modulus + i as u64)).collect();
+            let canonical: Vec<_> = lazy.iter().map(|x| x.canonicalized()).collect();
+            let (c, state) = commit::<F, E4, Sha512>(&params, lazy.clone()).unwrap();
+            let (other, _) = commit::<F, E4, Sha512>(&params, canonical.clone()).unwrap();
+            assert_eq!(c.root, other.root);
+            let context = params.context::<Sha512>();
+            let width = 1 << params.folding_factors[0];
+            let leaves = hash_base_blocks_8x::<F, Sha512>(&context, 0, &state.codeword, width);
+            assert_eq!(leaves.len(), state.codeword.len() / width);
+            for (i, block) in state.codeword.chunks_exact(width).enumerate() {
+                assert_eq!(leaves[i], hash_base_block::<F, Sha512>(&context, 0, i, block));
+            }
+            let (_, grouped) = commit_group::<F, E4, Sha512>(&params, vec![lazy, canonical]).unwrap();
+            let (_, batch) =
+                commit_batch::<F, E4, Sha512>(&params, vec![vec![F::new(modulus); 1 << bits]])
+                    .unwrap();
+            for row in [
+                &state.codeword,
+                &grouped[0].codeword,
+                &grouped[1].codeword,
+                &batch.codewords[0],
+            ] {
+                assert!(row.iter().all(|x| x.is_canonical()));
+                let bytes = bincode::serde::encode_to_vec(row, cfg).unwrap();
+                assert_eq!(bytes.len(), 8 + 8 * row.len());
+                if let Some(as_bytes) = F::FIXED_LE_BYTES {
+                    assert_eq!(as_bytes(row), &bytes[8..]);
+                }
+                for (x, chunk) in row.iter().zip(bytes[8..].chunks_exact(8)) {
+                    assert_eq!(chunk, x.value().to_le_bytes());
                 }
             }
         }

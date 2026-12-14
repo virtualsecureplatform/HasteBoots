@@ -35,7 +35,7 @@ pub use goldilocks::{
 pub use decompose_basis::Basis;
 pub use error::AlgebraError;
 pub use extension::*;
-pub use field::{DecomposableField, FheField, Field, NTTField, PrimeField};
+pub use field::{DecomposableField, FheField, Field, NTTField, PrimeField, canonicalize_chunk};
 pub use polynomial::multivariate::{
     DenseMultilinearExtension, ListOfProductsOfPolynomials, MultilinearExtension, PolynomialInfo,
     SparsePolynomial,
