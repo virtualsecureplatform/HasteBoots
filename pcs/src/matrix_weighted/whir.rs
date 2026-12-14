@@ -6195,11 +6195,21 @@ mod tests {
         let params = Parameters::<F, E>::new(logical, w, 4, 32).unwrap();
         let first: Vec<_> = (0..logical).map(|i| random_pair(w, i as u64 + 70)).collect();
         let total = logical + w.ilog2() as usize;
+        // random_pair uses small entries that also have a lazy representative.
+        let lazy = |m: &Matrix<F>| {
+            let words = m.values().iter().map(|x| F::new(0xffff_ffff_0000_0001 + x.value())).collect();
+            Matrix::new(w, words).unwrap()
+        };
         for prefix in 0..=logical {
             let mut other = first.clone();
+            for pair in &mut other[..prefix] {
+                pair.zero = lazy(&pair.zero);
+                pair.one = lazy(&pair.one);
+            }
             for (i, pair) in other[prefix..].iter_mut().enumerate() {
                 *pair = random_pair(w, 101 + i as u64);
             }
+            assert_eq!(first.iter().zip(&other).take_while(|(a, b)| a == b).count(), prefix);
             // The last query can shorten the prefix found for the first two.
             let batch = [first.as_slice(), first.as_slice(), other.as_slice()];
             let challenge = E::from_base_fn(|d| F::new(17 + 71 * d as u64));

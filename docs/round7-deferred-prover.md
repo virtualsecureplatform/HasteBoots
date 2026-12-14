@@ -3270,8 +3270,14 @@ same directory.
   row per query, `build_exact` proves that the decoded output equals
   the sum of independent full expansions. This covers empty and
   singleton batches, distinct suffixes and fully shared queries.
-  The proof computes the shared length by taking the minimum of
-  zipped matching runs over decoded matrices. It derives the shape
+  `shared_exact` computes the shared length by taking the minimum
+  of zipped matching runs. Each comparison uses the checked
+  Goldilocks equality on the stored words in the zero and one
+  matrices. `matrices_exact` proves equivalence to comparing
+  decoded entries, including lazy words, at the registered width.
+  The checker pins the derived equality and field order of both
+  matrix types. Lean models the vector and iterator comparisons.
+  The proof derives the shape
   of each suffix and prefix from the full sequence of active slices.
   `execute_exact` composes the verified extension dispatches in
   reverse query order. `add_exact` covers coordinate-wise addition
@@ -3295,7 +3301,7 @@ same directory.
   at that generator. The loop carries the returned words into the
   next iteration, including noncanonical representations. The Rust
   wrapper still supplies query/value pairing, closure bindings,
-  buffer slicing and swaps, matrix equality and final padding.
+  buffer slicing and swaps, and final padding.
 * Both `scripts/check-hasteboots-lift-budget` and
   `scripts/check-hasteboots-whir-check` in FormalProof4FHE use
   `GoldQuarticProof.lean.in`. They extract the same four wide
@@ -3319,7 +3325,8 @@ all-zero pairs against direct multiplication on both sides of the
 1024- and 2048-cell cutoffs, including odd counts immediately above
 each cutoff. It also covers empty buffers.
 The batched regression checks every shared length for six matrices,
-including a final query that shortens the prefix. It compares the
+including a final query that shortens the prefix and encodes the
+shared entries with lazy Goldilocks representatives. It compares the
 weights and claim with independent dense expansions using a single
 sequence of gamma powers across queries. It tests zero, one and a
 non-base challenge and computes reference claim terms by embedding
