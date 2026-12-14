@@ -4409,6 +4409,15 @@ same directory.
   the terminal evaluations and recovers all four diagonal claims
   from the public messages and challenges.
 
+  With `transcript-audit`, the same test compares the complete
+  prover and verifier SHAKE inputs and consumed bytes for the
+  linear challenge, each gate challenge, both folds and eta.
+  It recomputes each stream from its input, checks contiguous
+  eight-byte reads and decodes four canonical Goldilocks words
+  per challenge for comparison with the replay. A separate test
+  feeds the decoder candidates at and above the modulus because
+  the fixed transcripts need not exercise rejection.
+
 * `LiftUnblinded.lean.in` adds a shared finite leaf table for
   four singleton commitments and their joint extension mask.
   The auxiliary batch sends the mask claim without an extra
@@ -4443,10 +4452,10 @@ same directory.
 
 * `LiftDiagonal.lean.in` derives the four diagonal claims from a
   public gate round and two masked multiplicity claims. For each
-  choice of leaf labels, the linear equations must hold, the last
-  dummy gate must have zero left input, and the gate row must
-  store the masked products followed by zero padding. The gate
-  challenge rho must be nonzero for terminal recovery.
+  choice of leaf labels that reaches the gate sumcheck, the
+  linear equations must hold, the last dummy gate must have zero
+  left input, and the gate row must store the masked products
+  followed by zero padding.
 
   `computed` and `zero_gap` prove the product identity across the
   padded Boolean cube. Only the mask contributes to the initial
@@ -4457,6 +4466,23 @@ same directory.
   extra four-word extension slot. `public_diag` and `Diagonal.gold`
   use these identities in the standalone experiment above with
   the same error bound.
+
+  Both Rust paths reject a zero gate challenge rho before the
+  first cubic. `checked_gold` includes those runs in the count.
+  The observer can recognize an abort and use the existing leaf
+  labels. `actual_abort` and `ideal_abort` show that the two
+  branches stop before any further openings or probes. The
+  simulator incurs no zero-eta charge on that branch. This
+  requires no distributional assumption on rho.
+
+  On success, `replay_diagonal` obtains nonzero rho from
+  `WhirForkExecution.gate_ok`. It takes the linear and terminal
+  values and the four evaluations at 0, 1, 2 and 3 per round
+  as inputs to check against the honest table. `interpolate`
+  extends these equalities to every field point. `replay_round`
+  then recovers the initial and final claims from the decoded
+  cubic messages. The Rust tests check these inputs on the
+  fixtures above.
 
   The proof still needs to connect the Rust schedule to the
   stage data, cubic messages and transcript challenges, compose
