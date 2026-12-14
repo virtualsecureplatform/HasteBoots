@@ -4120,8 +4120,8 @@ same directory.
   frame only for a singleton with the same context digest and
   block width. `domains` constructs one lookup for both tables
   when those conditions cannot all hold. The count itself samples
-  the auxiliary table separately. An overlapping singleton domain
-  needs a joint simulation. The fallback for bytes outside the
+  the auxiliary table separately. See `AuxJoint` below for the
+  overlapping singleton case. The fallback for bytes outside the
   witness and mask table is fixed by the stage. Full session hiding
   still requires connecting those reads, the Merkle computations
   and all transcript callbacks to one SHAKE execution, including
@@ -4165,10 +4165,10 @@ same directory.
   The inequality keeps the counting factors explicit. Normalizing
   gives the same error bound as `AuxMixed.gold`. The concrete RNG
   and field sampler still require the separate assumption below.
-  The proof leaves open the overlapping singleton case, later
-  access to auxiliary leaves, and the correspondence between
+  The following results extend this proof to later auxiliary
+  probes and overlapping singleton domains. Correspondence between
   the modeled callbacks and the full Rust execution, including
-  Merkle hashing, draw order and later WHIR rounds.
+  Merkle hashing, draw order and later WHIR rounds, remains open.
 * `LiftAuxContext.lean.in` accounts for how the two context
   digests are sampled. For two distinct fixed WHIR parameter
   encodings, `AuxContext.collision` gives the exact probability
@@ -4202,8 +4202,8 @@ same directory.
   reproduces this with 14 logical witness variables, 15 auxiliary
   variables, blowup 4, 106 queries and no grinding. The witness
   pads to 15 variables. In this case a singleton uses the same
-  WHB1 domain as the auxiliary tree, so a joint simulation is still
-  needed. The regression checks the encoded header and context hash
+  WHB1 domain as the auxiliary tree, as modeled in `AuxJoint`.
+  The regression checks the encoded header and context hash
   against Rust for both this case and a smaller witness. It also
   checks the plain matrix constructor at 11 logical variables and
   widths one through nine. Widths five through eight round to eight
@@ -4260,14 +4260,41 @@ same directory.
   groups can hit an earlier WHB1 input. The mask uses WHG1.
   The first term accounts for hits on the prior inputs and the
   second for coincidences within the new commitments. This step
-  still uses the real pad and witness blocks. Combining it with
-  pad simulation and later adaptive openings on the overlapping
-  table remains open.
+  still uses the real pad and witness blocks. The joint proof
+  below then simulates those values.
 
   `adaptive_aux_prefix_shares_singleton_leaf_domain` exercises
   the equal-context case with a singleton and a two-row tree.
   It checks all common addresses for payload coincidences in
   the seeded run and verifies the full blinded WHIR proof.
+* `LiftAuxJoint.lean.in` combines these steps when both trees
+  have the same context, 15 variables, the same domain size and
+  at least one singleton witness group. `exchange` swaps all
+  auxiliary entries of the mixed table with an independent table.
+  `twice` proves that a second exchange restores both tables.
+  The auxiliary allocator and later WHIR queries use the same
+  replacement entries. The independent table disappears from
+  the real experiment by the counting identity `bridge`.
+
+  `joint` combines the prior-input bound, pad simulation and
+  adaptive witness and mask openings. `gold` supplies the
+  uniformity proofs from the parsed layout, setup and domain
+  checks. `probability` lifts the finite inequality to one
+  input-indexed SHAKE world for measurable events. `fixed`
+  proves measurability when callbacks only use the modeled
+  tables and private inputs. `digest`
+  recovers the full 64-byte query interface when the fallback
+  reads from the cleared world. Here `A_aux = A`, so the
+  normalized error bound is
+
+  ```text
+  (p + q) / |K| + ((g + 1) q + A g (g + 1) + (A + p) g) / N
+  ```
+
+  This covers singleton trees with identical schedules through the
+  initial sumcheck and the modeled openings. The scope still
+  excludes new auxiliary block disclosures after the switch,
+  the full Rust execution schedule and later WHIR rounds.
 * Both `scripts/check-hasteboots-lift-budget` and
   `scripts/check-hasteboots-whir-check` in FormalProof4FHE use
   `GoldQuarticProof.lean.in`. They extract the same four wide
