@@ -462,6 +462,78 @@ pub(crate) fn constant_interpolations<F: Field>(
         .collect()
 }
 
+/// Stack-allocated forward-difference extrapolation for `width` in `{4, 8}` (`nodes <= 64`).
+/// Returns `false` if both `row0` and `row1` are identically zero.
+#[inline]
+pub(crate) fn extrapolate_pair_stack<F: Field>(
+    row0: &[F],
+    row1: &[F],
+    out: &mut [F; 64],
+    output_len: usize,
+) -> bool {
+    let k = row0.len();
+    debug_assert!(output_len <= 64);
+    if row0.iter().all(|v| v.is_zero()) && row1.iter().all(|v| v.is_zero()) {
+        return false;
+    }
+    if k == 4 {
+        let mut d = [
+            row0[0], row1[0], row0[1], row1[1], row0[2], row1[2], row0[3], row1[3],
+        ];
+        out[..8].copy_from_slice(&d);
+        if output_len <= 8 {
+            return true;
+        }
+        let mut diag = [F::zero(); 8];
+        diag[0] = d[7];
+        for order in 1..8 {
+            let end = 8 - order;
+            for i in 0..end {
+                d[i] = d[i + 1] - d[i];
+            }
+            diag[order] = d[end - 1];
+        }
+        for slot in &mut out[8..output_len] {
+            diag[6] += diag[7];
+            diag[5] += diag[6];
+            diag[4] += diag[5];
+            diag[3] += diag[4];
+            diag[2] += diag[3];
+            diag[1] += diag[2];
+            diag[0] += diag[1];
+            *slot = diag[0];
+        }
+        return true;
+    }
+    if k == 8 {
+        let mut d = [
+            row0[0], row1[0], row0[1], row1[1], row0[2], row1[2], row0[3], row1[3],
+            row0[4], row1[4], row0[5], row1[5], row0[6], row1[6], row0[7], row1[7],
+        ];
+        out[..16].copy_from_slice(&d);
+        if output_len <= 16 {
+            return true;
+        }
+        let mut diag = [F::zero(); 16];
+        diag[0] = d[15];
+        for order in 1..16 {
+            let end = 16 - order;
+            for i in 0..end {
+                d[i] = d[i + 1] - d[i];
+            }
+            diag[order] = d[end - 1];
+        }
+        for slot in &mut out[16..output_len] {
+            for i in (0..15).rev() {
+                diag[i] += diag[i + 1];
+            }
+            *slot = diag[0];
+        }
+        return true;
+    }
+    unreachable!("extrapolate_pair_stack only called for width in {{4, 8}}")
+}
+
 pub(crate) fn round_evaluations<F: PrimeField>(
     shape: &PackedShape<F>,
     tables: &[impl std::borrow::Borrow<PackedTable<F>> + Sync],
@@ -482,6 +554,326 @@ pub(crate) fn round_evaluations<F: PrimeField>(
     });
     let one = F::one();
     let neg_one = -one;
+    let nodes = degree + 1;
+    // Fast streaming L1-stack + 160-bit lazy-reduction path (`refs/2026-587.pdf`):
+    // skips zero factors/suffixes, avoids 33-vector heap allocation, and reduces once per node.
+    if let Some(eq_idx) = shared_last {
+        if nodes <= 64
+            && (shape.width == 4 || shape.width == 8)
+            && shape.terms.iter().all(|(_, idx)| idx.len() <= 3)
+        {
+            if suffixes >= 8 && suffixes % 8 == 0 {
+                // 8-suffix AVX-512 batched SoA path: runs forward-difference extrapolation
+                // across 8 suffixes simultaneously in `__m512i` registers + 160-bit lazy MACs!
+                let groups = suffixes / 8;
+                return (0..groups)
+                    .into_par_iter()
+                    .fold(
+                        || [F::zero(); 64],
+                        |mut total, grp| {
+                            let b0 = grp * 8;
+                            let mut acc_lo = [[0u128; 8]; 64];
+                            let mut acc_hi = [[0u64; 8]; 64];
+                            let mut acc_extra = [[F::zero(); 8]; 64];
+                            let mut any_wide = false;
+                            let mut any_extra = false;
+                            let mut buf0_soa = [[F::zero(); 8]; 64];
+                            let mut buf1_soa = [[F::zero(); 8]; 64];
+                            let mut scalar_tmp = [F::zero(); 64];
+
+                            let extrap_8 = |t_idx: usize,
+                                            out: &mut [[F; 8]; 64],
+                                            tmp: &mut [F; 64]|
+                             -> bool {
+                                if let Some(ref c) = cached[t_idx] {
+                                    for n in 0..nodes {
+                                        out[n] = [c[n]; 8];
+                                    }
+                                    return true;
+                                }
+                                let tbl = tables[t_idx].borrow();
+                                let rows0: [&[F]; 8] =
+                                    std::array::from_fn(|l| tbl.at(2 * (b0 + l)));
+                                let rows1: [&[F]; 8] =
+                                    std::array::from_fn(|l| tbl.at(2 * (b0 + l) + 1));
+                                let all_zero = (0..8).all(|l| {
+                                    rows0[l].iter().all(|v| v.is_zero())
+                                        && rows1[l].iter().all(|v| v.is_zero())
+                                });
+                                if all_zero {
+                                    return false;
+                                }
+                                if !F::extrapolate_pair_8x_soa(rows0, rows1, out, nodes) {
+                                    for l in 0..8 {
+                                        if extrapolate_pair_stack(rows0[l], rows1[l], tmp, nodes) {
+                                            for n in 0..nodes {
+                                                out[n][l] = tmp[n];
+                                            }
+                                        } else {
+                                            for n in 0..nodes {
+                                                out[n][l] = F::zero();
+                                            }
+                                        }
+                                    }
+                                }
+                                true
+                            };
+
+                            for (coefficient, indices) in &shape.terms {
+                                let prefix = &indices[..indices.len() - 1];
+                                match prefix {
+                                    [i0, i1] => {
+                                        if !extrap_8(*i0, &mut buf0_soa, &mut scalar_tmp) {
+                                            continue;
+                                        }
+                                        if !extrap_8(*i1, &mut buf1_soa, &mut scalar_tmp) {
+                                            continue;
+                                        }
+                                        if *coefficient == one {
+                                            for n in 0..nodes {
+                                                if F::wide_mul_add_slice(
+                                                    &mut acc_lo[n],
+                                                    &mut acc_hi[n],
+                                                    &buf0_soa[n],
+                                                    &buf1_soa[n],
+                                                ) {
+                                                    any_wide = true;
+                                                } else {
+                                                    any_extra = true;
+                                                    for l in 0..8 {
+                                                        acc_extra[n][l] +=
+                                                            buf0_soa[n][l] * buf1_soa[n][l];
+                                                    }
+                                                }
+                                            }
+                                        } else if *coefficient == neg_one {
+                                            any_extra = true;
+                                            for n in 0..nodes {
+                                                for l in 0..8 {
+                                                    acc_extra[n][l] -=
+                                                        buf0_soa[n][l] * buf1_soa[n][l];
+                                                }
+                                            }
+                                        } else {
+                                            any_extra = true;
+                                            for n in 0..nodes {
+                                                for l in 0..8 {
+                                                    acc_extra[n][l] += *coefficient
+                                                        * (buf0_soa[n][l] * buf1_soa[n][l]);
+                                                }
+                                            }
+                                        }
+                                    }
+                                    [i0] => {
+                                        if !extrap_8(*i0, &mut buf0_soa, &mut scalar_tmp) {
+                                            continue;
+                                        }
+                                        any_extra = true;
+                                        if *coefficient == one {
+                                            for n in 0..nodes {
+                                                for l in 0..8 {
+                                                    acc_extra[n][l] += buf0_soa[n][l];
+                                                }
+                                            }
+                                        } else if *coefficient == neg_one {
+                                            for n in 0..nodes {
+                                                for l in 0..8 {
+                                                    acc_extra[n][l] -= buf0_soa[n][l];
+                                                }
+                                            }
+                                        } else {
+                                            for n in 0..nodes {
+                                                for l in 0..8 {
+                                                    acc_extra[n][l] +=
+                                                        *coefficient * buf0_soa[n][l];
+                                                }
+                                            }
+                                        }
+                                    }
+                                    _ => unreachable!(),
+                                }
+                            }
+                            if !any_wide && !any_extra {
+                                return total;
+                            }
+                            if !extrap_8(eq_idx, &mut buf0_soa, &mut scalar_tmp) {
+                                return total;
+                            }
+                            for n in 0..nodes {
+                                let mut node_sum = F::zero();
+                                for l in 0..8 {
+                                    let mut val = if any_extra {
+                                        acc_extra[n][l]
+                                    } else {
+                                        F::zero()
+                                    };
+                                    if any_wide {
+                                        val += F::wide_reduce_acc(acc_lo[n][l], acc_hi[n][l]);
+                                    }
+                                    if !val.is_zero() {
+                                        node_sum += val * buf0_soa[n][l];
+                                    }
+                                }
+                                total[n] += node_sum;
+                            }
+                            total
+                        },
+                    )
+                    .reduce(
+                        || [F::zero(); 64],
+                        |mut left, right| {
+                            for n in 0..nodes {
+                                left[n] += right[n];
+                            }
+                            left
+                        },
+                    )[..nodes]
+                    .to_vec();
+            }
+            return (0..suffixes)
+                .into_par_iter()
+                .fold(
+                    || [F::zero(); 64],
+                    |mut total, b| {
+                        let mut acc_lo = [0u128; 64];
+                        let mut acc_hi = [0u64; 64];
+                        let mut acc_extra = [F::zero(); 64];
+                        let mut any_wide = false;
+                        let mut any_extra = false;
+                        let mut buf0 = [F::zero(); 64];
+                        let mut buf1 = [F::zero(); 64];
+                        for (coefficient, indices) in &shape.terms {
+                            let prefix = &indices[..indices.len() - 1];
+                            match prefix {
+                                [i0, i1] => {
+                                    let s0: &[F] = if let Some(ref c) = cached[*i0] {
+                                        &c[..nodes]
+                                    } else {
+                                        let t0 = tables[*i0].borrow();
+                                        if !extrapolate_pair_stack(
+                                            t0.at(2 * b),
+                                            t0.at(2 * b + 1),
+                                            &mut buf0,
+                                            nodes,
+                                        ) {
+                                            continue;
+                                        }
+                                        &buf0[..nodes]
+                                    };
+                                    let s1: &[F] = if let Some(ref c) = cached[*i1] {
+                                        &c[..nodes]
+                                    } else {
+                                        let t1 = tables[*i1].borrow();
+                                        if !extrapolate_pair_stack(
+                                            t1.at(2 * b),
+                                            t1.at(2 * b + 1),
+                                            &mut buf1,
+                                            nodes,
+                                        ) {
+                                            continue;
+                                        }
+                                        &buf1[..nodes]
+                                    };
+                                    if *coefficient == one {
+                                        if F::wide_mul_add_slice(
+                                            &mut acc_lo[..nodes],
+                                            &mut acc_hi[..nodes],
+                                            s0,
+                                            s1,
+                                        ) {
+                                            any_wide = true;
+                                        } else {
+                                            any_extra = true;
+                                            for n in 0..nodes {
+                                                acc_extra[n] += s0[n] * s1[n];
+                                            }
+                                        }
+                                    } else if *coefficient == neg_one {
+                                        any_extra = true;
+                                        for n in 0..nodes {
+                                            acc_extra[n] -= s0[n] * s1[n];
+                                        }
+                                    } else {
+                                        any_extra = true;
+                                        for n in 0..nodes {
+                                            acc_extra[n] += *coefficient * (s0[n] * s1[n]);
+                                        }
+                                    }
+                                }
+                                [i0] => {
+                                    let s0: &[F] = if let Some(ref c) = cached[*i0] {
+                                        &c[..nodes]
+                                    } else {
+                                        let t0 = tables[*i0].borrow();
+                                        if !extrapolate_pair_stack(
+                                            t0.at(2 * b),
+                                            t0.at(2 * b + 1),
+                                            &mut buf0,
+                                            nodes,
+                                        ) {
+                                            continue;
+                                        }
+                                        &buf0[..nodes]
+                                    };
+                                    any_extra = true;
+                                    if *coefficient == one {
+                                        for n in 0..nodes {
+                                            acc_extra[n] += s0[n];
+                                        }
+                                    } else if *coefficient == neg_one {
+                                        for n in 0..nodes {
+                                            acc_extra[n] -= s0[n];
+                                        }
+                                    } else {
+                                        for n in 0..nodes {
+                                            acc_extra[n] += *coefficient * s0[n];
+                                        }
+                                    }
+                                }
+                                _ => unreachable!(),
+                            }
+                        }
+                        if !any_wide && !any_extra {
+                            return total;
+                        }
+                        let eq_slice: &[F] = if let Some(ref c) = cached[eq_idx] {
+                            &c[..nodes]
+                        } else {
+                            let teq = tables[eq_idx].borrow();
+                            if !extrapolate_pair_stack(
+                                teq.at(2 * b),
+                                teq.at(2 * b + 1),
+                                &mut buf0,
+                                nodes,
+                            ) {
+                                return total;
+                            }
+                            &buf0[..nodes]
+                        };
+                        for n in 0..nodes {
+                            let mut val = if any_extra { acc_extra[n] } else { F::zero() };
+                            if any_wide {
+                                val += F::wide_reduce_acc(acc_lo[n], acc_hi[n]);
+                            }
+                            if !val.is_zero() {
+                                total[n] += val * eq_slice[n];
+                            }
+                        }
+                        total
+                    },
+                )
+                .reduce(
+                    || [F::zero(); 64],
+                    |mut left, right| {
+                        for n in 0..nodes {
+                            left[n] += right[n];
+                        }
+                        left
+                    },
+                )[..nodes]
+                .to_vec();
+        }
+    }
     (0..suffixes)
         .into_par_iter()
         .fold(

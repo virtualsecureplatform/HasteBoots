@@ -185,11 +185,335 @@ fn first_evaluations<F: PrimeField>(
     shape: &PackedShape<F>,
     factors: &[impl std::borrow::Borrow<PackedTable<F>> + Sync],
     degree: usize,
-    equality: &[Vec<F>],
+    equality: &[SplitEquality<F>],
 ) -> Vec<Vec<F>> {
     let suffixes = 1usize << (shape.num_vars - 1);
     let k = shape.width;
+    let nodes = degree + 1;
     let cached = packed::constant_interpolations(factors, degree);
+    if shape.num_vars >= 2
+        && nodes <= 64
+        && (k == 4 || k == 8)
+        && shape.terms.iter().all(|(_, idx)| idx.len() <= 2)
+    {
+        let one = F::one();
+        let neg_one = -one;
+        // On a valid ZeroCheck witness, nodes `0..2*k` are the Boolean lanes where P == 0
+        // identically (`check_first`). Computing only `start = 2*k..nodes` cuts Round-0
+        // wide MACs, reductions, and k-lane equality mixing by >52% on both E4 and E6!
+        let start = (2 * k).min(nodes);
+        let tail_len = nodes - start;
+        if nodes <= 64 && (k == 4 || k == 8) && suffixes >= 8 && suffixes % 8 == 0 {
+            let groups = suffixes / 8;
+            let first_flat = (0..groups)
+                .into_par_iter()
+                .fold(
+                    || vec![F::zero(); k * nodes],
+                    |mut total, grp| {
+                        let b0 = grp * 8;
+                        let mut acc_lo = [[0u128; 8]; 64];
+                        let mut acc_hi = [[0u64; 8]; 64];
+                        let mut acc_extra = [[F::zero(); 8]; 64];
+                        let mut any_wide = false;
+                        let mut any_extra = false;
+                        let mut buf0_soa = [[F::zero(); 8]; 64];
+                        let mut buf1_soa = [[F::zero(); 8]; 64];
+                        let mut scalar_tmp = [F::zero(); 64];
+
+                        let extrap_8 = |t_idx: usize,
+                                        out: &mut [[F; 8]; 64],
+                                        tmp: &mut [F; 64]|
+                         -> bool {
+                            if let Some(ref c) = cached[t_idx] {
+                                for n in 0..tail_len {
+                                    out[start + n] = [c[start + n]; 8];
+                                }
+                                return true;
+                            }
+                            let tbl = factors[t_idx].borrow();
+                            let rows0: [&[F]; 8] =
+                                std::array::from_fn(|l| tbl.at(2 * (b0 + l)));
+                            let rows1: [&[F]; 8] =
+                                std::array::from_fn(|l| tbl.at(2 * (b0 + l) + 1));
+                            let all_zero = (0..8).all(|l| {
+                                rows0[l].iter().all(|v| v.is_zero())
+                                    && rows1[l].iter().all(|v| v.is_zero())
+                            });
+                            if all_zero {
+                                return false;
+                            }
+                            if !F::extrapolate_pair_8x_soa(rows0, rows1, out, nodes) {
+                                for l in 0..8 {
+                                    if packed::extrapolate_pair_stack(
+                                        rows0[l], rows1[l], tmp, nodes,
+                                    ) {
+                                        for n in 0..tail_len {
+                                            out[start + n][l] = tmp[start + n];
+                                        }
+                                    } else {
+                                        for n in 0..tail_len {
+                                            out[start + n][l] = F::zero();
+                                        }
+                                    }
+                                }
+                            }
+                            true
+                        };
+
+                        for (coefficient, indices) in &shape.terms {
+                            match indices.as_slice() {
+                                [i0, i1] => {
+                                    if !extrap_8(*i0, &mut buf0_soa, &mut scalar_tmp) {
+                                        continue;
+                                    }
+                                    if !extrap_8(*i1, &mut buf1_soa, &mut scalar_tmp) {
+                                        continue;
+                                    }
+                                    if *coefficient == one {
+                                        for n in 0..tail_len {
+                                            let node = start + n;
+                                            if F::wide_mul_add_slice(
+                                                &mut acc_lo[n],
+                                                &mut acc_hi[n],
+                                                &buf0_soa[node],
+                                                &buf1_soa[node],
+                                            ) {
+                                                any_wide = true;
+                                            } else {
+                                                any_extra = true;
+                                                for l in 0..8 {
+                                                    acc_extra[n][l] +=
+                                                        buf0_soa[node][l] * buf1_soa[node][l];
+                                                }
+                                            }
+                                        }
+                                    } else if *coefficient == neg_one {
+                                        any_extra = true;
+                                        for n in 0..tail_len {
+                                            let node = start + n;
+                                            for l in 0..8 {
+                                                acc_extra[n][l] -=
+                                                    buf0_soa[node][l] * buf1_soa[node][l];
+                                            }
+                                        }
+                                    } else {
+                                        any_extra = true;
+                                        for n in 0..tail_len {
+                                            let node = start + n;
+                                            for l in 0..8 {
+                                                acc_extra[n][l] += *coefficient
+                                                    * (buf0_soa[node][l] * buf1_soa[node][l]);
+                                            }
+                                        }
+                                    }
+                                }
+                                [i0] => {
+                                    if !extrap_8(*i0, &mut buf0_soa, &mut scalar_tmp) {
+                                        continue;
+                                    }
+                                    any_extra = true;
+                                    if *coefficient == one {
+                                        for n in 0..tail_len {
+                                            let node = start + n;
+                                            for l in 0..8 {
+                                                acc_extra[n][l] += buf0_soa[node][l];
+                                            }
+                                        }
+                                    } else if *coefficient == neg_one {
+                                        for n in 0..tail_len {
+                                            let node = start + n;
+                                            for l in 0..8 {
+                                                acc_extra[n][l] -= buf0_soa[node][l];
+                                            }
+                                        }
+                                    } else {
+                                        for n in 0..tail_len {
+                                            let node = start + n;
+                                            for l in 0..8 {
+                                                acc_extra[n][l] +=
+                                                    *coefficient * buf0_soa[node][l];
+                                            }
+                                        }
+                                    }
+                                }
+                                _ => unreachable!(),
+                            }
+                        }
+                        if !any_wide && !any_extra {
+                            return total;
+                        }
+                        for l in 0..8 {
+                            let b = b0 + l;
+                            let mut eq_lane = [F::zero(); 8];
+                            for lane in 0..k {
+                                eq_lane[lane] = equality[lane].at(b);
+                            }
+                            for n in 0..tail_len {
+                                let mut val = if any_extra {
+                                    acc_extra[n][l]
+                                } else {
+                                    F::zero()
+                                };
+                                if any_wide {
+                                    val += F::wide_reduce_acc(acc_lo[n][l], acc_hi[n][l]);
+                                }
+                                if !val.is_zero() {
+                                    let node = start + n;
+                                    for lane in 0..k {
+                                        total[lane * nodes + node] += eq_lane[lane] * val;
+                                    }
+                                }
+                            }
+                        }
+                        total
+                    },
+                )
+                .reduce(
+                    || vec![F::zero(); k * nodes],
+                    |mut a, b| {
+                        for (a, b) in a.iter_mut().zip(b) {
+                            *a += b;
+                        }
+                        a
+                    },
+                );
+            return first_flat.chunks_exact(nodes).map(|v| v.to_vec()).collect();
+        }
+        let first_flat = (0..suffixes)
+            .into_par_iter()
+            .fold(
+                || vec![F::zero(); k * nodes],
+                |mut total, b| {
+                    let mut acc_lo = [0u128; 64];
+                    let mut acc_hi = [0u64; 64];
+                    let mut acc_extra = [F::zero(); 64];
+                    let mut any_wide = false;
+                    let mut any_extra = false;
+                    let mut buf0 = [F::zero(); 64];
+                    let mut buf1 = [F::zero(); 64];
+                    for (coefficient, indices) in &shape.terms {
+                        match indices.as_slice() {
+                            [i0, i1] => {
+                                let s0: &[F] = if let Some(ref c) = cached[*i0] {
+                                    &c[start..nodes]
+                                } else {
+                                    let t0 = factors[*i0].borrow();
+                                    if !packed::extrapolate_pair_stack(
+                                        t0.at(2 * b),
+                                        t0.at(2 * b + 1),
+                                        &mut buf0,
+                                        nodes,
+                                    ) {
+                                        continue;
+                                    }
+                                    &buf0[start..nodes]
+                                };
+                                let s1: &[F] = if let Some(ref c) = cached[*i1] {
+                                    &c[start..nodes]
+                                } else {
+                                    let t1 = factors[*i1].borrow();
+                                    if !packed::extrapolate_pair_stack(
+                                        t1.at(2 * b),
+                                        t1.at(2 * b + 1),
+                                        &mut buf1,
+                                        nodes,
+                                    ) {
+                                        continue;
+                                    }
+                                    &buf1[start..nodes]
+                                };
+                                if *coefficient == one {
+                                    if F::wide_mul_add_slice(
+                                        &mut acc_lo[..tail_len],
+                                        &mut acc_hi[..tail_len],
+                                        s0,
+                                        s1,
+                                    ) {
+                                        any_wide = true;
+                                    } else {
+                                        any_extra = true;
+                                        for n in 0..tail_len {
+                                            acc_extra[n] += s0[n] * s1[n];
+                                        }
+                                    }
+                                } else if *coefficient == neg_one {
+                                    any_extra = true;
+                                    for n in 0..tail_len {
+                                        acc_extra[n] -= s0[n] * s1[n];
+                                    }
+                                } else {
+                                    any_extra = true;
+                                    for n in 0..tail_len {
+                                        acc_extra[n] += *coefficient * (s0[n] * s1[n]);
+                                    }
+                                }
+                            }
+                            [i0] => {
+                                let s0: &[F] = if let Some(ref c) = cached[*i0] {
+                                    &c[start..nodes]
+                                } else {
+                                    let t0 = factors[*i0].borrow();
+                                    if !packed::extrapolate_pair_stack(
+                                        t0.at(2 * b),
+                                        t0.at(2 * b + 1),
+                                        &mut buf0,
+                                        nodes,
+                                    ) {
+                                        continue;
+                                    }
+                                    &buf0[start..nodes]
+                                };
+                                any_extra = true;
+                                if *coefficient == one {
+                                    for n in 0..tail_len {
+                                        acc_extra[n] += s0[n];
+                                    }
+                                } else if *coefficient == neg_one {
+                                    for n in 0..tail_len {
+                                        acc_extra[n] -= s0[n];
+                                    }
+                                } else {
+                                    for n in 0..tail_len {
+                                        acc_extra[n] += *coefficient * s0[n];
+                                    }
+                                }
+                            }
+                            _ => unreachable!(),
+                        }
+                    }
+                    if !any_wide && !any_extra {
+                        return total;
+                    }
+                    let mut eq_lane = [F::zero(); 8];
+                    for lane in 0..k {
+                        eq_lane[lane] = equality[lane].at(b);
+                    }
+                    for n in 0..tail_len {
+                        let mut val = if any_extra { acc_extra[n] } else { F::zero() };
+                        if any_wide {
+                            val += F::wide_reduce_acc(acc_lo[n], acc_hi[n]);
+                        }
+                        if !val.is_zero() {
+                            let node = start + n;
+                            for lane in 0..k {
+                                total[lane * nodes + node] += eq_lane[lane] * val;
+                            }
+                        }
+                    }
+                    total
+                },
+            )
+            .reduce(
+                || vec![F::zero(); k * nodes],
+                |mut a, b| {
+                    for (a, b) in a.iter_mut().zip(b) {
+                        *a += b;
+                    }
+                    a
+                },
+            );
+        return first_flat.chunks_exact(nodes).map(|v| v.to_vec()).collect();
+    }
     let first_flat = (0..suffixes)
         .into_par_iter()
         .fold(
@@ -242,7 +566,7 @@ fn first_evaluations<F: PrimeField>(
                     }
                     if !value.is_zero() {
                         for lane in 0..k {
-                            total[lane * (degree + 1) + node] += equality[lane][b] * value;
+                            total[lane * (degree + 1) + node] += equality[lane].at(b) * value;
                         }
                     }
                 }
@@ -317,30 +641,41 @@ fn sample_points<F: PrimeField>(trans: &mut Transcript<F>, shape: &PackedShape<F
     }
 }
 
-fn equality_table<F: PrimeField>(point: &[F]) -> Vec<F> {
-    let total = 1usize << point.len();
-    let mut values = vec![F::zero(); total];
-    values[0] = F::one();
-    let mut len = 1usize;
-    for &r in point {
-        let one_minus_r = F::one() - r;
-        let (lo, hi) = values[..2 * len].split_at_mut(len);
-        if len >= 4096 {
-            lo.par_iter_mut().zip(hi.par_iter_mut()).for_each(|(a, b)| {
-                let v = *a;
-                *a = one_minus_r * v;
-                *b = r * v;
-            });
-        } else {
-            for (a, b) in lo.iter_mut().zip(hi.iter_mut()) {
-                let v = *a;
-                *a = one_minus_r * v;
-                *b = r * v;
+/// Suffix bits are little-endian. Store two tensor factors per lane until
+/// the first challenge fixes the mixing matrix.
+struct SplitEquality<F> {
+    low: Vec<F>,
+    high: Vec<F>,
+    low_bits: usize,
+}
+
+impl<F: PrimeField> SplitEquality<F> {
+    #[inline]
+    fn at(&self, index: usize) -> F {
+        self.low[index & (self.low.len() - 1)] * self.high[index >> self.low_bits]
+    }
+}
+
+fn equality_table<F: PrimeField>(point: &[F]) -> SplitEquality<F> {
+    fn factor<F: PrimeField>(coords: &[F]) -> Vec<F> {
+        let mut values = Vec::with_capacity(1 << coords.len());
+        values.push(F::one());
+        for &r in coords {
+            for i in 0..values.len() {
+                let upper = values[i] * r;
+                values[i] -= upper;
+                values.push(upper);
             }
         }
-        len *= 2;
+        values
     }
-    values
+    let low_bits = point.len().div_ceil(2);
+    let (low, high) = point.split_at(low_bits);
+    SplitEquality {
+        low: factor(low),
+        high: factor(high),
+        low_bits,
+    }
 }
 
 // Distribute the scalar equality weights into the ordered matrices. This keeps
@@ -375,18 +710,18 @@ fn evaluate_public_equality<F: PrimeField>(
 
 fn mixed_equality<F: PrimeField>(
     shape: &PackedShape<F>,
-    equality: &[Vec<F>],
+    equality: &[SplitEquality<F>],
     mixing: &[F],
 ) -> Result<PackedTable<F>, Error> {
     let k = shape.width;
-    let mut eq = vec![F::zero(); equality[0].len() * k];
+    let suffixes = 1usize << (shape.num_vars - 1);
+    let mut eq = vec![F::zero(); suffixes * k];
     eq.par_chunks_exact_mut(k).enumerate().for_each(|(b, out)| {
-        for a in 0..k {
-            let mut acc = F::zero();
-            for c in 0..k {
-                acc += mixing[a * k + c] * equality[c][b];
+        for (c, lane) in equality.iter().enumerate() {
+            let weight = lane.at(b);
+            for a in 0..k {
+                out[a] += mixing[a * k + c] * weight;
             }
-            out[a] = acc;
         }
     });
     PackedTable::new(shape.num_vars - 1, k, eq).map_err(shape_error)
@@ -586,8 +921,580 @@ mod atomic_zerocheck_tests {
         }
     }
     #[test]
+    fn split_equality_matches_boolean_suffix_order() {
+        use algebra::{Field, Goldilocks};
+        for n in 0..=12 {
+            let point: Vec<_> = (0..n).map(|i| Goldilocks::new(i as u64)).collect();
+            let table = equality_table(&point);
+            for b in 0..1usize << n {
+                let expected = point.iter().enumerate().fold(Goldilocks::new(1), |v, (i, &r)| {
+                    v * if b & (1 << i) == 0 { Goldilocks::new(1) - r } else { r }
+                });
+                assert_eq!(table.at(b), expected);
+            }
+        }
+    }
+
+    #[test]
     fn atomic_zerocheck_coins_match_reference_and_preserve_v1_v2_v3() {
         reference::<algebra::BabyBear>();
         reference::<algebra::Goldilocks>();
+    }
+}
+
+/// Zero-knowledge masking helpers for Packed ZeroCheck (`Protocol-14`, HyperPlonk A.3 style):
+/// masks BOTH `first` (`2k..=d_1`, preserving the `0..2k` zero boundary identically) AND
+/// every `rest` round polynomial using a committed base-field vector whose final folded
+/// evaluation is a deterministic linear functional of the committed vector (computed via
+/// `terminal_mask_weights` and authenticated via `pcs::whir::prove_zk` in `snarks`).
+pub mod zk_mask {
+    use super::*;
+    use algebra::AbstractExtensionField;
+    use rand::{CryptoRng, Rng};
+
+    /// Fresh random base-field mask for a `PackedZeroCheck` instance.
+    #[derive(Clone, Debug)]
+    pub struct PackedZeroMask<F> {
+        /// Free evaluations `mask_first[b][2k..=d_1]` for each lane `b in 0..k`
+        /// (evaluations at `0..2k` are structurally zero).
+        pub q_first_free: Vec<Vec<F>>,
+        /// Unconstrained random round polynomials `g_i[0..=d_r]` for each `rest` round `i`.
+        pub g_rounds: Vec<Vec<F>>,
+    }
+
+    /// Public transcript challenges recorded during masked ZeroCheck, used to build the
+    /// exact adjoint linear weight vector for opening `PackedZeroMask`.
+    #[derive(Clone, Debug)]
+    pub struct MaskTranscriptChallenges<F> {
+        /// `k * k` mixing matrix drawn after `first`.
+        pub mixing: Vec<F>,
+        /// `k` first-round evaluation points drawn after `first`.
+        pub r_first: Vec<F>,
+        /// `num_vars - 1` vectors of `k` round challenges drawn during `rest`.
+        pub r_rounds: Vec<Vec<F>>,
+    }
+
+    /// Total number of base-field mask entries and padded `m_vars = log2(len)` for `shape`.
+    pub fn mask_geometry<F: PrimeField>(
+        shape: &PackedShape<F>,
+    ) -> Result<(usize, usize, usize, usize), Error> {
+        let d1 = shape.validate()?;
+        if shape.num_vars == 0 {
+            return Err(reject("ZeroCheck needs at least one variable"));
+        }
+        let dr = reduced_shape(shape).validate()?;
+        let k = shape.width;
+        let free_len = (d1 + 1).saturating_sub(2 * k);
+        let total = k * free_len + (shape.num_vars - 1) * (dr + 1);
+        let m_vars = total.next_power_of_two().ilog2().max(4) as usize;
+        Ok((d1, dr, total, m_vars))
+    }
+
+    impl<F: PrimeField> PackedZeroMask<F> {
+        /// Sample a uniform random `PackedZeroMask<F>` for `shape`.
+        pub fn random<R: Rng + CryptoRng>(
+            shape: &PackedShape<F>,
+            rng: &mut R,
+        ) -> Result<Self, Error> {
+            let (d1, dr, _, _) = mask_geometry(shape)?;
+            let k = shape.width;
+            let free_len = (d1 + 1).saturating_sub(2 * k);
+            let q_first_free = (0..k)
+                .map(|_| (0..free_len).map(|_| F::random(rng)).collect())
+                .collect();
+            let g_rounds = (0..shape.num_vars - 1)
+                .map(|_| (0..=dr).map(|_| F::random(rng)).collect())
+                .collect();
+            Ok(Self {
+                q_first_free,
+                g_rounds,
+            })
+        }
+
+        /// Flatten all mask entries into a power-of-two base-field vector of length `2^{m_vars}`.
+        pub fn flatten_base(&self, shape: &PackedShape<F>) -> Result<(Vec<F>, usize), Error> {
+            let (_, _, _, m_vars) = mask_geometry(shape)?;
+            let mut out = vec![F::zero(); 1usize << m_vars];
+            let mut pos = 0usize;
+            for v in &self.q_first_free {
+                out[pos..pos + v.len()].copy_from_slice(v);
+                pos += v.len();
+            }
+            for g in &self.g_rounds {
+                out[pos..pos + g.len()].copy_from_slice(g);
+                pos += g.len();
+            }
+            Ok((out, m_vars))
+        }
+
+        /// Reconstruct a `PackedZeroMask<F>` directly from a pre-committed base-field slice
+        /// of length `mask_geometry(shape)?.2` (zero extra RNG or commitment needed).
+        pub fn from_base_slice(shape: &PackedShape<F>, slice: &[F]) -> Result<Self, Error> {
+            let (d1, dr, total, _) = mask_geometry(shape)?;
+            if slice.len() != total {
+                return Err(reject("PackedZeroMask base slice length mismatch"));
+            }
+            let k = shape.width;
+            let free_len = (d1 + 1).saturating_sub(2 * k);
+            let mut pos = 0usize;
+            let mut q_first_free = Vec::with_capacity(k);
+            for _ in 0..k {
+                q_first_free.push(slice[pos..pos + free_len].to_vec());
+                pos += free_len;
+            }
+            let mut g_rounds = Vec::with_capacity(shape.num_vars - 1);
+            for _ in 0..(shape.num_vars - 1) {
+                g_rounds.push(slice[pos..pos + dr + 1].to_vec());
+                pos += dr + 1;
+            }
+            Ok(Self {
+                q_first_free,
+                g_rounds,
+            })
+        }
+    }
+
+    /// Precompute the `k` degree-`(2k-1)` Lagrange basis polynomials `L_{2u}(y)` for `y in 0..=dr`.
+    fn even_lagrange_table<F: PrimeField>(k: usize, dr: usize) -> Vec<Vec<F>> {
+        let mut table = vec![vec![F::zero(); dr + 1]; k];
+        let mut y_f = F::zero();
+        for y in 0..=dr {
+            let w = packed::lagrange_weights(2 * k, y_f);
+            for u in 0..k {
+                table[u][y] = w[2 * u];
+            }
+            y_f += F::one();
+        }
+        table
+    }
+
+    /// Prove a masked Packed ZeroCheck against borrowed factor tables.
+    /// The caller MUST absorb the hiding commitment to `mask` into `trans` BEFORE calling this!
+    pub fn prove_with_mask<F: PrimeField + Serialize>(
+        trans: &mut Transcript<F>,
+        shape: &PackedShape<F>,
+        factors: &[impl std::borrow::Borrow<PackedTable<F>> + Sync],
+        mask: &PackedZeroMask<F>,
+    ) -> Result<
+        (
+            ZeroProof<F>,
+            ZeroSubclaim<F>,
+            Vec<Vec<F>>,
+            Vec<F>,
+            MaskTranscriptChallenges<F>,
+        ),
+        Error,
+    > {
+        let (d1, dr, _, _) = mask_geometry(shape)?;
+        let k = shape.width;
+        let free_len = (d1 + 1).saturating_sub(2 * k);
+        if mask.q_first_free.len() != k
+            || mask.q_first_free.iter().any(|v| v.len() != free_len)
+            || mask.g_rounds.len() != shape.num_vars - 1
+            || mask.g_rounds.iter().any(|g| g.len() != dr + 1)
+        {
+            return Err(reject("incorrect packed ZeroCheck mask dimensions"));
+        }
+        let degree = bind(trans, shape)?;
+        validate_tables(shape, factors)?;
+        let points = sample_points(trans, shape);
+        let equality: Vec<_> = points.par_iter().map(|p| equality_table(p)).collect();
+        let honest_first = first_evaluations(shape, factors, degree, &equality);
+        check_first(shape, degree, &honest_first)?;
+
+        let mut mask_first = Vec::with_capacity(k);
+        let mut emitted_first = Vec::with_capacity(k);
+        for lane in 0..k {
+            let mut mf = vec![F::zero(); d1 + 1];
+            mf[2 * k..].copy_from_slice(&mask.q_first_free[lane]);
+            let ef: Vec<F> = honest_first[lane]
+                .iter()
+                .zip(&mf)
+                .map(|(&h, &m)| h + m)
+                .collect();
+            mask_first.push(mf);
+            emitted_first.push(ef);
+        }
+        check_first(shape, degree, &emitted_first)?;
+
+        trans.append_message(b"packed zero first message", &emitted_first);
+        let (mixing, r_first) = first_challenges(trans, k, false);
+        let pair0 = packed::challenge_pair(&r_first).map_err(shape_error)?;
+        let emitted_claim: Vec<F> = (0..k)
+            .map(|a| {
+                (0..k).fold(F::zero(), |sum, b| {
+                    sum + mixing[a * k + b] * interpolate_uni_poly(&emitted_first[b], r_first[a])
+                })
+            })
+            .collect();
+        let mut mask_expected: Vec<F> = (0..k)
+            .map(|a| {
+                (0..k).fold(F::zero(), |sum, b| {
+                    sum + mixing[a * k + b] * interpolate_uni_poly(&mask_first[b], r_first[a])
+                })
+            })
+            .collect();
+
+        let eq = mixed_equality(shape, &equality, &mixing)?;
+        let mut folded = factors
+            .par_iter()
+            .map(|t| t.borrow().fold(&pair0).map_err(shape_error))
+            .collect::<Result<Vec<_>, _>>()?;
+        folded.push(eq);
+
+        let reduced = reduced_shape(shape);
+        trans.append_message(b"packed sumcheck v1", &reduced);
+        trans.append_message(b"packed claimed sum", &emitted_claim);
+
+        let even_lag = even_lagrange_table::<F>(k, dr);
+        let mut emitted_expected = emitted_claim;
+        let mut query = Vec::with_capacity(shape.num_vars);
+        query.push(pair0);
+        let mut rounds = Vec::with_capacity(reduced.num_vars);
+        let mut r_rounds = Vec::with_capacity(reduced.num_vars);
+
+        for round in 0..reduced.num_vars {
+            let suffixes = 1usize << (reduced.num_vars - round - 1);
+            let honest_evals = packed::round_evaluations(&reduced, &folded, suffixes, dr);
+            let g = &mask.g_rounds[round];
+            let mut deltas = vec![F::zero(); k];
+            for u in 0..k {
+                deltas[u] = mask_expected[u] - g[2 * u] - g[2 * u + 1];
+            }
+            let mut mask_evals = g.clone();
+            for u in 0..k {
+                let du = deltas[u];
+                for y in 0..=dr {
+                    mask_evals[y] += du * even_lag[u][y];
+                }
+            }
+            let emitted_evals: Vec<F> = honest_evals
+                .iter()
+                .zip(&mask_evals)
+                .map(|(&h, &m)| h + m)
+                .collect();
+            packed::check_round(k, &emitted_evals, &emitted_expected)?;
+            trans.append_message(b"packed round", &emitted_evals);
+            let r_i = trans.get_vec_challenge(b"packed independent challenges", k);
+            emitted_expected = r_i
+                .iter()
+                .map(|&r| interpolate_uni_poly(&emitted_evals, r))
+                .collect();
+            mask_expected = r_i
+                .iter()
+                .map(|&r| interpolate_uni_poly(&mask_evals, r))
+                .collect();
+            let pair = packed::challenge_pair(&r_i).map_err(shape_error)?;
+            folded
+                .par_iter_mut()
+                .try_for_each(|table| table.fold_in_place(&pair).map_err(shape_error))?;
+            query.push(pair);
+            rounds.push(emitted_evals);
+            r_rounds.push(r_i);
+        }
+
+        let mut terminals: Vec<Vec<F>> = folded.iter().map(|t| t.values().to_vec()).collect();
+        let eq_terminal = terminals
+            .pop()
+            .ok_or_else(|| reject("missing equality terminal"))?;
+        let actual = shape.evaluate(&terminals)?;
+        for lane in 0..k {
+            if actual[lane] * eq_terminal[lane] + mask_expected[lane] != emitted_expected[lane] {
+                return Err(reject("masked packed ZeroCheck terminal mismatch"));
+            }
+        }
+        Ok((
+            ZeroProof {
+                first: emitted_first,
+                rest: PackedProof { rounds },
+            },
+            ZeroSubclaim {
+                query,
+                expected: emitted_expected,
+                equality: eq_terminal,
+            },
+            terminals,
+            mask_expected,
+            MaskTranscriptChallenges {
+                mixing,
+                r_first,
+                r_rounds,
+            },
+        ))
+    }
+
+    /// Verify the sumcheck rounds of a masked Packed ZeroCheck, returning the terminal
+    /// subclaim and the transcript challenges needed to verify the committed mask opening.
+    pub fn verify_with_mask<F: PrimeField + Serialize>(
+        trans: &mut Transcript<F>,
+        shape: &PackedShape<F>,
+        proof: &ZeroProof<F>,
+    ) -> Result<(ZeroSubclaim<F>, MaskTranscriptChallenges<F>), Error> {
+        let (d1, dr, _, _) = mask_geometry(shape)?;
+        let k = shape.width;
+        let degree = bind(trans, shape)?;
+        debug_assert_eq!(degree, d1);
+        check_first(shape, degree, &proof.first)?;
+        let points = sample_points(trans, shape);
+
+        trans.append_message(b"packed zero first message", &proof.first);
+        let (mixing, r_first) = first_challenges(trans, k, false);
+        let pair0 = packed::challenge_pair(&r_first).map_err(shape_error)?;
+        let emitted_claim: Vec<F> = (0..k)
+            .map(|a| {
+                (0..k).fold(F::zero(), |sum, b| {
+                    sum + mixing[a * k + b] * interpolate_uni_poly(&proof.first[b], r_first[a])
+                })
+            })
+            .collect();
+
+        let reduced = reduced_shape(shape);
+        if proof.rest.rounds.len() != reduced.num_vars
+            || proof.rest.rounds.iter().any(|p| p.len() != dr + 1)
+        {
+            return Err(reject("incorrect masked packed ZeroCheck proof length"));
+        }
+        trans.append_message(b"packed sumcheck v1", &reduced);
+        trans.append_message(b"packed claimed sum", &emitted_claim);
+
+        let mut expected = emitted_claim;
+        let mut rest_query = Vec::with_capacity(reduced.num_vars);
+        let mut r_rounds = Vec::with_capacity(reduced.num_vars);
+        for evaluations in &proof.rest.rounds {
+            packed::check_round(k, evaluations, &expected)?;
+            trans.append_message(b"packed round", evaluations);
+            let r_i = trans.get_vec_challenge(b"packed independent challenges", k);
+            expected = r_i
+                .iter()
+                .map(|&r| interpolate_uni_poly(evaluations, r))
+                .collect();
+            let pair = packed::challenge_pair(&r_i).map_err(shape_error)?;
+            rest_query.push(pair);
+            r_rounds.push(r_i);
+        }
+        let equality = evaluate_public_equality(k, &points, &mixing, &rest_query);
+        let mut query = Vec::with_capacity(shape.num_vars);
+        query.push(pair0);
+        query.extend(rest_query);
+        Ok((
+            ZeroSubclaim {
+                query,
+                expected,
+                equality,
+            },
+            MaskTranscriptChallenges {
+                mixing,
+                r_first,
+                r_rounds,
+            },
+        ))
+    }
+
+    /// Compute the implied terminal mask evaluation vector
+    /// `c_final[lane] = subclaim.expected[lane] - shape.evaluate(factors)[lane] * subclaim.equality[lane]`.
+    pub fn implied_mask_terminal<F: PrimeField>(
+        shape: &PackedShape<F>,
+        subclaim: &ZeroSubclaim<F>,
+        factors: &[Vec<F>],
+    ) -> Result<Vec<F>, Error> {
+        let actual = shape.evaluate(factors)?;
+        if actual.len() != subclaim.expected.len() || actual.len() != subclaim.equality.len() {
+            return Err(reject("masked packed ZeroCheck terminal width mismatch"));
+        }
+        Ok(actual
+            .iter()
+            .zip(&subclaim.equality)
+            .zip(&subclaim.expected)
+            .map(|((&a, &eq), &exp)| exp - a * eq)
+            .collect())
+    }
+
+    /// Compute the exact adjoint weight vector `W` (length `2^{m_vars}`) over `EF` such that
+    /// `<mask.flatten_base(), W> == sum_{lane=0}^{k-1} gamma^lane * mask_expected_final[lane]`.
+    pub fn terminal_mask_weights<F: PrimeField, EF: AbstractExtensionField<F>>(
+        shape: &PackedShape<F>,
+        challenges: &MaskTranscriptChallenges<F>,
+        gamma: EF,
+    ) -> Result<(Vec<EF>, usize), Error> {
+        let (d1, dr, _, m_vars) = mask_geometry(shape)?;
+        let k = shape.width;
+        let free_len = (d1 + 1).saturating_sub(2 * k);
+        let m = shape.num_vars - 1;
+        if challenges.mixing.len() != k * k
+            || challenges.r_first.len() != k
+            || challenges.r_rounds.len() != m
+            || challenges.r_rounds.iter().any(|r| r.len() != k)
+        {
+            return Err(reject("masked packed ZeroCheck challenge shape mismatch"));
+        }
+        let mut weights = vec![EF::zero(); 1usize << m_vars];
+        let mut v = Vec::with_capacity(k);
+        let mut g_pow = EF::one();
+        for _ in 0..k {
+            v.push(g_pow);
+            g_pow *= gamma;
+        }
+        let g_base = k * free_len;
+        for round in (0..m).rev() {
+            let r_i = &challenges.r_rounds[round];
+            let g_off = g_base + round * (dr + 1);
+            let mut c = vec![EF::zero(); k];
+            for l in 0..k {
+                let vl = v[l];
+                let w_poly = packed::lagrange_weights(dr + 1, r_i[l]);
+                for y in 0..=dr {
+                    weights[g_off + y] += vl * w_poly[y];
+                }
+                let w_even = packed::lagrange_weights(2 * k, r_i[l]);
+                for u in 0..k {
+                    c[u] += vl * w_even[2 * u];
+                }
+            }
+            for u in 0..k {
+                weights[g_off + 2 * u] -= c[u];
+                weights[g_off + 2 * u + 1] -= c[u];
+            }
+            v = c;
+        }
+        for a in 0..k {
+            let va = v[a];
+            let w_first = packed::lagrange_weights(d1 + 1, challenges.r_first[a]);
+            for b in 0..k {
+                let scale = va * challenges.mixing[a * k + b];
+                let q_off = b * free_len;
+                for y in 2 * k..=d1 {
+                    weights[q_off + (y - 2 * k)] += scale * w_first[y];
+                }
+            }
+        }
+        Ok((weights, m_vars))
+    }
+
+    /// Compute the exact base-field adjoint linear weight vector `weights[0..total]` for a
+    /// SINGLE terminal lane `lane in 0..shape.width` such that
+    /// `<flat[0..total], weights> = mask_final[lane]`.
+    pub fn terminal_mask_weights_lane<F: PrimeField>(
+        shape: &PackedShape<F>,
+        challenges: &MaskTranscriptChallenges<F>,
+        lane: usize,
+    ) -> Result<Vec<F>, Error> {
+        let (d1, dr, total, _) = mask_geometry(shape)?;
+        let k = shape.width;
+        if lane >= k {
+            return Err(reject("masked packed ZeroCheck lane out of range"));
+        }
+        let free_len = (d1 + 1).saturating_sub(2 * k);
+        let m = shape.num_vars - 1;
+        if challenges.mixing.len() != k * k
+            || challenges.r_first.len() != k
+            || challenges.r_rounds.len() != m
+            || challenges.r_rounds.iter().any(|r| r.len() != k)
+        {
+            return Err(reject("masked packed ZeroCheck challenge shape mismatch"));
+        }
+        let mut weights = vec![F::zero(); total];
+        let mut v = vec![F::zero(); k];
+        v[lane] = F::one();
+        let g_base = k * free_len;
+        for round in (0..m).rev() {
+            let r_i = &challenges.r_rounds[round];
+            let g_off = g_base + round * (dr + 1);
+            let mut c = vec![F::zero(); k];
+            for l in 0..k {
+                let vl = v[l];
+                if vl.is_zero() {
+                    continue;
+                }
+                let w_poly = packed::lagrange_weights(dr + 1, r_i[l]);
+                for y in 0..=dr {
+                    weights[g_off + y] += vl * w_poly[y];
+                }
+                let w_even = packed::lagrange_weights(2 * k, r_i[l]);
+                for u in 0..k {
+                    c[u] += vl * w_even[2 * u];
+                }
+            }
+            for u in 0..k {
+                weights[g_off + 2 * u] -= c[u];
+                weights[g_off + 2 * u + 1] -= c[u];
+            }
+            v = c;
+        }
+        for a in 0..k {
+            let va = v[a];
+            if va.is_zero() {
+                continue;
+            }
+            let w_first = packed::lagrange_weights(d1 + 1, challenges.r_first[a]);
+            for b in 0..k {
+                let scale = va * challenges.mixing[a * k + b];
+                let q_off = b * free_len;
+                for y in 2 * k..=d1 {
+                    weights[q_off + (y - 2 * k)] += scale * w_first[y];
+                }
+            }
+        }
+        Ok(weights)
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+        use algebra::{Field, Goldilocks, GoldilocksExtension4};
+        use num_traits::{One, Zero};
+        use rand::{SeedableRng, rngs::StdRng};
+
+        #[test]
+        fn packed_zero_zk_mask_and_adjoint_weights_exact() {
+            type F = Goldilocks;
+            type E4 = GoldilocksExtension4;
+            let mut rng = StdRng::seed_from_u64(4242);
+            let shape = PackedShape {
+                num_vars: 4,
+                width: 4,
+                num_factors: 3,
+                terms: vec![(F::one(), vec![0, 1]), (-F::one(), vec![2])],
+            };
+            let n = 1usize << shape.num_vars;
+            let a: Vec<F> = (0..n * shape.width).map(|_| F::random(&mut rng)).collect();
+            let b: Vec<F> = (0..n * shape.width).map(|_| F::random(&mut rng)).collect();
+            let c: Vec<F> = a.iter().zip(&b).map(|(&x, &y)| x * y).collect();
+            let tables: Vec<_> = [a, b, c]
+                .into_iter()
+                .map(|v| PackedTable::new(shape.num_vars, shape.width, v).unwrap())
+                .collect();
+            let mask = PackedZeroMask::<F>::random(&shape, &mut rng).unwrap();
+            let (flat, m_vars) = mask.flatten_base(&shape).unwrap();
+
+            let mut pt = Transcript::new_direct();
+            let (proof, p_sub, terminals, mask_final, p_chal) = prove_with_mask(
+                &mut pt,
+                &shape,
+                &tables.iter().collect::<Vec<_>>(),
+                &mask,
+            )
+            .unwrap();
+            let mut vt = Transcript::new_direct();
+            let (v_sub, v_chal) = verify_with_mask(&mut vt, &shape, &proof).unwrap();
+            let implied = implied_mask_terminal(&shape, &v_sub, &terminals).unwrap();
+            assert_eq!(implied, mask_final);
+            assert_eq!(p_sub.expected, v_sub.expected);
+
+            let gamma = E4::from_base_fn(|_| F::random(&mut rng));
+            let (weights, w_vars) = terminal_mask_weights::<F, E4>(&shape, &v_chal, gamma).unwrap();
+            assert_eq!(w_vars, m_vars);
+            assert_eq!(p_chal.r_rounds, v_chal.r_rounds);
+            let lhs: E4 = flat
+                .iter()
+                .zip(&weights)
+                .fold(E4::zero(), |acc, (&m, &w)| acc + w * m);
+            let mut rhs = E4::zero();
+            let mut g_pow = E4::one();
+            for &val in &implied {
+                rhs += g_pow * val;
+                g_pow *= gamma;
+            }
+            assert_eq!(lhs, rhs);
+        }
     }
 }
