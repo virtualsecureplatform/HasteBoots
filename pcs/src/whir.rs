@@ -10157,6 +10157,94 @@ mod tests {
     }
 
     #[test]
+    fn blinded_classical_eta_binds_raw_mask_claim() {
+        use helper::classical_transcript::ClassicalTranscript;
+        use rand::{SeedableRng, rngs::StdRng};
+
+        let profile = [37u8; 64];
+        let params = Parameters::<F, E4>::new_zk(9, 4, 16, 0).unwrap();
+        let n = 1 << params.num_vars;
+        let mut rng = StdRng::seed_from_u64(312);
+        let rows = (0..3)
+            .map(|_| (0..n).map(|_| F::random(&mut rng)).collect())
+            .collect();
+        let (_, states) = commit_group::<F, E4, Sha512>(&params, rows).unwrap();
+        let refs: Vec<_> = states.iter().collect();
+        let weights = vec![E4::one(); n];
+        let claims: Vec<_> = refs
+            .iter()
+            .map(|s| E4::dot_base(&weights, &s.evals))
+            .collect();
+        let pads: Vec<_> = refs.iter().map(|_| E4::random(&mut rng)).collect();
+        let masked: Vec<_> = claims.iter().zip(&pads).map(|(&c, &p)| c + p).collect();
+        let mut prover = Transcript::<E4>::new_classical_extension::<F>(&profile);
+        let (proof, eta, offset) = prove_shared_multi_root_zk_blinded::<F, E4, Sha512, _>(
+            &params,
+            &mut prover,
+            &refs,
+            weights,
+            &claims,
+            &masked,
+            &pads,
+            E4::random(&mut rng),
+            &mut rng,
+        )
+        .unwrap();
+        let comms: Vec<_> = refs.iter().map(|s| s.commitment()).collect();
+        let mut verifier = Transcript::<E4>::new_classical_extension::<F>(&profile);
+        let checked = verify_shared_multi_root_zk_blinded::<F, E4, Sha512, _>(
+            &params,
+            &mut verifier,
+            &comms,
+            &masked,
+            offset,
+            &proof,
+            |_| Ok(vec![E4::one(); 1 << params.final_vars]),
+        )
+        .unwrap();
+        assert_eq!(eta, checked);
+
+        // Replay the scalar request independently of the typed transcript adapter.
+        let mut native =
+            ClassicalTranscript::new(b"HasteBoots typed classical extension v1", &profile);
+        native
+            .challenge_extension::<F, E4>(b"typed extension identity", 0)
+            .unwrap();
+        let roots: Vec<_> = states.iter().map(|st| st.bound_root).collect();
+        native
+            .append_message(
+                b"WHIR shared multi-root instance v2",
+                &(
+                    params.context::<Sha512>(),
+                    &roots,
+                    &proof.tree_roots,
+                    &proof.group_indices,
+                    &proof.group_sizes,
+                    &masked,
+                ),
+            )
+            .unwrap();
+        let mask = proof.zk_mask.as_ref().unwrap();
+        let mut payload = Vec::new();
+        payload.extend_from_slice(mask.mask_tree_root.as_ref());
+        payload.push(4); // bincode length followed by the four raw little-endian limbs
+        payload.extend_from_slice(F::FIXED_LE_BYTES.unwrap()(mask.mask_claim.as_base_slice()));
+        assert_eq!(payload.len(), 97);
+        assert_eq!(
+            payload,
+            bincode::serde::encode_to_vec(
+                &(mask.mask_tree_root, mask.mask_claim),
+                bincode::config::standard(),
+            )
+            .unwrap(),
+        );
+        native.append_bytes(b"WHIR shared ZK mask v1", &payload);
+        native.append_bytes(b"typed request kind", b"scalar");
+        let replay = native.challenge_extension::<F, E4>(b"WHIR shared multi-root eta v1", 1);
+        assert_eq!(replay.unwrap()[0], eta);
+    }
+
+    #[test]
     fn blinded_resolver_checks_repeated_roots_before_mask_sampling() {
         use rand::{SeedableRng, rngs::StdRng};
 

@@ -3782,8 +3782,45 @@ same directory.
   and checks that repeated two-row and four-row groups fail before
   mask sampling. The audit pins `resolve_lift_groups` and
   `reserve_lift_slots` for review. The Lean proof covers the parser
-  model. Full equivalence to the Rust resolver, transcript freshness
-  and full transcript hiding remain separate obligations.
+  model. Full equivalence to the Rust resolver remains open.
+* `LiftMaskedEta.lean.in` bounds the zero batching challenge term
+  for the typed classical extension transcript in the SHAKE256
+  random oracle model. Fix a replayable history before sampling a
+  fresh independent uniform mask claim pad. Let `Q` count distinct
+  inputs with a positive-length read anywhere in that history.
+  The normalized charge for a completed zero challenge is at most
+  `(Q + 1) / |K|`, where `K` is the quartic Goldilocks field.
+  This term concerns the batching challenge alone.
+
+  The transcript prefix before the mask frame can depend on the
+  leaf labels and public masked witness claims. For each mask claim
+  the model permits a fixed choice of valid wire representatives.
+  `key_inj` decodes the claim from the frame to show that distinct
+  claims yield distinct stream inputs. Each previously read input
+  thus costs at most one claim, even for partial reads.
+  `exposure_log` relates these reads to the shared oracle log.
+  If every previously read input is short enough or does not start
+  with the prefix, `clean` and `mean` give a charge of `1 / |K|`.
+
+  `finished` identifies the result of any completed native request.
+  The model assigns one when no finite prefix succeeds, so `zero`
+  counts only completed zero draws. This proves no termination
+  guarantee and introduces no retry limit. `untouched` uses the
+  canonical sampler law conditional on the history. Summing over
+  claims requires no independence across candidate challenges.
+  `MaskedEta.gold` combines the pointwise mixed-group bound with a
+  measurable upper bound on its failure count averaged over the
+  oracle continuation, leaf tables and mask data. Rejection incurs
+  no zero challenge charge.
+
+  `blinded_classical_eta_binds_raw_mask_claim` checks the prover
+  and verifier against a replay using the root and four raw limbs.
+  The audit pins the typed sampler and request label for review.
+  Applying the result to a full session still requires connecting
+  the adaptive history, other oracle queries and pad allocation to
+  this model, and proving hiding for the remaining transcript.
+  Concrete RNG and hash security and the underlying extraction
+  guarantees remain assumptions.
 * Both `scripts/check-hasteboots-lift-budget` and
   `scripts/check-hasteboots-whir-check` in FormalProof4FHE use
   `GoldQuarticProof.lean.in`. They extract the same four wide
