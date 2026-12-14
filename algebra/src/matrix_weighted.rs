@@ -3,7 +3,7 @@
 //! Table indices are little endian. Eliminating variable zero applies its
 //! matrix first: the weight of index `b` is `M[n-1][b[n-1]] ... M[0][b[0]]`.
 
-use crate::Field;
+use crate::{Field, field::canonicalize_chunk};
 use serde::{Deserialize, Serialize};
 
 /// An invalid table, matrix, or query shape.
@@ -56,6 +56,15 @@ impl<F: Field> PackedTable<F> {
     pub fn values(&self) -> &[F] {
         &self.values
     }
+    /// Canonicalize all stored field elements in place without reallocating.
+    pub fn canonicalize_in_place(&mut self) {
+        if self.values.len() >= 16_384 {
+            use rayon::prelude::*;
+            self.values.par_chunks_mut(4096).for_each(canonicalize_chunk);
+        } else {
+            canonicalize_chunk(&mut self.values);
+        }
+    }
     /// Vector at a Boolean index.
     pub fn at(&self, index: usize) -> &[F] {
         &self.values[index * self.width..(index + 1) * self.width]
@@ -91,6 +100,20 @@ impl<F: Field> PackedTable<F> {
             }
             return Self::new(self.num_vars - 1, self.width, values);
         }
+        // Half-duplication shortcut (`[A, A]` -> `[fold(A), fold(A)]`): cuts fold work 2x
+        // on all 16 `ev_tables[0..2d]` during Hadamard ZeroCheck!
+        if self.num_vars >= 2 && self.values.len() >= 4096 {
+            let half = self.values.len() / 2;
+            if self.values[0] == self.values[half]
+                && self.values[half - 1] == self.values[self.values.len() - 1]
+                && self.values[..half] == self.values[half..]
+            {
+                let out_half = values.len() / 2;
+                fold_slice_into(self.width, &self.values[..half], pair, &mut values[..out_half]);
+                values.copy_within(0..out_half, out_half);
+                return Self::new(self.num_vars - 1, self.width, values);
+            }
+        }
         fold_slice_into(self.width, &self.values, pair, &mut values);
         Self::new(self.num_vars - 1, self.width, values)
     }
@@ -114,6 +137,20 @@ impl<F: Field> PackedTable<F> {
             self.values.truncate(remaining);
             self.num_vars -= 1;
             return Ok(());
+        }
+        if self.num_vars >= 2 && self.values.len() >= 4096 {
+            let half = self.values.len() / 2;
+            if self.values[0] == self.values[half]
+                && self.values[half - 1] == self.values[self.values.len() - 1]
+                && self.values[..half] == self.values[half..]
+            {
+                let out_half = remaining / 2;
+                fold_slice_in_place(self.width, &mut self.values, out_half, pair);
+                self.values.copy_within(0..out_half, out_half);
+                self.values.truncate(remaining);
+                self.num_vars -= 1;
+                return Ok(());
+            }
         }
         fold_slice_in_place(self.width, &mut self.values, remaining, pair);
         self.values.truncate(remaining);
@@ -154,13 +191,61 @@ impl<F: Field> PackedTable<F> {
             }
             return Ok(cur);
         }
+        // Half-duplication shortcut (`[A, A]`): fold `A` over `query[0..num_vars-1]`,
+        // then apply `(pair_top.zero + pair_top.one)` once (cuts work & buffer by 2x).
+        if num_vars >= 2 && values.len() >= 4096 {
+            let half = values.len() / 2;
+            if values[..half] == values[half..] {
+                let top = &query[num_vars - 1];
+                top.validate(width)?;
+                let sub = Self::evaluate_slice(num_vars - 1, width, &values[..half], &query[..num_vars - 1])?;
+                let mut out = vec![F::zero(); width];
+                top.zero.add_mul(&sub, &mut out);
+                top.one.add_mul(&sub, &mut out);
+                return Ok(out);
+            }
+        }
+        // Trailing-zero active-prefix fold: skip zero pairs at every round.
+        let active_elems = if values.len() >= 4096 {
+            values
+                .iter()
+                .rposition(|v| !v.is_zero())
+                .map_or(0, |pos| pos + 1)
+        } else {
+            values.len()
+        };
+        if active_elems == 0 {
+            for pair in &query[1..] {
+                pair.validate(width)?;
+            }
+            return Ok(vec![F::zero(); width]);
+        }
+        let pair_stride = 2 * width;
+        let active_pairs = active_elems.div_ceil(pair_stride);
+        let active_src_len = (active_pairs * pair_stride).min(values.len());
         let mut buf = vec![F::zero(); values.len() / 2];
-        fold_slice_into(width, values, &query[0], &mut buf);
+        fold_slice_into(
+            width,
+            &values[..active_src_len],
+            &query[0],
+            &mut buf[..active_pairs * width],
+        );
         let mut remaining = buf.len();
+        let mut active_cells = active_pairs;
         for pair in &query[1..] {
             pair.validate(width)?;
             remaining /= 2;
-            fold_slice_in_place(width, &mut buf, remaining, pair);
+            let active_next_pairs = active_cells.div_ceil(2);
+            let active_next_len = (active_next_pairs * width).min(remaining);
+            fold_slice_in_place(width, &mut buf, active_next_len, pair);
+            if active_next_len < remaining {
+                // Zero-tail entries in `active_next_len..remaining` are already zeroed.
+                let old_end = (active_cells * width).min(remaining * 2);
+                if old_end > active_next_len {
+                    buf[active_next_len..old_end.min(remaining)].fill(F::zero());
+                }
+            }
+            active_cells = active_next_pairs;
         }
         buf.truncate(width);
         Ok(buf)
@@ -215,14 +300,69 @@ impl<F: Field> PackedTable<F> {
                 .map(|q| Self::evaluate_slice(num_vars, width, values, q))
                 .collect();
         }
+        // Half-duplication shortcut (`[A, A]`): fold `A` over shared prefix, then apply top pair.
+        if num_vars >= 2 && values.len() >= 4096 {
+            let half = values.len() / 2;
+            if values[..half] == values[half..] {
+                let sub_queries: Vec<&[MatrixPair<F>]> =
+                    queries.iter().map(|q| &q[..num_vars - 1]).collect();
+                let sub_results =
+                    Self::evaluate_many_slices(num_vars - 1, width, &values[..half], &sub_queries)?;
+                let mut outs = Vec::with_capacity(queries.len());
+                for (q, sub) in queries.iter().zip(sub_results) {
+                    let top = &q[num_vars - 1];
+                    top.validate(width)?;
+                    let mut out = vec![F::zero(); width];
+                    top.zero.add_mul(&sub, &mut out);
+                    top.one.add_mul(&sub, &mut out);
+                    outs.push(out);
+                }
+                return Ok(outs);
+            }
+        }
+        // Trailing-zero active-prefix shortcut across the shared prefix rounds!
+        let active_elems = if values.len() >= 4096 {
+            values
+                .iter()
+                .rposition(|v| !v.is_zero())
+                .map_or(0, |pos| pos + 1)
+        } else {
+            values.len()
+        };
+        if active_elems == 0 {
+            for q in queries {
+                for pair in *q {
+                    pair.validate(width)?;
+                }
+            }
+            return Ok(vec![vec![F::zero(); width]; queries.len()]);
+        }
         queries[0][0].validate(width)?;
+        let pair_stride = 2 * width;
+        let active_pairs = active_elems.div_ceil(pair_stride);
+        let active_src_len = (active_pairs * pair_stride).min(values.len());
         let mut buf = vec![F::zero(); values.len() / 2];
-        fold_slice_into(width, values, &queries[0][0], &mut buf);
+        fold_slice_into(
+            width,
+            &values[..active_src_len],
+            &queries[0][0],
+            &mut buf[..active_pairs * width],
+        );
         let mut remaining = buf.len();
+        let mut active_cells = active_pairs;
         for pair in &queries[0][1..common] {
             pair.validate(width)?;
             remaining /= 2;
-            fold_slice_in_place(width, &mut buf, remaining, pair);
+            let active_next_pairs = active_cells.div_ceil(2);
+            let active_next_len = (active_next_pairs * width).min(remaining);
+            fold_slice_in_place(width, &mut buf, active_next_len, pair);
+            if active_next_len < remaining {
+                let old_end = (active_cells * width).min(remaining * 2);
+                if old_end > active_next_len {
+                    buf[active_next_len..old_end.min(remaining)].fill(F::zero());
+                }
+            }
+            active_cells = active_next_pairs;
         }
         buf.truncate(remaining);
         let rem_vars = num_vars - common;
@@ -277,19 +417,65 @@ fn fold_slice_into<F: Field>(width: usize, src: &[F], pair: &MatrixPair<F>, dst:
     if width == 4 {
         let m0 = pair.zero.values();
         let m1 = pair.one.values();
-        for (idx, out) in dst.chunks_exact_mut(4).enumerate() {
-            let a = &src[idx * 8..idx * 8 + 4];
-            let b = &src[idx * 8 + 4..idx * 8 + 8];
-            let (a0, a1, a2, a3) = (a[0], a[1], a[2], a[3]);
-            let (b0, b1, b2, b3) = (b[0], b[1], b[2], b[3]);
-            out[0] = m0[0] * a0 + m0[1] * a1 + m0[2] * a2 + m0[3] * a3
-                + m1[0] * b0 + m1[1] * b1 + m1[2] * b2 + m1[3] * b3;
-            out[1] = m0[4] * a0 + m0[5] * a1 + m0[6] * a2 + m0[7] * a3
-                + m1[4] * b0 + m1[5] * b1 + m1[6] * b2 + m1[7] * b3;
-            out[2] = m0[8] * a0 + m0[9] * a1 + m0[10] * a2 + m0[11] * a3
-                + m1[8] * b0 + m1[9] * b1 + m1[10] * b2 + m1[11] * b3;
-            out[3] = m0[12] * a0 + m0[13] * a1 + m0[14] * a2 + m0[15] * a3
-                + m1[12] * b0 + m1[13] * b1 + m1[14] * b2 + m1[15] * b3;
+        let do_chunk = |base_idx: usize, dst_chunk: &mut [F]| {
+            for (local_idx, out) in dst_chunk.chunks_exact_mut(4).enumerate() {
+                let idx = base_idx + local_idx;
+                let a = &src[idx * 8..idx * 8 + 4];
+                let b = &src[idx * 8 + 4..idx * 8 + 8];
+                if a[0].is_zero()
+                    && a[1].is_zero()
+                    && a[2].is_zero()
+                    && a[3].is_zero()
+                    && b[0].is_zero()
+                    && b[1].is_zero()
+                    && b[2].is_zero()
+                    && b[3].is_zero()
+                {
+                    out.fill(F::zero());
+                    continue;
+                }
+                out[0] = F::wide_dot_pair_4(&m0[0..4], a, &m1[0..4], b);
+                out[1] = F::wide_dot_pair_4(&m0[4..8], a, &m1[4..8], b);
+                out[2] = F::wide_dot_pair_4(&m0[8..12], a, &m1[8..12], b);
+                out[3] = F::wide_dot_pair_4(&m0[12..16], a, &m1[12..16], b);
+            }
+        };
+        if dst.len() >= 16_384 {
+            use rayon::prelude::*;
+            dst.par_chunks_mut(4096)
+                .enumerate()
+                .for_each(|(c, chunk)| do_chunk(c * 1024, chunk));
+        } else {
+            do_chunk(0, dst);
+        }
+        return;
+    }
+    if width == 8 {
+        let m0 = pair.zero.values();
+        let m1 = pair.one.values();
+        let do_chunk = |base_idx: usize, dst_chunk: &mut [F]| {
+            for (local_idx, out) in dst_chunk.chunks_exact_mut(8).enumerate() {
+                let idx = base_idx + local_idx;
+                let a = &src[idx * 16..idx * 16 + 8];
+                let b = &src[idx * 16 + 8..idx * 16 + 16];
+                if a.iter().all(|v| v.is_zero()) && b.iter().all(|v| v.is_zero()) {
+                    out.fill(F::zero());
+                    continue;
+                }
+                for r in 0..8 {
+                    let r0 = &m0[r * 8..r * 8 + 8];
+                    let r1 = &m1[r * 8..r * 8 + 8];
+                    out[r] = F::wide_dot_pair_8(r0, a, r1, b);
+                }
+            }
+        };
+        if dst.len() >= 16_384 {
+            use rayon::prelude::*;
+            dst.par_chunks_mut(4096)
+                .enumerate()
+                .for_each(|(c, chunk)| do_chunk(c * 512, chunk));
+        } else {
+            do_chunk(0, dst);
         }
         return;
     }
@@ -324,17 +510,47 @@ fn fold_slice_in_place<F: Field>(
         let m1 = pair.one.values();
         for index in 0..cells {
             let base = index * 8;
-            let (a0, a1, a2, a3) = (buf[base], buf[base + 1], buf[base + 2], buf[base + 3]);
-            let (b0, b1, b2, b3) = (buf[base + 4], buf[base + 5], buf[base + 6], buf[base + 7]);
+            let a = [buf[base], buf[base + 1], buf[base + 2], buf[base + 3]];
+            let b = [buf[base + 4], buf[base + 5], buf[base + 6], buf[base + 7]];
             let dst = index * 4;
-            buf[dst] = m0[0] * a0 + m0[1] * a1 + m0[2] * a2 + m0[3] * a3
-                + m1[0] * b0 + m1[1] * b1 + m1[2] * b2 + m1[3] * b3;
-            buf[dst + 1] = m0[4] * a0 + m0[5] * a1 + m0[6] * a2 + m0[7] * a3
-                + m1[4] * b0 + m1[5] * b1 + m1[6] * b2 + m1[7] * b3;
-            buf[dst + 2] = m0[8] * a0 + m0[9] * a1 + m0[10] * a2 + m0[11] * a3
-                + m1[8] * b0 + m1[9] * b1 + m1[10] * b2 + m1[11] * b3;
-            buf[dst + 3] = m0[12] * a0 + m0[13] * a1 + m0[14] * a2 + m0[15] * a3
-                + m1[12] * b0 + m1[13] * b1 + m1[14] * b2 + m1[15] * b3;
+            if a[0].is_zero()
+                && a[1].is_zero()
+                && a[2].is_zero()
+                && a[3].is_zero()
+                && b[0].is_zero()
+                && b[1].is_zero()
+                && b[2].is_zero()
+                && b[3].is_zero()
+            {
+                buf[dst..dst + 4].fill(F::zero());
+                continue;
+            }
+            buf[dst] = F::wide_dot_pair_4(&m0[0..4], &a, &m1[0..4], &b);
+            buf[dst + 1] = F::wide_dot_pair_4(&m0[4..8], &a, &m1[4..8], &b);
+            buf[dst + 2] = F::wide_dot_pair_4(&m0[8..12], &a, &m1[8..12], &b);
+            buf[dst + 3] = F::wide_dot_pair_4(&m0[12..16], &a, &m1[12..16], &b);
+        }
+        return;
+    }
+    if width == 8 {
+        let m0 = pair.zero.values();
+        let m1 = pair.one.values();
+        for index in 0..cells {
+            let base = index * 16;
+            let mut a = [F::zero(); 8];
+            let mut b = [F::zero(); 8];
+            a.copy_from_slice(&buf[base..base + 8]);
+            b.copy_from_slice(&buf[base + 8..base + 16]);
+            let dst = index * 8;
+            if a.iter().all(|v| v.is_zero()) && b.iter().all(|v| v.is_zero()) {
+                buf[dst..dst + 8].fill(F::zero());
+                continue;
+            }
+            for r in 0..8 {
+                let r0 = &m0[r * 8..r * 8 + 8];
+                let r1 = &m1[r * 8..r * 8 + 8];
+                buf[dst + r] = F::wide_dot_pair_8(r0, &a, r1, &b);
+            }
         }
         return;
     }
@@ -457,6 +673,49 @@ impl<F: Field> MatrixPair<F> {
     }
 }
 
+/// Copy a row of field elements into canonical representatives in wire order.
+pub fn canonical_entries<F: Field>(values: &[F]) -> Vec<F> {
+    let mut out = Vec::with_capacity(values.len());
+    let mut i = 0;
+    while i < values.len() {
+        out.push(values[i].canonicalized());
+        i += 1;
+    }
+    out
+}
+
+impl<F: Field> Matrix<F> {
+    fn has_shape(&self, width: usize, area: usize) -> bool {
+        self.width == width && self.values.len() == area
+    }
+
+    fn canonical_copy(&self) -> Self {
+        Self {
+            width: self.width,
+            values: canonical_entries(&self.values),
+        }
+    }
+}
+
+impl<F: Field> MatrixPair<F> {
+    /// Validate and canonicalize both selectors before hashing an ordered query.
+    pub fn canonical_pair(&self, width: usize) -> Option<Self> {
+        if width == 0 {
+            return None;
+        }
+        let Some(area) = width.checked_mul(width) else {
+            return None;
+        };
+        if !self.zero.has_shape(width, area) || !self.one.has_shape(width, area) {
+            return None;
+        }
+        Some(Self {
+            zero: self.zero.canonical_copy(),
+            one: self.one.canonical_copy(),
+        })
+    }
+}
+
 /// Expand an ordered query into one matrix weight per Boolean index.
 pub fn matrix_weights<F: Field>(
     width: usize,
@@ -554,6 +813,27 @@ pub fn evaluate_prefix_indicator<F: Field>(
         }
     }
     Ok(result)
+}
+
+#[cfg(test)]
+#[test]
+fn owned_canonicalization_matches_borrowed_across_chunk_boundaries() {
+    use crate::Goldilocks as G;
+    let p = G::MODULUS_VALUE;
+    let raw = [p, p + 1, 0, p - 1, u64::MAX, 1, 17];
+    for len in [1, 4095, 4096, 16383, 16384, 16385, 20483] {
+        let words = (0..len).map(|i| G::new(raw[i % raw.len()])).collect();
+        let mut table = PackedTable::new(0, len, words).unwrap();
+        let ptr = table.values().as_ptr();
+        let expected = canonical_entries(table.values());
+        table.canonicalize_in_place();
+        assert_eq!(ptr, table.values().as_ptr());
+        assert_eq!(table.values(), expected);
+        for (i, word) in table.values().iter().enumerate() {
+            assert!(word.is_canonical());
+            assert_eq!(word.value(), raw[i % raw.len()] % p);
+        }
+    }
 }
 
 #[cfg(test)]

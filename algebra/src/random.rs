@@ -6,6 +6,45 @@ use rand_distr::{Distribution, Normal, Uniform};
 
 use crate::{AlgebraError, AsInto, Field};
 
+// Match rand 0.9's UniformInt for [0, p). Multiplying a uniform word by
+// p produces a high-word candidate. Discard the low-word remainder region
+// so that every accepted candidate has the same number of preimages.
+#[inline]
+pub(crate) fn gold_candidate(word: u64) -> Option<u64> {
+    let radix = 18446744073709551616u128;
+    let p = crate::modulus::GOLDILOCKS_P as u128;
+    let product = word as u128 * p;
+    if product % radix < radix % p {
+        None
+    } else {
+        Some((product / radix) as u64)
+    }
+}
+
+#[inline]
+pub(crate) fn baby_candidate(word: u32) -> Option<u32> {
+    let radix = 4294967296u64;
+    let p = crate::modulus::BABY_BEAR_P as u64;
+    let product = word as u64 * p;
+    if product % radix < radix % p {
+        None
+    } else {
+        Some((product / radix) as u32)
+    }
+}
+
+#[inline]
+pub(crate) fn sample_word<W, D: FnMut() -> W, C: Fn(W) -> Option<W>>(
+    draw: &mut D,
+    candidate: C,
+) -> W {
+    loop {
+        if let Some(value) = candidate(draw()) {
+            return value;
+        }
+    }
+}
+
 /// The uniform sampler for Field.
 #[derive(Clone, Copy)]
 pub struct FieldUniformSampler<F: Field> {

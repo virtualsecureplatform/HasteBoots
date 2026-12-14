@@ -22,7 +22,8 @@ use crate::{
 };
 
 /// Implementation of BabyBear field.
-#[derive(Debug, Default, PartialEq, Eq, Clone, Copy, Serialize, Hash)]
+#[repr(transparent)]
+#[derive(Debug, Default, PartialEq, Eq, Clone, Copy, Serialize, Hash, bytemuck::NoUninit)]
 pub struct BabyBear(u32);
 
 // Preserve the existing newtype/Montgomery wire format while enforcing the
@@ -58,6 +59,9 @@ impl Field for BabyBear {
 
     const MODULUS_VALUE: Self::Value = modulus::BABY_BEAR_P;
 
+    #[cfg(target_endian = "little")]
+    const FIXED_LE_BYTES: Option<fn(&[Self]) -> &[u8]> = Some(bytemuck::cast_slice);
+
     #[inline]
     fn neg_one() -> Self {
         Self(MONTY_NEG_ONE)
@@ -66,6 +70,14 @@ impl Field for BabyBear {
     #[inline]
     fn new(value: Self::Value) -> Self {
         Self(to_monty(value))
+    }
+
+    #[inline]
+    fn random<R: rand::CryptoRng + rand::Rng>(rng: &mut R) -> Self {
+        Self::new(crate::random::sample_word(
+            &mut || rng.next_u32(),
+            crate::random::baby_candidate,
+        ))
     }
 
     #[inline]

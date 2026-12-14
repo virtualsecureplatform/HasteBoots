@@ -1,5 +1,6 @@
 mod extension;
 mod goldilocks_ntt;
+mod simd_avx512;
 
 pub use extension::{
     GoldilocksExtension, GoldilocksExtension3, GoldilocksExtension4, GoldilocksExtension5,
@@ -24,9 +25,26 @@ use crate::{
     },
 };
 
-/// Implementation of Goldilocks field
-#[derive(Debug, Default, Clone, Copy, Serialize, Deserialize)]
+/// Implementation of Goldilocks field with fixed 8-byte little-endian wire encoding
+/// (eliminating `bincode::config::standard()` 9-byte varint bloat on random 64-bit elements).
+#[repr(transparent)]
+#[derive(Debug, Default, Clone, Copy, bytemuck::TransparentWrapper)]
 pub struct Goldilocks(u64);
+
+impl Serialize for Goldilocks {
+    #[inline]
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        self.0.to_le_bytes().serialize(serializer)
+    }
+}
+
+impl<'de> Deserialize<'de> for Goldilocks {
+    #[inline]
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let bytes: [u8; 8] = Deserialize::deserialize(deserializer)?;
+        Ok(Self(u64::from_le_bytes(bytes)))
+    }
+}
 
 impl Goldilocks {
     #[inline]
@@ -46,6 +64,11 @@ impl Field for Goldilocks {
 
     const MODULUS_VALUE: Self::Value = modulus::GOLDILOCKS_P;
 
+    #[cfg(target_endian = "little")]
+    const FIXED_LE_BYTES: Option<fn(&[Self]) -> &[u8]> = Some(|values| {
+        bytemuck::cast_slice(<Self as bytemuck::TransparentWrapper<u64>>::peel_slice(values))
+    });
+
     #[inline]
     fn neg_one() -> Self {
         Self(modulus::GOLDILOCKS_P - 1)
@@ -54,6 +77,14 @@ impl Field for Goldilocks {
     #[inline]
     fn new(value: Self::Value) -> Self {
         Self(value)
+    }
+
+    #[inline]
+    fn random<R: rand::CryptoRng + rand::Rng>(rng: &mut R) -> Self {
+        Self::new(crate::random::sample_word(
+            &mut || rng.next_u64(),
+            crate::random::gold_candidate,
+        ))
     }
 
     #[inline]
@@ -69,6 +100,156 @@ impl Field for Goldilocks {
     #[inline]
     fn is_canonical(self) -> bool {
         self.0 < modulus::GOLDILOCKS_P
+    }
+
+    #[inline]
+    fn wide_mul_add_slice(acc_lo: &mut [u128], acc_hi: &mut [u64], a: &[Self], b: &[Self]) -> bool {
+        let len = acc_lo.len().min(acc_hi.len()).min(a.len()).min(b.len());
+        for i in 0..len {
+            let p = (a[i].0 as u128) * (b[i].0 as u128);
+            let (s, carry) = acc_lo[i].overflowing_add(p);
+            acc_lo[i] = s;
+            acc_hi[i] += u64::from(carry);
+        }
+        true
+    }
+
+    #[inline]
+    fn wide_reduce_acc(lo: u128, hi: u64) -> Self {
+        Self(modulus::reduce160(lo, hi))
+    }
+
+    #[inline]
+    fn wide_dot_pair_4(r0: &[Self], a: &[Self], r1: &[Self], b: &[Self]) -> Self {
+        let mut lo = 0u128;
+        let mut hi = 0u64;
+        for i in 0..4 {
+            let p0 = (r0[i].0 as u128) * (a[i].0 as u128);
+            let (s0, c0) = lo.overflowing_add(p0);
+            lo = s0;
+            hi += u64::from(c0);
+            let p1 = (r1[i].0 as u128) * (b[i].0 as u128);
+            let (s1, c1) = lo.overflowing_add(p1);
+            lo = s1;
+            hi += u64::from(c1);
+        }
+        Self(modulus::reduce160(lo, hi))
+    }
+
+    #[inline]
+    fn wide_dot_pair_8(r0: &[Self], a: &[Self], r1: &[Self], b: &[Self]) -> Self {
+        let mut lo = 0u128;
+        let mut hi = 0u64;
+        for i in 0..8 {
+            let p0 = (r0[i].0 as u128) * (a[i].0 as u128);
+            let (s0, c0) = lo.overflowing_add(p0);
+            lo = s0;
+            hi += u64::from(c0);
+            let p1 = (r1[i].0 as u128) * (b[i].0 as u128);
+            let (s1, c1) = lo.overflowing_add(p1);
+            lo = s1;
+            hi += u64::from(c1);
+        }
+        Self(modulus::reduce160(lo, hi))
+    }
+
+    #[inline]
+    fn extrapolate_pair_8x_soa(
+        rows0: [&[Self]; 8],
+        rows1: [&[Self]; 8],
+        outs_soa: &mut [[Self; 8]; 64],
+        output_len: usize,
+    ) -> bool {
+        #[cfg(target_arch = "x86_64")]
+        {
+            let k = rows0[0].len();
+            if output_len <= 64
+                && (k == 4 || k == 8)
+                && std::arch::is_x86_feature_detected!("avx512f")
+                && std::arch::is_x86_feature_detected!("avx512dq")
+                && std::arch::is_x86_feature_detected!("avx512vl")
+            {
+                unsafe {
+                    let raw = &mut *(outs_soa as *mut [[Self; 8]; 64] as *mut [[u64; 8]; 64]);
+                    if k == 4 {
+                        simd_avx512::extrapolate_k4_8x_soa(rows0, rows1, raw, output_len);
+                    } else {
+                        simd_avx512::extrapolate_k8_8x_soa(rows0, rows1, raw, output_len);
+                    }
+                }
+                return true;
+            }
+        }
+        false
+    }
+
+    #[inline]
+    fn sub_assign_slice(dst: &mut [Self], src: &[Self]) {
+        #[cfg(target_arch = "x86_64")]
+        {
+            if dst.len() >= 16
+                && std::arch::is_x86_feature_detected!("avx512f")
+                && std::arch::is_x86_feature_detected!("avx512dq")
+                && std::arch::is_x86_feature_detected!("avx512vl")
+            {
+                unsafe {
+                    simd_avx512::sub_slice_inplace_avx512(dst, src);
+                }
+                return;
+            }
+        }
+        for (d, &s) in dst.iter_mut().zip(src.iter()) {
+            *d -= s;
+        }
+    }
+
+    #[inline]
+    fn wide_dot_slice(a: &[Self], b: &[Self]) -> Self {
+        let len = a.len().min(b.len());
+        let mut lo0 = 0u128;
+        let mut hi0 = 0u64;
+        let mut lo1 = 0u128;
+        let mut hi1 = 0u64;
+        let mut lo2 = 0u128;
+        let mut hi2 = 0u64;
+        let mut lo3 = 0u128;
+        let mut hi3 = 0u64;
+        let mut i = 0usize;
+        let lim = len & !3;
+        while i < lim {
+            let p0 = (a[i].0 as u128) * (b[i].0 as u128);
+            let (s0, c0) = lo0.overflowing_add(p0);
+            lo0 = s0;
+            hi0 += u64::from(c0);
+
+            let p1 = (a[i + 1].0 as u128) * (b[i + 1].0 as u128);
+            let (s1, c1) = lo1.overflowing_add(p1);
+            lo1 = s1;
+            hi1 += u64::from(c1);
+
+            let p2 = (a[i + 2].0 as u128) * (b[i + 2].0 as u128);
+            let (s2, c2) = lo2.overflowing_add(p2);
+            lo2 = s2;
+            hi2 += u64::from(c2);
+
+            let p3 = (a[i + 3].0 as u128) * (b[i + 3].0 as u128);
+            let (s3, c3) = lo3.overflowing_add(p3);
+            lo3 = s3;
+            hi3 += u64::from(c3);
+            i += 4;
+        }
+        while i < len {
+            let p = (a[i].0 as u128) * (b[i].0 as u128);
+            let (s, c) = lo0.overflowing_add(p);
+            lo0 = s;
+            hi0 += u64::from(c);
+            i += 1;
+        }
+        let (s01, c01) = lo0.overflowing_add(lo1);
+        let (s23, c23) = lo2.overflowing_add(lo3);
+        let (lo, c0123) = s01.overflowing_add(s23);
+        let hi = hi0 + hi1 + hi2 + hi3 + u64::from(c01) + u64::from(c23) + u64::from(c0123);
+        Self(modulus::reduce160(lo, hi))
     }
 }
 
@@ -325,7 +506,7 @@ impl Pow<u64> for Goldilocks {
 impl Zero for Goldilocks {
     #[inline]
     fn is_zero(&self) -> bool {
-        self.0 == 0
+        self.as_canonical_u64() == 0
     }
 
     #[inline]
@@ -386,4 +567,20 @@ fn exp_power_of_2<F: Field>(x: F, power_log: usize) -> F {
         res = res * res;
     }
     res
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn lazy_goldilocks_p_is_zero() {
+        let p_raw = Goldilocks(modulus::GOLDILOCKS_P);
+        assert!(p_raw.is_zero());
+        assert_eq!(p_raw, Goldilocks::zero());
+        assert_eq!(p_raw.as_canonical_u64(), 0);
+        let one = Goldilocks(modulus::GOLDILOCKS_P + 1);
+        assert!(!one.is_zero());
+        assert!(one.is_one());
+    }
 }

@@ -16,7 +16,7 @@ use serde::{
 };
 
 use crate::{
-    AbstractExtensionField, ExtensionField, Field, FieldUniformSampler, HasFrobenius,
+    AbstractExtensionField, ExtensionField, Field, HasFrobenius,
     HasTwoAdicBionmialExtension, PackedField, TwoAdicField, field_to_array, powers,
 };
 
@@ -24,8 +24,24 @@ use super::{BinomialExtensionParameters, Packable};
 
 /// Binomial extension field
 #[derive(Copy, Clone, Eq, PartialEq, PartialOrd, Ord, Hash, Debug)]
+#[repr(transparent)]
 pub struct BinomialExtensionField<F, const D: usize> {
     pub(crate) value: [F; D],
+}
+
+// Draw in basis order, sharing one stateful source across all coordinates.
+#[inline]
+fn draw_extension<F: Copy, const D: usize, S: FnMut() -> F>(
+    zero: F,
+    draw: &mut S,
+) -> BinomialExtensionField<F, D> {
+    let mut value = [zero; D];
+    let mut i = 0;
+    while i < D {
+        value[i] = draw();
+        i += 1;
+    }
+    BinomialExtensionField { value }
 }
 
 impl<F: Field, const D: usize> Default for BinomialExtensionField<F, D> {
@@ -145,6 +161,75 @@ impl<F: Field + BinomialExtensionParameters<D> + Packable, const D: usize> Abstr
     fn as_base_slice(&self) -> &[F] {
         &self.value
     }
+
+    #[inline]
+    fn with_base_component(mut self, d: usize, value: F) -> Self {
+        self.value[d] = value;
+        self
+    }
+
+    #[inline]
+    fn dot_base(ws: &[Self], xs: &[F]) -> Self {
+        // SAFETY: `BinomialExtensionField<F, D>` is `#[repr(transparent)]` over `[F; D]`.
+        let ws_raw: &[[F; D]] =
+            unsafe { core::slice::from_raw_parts(ws.as_ptr().cast::<[F; D]>(), ws.len()) };
+        if let Some(value) = F::specialized_dot_base(ws_raw, xs) {
+            return Self { value };
+        }
+        let mut acc = Self::zero();
+        for (&w, &x) in ws.iter().zip(xs.iter()) {
+            acc += w * x;
+        }
+        acc
+    }
+
+    #[inline]
+    fn dot_base_multi(ws_list: &[&[Self]], xs: &[F]) -> Vec<Self> {
+        // SAFETY: `BinomialExtensionField<F, D>` is `#[repr(transparent)]` over `[F; D]`.
+        let raw_list: Vec<&[[F; D]]> = ws_list
+            .iter()
+            .map(|ws| unsafe { core::slice::from_raw_parts(ws.as_ptr().cast::<[F; D]>(), ws.len()) })
+            .collect();
+        if let Some(vals) = F::specialized_dot_base_multi(&raw_list, xs) {
+            return vals.into_iter().map(|value| Self { value }).collect();
+        }
+        let m = ws_list.len();
+        let mut accs = vec![Self::zero(); m];
+        let tile = 256usize.min(xs.len()).max(1);
+        let mut j0 = 0usize;
+        while j0 < xs.len() {
+            let j1 = (j0 + tile).min(xs.len());
+            let x_tile = &xs[j0..j1];
+            for (k, ws) in ws_list.iter().enumerate() {
+                let mut acc = accs[k];
+                for (&w, &x) in ws[j0..j1].iter().zip(x_tile.iter()) {
+                    acc += w * x;
+                }
+                accs[k] = acc;
+            }
+            j0 = j1;
+        }
+        accs
+    }
+
+    #[inline]
+    fn combine_base_rows(out: &mut [Self], coeffs: &[Self], rows: &[&[F]]) {
+        // SAFETY: `BinomialExtensionField<F, D>` is `#[repr(transparent)]` over `[F; D]`.
+        let out_raw: &mut [[F; D]] = unsafe {
+            core::slice::from_raw_parts_mut(out.as_mut_ptr().cast::<[F; D]>(), out.len())
+        };
+        let coeffs_raw: &[[F; D]] = unsafe {
+            core::slice::from_raw_parts(coeffs.as_ptr().cast::<[F; D]>(), coeffs.len())
+        };
+        if F::specialized_combine_base_rows(out_raw, coeffs_raw, rows) {
+            return;
+        }
+        for (&c, &row) in coeffs.iter().zip(rows.iter()) {
+            for (dst, &x) in out.iter_mut().zip(row.iter()) {
+                *dst += c * x;
+            }
+        }
+    }
 }
 
 impl<F: Field + BinomialExtensionParameters<D> + Packable, const D: usize> Field
@@ -170,7 +255,7 @@ impl<F: Field + BinomialExtensionParameters<D> + Packable, const D: usize> Field
     const MODULUS_VALUE: Self::Value = F::MODULUS_VALUE;
 
     fn random<R: CryptoRng + Rng>(rng: &mut R) -> Self {
-        Self::from_base_fn(|_| FieldUniformSampler::new().sample(rng))
+        draw_extension(F::zero(), &mut || F::random(rng))
     }
 
     /// This part is inaccurate.
@@ -638,7 +723,7 @@ impl<F: Field + BinomialExtensionParameters<D> + Packable, const D: usize>
 
     /// Returns a uniform random element.
     pub fn random<R: Rng + CryptoRng>(rng: &mut R) -> Self {
-        Self::from_base_fn(|_| FieldUniformSampler::new().sample(rng))
+        draw_extension(F::zero(), &mut || F::random(rng))
     }
 }
 
@@ -648,11 +733,7 @@ where
     StandardUniform: Distribution<F>,
 {
     fn sample<R: rand::Rng + ?Sized>(&self, rng: &mut R) -> BinomialExtensionField<F, D> {
-        let mut res = [F::zero(); D];
-        for r in res.iter_mut() {
-            *r = StandardUniform.sample(rng);
-        }
-        BinomialExtensionField::<F, D>::from_base_slice(&res)
+        draw_extension(F::zero(), &mut || StandardUniform.sample(rng))
     }
 }
 

@@ -16,6 +16,15 @@ mod prime_fields;
 pub use ntt_fields::NTTField;
 pub use prime_fields::PrimeField;
 
+#[inline]
+pub(crate) fn canonicalize_chunk<F: Field>(chunk: &mut [F]) {
+    let mut i = 0;
+    while i < chunk.len() {
+        chunk[i] = chunk[i].canonicalized();
+        i += 1;
+    }
+}
+
 /// A trait defining the algebraic structure of a mathematical field.
 ///
 /// Fields are algebraic structures with two operations: addition and multiplication,
@@ -79,6 +88,12 @@ pub trait Field:
     /// q
     const MODULUS_VALUE: Self::Value;
 
+    /// Optional zero-copy view of fixed-int little-endian bincode element bytes.
+    /// The view excludes the sequence length. It must encode each value in
+    /// exactly `size_of::<Self>()` bytes, in slice order, for every input.
+    /// Fields without such a view use the serializer.
+    const FIXED_LE_BYTES: Option<fn(&[Self]) -> &[u8]> = None;
+
     /// -1
     fn neg_one() -> Self;
 
@@ -108,6 +123,72 @@ pub trait Field:
     #[inline]
     fn is_canonical(self) -> bool {
         true
+    }
+
+    /// Optional 160-bit lazy product-accumulation hook (`acc[i] += a[i] * b[i]`).
+    /// Returns `true` if handled (e.g., Goldilocks); callers fall back to field ops otherwise.
+    #[inline]
+    fn wide_mul_add_slice(
+        _acc_lo: &mut [u128],
+        _acc_hi: &mut [u64],
+        _a: &[Self],
+        _b: &[Self],
+    ) -> bool {
+        false
+    }
+
+    /// Reduce a `(lo, hi)` 160-bit accumulator produced by `wide_mul_add_slice` back to `Self`.
+    #[inline]
+    fn wide_reduce_acc(_lo: u128, _hi: u64) -> Self {
+        Self::zero()
+    }
+
+    /// Fused 8-product dot product `sum_{i=0..4} (r0[i]*a[i] + r1[i]*b[i])` with a single
+    /// lazy modular reduction on supported fields (e.g., Goldilocks 160-bit accumulator).
+    #[inline]
+    fn wide_dot_pair_4(r0: &[Self], a: &[Self], r1: &[Self], b: &[Self]) -> Self {
+        r0[0] * a[0] + r0[1] * a[1] + r0[2] * a[2] + r0[3] * a[3]
+            + r1[0] * b[0] + r1[1] * b[1] + r1[2] * b[2] + r1[3] * b[3]
+    }
+
+    /// Fused 16-product dot product `sum_{i=0..8} (r0[i]*a[i] + r1[i]*b[i])` with a single
+    /// lazy modular reduction on supported fields (e.g., Goldilocks 160-bit accumulator).
+    #[inline]
+    fn wide_dot_pair_8(r0: &[Self], a: &[Self], r1: &[Self], b: &[Self]) -> Self {
+        r0[0] * a[0] + r0[1] * a[1] + r0[2] * a[2] + r0[3] * a[3]
+            + r0[4] * a[4] + r0[5] * a[5] + r0[6] * a[6] + r0[7] * a[7]
+            + r1[0] * b[0] + r1[1] * b[1] + r1[2] * b[2] + r1[3] * b[3]
+            + r1[4] * b[4] + r1[5] * b[5] + r1[6] * b[6] + r1[7] * b[7]
+    }
+
+    /// Optional 8-suffix batched forward-difference extrapolation into SoA buffer `outs[node][lane]`.
+    /// Returns `true` when handled by a SIMD fast path (e.g., Goldilocks AVX-512).
+    #[inline]
+    fn extrapolate_pair_8x_soa(
+        _rows0: [&[Self]; 8],
+        _rows1: [&[Self]; 8],
+        _outs_soa: &mut [[Self; 8]; 64],
+        _output_len: usize,
+    ) -> bool {
+        false
+    }
+
+    /// In-place slice subtraction `dst[i] -= src[i]` (uses AVX-512 8-wide subtraction on Goldilocks).
+    #[inline]
+    fn sub_assign_slice(dst: &mut [Self], src: &[Self]) {
+        for (d, &s) in dst.iter_mut().zip(src.iter()) {
+            *d -= s;
+        }
+    }
+
+    /// Base-field inner product `<a, b>` using lazy wide accumulation when available.
+    #[inline]
+    fn wide_dot_slice(a: &[Self], b: &[Self]) -> Self {
+        let mut acc = Self::zero();
+        for (&x, &y) in a.iter().zip(b.iter()) {
+            acc += x * y;
+        }
+        acc
     }
 }
 

@@ -200,6 +200,143 @@ impl NTTField for Goldilocks {
 }
 
 #[test]
+fn forward_words_match_odd_root_evaluation() {
+    use bytemuck::TransparentWrapper;
+
+    // Independent u128 Horner evaluation checks the actual stored words.
+    // Exercise both sides of the 1024-element recursion cutoff.
+    let p = Goldilocks::MODULUS_VALUE;
+    let modulus = u128::from(p);
+    for log_n in [4, 5, 9, 10, 11, 12] {
+        let table = Goldilocks::get_ntt_table(log_n).unwrap();
+        let root = u128::from(table.root().value());
+        let mut seed = 0xd1b5_4a32_d192_ed03u64;
+        let mut data: Vec<u64> = (0..1usize << log_n)
+            .map(|_| {
+                seed ^= seed << 13;
+                seed ^= seed >> 7;
+                seed ^= seed << 17;
+                seed
+            })
+            .collect();
+        data[..8].copy_from_slice(&[0, 1, p - 1, p, p + 1, u64::MAX, 1 << 32, (1 << 32) - 1]);
+        let coefficients = data.clone();
+        table.transform_slice(Goldilocks::wrap_slice_mut(&mut data));
+        let step = root * root % modulus;
+        let mut point = root;
+        for i in 0..data.len() {
+            let index = i.reverse_bits() >> (usize::BITS - log_n);
+            let expected = coefficients
+                .iter()
+                .rev()
+                .fold(0u128, |acc, &c| (acc * point + u128::from(c)) % modulus);
+            assert_eq!(
+                u128::from(data[index]),
+                expected,
+                "log {log_n}, slot {index}"
+            );
+            point = point * step % modulus;
+        }
+    }
+}
+
+#[test]
+fn inverse_words_match_odd_root_interpolation() {
+    use bytemuck::TransparentWrapper;
+
+    let p = Goldilocks::MODULUS_VALUE;
+    let modulus = u128::from(p);
+    for log_n in [4, 5, 9, 10, 11, 12] {
+        let n = 1usize << log_n;
+        let table = Goldilocks::get_ntt_table(log_n).unwrap();
+        let root = u128::from(table.root().value());
+        let inverse_root = (0..2 * n - 1).fold(1u128, |x, _| x * root % modulus);
+        let inverse_n = modulus - (modulus - 1) / n as u128;
+        assert_eq!(inverse_root * root % modulus, 1);
+        assert_eq!(inverse_n * n as u128 % modulus, 1);
+
+        // Start from arbitrary evaluation words, including lazy residues.
+        let mut seed = 0x243f_6a88_85a3_08d3u64;
+        let mut data: Vec<u64> = (0..n)
+            .map(|_| {
+                seed ^= seed << 13;
+                seed ^= seed >> 7;
+                seed ^= seed << 17;
+                seed
+            })
+            .collect();
+        data[..8].copy_from_slice(&[p, u64::MAX, p - 1, 1, 0, p + 1, 1 << 32, (1 << 32) - 1]);
+        let evaluations: Vec<_> = (0..n)
+            .map(|i| u128::from(data[i.reverse_bits() >> (usize::BITS - log_n)]))
+            .collect();
+        table.inverse_transform_slice(Goldilocks::wrap_slice_mut(&mut data));
+
+        // Coefficient j is root^(-j) / n times the evaluation polynomial
+        // at root^(-2j). This uses no plan twiddles or forward transform.
+        let mut factor = 1u128;
+        for (j, &word) in data.iter().enumerate() {
+            let point = factor * factor % modulus;
+            let sum = evaluations
+                .iter()
+                .rev()
+                .fold(0u128, |acc, &y| (acc * point + y) % modulus);
+            let expected = sum * factor % modulus * inverse_n % modulus;
+            assert_eq!(u128::from(word), expected, "log {log_n}, coefficient {j}");
+            factor = factor * inverse_root % modulus;
+        }
+    }
+}
+
+#[test]
+fn lazy_ntt_words_match_canonical_in_place() {
+    use crate::transformation::AbstractNTT;
+    use bytemuck::TransparentWrapper;
+
+    let p = Goldilocks::MODULUS_VALUE;
+    let words = [p, p + 1, u64::MAX, p - 1, 0, 1, 2, u64::MAX - 1];
+    for log_n in [5, 10, 12] {
+        let table = Goldilocks::generate_ntt_table(log_n).unwrap();
+        for inverse in [false, true] {
+            let mut raw: Vec<_> = words.iter().copied().cycle().take(1 << log_n).collect();
+            let mut expected: Vec<_> = raw.iter().map(|v| Goldilocks::new(*v % p)).collect();
+            let ptr = raw.as_mut_ptr();
+            let lane = Goldilocks::wrap_slice_mut(&mut raw);
+            assert_eq!(Goldilocks::peel_slice_mut(lane).as_mut_ptr(), ptr);
+            if inverse {
+                table.inverse_transform_slice(lane);
+                table.inverse_transform_slice(&mut expected);
+            } else {
+                table.transform_slice(lane);
+                table.transform_slice(&mut expected);
+            }
+            assert_eq!(raw.as_slice(), Goldilocks::peel_slice(&expected));
+        }
+    }
+}
+
+#[test]
+fn monomial_word_views_match_full_transform() {
+    use crate::transformation::{AbstractNTT, MonomialNTT};
+    let table = Goldilocks::generate_ntt_table(5).unwrap();
+    for degree in [0, 1, 15, 31] {
+        for coeff in [Goldilocks::new(7), Goldilocks::new(1), Goldilocks::neg_one()] {
+            let mut expected = [Goldilocks::zero(); 32];
+            expected[degree] = coeff;
+            table.transform_slice(&mut expected);
+            let mut actual = [Goldilocks::new(u64::MAX); 32];
+            if coeff == Goldilocks::new(1) {
+                table.transform_coeff_one_monomial(degree, &mut actual);
+            } else if coeff == Goldilocks::neg_one() {
+                table.transform_coeff_neg_one_monomial(degree, &mut actual);
+            } else {
+                table.transform_monomial(coeff, degree, &mut actual);
+            }
+            assert_eq!(actual, expected);
+        }
+    }
+}
+
+#[test]
 fn ntt_test() {
     use crate::{NTTPolynomial, Polynomial};
     let n = 1 << 10;

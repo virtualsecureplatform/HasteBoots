@@ -48,6 +48,144 @@ fn add160(lo: u128, hi: u64, prod: u128) -> (u128, u64) {
     (lo2, hi + u64::from(carry))
 }
 
+/// 4-way unrolled lazy 160-bit base-extension inner product `sum_i ws[i] * xs[i]` with ZERO
+/// intermediate Goldilocks reductions (valid for `len < 2^30`).
+#[inline]
+fn goldilocks_dot_base_160<const D: usize>(
+    ws: &[[Goldilocks; D]],
+    xs: &[Goldilocks],
+) -> Option<[Goldilocks; D]> {
+    use crate::modulus::reduce160;
+    let n = ws.len().min(xs.len());
+    if n >= (1usize << 30) {
+        return None;
+    }
+    let mut lo0 = [0u128; D];
+    let mut hi0 = [0u64; D];
+    let mut lo1 = [0u128; D];
+    let mut hi1 = [0u64; D];
+    let n4 = n & !3;
+    let mut i = 0usize;
+    while i < n4 {
+        let x0 = xs[i].0 as u128;
+        let x1 = xs[i + 1].0 as u128;
+        let x2 = xs[i + 2].0 as u128;
+        let x3 = xs[i + 3].0 as u128;
+        let w0 = &ws[i];
+        let w1 = &ws[i + 1];
+        let w2 = &ws[i + 2];
+        let w3 = &ws[i + 3];
+        for d in 0..D {
+            let (l, h) = add160(lo0[d], hi0[d], (w0[d].0 as u128) * x0);
+            let (l, h) = add160(l, h, (w2[d].0 as u128) * x2);
+            lo0[d] = l;
+            hi0[d] = h;
+            let (l, h) = add160(lo1[d], hi1[d], (w1[d].0 as u128) * x1);
+            let (l, h) = add160(l, h, (w3[d].0 as u128) * x3);
+            lo1[d] = l;
+            hi1[d] = h;
+        }
+        i += 4;
+    }
+    for j in n4..n {
+        let xv = xs[j].0 as u128;
+        let w = &ws[j];
+        for d in 0..D {
+            let (l, h) = add160(lo0[d], hi0[d], (w[d].0 as u128) * xv);
+            lo0[d] = l;
+            hi0[d] = h;
+        }
+    }
+    Some(core::array::from_fn(|d| {
+        let (l, c) = lo0[d].overflowing_add(lo1[d]);
+        let h = hi0[d] + hi1[d] + u64::from(c);
+        Goldilocks::new(reduce160(l, h))
+    }))
+}
+
+/// Cache-tiled lazy 160-bit multi-vector inner product `[sum_i ws_list[k][i] * xs[i]]_k`,
+/// streaming `xs` once in L1 tiles with ONE `reduce160` per output coordinate.
+#[inline]
+fn goldilocks_dot_base_multi_160<const D: usize>(
+    ws_list: &[&[[Goldilocks; D]]],
+    xs: &[Goldilocks],
+) -> Option<Vec<[Goldilocks; D]>> {
+    use crate::modulus::reduce160;
+    let n = xs.len();
+    if n >= (1usize << 30) {
+        return None;
+    }
+    let m = ws_list.len();
+    let mut lo = vec![[0u128; D]; m];
+    let mut hi = vec![[0u64; D]; m];
+    let tile = 256usize.min(n).max(1);
+    let mut j0 = 0usize;
+    while j0 < n {
+        let j1 = (j0 + tile).min(n);
+        let x_tile = &xs[j0..j1];
+        for (k, ws) in ws_list.iter().enumerate() {
+            let mut l_acc = lo[k];
+            let mut h_acc = hi[k];
+            for (w, &x) in ws[j0..j1].iter().zip(x_tile.iter()) {
+                let xv = x.0 as u128;
+                for d in 0..D {
+                    let (l, h) = add160(l_acc[d], h_acc[d], (w[d].0 as u128) * xv);
+                    l_acc[d] = l;
+                    h_acc[d] = h;
+                }
+            }
+            lo[k] = l_acc;
+            hi[k] = h_acc;
+        }
+        j0 = j1;
+    }
+    Some(
+        (0..m)
+            .map(|k| core::array::from_fn(|d| Goldilocks::new(reduce160(lo[k][d], hi[k][d]))))
+            .collect(),
+    )
+}
+
+/// Stack-tiled lazy 160-bit base-row combination `out[j] += sum_r coeffs[r] * rows[r][j]`
+/// with ZERO heap allocations and ONE `reduce160` per output coordinate.
+#[inline]
+fn goldilocks_combine_base_rows_160<const D: usize>(
+    out: &mut [[Goldilocks; D]],
+    coeffs: &[[Goldilocks; D]],
+    rows: &[&[Goldilocks]],
+) -> bool {
+    use crate::modulus::reduce160;
+    if coeffs.len() != rows.len() || rows.len() >= (1usize << 30) {
+        return false;
+    }
+    const TILE: usize = 128;
+    let mut offset = 0usize;
+    while offset < out.len() {
+        let len = (out.len() - offset).min(TILE);
+        let mut acc_lo = [[0u128; D]; TILE];
+        let mut acc_hi = [[0u64; D]; TILE];
+        for (c, &row) in coeffs.iter().zip(rows.iter()) {
+            let cv: [u128; D] = core::array::from_fn(|d| c[d].0 as u128);
+            let src = &row[offset..offset + len];
+            for j in 0..len {
+                let xv = src[j].0 as u128;
+                for d in 0..D {
+                    let (l, h) = add160(acc_lo[j][d], acc_hi[j][d], cv[d] * xv);
+                    acc_lo[j][d] = l;
+                    acc_hi[j][d] = h;
+                }
+            }
+        }
+        for j in 0..len {
+            for d in 0..D {
+                out[offset + j][d] += Goldilocks::new(reduce160(acc_lo[j][d], acc_hi[j][d]));
+            }
+        }
+        offset += len;
+    }
+    true
+}
+
 #[inline(always)]
 fn mul7_160(lo: u128, hi: u64) -> (u128, u64) {
     let lo_lo = (lo as u64) as u128;
@@ -115,6 +253,25 @@ impl crate::BinomialExtensionParameters<4> for Goldilocks {
     #[inline(always)]
     fn specialized_mul(a: &[Self; 4], b: &[Self; 4]) -> Option<[Self; 4]> {
         Some(goldilocks_ext4_mul(a, b))
+    }
+    #[inline]
+    fn specialized_dot_base(ws: &[[Self; 4]], xs: &[Self]) -> Option<[Self; 4]> {
+        goldilocks_dot_base_160::<4>(ws, xs)
+    }
+    #[inline]
+    fn specialized_dot_base_multi(
+        ws_list: &[&[[Self; 4]]],
+        xs: &[Self],
+    ) -> Option<Vec<[Self; 4]>> {
+        goldilocks_dot_base_multi_160::<4>(ws_list, xs)
+    }
+    #[inline]
+    fn specialized_combine_base_rows(
+        out: &mut [[Self; 4]],
+        coeffs: &[[Self; 4]],
+        rows: &[&[Self]],
+    ) -> bool {
+        goldilocks_combine_base_rows_160::<4>(out, coeffs, rows)
     }
 }
 /// Degree-4 polynomial-basis extension defined by X^4-7.
@@ -231,6 +388,25 @@ impl crate::BinomialExtensionParameters<6> for Goldilocks {
     #[inline(always)]
     fn specialized_mul(a: &[Self; 6], b: &[Self; 6]) -> Option<[Self; 6]> {
         Some(goldilocks_ext6_mul(a, b))
+    }
+    #[inline]
+    fn specialized_dot_base(ws: &[[Self; 6]], xs: &[Self]) -> Option<[Self; 6]> {
+        goldilocks_dot_base_160::<6>(ws, xs)
+    }
+    #[inline]
+    fn specialized_dot_base_multi(
+        ws_list: &[&[[Self; 6]]],
+        xs: &[Self],
+    ) -> Option<Vec<[Self; 6]>> {
+        goldilocks_dot_base_multi_160::<6>(ws_list, xs)
+    }
+    #[inline]
+    fn specialized_combine_base_rows(
+        out: &mut [[Self; 6]],
+        coeffs: &[[Self; 6]],
+        rows: &[&[Self]],
+    ) -> bool {
+        goldilocks_combine_base_rows_160::<6>(out, coeffs, rows)
     }
 }
 /// Degree-6 polynomial-basis extension defined by X^6-7 (`|E| = p^6 ≈ 2^384`),

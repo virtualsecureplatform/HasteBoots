@@ -58,6 +58,12 @@ pub trait AbstractExtensionField<Base: Field>:
     /// different f might have been used.
     fn as_base_slice(&self) -> &[Base];
 
+    /// Replace one coefficient in the same order as `as_base_slice`.
+    #[inline]
+    fn with_base_component(self, d: usize, value: Base) -> Self {
+        Self::from_base_fn(|i| if i == d { value } else { self.as_base_slice()[i] })
+    }
+
     /// Suppose this field extension is represented by the quotient
     /// ring B[X]/(f(X)) where B is `Base` and f is an irreducible
     /// polynomial of degree `D`. This function returns the field
@@ -76,6 +82,49 @@ pub trait AbstractExtensionField<Base: Field>:
         let mut vec = vec![Base::zero(); Self::D];
         vec[exponent] = Base::one();
         Self::from_base_slice(&vec)
+    }
+
+    /// Inner product `sum_i ws[i] * xs[i]` between extension weights and base-field values.
+    #[inline]
+    fn dot_base(ws: &[Self], xs: &[Base]) -> Self {
+        let mut acc = Self::zero();
+        for (&w, &x) in ws.iter().zip(xs.iter()) {
+            acc += w * x;
+        }
+        acc
+    }
+
+    /// Multi-vector inner products `[sum_i ws_list[m][i] * xs[i]]_m`, reading `xs` once in L1 tiles.
+    #[inline]
+    fn dot_base_multi(ws_list: &[&[Self]], xs: &[Base]) -> Vec<Self> {
+        let m = ws_list.len();
+        let mut accs = vec![Self::zero(); m];
+        let tile = 256usize.min(xs.len()).max(1);
+        let mut j0 = 0usize;
+        while j0 < xs.len() {
+            let j1 = (j0 + tile).min(xs.len());
+            let x_tile = &xs[j0..j1];
+            for (k, ws) in ws_list.iter().enumerate() {
+                let mut acc = accs[k];
+                for (&w, &x) in ws[j0..j1].iter().zip(x_tile.iter()) {
+                    acc += w * x;
+                }
+                accs[k] = acc;
+            }
+            j0 = j1;
+        }
+        accs
+    }
+
+    /// Accumulate `out[j] += sum_r coeffs[r] * rows[r][j]` for a slice of base-field rows.
+    #[inline]
+    fn combine_base_rows(out: &mut [Self], coeffs: &[Self], rows: &[&[Base]]) {
+        debug_assert_eq!(coeffs.len(), rows.len());
+        for (&c, &row) in coeffs.iter().zip(rows.iter()) {
+            for (dst, &x) in out.iter_mut().zip(row.iter()) {
+                *dst += c * x;
+            }
+        }
     }
 }
 
@@ -147,6 +196,28 @@ pub trait BinomialExtensionParameters<const D: usize>: Field {
     #[inline(always)]
     fn specialized_mul(_a: &[Self; D], _b: &[Self; D]) -> Option<[Self; D]> {
         None
+    }
+    /// Optional specialized base-extension inner product `sum_i ws[i] * xs[i]`.
+    #[inline]
+    fn specialized_dot_base(_ws: &[[Self; D]], _xs: &[Self]) -> Option<[Self; D]> {
+        None
+    }
+    /// Optional specialized multi-vector base-extension inner product.
+    #[inline]
+    fn specialized_dot_base_multi(
+        _ws_list: &[&[[Self; D]]],
+        _xs: &[Self],
+    ) -> Option<Vec<[Self; D]>> {
+        None
+    }
+    /// Optional specialized `out[j] += sum_r coeffs[r] * rows[r][j]`.
+    #[inline]
+    fn specialized_combine_base_rows(
+        _out: &mut [[Self; D]],
+        _coeffs: &[[Self; D]],
+        _rows: &[&[Self]],
+    ) -> bool {
+        false
     }
 }
 impl<F: BinomiallyExtendable<D>, const D: usize> BinomialExtensionParameters<D> for F {
