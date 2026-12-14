@@ -1,8 +1,30 @@
 //! Immutable trusted descriptors, never security assertions supplied by a proof.
-use crate::utils::hash::Digest512;
+use crate::utils::hash::{Blake3Hash, Digest512, Hash, Shake256Hash};
 use algebra::{AbstractExtensionField, AsInto, NTTField, PrimeField};
 use serde::Serialize;
 use sha2::{Digest, Sha512};
+
+/// Merkle / commitment hash suite bound into a trusted profile (`refs/2026-128.pdf`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+pub enum HashSuite {
+    /// Post-quantum indifferentiable sponge FIPS 202 SHAKE256-512 (default for v13/v14).
+    Shake256,
+    /// Post-quantum domain-separated tree-hash BLAKE3-512 XOF (opt-in high-speed backend).
+    Blake3,
+    /// Legacy Merkle–Damgård SHA-512 (retained for v10/v11/v12 backwards compatibility).
+    Sha512,
+}
+
+impl HashSuite {
+    /// Stable suite identifier string bound into `ClassicalProfile`.
+    pub const fn merkle_suite_id(self) -> &'static str {
+        match self {
+            Self::Shake256 => "shake256-512-v1",
+            Self::Blake3 => "blake3-512-v1",
+            Self::Sha512 => "sha512-v1",
+        }
+    }
+}
 
 /// Canonical PCS family selected by the caller, not by a proof packet.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
@@ -60,6 +82,8 @@ pub struct ClassicalProfile {
     basis_products: Vec<u128>,
     merkle_suite: &'static str,
     transcript_suite: &'static str,
+    pow_bits: usize,
+    zk_blinding: bool,
 }
 
 /// Backend parameters constructed from—and kept with—their trusted descriptor.
@@ -359,8 +383,10 @@ impl ClassicalProfile {
                 .map_err(|_| "unsupported WHIR geometry, domain, or pow_bits")
             })
             .collect::<Result<Vec<_>, _>>()?;
+        let mut profile = self.clone();
+        profile.pow_bits = pow_bits;
         Ok(ProfileParameters {
-            profile: self.clone(),
+            profile,
             roles: roles.try_into().map_err(|_| "role count")?,
         })
     }
@@ -394,8 +420,11 @@ impl ClassicalProfile {
                 .map_err(|_| "unsupported ZK WHIR geometry, domain, or pow_bits")
             })
             .collect::<Result<Vec<_>, _>>()?;
+        let mut profile = self.clone();
+        profile.pow_bits = pow_bits;
+        profile.zk_blinding = true;
         Ok(ProfileParameters {
-            profile: self.clone(),
+            profile,
             roles: roles.try_into().map_err(|_| "role count")?,
         })
     }
@@ -471,6 +500,8 @@ impl ClassicalProfile {
             basis_products: basis::<F, E>()?,
             merkle_suite: "sha512-v1",
             transcript_suite: helper::transcript::CLASSICAL_TRANSCRIPT_ID,
+            pow_bits: 0,
+            zk_blinding: false,
         })
     }
 
@@ -556,6 +587,21 @@ impl ClassicalProfile {
         Ok(transcript)
     }
 
+    /// Bind an explicit Merkle hash suite (`Shake256`, `Blake3`, or legacy `Sha512`).
+    pub fn with_hash_suite(mut self, suite: HashSuite) -> Self {
+        self.merkle_suite = suite.merkle_suite_id();
+        self
+    }
+
+    /// Return the bound Merkle hash suite for this descriptor.
+    pub fn hash_suite(&self) -> HashSuite {
+        match self.merkle_suite {
+            "shake256-512-v1" => HashSuite::Shake256,
+            "blake3-512-v1" => HashSuite::Blake3,
+            _ => HashSuite::Sha512,
+        }
+    }
+
     /// Stable identifier of the complete canonical descriptor and suite version.
     pub fn id(&self) -> Digest512 {
         let bytes = bincode::serde::encode_to_vec(
@@ -563,7 +609,19 @@ impl ClassicalProfile {
             bincode::config::standard(),
         )
         .expect("serializable profile");
-        Digest512(Sha512::digest(bytes).into())
+        match self.hash_suite() {
+            HashSuite::Shake256 => {
+                let mut h = <Shake256Hash as Hash>::new();
+                h.update_hash_value(&bytes);
+                h.output_reset()
+            }
+            HashSuite::Blake3 => {
+                let mut h = <Blake3Hash as Hash>::new();
+                h.update_hash_value(&bytes);
+                h.output_reset()
+            }
+            HashSuite::Sha512 => Digest512(Sha512::digest(bytes).into()),
+        }
     }
 
     /// Reject attempts to reuse a descriptor with another field representation.

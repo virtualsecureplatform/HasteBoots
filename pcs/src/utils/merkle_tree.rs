@@ -50,6 +50,98 @@ pub struct MerkleTree<H: Hash + Send + Sync> {
     pub input_size: usize,
 }
 
+// Keep the flat tree traversal independent of the parallel hashing backend.
+trait MerkleLayer<T> {
+    fn write(&self, level: u8, wide: bool, inputs: &[T], outputs: &mut [T]);
+}
+
+fn build_merkle_layers<T, L: MerkleLayer<T>>(
+    tree: &mut [T],
+    depth: usize,
+    layer: L,
+) {
+    let mut base = 0;
+    let mut bits = depth;
+    while bits > 0 {
+        let level = (depth - bits + 1) as u8;
+        let input_len = 1usize << bits;
+        let output_len = input_len >> 1;
+        let next = base + input_len;
+        let (inputs, outputs) = tree[base..next + output_len].split_at_mut(input_len);
+        // The output length is a power of two.
+        if output_len >= 8 {
+            layer.write(level, true, inputs, outputs);
+        } else {
+            layer.write(level, false, inputs, outputs);
+        }
+        base = next;
+        bits -= 1;
+    }
+}
+
+impl<H: Hash + Send + Sync> MerkleLayer<H::Output> for std::marker::PhantomData<H> {
+    fn write(&self, level: u8, wide: bool, inputs: &[H::Output], outputs: &mut [H::Output]) {
+        if wide {
+            inputs
+                .par_chunks_exact(16)
+                .zip(outputs.par_chunks_exact_mut(8))
+                .enumerate()
+                .for_each(|(chunk_idx, (in_chunk, out_chunk))| {
+                    let pairs: [(H::Output, H::Output); 8] =
+                        std::array::from_fn(|i| (in_chunk[2 * i], in_chunk[2 * i + 1]));
+                    let digests =
+                        H::hash_internal_nodes_8x(level, (chunk_idx * 8) as u32, pairs);
+                    out_chunk.copy_from_slice(&digests);
+                });
+        } else {
+            inputs
+                .par_chunks_exact(2)
+                .zip(outputs.par_iter_mut())
+                .enumerate()
+                .for_each(|(node_idx, (input, output))| {
+                    *output =
+                        H::hash_internal_node(level, node_idx as u32, &input[0], &input[1]);
+                });
+        }
+    }
+}
+
+// The bit length of n - 1 is ceil(log2(n)). The empty tree has one padding slot.
+fn merkle_depth(n: usize) -> usize {
+    if n <= 1 {
+        0
+    } else {
+        (usize::BITS - (n - 1).leading_zeros()) as usize
+    }
+}
+
+fn merkle_tree_size(depth: usize) -> usize {
+    (1 << (depth + 1)) - 1
+}
+
+fn merkle_root_slot<T>(tree: &[T], size: usize) -> &T {
+    &tree[size - 1]
+}
+
+fn initialize_merkle_tree<T: Copy>(leaves: &[T], pad: T, size: usize) -> Vec<T> {
+    let mut tree = vec![pad; size];
+    tree[..leaves.len()].copy_from_slice(leaves);
+    tree
+}
+
+fn generate_merkle_tree<T: Copy, L: MerkleLayer<T>>(
+    tree: &mut Vec<T>,
+    leaves: &[T],
+    pad: T,
+    layer: L,
+) -> (usize, T) {
+    let depth = merkle_depth(leaves.len());
+    let size = merkle_tree_size(depth);
+    *tree = initialize_merkle_tree(leaves, pad, size);
+    build_merkle_layers(tree, depth, layer);
+    (depth, *merkle_root_slot(tree, size))
+}
+
 impl<H: Hash + Send + Sync> MerkleTree<H> {
     /// Create a new instance.
     pub fn new() -> Self {
@@ -68,56 +160,20 @@ impl<H: Hash + Send + Sync> MerkleTree<H> {
     ///
     /// * `leaves` - The leaves used to generate the merkle tree.
     pub fn generate(&mut self, leaves: &[H::Output]) {
-        // Resize the size from leaves size to tree size
         self.input_size = leaves.len();
-        let depth = leaves.len().next_power_of_two().ilog2() as usize;
-        let size = (1 << (depth + 1)) - 1;
-        self.tree = vec![H::Output::default(); size];
-        self.tree[..leaves.len()].copy_from_slice(leaves);
-
-        // Use base to index the start of the lower layer
-        let mut base = 0;
-        for depth in (1..=depth).rev() {
-            // View the lower layer as the input and the upper layer as its output
-            let input_len = 1 << depth;
-            let output_len = input_len >> 1;
-            let (inputs, outputs) =
-                self.tree[base..base + input_len + output_len].split_at_mut(input_len);
-
-            // Compute the output of the hash function given the input (8-way SIMD when possible)
-            if output_len >= 8 && output_len % 8 == 0 {
-                inputs
-                    .par_chunks_exact(16)
-                    .zip(outputs.par_chunks_exact_mut(8))
-                    .for_each(|(in_chunk, out_chunk)| {
-                        let pairs: [(H::Output, H::Output); 8] =
-                            std::array::from_fn(|i| (in_chunk[2 * i], in_chunk[2 * i + 1]));
-                        let digests = H::hash_pairs_8x(pairs);
-                        out_chunk.copy_from_slice(&digests);
-                    });
-            } else {
-                inputs
-                    .par_chunks_exact(2)
-                    .zip(outputs.par_iter_mut())
-                    .for_each(|(input, output)| {
-                        let mut hasher = H::new();
-                        hasher.update_hash_value(input[0].as_ref());
-                        hasher.update_hash_value(input[1].as_ref());
-                        *output = hasher.output_reset();
-                    });
-            }
-            base += input_len;
-        }
-
-        self.depth = depth;
-        self.root = self.tree[size - 1];
+        (self.depth, self.root) = generate_merkle_tree(
+            &mut self.tree,
+            leaves,
+            H::Output::default(),
+            std::marker::PhantomData::<H>,
+        );
     }
 
     /// Return merkle paths of the indexed leaf
     /// which consists of the leaf hash and neighbour hashes
     #[inline]
     pub fn query(&self, leaf_idx: usize) -> Vec<H::Output> {
-        assert!(leaf_idx <= self.input_size);
+        assert!(leaf_idx < self.input_size);
         let mut base = 0;
         let mut merkle_path: Vec<H::Output> = Vec::new();
         merkle_path.push(self.tree[leaf_idx]);
@@ -130,24 +186,39 @@ impl<H: Hash + Send + Sync> MerkleTree<H> {
         merkle_path
     }
 
-    /// Check whether the merkle path is consistent with the root
+    /// Check whether the merkle path is consistent with the root.
     #[inline]
     pub fn check(committed_root: &H::Output, leaf_idx: usize, path: &[H::Output]) -> bool {
-        let mut hasher = H::new();
-
+        if path.is_empty() {
+            return false;
+        }
         let leaf = path[0];
         let path_root = path[1..].iter().enumerate().fold(leaf, |acc, (idx, hash)| {
+            let level = (idx + 1) as u8;
+            let node_idx = (leaf_idx >> (idx + 1)) as u32;
             if (leaf_idx >> idx) & 1 == 0 {
-                hasher.update_hash_value(acc.as_ref());
-                hasher.update_hash_value(hash.as_ref());
+                H::hash_internal_node(level, node_idx, &acc, hash)
             } else {
-                hasher.update_hash_value(hash.as_ref());
-                hasher.update_hash_value(acc.as_ref());
+                H::hash_internal_node(level, node_idx, hash, &acc)
             }
-            hasher.output_reset()
         });
 
         path_root == *committed_root
+    }
+
+    /// Check whether a single-leaf Merkle path has the exact expected tree `depth`
+    /// and is consistent with `committed_root`.
+    #[inline]
+    pub fn check_with_depth(
+        committed_root: &H::Output,
+        depth: usize,
+        leaf_idx: usize,
+        path: &[H::Output],
+    ) -> bool {
+        if depth > 32 || path.len() != depth + 1 || leaf_idx >= (1usize << depth) {
+            return false;
+        }
+        Self::check(committed_root, leaf_idx, path)
     }
 
     /// Generate a deduplicated Merkle multiproof for strictly increasing unique leaf indices.
@@ -186,7 +257,10 @@ impl<H: Hash + Send + Sync> MerkleTree<H> {
         leaf_hashes: &[H::Output],
         proof: &MerkleMultiProof<H::Output>,
     ) -> bool {
-        if sorted_unique_indices.is_empty() || sorted_unique_indices.len() != leaf_hashes.len() {
+        if depth > 32
+            || sorted_unique_indices.is_empty()
+            || sorted_unique_indices.len() != leaf_hashes.len()
+        {
             return false;
         }
         let max_leaves = 1usize << depth;
@@ -205,9 +279,9 @@ impl<H: Hash + Send + Sync> MerkleTree<H> {
             .zip(leaf_hashes.iter().copied())
             .collect();
         let mut aux_pos = 0usize;
-        let mut hasher = H::new();
 
-        for _ in 0..depth {
+        for layer_idx in 0..depth {
+            let level = (layer_idx + 1) as u8;
             let mut next = Vec::with_capacity(cur.len());
             let mut i = 0usize;
             while i < cur.len() {
@@ -230,10 +304,9 @@ impl<H: Hash + Send + Sync> MerkleTree<H> {
                             (sib, hash)
                         }
                     };
-                hasher.update_hash_value(left.as_ref());
-                hasher.update_hash_value(right.as_ref());
-                let parent = hasher.output_reset();
-                next.push((idx >> 1, parent));
+                let parent_idx = idx >> 1;
+                let parent = H::hash_internal_node(level, parent_idx as u32, &left, &right);
+                next.push((parent_idx, parent));
             }
             cur = next;
         }
@@ -249,6 +322,72 @@ impl<H: Hash + Send + Sync> MerkleTree<H> {
 mod tests {
     use super::*;
     use sha2::Sha512;
+
+    #[test]
+    fn merkle_depth_matches_power_of_two_boundaries() {
+        for bit in 0..usize::BITS {
+            let power = 1usize << bit;
+            for n in [power - 1, power, power + 1] {
+                if let Some(width) = n.checked_next_power_of_two() {
+                    assert_eq!(merkle_depth(n), width.ilog2() as usize);
+                } else {
+                    assert_eq!(merkle_depth(n), usize::BITS as usize);
+                }
+            }
+        }
+        assert_eq!(merkle_depth(usize::MAX), usize::BITS as usize);
+    }
+
+    fn compare_scalar_tree<H: Hash + Send + Sync>() {
+        let mut tree = MerkleTree::<H>::new();
+        for n in [0usize, 1, 2, 7, 8, 15, 16, 17, 32, 45, 64, 3] {
+            let leaves: Vec<_> = (0..n)
+                .map(|i| {
+                    let mut h = H::new();
+                    h.update_hash_value(&i.to_le_bytes());
+                    h.output_reset()
+                })
+                .collect();
+            tree.generate(&leaves);
+            let mut layer = leaves.clone();
+            layer.resize(n.next_power_of_two(), H::Output::default());
+            let mut expected = layer.clone();
+            let mut depth = 0;
+            while layer.len() > 1 {
+                depth += 1;
+                layer = layer
+                    .chunks_exact(2)
+                    .enumerate()
+                    .map(|(i, pair)| {
+                        let mut h = H::new();
+                        h.update_hash_value(&[1, depth as u8]);
+                        h.update_hash_value(&(i as u32).to_le_bytes());
+                        h.update_hash_value(pair[0].as_ref());
+                        h.update_hash_value(pair[1].as_ref());
+                        h.output_reset()
+                    })
+                    .collect();
+                expected.extend_from_slice(&layer);
+            }
+            assert_eq!(tree.input_size, n);
+            assert_eq!(tree.depth, depth);
+            assert_eq!(tree.tree, expected);
+            assert_eq!(tree.root, layer[0]);
+            for (i, leaf) in leaves.iter().enumerate() {
+                let path = tree.query(i);
+                assert_eq!(path[0], *leaf);
+                assert!(MerkleTree::<H>::check_with_depth(&tree.root, depth, i, &path));
+            }
+        }
+    }
+
+    #[test]
+    fn tagged_layers_match_scalar_framing_and_paths() {
+        compare_scalar_tree::<Sha512>();
+        compare_scalar_tree::<crate::utils::hash::Shake256Hash>();
+        compare_scalar_tree::<crate::utils::hash::Blake3Hash>();
+        compare_scalar_tree::<sha2::Sha256>();
+    }
 
     #[test]
     fn merkle_multiproof_roundtrip_and_tamper() {
