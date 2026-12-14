@@ -3336,8 +3336,8 @@ same directory.
   matching row counts, query lengths, square matrix sizes and
   response widths from the validated traversals. `build_exact`
   specifies the padded table and weighted sum on the original
-  inputs, including noncanonical words. Positive width and the
-  layout bounds remain explicit premises.
+  inputs, including noncanonical words. The next proof supplies
+  the width and layout bounds for the plain parameter path.
   `agree` shows that for the same gamma the plain verifier's
   nested loop gives the same decoded claim as the prover's seed
   loop. It checks the embedding into coefficient zero and uses
@@ -3349,6 +3349,21 @@ same directory.
   and the base-field embedding in Rust. Their correspondence to
   the Lean control flow, iterators and field dispatch remains a
   source review obligation.
+* `LiftPlainLayout.lean.in` models the size checks in the plain
+  parameter constructors for fewer than 12 logical variables.
+  `lane_fit` uses the checked square of the width to show that
+  rounding the lane count up to a power of two fits on both
+  32-bit and 64-bit targets. `setup_exact` covers the minimum
+  one-variable table and the optional ZK padding. With ZK enabled
+  it proves that at least `4 * initial_queries + 64` words remain
+  beyond the base table, using the count passed to `new_zk`.
+  This is a size guarantee. It does not establish hiding.
+  `dimensions_exact` verifies the machine shifts and row products.
+  `PlainLayout.agree` derives the batch layout premises from the
+  modeled size checks. Constructor correspondence and the semantics
+  of Rust's checked arithmetic and power-of-two rounding remain
+  source review obligations. The model omits unrelated setup
+  checks such as availability of an NTT root.
 * Both `scripts/check-hasteboots-lift-budget` and
   `scripts/check-hasteboots-whir-check` in FormalProof4FHE use
   `GoldQuarticProof.lean.in`. They extract the same four wide
