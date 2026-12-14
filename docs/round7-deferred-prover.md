@@ -3357,13 +3357,42 @@ same directory.
   one-variable table and the optional ZK padding. With ZK enabled
   it proves that at least `4 * initial_queries + 64` words remain
   beyond the base table, using the count passed to `new_zk`.
-  This is a size guarantee. It does not establish hiding.
+  The next proof uses this size guarantee for first-round openings.
   `dimensions_exact` verifies the machine shifts and row products.
   `PlainLayout.agree` derives the batch layout premises from the
   modeled size checks. Constructor correspondence and the semantics
   of Rust's checked arithmetic and power-of-two rounding remain
   source review obligations. The model omits unrelated setup
   checks such as availability of an NTT root.
+* `LiftPlainHiding.lean.in` proves an exact counting result for the
+  base-field values in the first oracle's opened blocks. For any
+  fixed list of block draws, `gold_hiding` gives the same number
+  of random suffixes producing any specified event for any two
+  tables of the same layout. Thus independent uniform suffix
+  words hide the table from this observation. The proof uses no
+  random oracle.
+
+  The first fold opens at most four words per draw. If the draws
+  cover q distinct coordinates, `budget` reserves the final q
+  suffix words and leaves at least 64 other random words.
+  Holding those earlier words fixed, `fixed_head` and `split_eval`
+  identify the fixed coefficients and shifted Vandermonde terms.
+  `perm` composes the Möbius suffix permutation with
+  `shamir_vandermonde_rs_hiding_bijective` from `LiftWhirAndGkr`.
+  The extracted root check and bit reversal give distinct nonzero
+  evaluation points. `observe_exact` connects the extracted
+  Möbius and DIF drivers through zero padding. `blocks_exact`
+  restores the original draw order, including repetitions.
+  `all_count` sums over the earlier random words.
+
+  The result assumes successful modeled setup and root checks,
+  a domain covering the table, and the encoder's load, padding
+  and transform contracts. The staged FFT used by Rust must still
+  realize the modeled DIF output. The source checks track this
+  dispatch, block slicing and the seeded `StdRng` path.
+  Relating pseudorandom draws to ideal uniform field words remains
+  separate. The theorem excludes Merkle data, adaptive transcript
+  selection, other rounds and the rest of the ZK transcript.
 * Both `scripts/check-hasteboots-lift-budget` and
   `scripts/check-hasteboots-whir-check` in FormalProof4FHE use
   `GoldQuarticProof.lean.in`. They extract the same four wide
