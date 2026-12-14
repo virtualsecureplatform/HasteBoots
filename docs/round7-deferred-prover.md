@@ -4524,6 +4524,32 @@ same directory.
   challenge point. These are equalities in the quartic field.
   They allow different raw representatives of a field element.
 
+* `LiftGateColumns.lean.in` verifies the extracted sparse operand
+  evaluator and the loop that fills the four gate columns. For a
+  recorded circuit whose inputs use only auxiliary terms, each
+  index contributes once per occurrence, even when indices repeat.
+  The prover reserves a pad at registration and decodes it when
+  evaluating the gate. The columns contain the left and right
+  operands, their product plus the pad, and the pad itself.
+  All four columns are zero beyond the last gate up to the
+  padded width.
+
+* `LiftGateWords.lean.in` verifies serialization of the masked
+  product column. `padded` checks that the prover canonicalizes
+  only the live rows and fills the remaining coordinates with
+  zeros in bulk. `serialize` proves that the first `4 * 2^k`
+  words are canonical and decode to `Diagonal.gateRow` for any
+  remaining suffix. `GateWords.online` installs that row at
+  stage three without changing the auxiliary memory at stage
+  zero. For a successful execution it identifies the four
+  columns and the equality weights with the five initial fold
+  buffers in the same transcript. This discharges the gate row
+  condition in `Diagonal.Honesty` for the constructed front.
+  The linear equations and last dummy operand still need to
+  satisfy their witness conditions. These deterministic steps
+  hold for every represented auxiliary table, independently of
+  how its words were sampled.
+
 * `LiftGateOnline.lean.in` starts immediately after gamma_lin.
   `GateFold.causal` proves that later challenges cannot change
   the current polynomial. The prover appends each polynomial
@@ -4642,7 +4668,11 @@ same directory.
   challenge, multiplicity data, representation choices and
   oracle world as inputs. The composition of the helpers is
   written in Lean. The Rust caller still has to establish the
-  initial table contents, cursor position and request trace.
+  auxiliary table contents, cursor position and request trace.
+  It must also connect the registered gates to the circuit and
+  show that the committed table uses the computed prefix with
+  the prescribed random tail and cleared blind slot. The source
+  checks pin gate registration and the caller for review.
   Native arithmetic dispatch (including inversion) still needs
   a full correspondence proof.
   The proof also needs to compose earlier
