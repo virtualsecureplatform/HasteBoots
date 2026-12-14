@@ -279,14 +279,8 @@ impl<EF: Field> AuxExpr<EF> {
     where
         EF: AbstractExtensionField<F>,
     {
-        let mut acc = self.constant;
-        for &(idx, c) in &self.aux_terms {
-            acc += c * aux_evals[idx];
-        }
-        for &(idx, c) in &self.gate_terms {
-            acc += c * gate_evals[idx];
-        }
-        acc
+        let acc = eval_terms(aux_evals, &self.aux_terms, self.constant);
+        eval_terms(gate_evals, &self.gate_terms, acc)
     }
 }
 
@@ -645,6 +639,128 @@ struct RecordedGate<EF: Field> {
     r_c_offset: usize,
 }
 
+fn eval_terms<F, T>(xs: &[F], terms: &[(usize, T)], mut acc: T) -> T
+where
+    F: Copy,
+    T: Copy + core::ops::AddAssign + core::ops::Mul<F, Output = T>,
+{
+    let mut i = 0;
+    while i < terms.len() {
+        let (index, coeff) = terms[i];
+        acc += coeff * xs[index];
+        i += 1;
+    }
+    acc
+}
+
+fn gate_values<F: Field, T: AbstractExtensionField<F>>(
+    xs: &[F],
+    gates: &[RecordedGate<T>],
+    j: usize,
+    zero: T,
+) -> (T, T, T, T)
+where
+    T: core::ops::AddAssign
+        + core::ops::Mul<F, Output = T>
+        + core::ops::Mul<Output = T>
+        + core::ops::Add<Output = T>,
+{
+    if j >= gates.len() {
+        return (zero, zero, zero, zero);
+    }
+    let gate = &gates[j];
+    let a = eval_terms(xs, &gate.a.aux_terms, gate.a.constant);
+    let b = eval_terms(xs, &gate.b.aux_terms, gate.b.constant);
+    let (pad, _) = mask_word::<F, T>(xs, gate.r_c_offset);
+    (a, b, a * b + pad, pad)
+}
+
+fn gate_columns<F: Field, T: AbstractExtensionField<F>>(
+    xs: &[F],
+    gates: &[RecordedGate<T>],
+    width: usize,
+    zero: T,
+) -> (Vec<T>, Vec<T>, Vec<T>, Vec<T>)
+where
+    T: core::ops::AddAssign
+        + core::ops::Mul<F, Output = T>
+        + core::ops::Mul<Output = T>
+        + core::ops::Add<Output = T>,
+{
+    let mut left = Vec::with_capacity(width);
+    let mut right = Vec::with_capacity(width);
+    let mut masked = Vec::with_capacity(width);
+    let mut pads = Vec::with_capacity(width);
+    let mut j = 0;
+    while j < width {
+        let (a, b, tc, rc) = gate_values(xs, gates, j, zero);
+        left.push(a);
+        right.push(b);
+        masked.push(tc);
+        pads.push(rc);
+        j += 1;
+    }
+    (left, right, masked, pads)
+}
+
+fn gate_words<F: Field, T: AbstractExtensionField<F>>(rows: &[T], full_len: usize) -> Vec<F> {
+    let mut words = Vec::with_capacity(full_len);
+    let end = rows.len() * T::D;
+    let mut j = 0;
+    while j < end {
+        let coord = rows[j / T::D].as_base_slice()[j % T::D];
+        words.push(coord.canonicalized());
+        j += 1;
+    }
+    words
+}
+
+#[test]
+fn gate_columns_match_sparse_inputs_and_zero_padding() {
+    use algebra::{Goldilocks as F, GoldilocksExtension4 as E};
+    use num_traits::Zero;
+    use rand::{SeedableRng, rngs::StdRng};
+
+    let mut rng = StdRng::seed_from_u64(901);
+    let xs: Vec<_> = (0..64).map(|_| F::random(&mut rng)).collect();
+    let gates: Vec<_> = (0..13)
+        .map(|i| RecordedGate {
+            a: AuxExpr {
+                constant: E::random(&mut rng),
+                aux_terms: [0, i, 63, i].map(|j| (j, E::random(&mut rng))).to_vec(),
+                gate_terms: Vec::new(),
+            },
+            b: AuxExpr::constant(E::random(&mut rng)),
+            r_c_offset: 12 + 4 * i,
+        })
+        .collect();
+    for n in [0, 1, 8, 13] {
+        let width = 16;
+        let (a, b, tc, rc) = gate_columns(&xs, &gates[..n], width, E::zero());
+        let words = gate_words::<F, E>(&tc, 128);
+        assert_eq!(words.len(), 4 * width);
+        assert!(words.iter().all(|x| x.is_canonical()));
+        for (row, group) in tc.iter().zip(words.chunks_exact(4)) {
+            assert_eq!(row.as_base_slice(), group);
+        }
+        for row in [&a, &b, &tc, &rc] {
+            assert_eq!(row.len(), width);
+            assert!(row[n..].iter().all(Zero::is_zero));
+        }
+        for (j, g) in gates[..n].iter().enumerate() {
+            let left =
+                g.a.aux_terms
+                    .iter()
+                    .fold(g.a.constant, |s, &(i, c)| s + c * xs[i]);
+            let pad = E::from_base_fn(|i| xs[g.r_c_offset + i]);
+            assert_eq!(
+                (a[j], b[j], tc[j], rc[j]),
+                (left, g.b.constant, left * g.b.constant + pad, pad)
+            );
+        }
+    }
+}
+
 struct MultRegistration<F, EF: Field, H: Hash + Send + Sync> {
     state: Option<WhirState<F, H>>,
     root: H::Output,
@@ -826,7 +942,7 @@ where
             return Err(err("mul gate inputs must not reference gate outputs"));
         }
         let gate_idx = self.gates.len();
-        let (r_c_offset, _) = self.alloc_ext()?;
+        let (r_c_offset, _) = self.alloc_slice(EF::D)?;
         self.gates.push(RecordedGate { a, b, r_c_offset });
         Ok(GateOutSlot {
             gate_idx,
@@ -923,9 +1039,9 @@ where
         //    j1: (u1, 0, 0), j2: (0, u2, 0), j3: (1, u3, u3), j4: (0, 0, 0)
         //    5x5 Jacobian of (y_lin_gate, A_z, B_z, tilde_C_z - R_C_z, R_C_z) wrt
         //    (r_C[j4], u1, u2, u3, r_C[j3]) has det = eq(z,j1)*eq(z,j2)*eq(z,j3)^2 != 0!
-        let (u1_off, _) = self.alloc_ext()?;
-        let (u2_off, _) = self.alloc_ext()?;
-        let (u3_off, _) = self.alloc_ext()?;
+        let (u1_off, _) = self.alloc_slice(EF::D)?;
+        let (u2_off, _) = self.alloc_slice(EF::D)?;
+        let (u3_off, _) = self.alloc_slice(EF::D)?;
         let mut a1 = AuxExpr::zero();
         a1.add_raw_aux_ext::<F>(EF::one(), u1_off);
         self.add_mul_gate(a1, AuxExpr::zero())?;
@@ -953,26 +1069,13 @@ where
         let gate_mask = ZkLayerMask { c0, terms };
 
         // Evaluate all gates and build `tilde_gate_c`.
-        let mut a_vals = vec![EF::zero(); num_gates_pow2];
-        let mut b_vals = vec![EF::zero(); num_gates_pow2];
-        let mut tilde_c_vals = vec![EF::zero(); num_gates_pow2];
-        let mut r_c_vals = vec![EF::zero(); num_gates_pow2];
-        let mut gate_c_evals = Vec::with_capacity(self.full_len);
-        for (j, g) in self.gates.iter().enumerate() {
-            let av = g.a.eval(&self.aux_state.evals, &[]);
-            let bv = g.b.eval(&self.aux_state.evals, &[]);
-            let cv = av * bv;
-            let rc = EF::from_base_slice(&self.aux_state.evals[g.r_c_offset..g.r_c_offset + EF::D]);
-            let tc = cv + rc;
-            a_vals[j] = av;
-            b_vals[j] = bv;
-            tilde_c_vals[j] = tc;
-            r_c_vals[j] = rc;
-            for &coord in tc.as_base_slice() {
-                gate_c_evals.push(coord.canonicalized());
-            }
-        }
-        gate_c_evals.resize(gate_base_len, F::zero());
+        let (mut a_vals, mut b_vals, mut tilde_c_vals, mut r_c_vals) = gate_columns(
+            &self.aux_state.evals,
+            &self.gates,
+            num_gates_pow2,
+            EF::zero(),
+        );
+        let mut gate_c_evals = gate_words::<F, EF>(&tilde_c_vals, self.full_len);
         for _ in gate_base_len..self.full_len {
             gate_c_evals.push(F::random(rng));
         }
