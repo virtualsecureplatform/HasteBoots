@@ -3845,16 +3845,48 @@ same directory.
   the eta input for the pad plus a shift. The shift, request and log
   can depend on the observed view. Each distinct previously read input
   contributes at most one guess. This result covers the auxiliary
-  tree in the indexed ideal leaf model. Applying it to a full session
-  requires justifying the reservation position and representing
-  earlier transcript activity, including other trees sharing the hash,
-  as allowed observations. The guess bound alone does not prove
-  conditional uniformity after arbitrary transcript leakage.
+  tree in the indexed ideal leaf model. The guess bound alone does
+  not prove conditional uniformity after arbitrary transcript leakage.
 
   `snarks/tests/aux_mask_pad.rs` reproduces the upfront commitment,
   checks the last usable reservation and verifies the shared opening
   with the resulting pad. The audit checks the auxiliary constructor,
   returned slice, prover callbacks and plain opening path for changes.
+* `LiftAuxCursor.lean.in` lets the prover choose the pad position
+  adaptively. A plan starts at cursor zero. It can consume consecutive
+  slices, inspect their full contents, read blocks and probe leaf
+  hashes in any order. It can abort or reserve the next four words
+  for the pad. `consumed` and `reserved_pad` interpret successful
+  calls of the translated allocator, including the returned slice
+  and the updated cursor.
+
+  `AuxCursor.gold` bounds the mean conditional probability of a
+  completed zero eta by `(L + q + 1) / |K|` in this experiment.
+  Each terminal history can have at most `L` distinct inputs with
+  positive-length reads. The plan can make up to `q` leaf hash
+  probes and 106 block reads. The average ranges over the ideal
+  auxiliary table and indexed leaf oracle. At a successful stop,
+  the challenge uses the SHAKE oracle law conditioned on the
+  selected replayable history. An abort contributes zero. There
+  is no conditioning on eventual success.
+
+  The proof first replaces the auxiliary head with zeros in the
+  commitment simulator. For fixed simulator coins, `causal` shows
+  that changing the four selected words preserves the choice of
+  offset, history, shift and request. Translating those four words
+  is therefore a permutation of the whole head even when different
+  runs stop at different positions. `exposures` transfers the
+  resulting count back to the real commitment in the leaf model,
+  paying for hash probes. `point` and `total` add the canonical
+  sampler charge on untouched challenge inputs.
+
+  The adaptive integration test in `snarks/tests/aux_mask_pad.rs`
+  uses a synthetic policy whose slice lengths depend on the root
+  and earlier masked vectors. It checks both cursors and replays
+  the base-field draws. A full session proof still needs to derive
+  the plan and its conditional oracle law from the Rust transcript,
+  account for other trees sharing the hash and handle the remaining
+  transcript after eta.
 * Both `scripts/check-hasteboots-lift-budget` and
   `scripts/check-hasteboots-whir-check` in FormalProof4FHE use
   `GoldQuarticProof.lean.in`. They extract the same four wide

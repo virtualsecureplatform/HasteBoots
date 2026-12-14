@@ -78,3 +78,58 @@ fn aux_committed_quartic_pad_at_limit() {
     .unwrap();
     assert_eq!(checked, eta);
 }
+
+#[test]
+fn adaptive_aux_prefix_keeps_prover_and_verifier_in_sync() {
+    use algebra::{Goldilocks as F, GoldilocksExtension4 as E};
+    use rand::{SeedableRng, rngs::StdRng};
+    use sha2::Sha512;
+    use snarks::zk_aux::AuxZkVerifier;
+
+    let mut rng = StdRng::seed_from_u64(314);
+    let mut replay = rng.clone();
+    let mut prover = AuxZkProver::<F, E, Sha512>::new(15, 4, 106, 0, &mut rng).unwrap();
+    let root = prover.aux_mask_root();
+    let mut verifier = AuxZkVerifier::<F, E, Sha512>::new(15, 4, 106, 0, root).unwrap();
+    let transcript = || {
+        let mut t = Transcript::<E>::new_classical_extension::<F>(&[38u8; 64]);
+        t.append_message(
+            b"HasteBoots Protocol-14 HVZK aux_mask root v1",
+            &(15u64, root),
+        );
+        t
+    };
+    let mut sender = transcript();
+    let mut receiver = transcript();
+    // A synthetic allocation policy for the test. Each masked vector enters
+    // the transcript before either side chooses the next slice length.
+    let length = |t: &mut Transcript<E>| {
+        let mut bytes = [0u8; 2];
+        t.get_challenge_bytes(b"test auxiliary prefix length", &mut bytes);
+        usize::from(u16::from_le_bytes(bytes) % 1024) + 1
+    };
+    let mut cursor = 0;
+    for _ in 0..8 {
+        let n = length(&mut sender);
+        assert_eq!(n, length(&mut receiver));
+        let slot = prover.blind_base_vec(&vec![F::one(); n]).unwrap();
+        let checked = verifier
+            .register_blinded_base_vec(slot.masked.clone())
+            .unwrap();
+        assert_eq!(slot.offset, cursor);
+        assert_eq!(checked.offset, cursor);
+        for &word in &slot.masked {
+            assert_eq!(word, F::random(&mut replay) + F::one());
+        }
+        sender.append_message(b"test masked prefix", &slot.masked);
+        receiver.append_message(b"test masked prefix", &checked.masked);
+        cursor += n;
+    }
+    let (offset, pad) = prover.alloc_ext().unwrap();
+    assert_eq!(offset, cursor);
+    assert_eq!(verifier.alloc_ext().unwrap(), cursor);
+    let expected: [F; 4] = std::array::from_fn(|_| F::random(&mut replay));
+    assert_eq!(pad.as_base_slice(), &expected);
+    assert_eq!(prover.alloc_base(0).unwrap().0, cursor + 4);
+    assert_eq!(verifier.alloc_base(0).unwrap(), cursor + 4);
+}
