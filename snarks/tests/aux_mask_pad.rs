@@ -99,15 +99,20 @@ fn aux_committed_quartic_pad_at_limit() {
 
 #[test]
 fn adaptive_aux_prefix_keeps_prover_and_verifier_in_sync() {
-    check_adaptive_prefix(1);
+    check_adaptive_prefix(&[1], &[0]);
 }
 
 #[test]
 fn adaptive_aux_prefix_with_four_grouped_witness_rows() {
-    check_adaptive_prefix(4);
+    check_adaptive_prefix(&[4], &[0, 1, 2, 3]);
 }
 
-fn check_adaptive_prefix(width: usize) {
+#[test]
+fn adaptive_aux_prefix_with_interleaved_groups() {
+    check_adaptive_prefix(&[1, 2, 2, 4], &[8, 2, 3, 0, 5, 4, 7, 1, 6]);
+}
+
+fn check_adaptive_prefix(groups: &[usize], order: &[usize]) {
     use algebra::{Goldilocks as F, GoldilocksExtension4 as E};
     use helper::classical_transcript::ClassicalTranscript;
     use pcs::utils::hash::{Hash, Shake256Hash};
@@ -118,6 +123,7 @@ fn check_adaptive_prefix(width: usize) {
     };
     use snarks::zk_aux::AuxZkVerifier;
 
+    let width = order.len();
     let mut rng = StdRng::seed_from_u64(314);
     let mut replay = rng.clone();
     let mut prover = AuxZkProver::<F, E, Shake256Hash>::new(15, 4, 106, 0, &mut rng).unwrap();
@@ -240,18 +246,26 @@ fn check_adaptive_prefix(width: usize) {
     // Continue the very same streams through the real shared proof.
     let params = whir::Parameters::<F, E>::new_zk(9, 4, 16, 0).unwrap();
     let n = 1 << params.num_vars;
-    let rows = (0..width)
-        .map(|_| (0..n).map(|_| F::random(&mut rng)).collect())
-        .collect();
-    let (comms, states) = whir::commit_group::<F, E, Shake256Hash>(&params, rows).unwrap();
-    let refs: Vec<_> = states.iter().collect();
+    let mut local = Vec::new();
+    for &arity in groups {
+        let rows = (0..arity)
+            .map(|_| (0..n).map(|_| F::random(&mut rng)).collect())
+            .collect();
+        let (_, group) = whir::commit_group::<F, E, Shake256Hash>(&params, rows).unwrap();
+        local.extend(group);
+    }
+    // Eta powers follow global order. Merkle leaves use local slot order.
+    let refs: Vec<_> = order.iter().map(|&i| &local[i]).collect();
+    // Singleton witness leaves and auxiliary leaves both use WHB1.
+    assert_ne!(state.context, refs[0].context);
+    let comms: Vec<_> = refs.iter().map(|s| s.commitment()).collect();
     let mut weights: Vec<_> = (0..n).map(|_| E::random(&mut rng)).collect();
-    if width == 4 {
+    if width > 1 {
         // Keep the masked claims independent of the random padding.
         weights[n / 2..].fill(E::zero());
     }
     let mut seeds = rng.clone();
-    let claims: Vec<_> = states
+    let claims: Vec<_> = refs
         .iter()
         .map(|s| E::dot_base(&weights, &s.evals))
         .collect();
@@ -311,28 +325,81 @@ fn check_adaptive_prefix(width: usize) {
     let (_, rebuilt_mask) =
         whir::commit_group::<F, E, Shake256Hash>(&params, mask_rows.clone()).unwrap();
     assert_eq!(rebuilt_mask[0].tree.root, mask.mask_tree_root);
-    assert!(states.iter().all(|s| s.tree.root == states[0].tree.root));
-    assert_eq!(proof.tree_roots, vec![states[0].tree.root; width]);
-    if width == 4 {
-        // Both sets of four rows use WHG1, including at the same address.
-        let block = 1 << params.folding_factors[0];
-        for group in [&states, &rebuilt_mask] {
-            let first = &group[0];
-            for i in [0, 7, 8, first.codeword.len() / block - 1] {
-                let mut frame = b"WHG1".to_vec();
-                frame.extend_from_slice(first.context.as_ref());
-                frame.extend_from_slice(&(i as u64).to_le_bytes());
-                frame.extend_from_slice(&((4 * block) as u64).to_le_bytes());
-                for st in group {
-                    let words = &st.codeword[i * block..(i + 1) * block];
-                    frame.extend_from_slice(F::FIXED_LE_BYTES.unwrap()(words));
-                }
-                let mut sponge = Shake256::default();
-                sponge.update(&frame);
-                let mut digest = [0; 64];
-                sponge.finalize_xof().read(&mut digest);
-                assert_eq!(first.tree.tree[i].as_ref(), &digest);
+    let block = 1 << params.folding_factors[0];
+    assert_eq!(proof.base_multiproofs.len(), groups.len());
+    assert_eq!(proof.base_blocks.len(), width);
+    assert!(!mask.mask_blocks.is_empty());
+    for (i, st) in refs.iter().enumerate() {
+        assert_eq!(proof.tree_roots[i], st.tree.root);
+        assert_eq!(proof.group_indices[i], st.group_index);
+        assert_eq!(proof.group_sizes[i], st.group_size);
+        assert_eq!(proof.base_blocks[i].len(), mask.mask_blocks.len());
+    }
+    let mut addresses = Vec::with_capacity(mask.mask_blocks.len());
+    for (j, opening) in mask.mask_blocks.iter().enumerate() {
+        let addr = refs[0]
+            .codeword
+            .chunks_exact(block)
+            .position(|v| v == proof.base_blocks[0][j])
+            .unwrap();
+        addresses.push(addr);
+        let range = addr * block..(addr + 1) * block;
+        for (st, opened) in refs.iter().zip(&proof.base_blocks) {
+            assert_eq!(opened[j], st.codeword[range.clone()]);
+        }
+        assert_eq!(opening.len(), 4 * block);
+        for (st, opened) in rebuilt_mask.iter().zip(opening.chunks_exact(block)) {
+            assert_eq!(opened, &st.codeword[range.clone()]);
+        }
+    }
+    assert!(addresses.windows(2).all(|pair| pair[0] < pair[1]));
+    // Each tree contributes one proof in first-seen order, even if the
+    // first encountered row has a nonzero local slot.
+    let mut seen = Vec::new();
+    for st in &refs {
+        if !seen.contains(&st.tree.root) {
+            let expected = st.tree.query_multi(&addresses);
+            assert_eq!(
+                proof.base_multiproofs[seen.len()].aux_hashes,
+                expected.aux_hashes
+            );
+            seen.push(st.tree.root);
+        }
+    }
+    assert_eq!(seen.len(), groups.len());
+    assert_eq!(
+        mask.mask_multiproof.aux_hashes,
+        rebuilt_mask[0].tree.query_multi(&addresses).aux_hashes
+    );
+    // Rebuild every tree's leaf bytes in local order at common addresses.
+    let mut rest = local.as_slice();
+    let mut trees = Vec::new();
+    for &arity in groups {
+        let (group, tail) = rest.split_at(arity);
+        rest = tail;
+        trees.push(group);
+    }
+    assert!(rest.is_empty());
+    trees.push(&rebuilt_mask);
+    for group in trees {
+        let first = &group[0];
+        for i in [0, 7, 8, first.codeword.len() / block - 1] {
+            let mut frame = if group.len() == 1 { b"WHB1" } else { b"WHG1" }.to_vec();
+            frame.extend_from_slice(first.context.as_ref());
+            if group.len() == 1 {
+                frame.extend_from_slice(&0u32.to_le_bytes());
             }
+            frame.extend_from_slice(&(i as u64).to_le_bytes());
+            frame.extend_from_slice(&((group.len() * block) as u64).to_le_bytes());
+            for st in group {
+                let words = &st.codeword[i * block..(i + 1) * block];
+                frame.extend_from_slice(F::FIXED_LE_BYTES.unwrap()(words));
+            }
+            let mut sponge = Shake256::default();
+            sponge.update(&frame);
+            let mut digest = [0; 64];
+            sponge.finalize_xof().read(&mut digest);
+            assert_eq!(first.tree.tree[i].as_ref(), &digest);
         }
     }
 
@@ -344,7 +411,7 @@ fn check_adaptive_prefix(width: usize) {
         .map(|i| {
             let words: [F; 4] = std::array::from_fn(|d| mask_rows[d][i]);
             let real_mask = E::from_base_slice(&words);
-            let mixed = states
+            let mixed = refs
                 .iter()
                 .rev()
                 .fold(E::zero(), |v, s| v * eta + E::from_base(s.evals[i]));
@@ -353,6 +420,31 @@ fn check_adaptive_prefix(width: usize) {
             coin
         })
         .collect();
+    // Recover each opened mask block using just the simulated codeword
+    // and the witness blocks disclosed at that same address.
+    let simulated_rows = (0..4)
+        .map(|d| {
+            simulated_mask
+                .iter()
+                .map(|z| z.as_base_slice()[d])
+                .collect()
+        })
+        .collect();
+    let (_, encoded) = whir::commit_group::<F, E, Shake256Hash>(&params, simulated_rows).unwrap();
+    for (j, &addr) in addresses.iter().enumerate() {
+        for lane in 0..block {
+            let words: [F; 4] = std::array::from_fn(|d| encoded[d].codeword[addr * block + lane]);
+            let mixed = proof
+                .base_blocks
+                .iter()
+                .rev()
+                .fold(E::zero(), |v, row| v * eta + E::from_base(row[j][lane]));
+            let recovered = E::from_base_slice(&words) - inv_factor * mixed;
+            for (d, &word) in recovered.as_base_slice().iter().enumerate() {
+                assert_eq!(word, mask.mask_blocks[j][d * block + lane]);
+            }
+        }
+    }
     // From here the simulation uses only the masked claims, eta, public
     // weights and the coupled coins. Compare the actual wire messages.
     let mut row: Vec<_> = simulated_mask.iter().map(|&z| mask_factor * z).collect();

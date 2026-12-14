@@ -4078,6 +4078,62 @@ same directory.
   at the first and last indices and across an eight-lane boundary,
   and replays the initial sumcheck with the fourth power of eta as
   the mask coefficient.
+* `LiftAuxMixed.lean.in` extends the adaptive auxiliary experiment
+  to a nonempty parsed layout with arbitrary witness group sizes,
+  a four-row mask and adaptive openings. `AuxMixed.gold` uses the
+  resolved tree order and local slots from `MaskedLayout`. After
+  computing fresh roots it checks the updated descriptors with
+  `MaskedRoots.acceptedRoots`. The public masked claims, weights,
+  eta prefix, sumcheck callbacks and later strategy can depend on
+  the leaf labels. The witness heads are chosen at the stopping
+  point of the auxiliary policy, before fresh witness suffixes.
+
+  `sender` proves that the combined table and masked claims suffice
+  to reproduce the prover's combined pad and initial sumcheck.
+  `completed` passes this view to the continuation for a completed
+  nonzero eta draw. Rejected roots, zero eta and unfinished draws
+  give false. A nonzero internal default makes the permutation
+  total on stopped paths. This convention neither resamples eta
+  nor modifies the Rust protocol. As in `AuxRounds`, a statement
+  about continuing at zero would need a separate zero-eta charge.
+
+  The continuation may read up to the configured initial query
+  budget of witness and mask blocks at common addresses. It may
+  also make `q` adaptive byte queries to the witness and mask
+  leaf oracle. The simulator uses zero witness heads, fresh
+  padding and a fresh extension table. It reconstructs disclosed
+  mask blocks from this table and the disclosed witness blocks.
+  The probability difference for either Boolean result is at most
+
+  ```text
+  p / |K| + ((g + 1) q + A g (g + 1)) / N
+  ```
+
+  Here `p` counts probes of the auxiliary leaf table, `g` counts
+  witness trees, `A` counts block addresses and `N` is the number
+  of possible single-row blocks. Each byte query costs at most
+  one guess per tree including the mask. The last term charges
+  coincident payloads at a common address. The four-row result
+  above retains a tighter collision bound for its special case.
+
+  `overlap` shows that a witness leaf can equal an auxiliary leaf
+  frame only for a singleton with the same context digest and
+  block width. `domains` constructs one lookup for both tables
+  when those conditions cannot all hold. The count itself samples
+  the auxiliary table separately. An overlapping singleton domain
+  needs a joint simulation. The fallback for bytes outside the
+  witness and mask table is fixed by the stage. Full session hiding
+  still requires connecting those reads, the Merkle computations
+  and all transcript callbacks to one SHAKE execution, including
+  later WHIR rounds and the Rust allocation and query schedule.
+
+  The adaptive Rust test interleaves nine global rows from trees
+  of sizes 1, 2, 2 and 4. It verifies the two leaf formats in local
+  order, checks one multiproof per tree in first-seen order and
+  replays the sumcheck in global order. For every opened address,
+  it checks all disclosed blocks against the codewords
+  and reconstructs the mask using the simulated table and the
+  witness blocks at that address.
 * Both `scripts/check-hasteboots-lift-budget` and
   `scripts/check-hasteboots-whir-check` in FormalProof4FHE use
   `GoldQuarticProof.lean.in`. They extract the same four wide
