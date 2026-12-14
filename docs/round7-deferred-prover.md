@@ -3912,9 +3912,52 @@ same directory.
   this way. It averages over the indexed leaf oracle, ideal tape
   and SHAKE world. The general `gold` theorem also allows plans
   depending on the world when they supply the replay evidence.
-  The indexed leaf table remains separate from the transcript
-  oracle in this result. Mapping the full Rust session to these
-  observations and covering the transcript after eta remain open.
+  This result samples the indexed leaf table separately from the
+  transcript oracle.
+* `LiftAuxOracle.lean.in` places the auxiliary commitment and the
+  transcript in one SHAKE world. For the calibrated auxiliary table
+  and a fixed context digest, `AuxOracle.gold` bounds the probability
+  of a completed zero eta by `(2L + q + 1) / |K|`. The theorem gives
+  the equivalent inequality on unnormalized counts and measures.
+  Its average ranges over the ideal private tape and a single oracle.
+  A plan sees all auxiliary leaf labels and can consume consecutive
+  private slices, read up to 106 blocks, make `q` explicit leaf
+  probes and finish with a causal machine prefix of `L` commands.
+  The prefix can select the eta request and additive shift from its
+  complete history. An aborted plan contributes zero.
+
+  The extra `L` accounts for possible overlap between the machine's
+  input strings and leaf frames. `walked` reserves one probe per
+  command, even for a start, a repeated input or a non-leaf read.
+  `stream_eq` handles arbitrary offsets. A read crossing position
+  64 gets its first bytes from the same digest as the commitment and
+  the rest from the original stream. The earlier `L` term still
+  covers guesses of the eventual eta input.
+
+  `address_width` derives the index bound from the domain size.
+  `distinct` uses the fixed-width `WHB1` encoding and the canonical
+  four-word payload. The 120-byte leaf frame cannot be an eta
+  input because the mask frame alone is longer. `resample` factors
+  the finite collection of leaf bytes out of the product law and
+  retains all coordinates outside it. The simulator's spare column
+  uses coordinates inaccessible to shared SHAKE operations.
+  Recording the leaf labels for the conditioning argument adds no
+  eta exposure. This is a proof construction and requires no extra
+  Rust queries.
+
+  The adaptive Rust test uses `Shake256Hash` for both commitments.
+  It reconstructs the auxiliary root and compares the first leaf,
+  lanes 7 and 8 and the last leaf against scalar hashing and SHAKE
+  output read in fragments. The fixed-offset test retains SHA-512.
+  The source audit checks changes to the scalar and eight-lane
+  SHAKE dispatch. We assume concrete hash security and that the
+  seeded RNG and field sampler produce private draws computationally
+  indistinguishable from the ideal tape for this session.
+
+  The bound concerns the auxiliary pad and one batching challenge.
+  A full session proof still requires mapping the Rust schedule and
+  other commitments to the modeled operations and proving hiding
+  for the transcript after eta.
 * Both `scripts/check-hasteboots-lift-budget` and
   `scripts/check-hasteboots-whir-check` in FormalProof4FHE use
   `GoldQuarticProof.lean.in`. They extract the same four wide

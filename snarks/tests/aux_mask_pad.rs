@@ -83,15 +83,64 @@ fn aux_committed_quartic_pad_at_limit() {
 fn adaptive_aux_prefix_keeps_prover_and_verifier_in_sync() {
     use algebra::{Goldilocks as F, GoldilocksExtension4 as E};
     use helper::classical_transcript::ClassicalTranscript;
+    use pcs::utils::hash::{Hash, Shake256Hash};
     use rand::{SeedableRng, rngs::StdRng};
-    use sha2::Sha512;
+    use sha3::{
+        Shake256,
+        digest::{ExtendableOutput, Update, XofReader},
+    };
     use snarks::zk_aux::AuxZkVerifier;
 
     let mut rng = StdRng::seed_from_u64(314);
     let mut replay = rng.clone();
-    let mut prover = AuxZkProver::<F, E, Sha512>::new(15, 4, 106, 0, &mut rng).unwrap();
+    let mut prover = AuxZkProver::<F, E, Shake256Hash>::new(15, 4, 106, 0, &mut rng).unwrap();
     let root = prover.aux_mask_root();
-    let mut verifier = AuxZkVerifier::<F, E, Sha512>::new(15, 4, 106, 0, root).unwrap();
+
+    // Reconstruct the calibrated auxiliary commitment independently of the
+    // allocator. Cover both sides of an eight-lane boundary and the final leaf.
+    let mut source = replay.clone();
+    let mut table: Vec<_> = (0..32768).map(|_| F::random(&mut source)).collect();
+    table[32264..32268].fill(F::zero());
+    let (rebuilt, state) = whir::commit::<F, E, Shake256Hash>(prover.params(), table).unwrap();
+    assert_eq!(root, rebuilt.root);
+    assert_eq!(prover.params().folding_factors[0], 2);
+    for i in [0, 7, 8, state.codeword.len() / 4 - 1] {
+        let block = &state.codeword[4 * i..4 * i + 4];
+        let mut frame = Vec::with_capacity(120);
+        frame.extend_from_slice(b"WHB1");
+        frame.extend_from_slice(state.context.as_ref());
+        frame.extend_from_slice(&0u32.to_le_bytes());
+        frame.extend_from_slice(&(i as u64).to_le_bytes());
+        frame.extend_from_slice(&4u64.to_le_bytes());
+        frame.extend_from_slice(F::FIXED_LE_BYTES.unwrap()(block));
+        assert_eq!(frame.len(), 120);
+        assert_eq!(
+            frame,
+            bincode::serde::encode_to_vec(
+                &(b"WHB1", state.context, 0u32, i as u64, block),
+                bincode::config::standard().with_fixed_int_encoding(),
+            )
+            .unwrap()
+        );
+
+        let mut scalar = <Shake256Hash as Hash>::new();
+        scalar.update_hash_value(&frame);
+        let leaf = state.tree.tree[i];
+        assert_eq!(scalar.output_reset(), leaf);
+        let mut sponge = Shake256::default();
+        sponge.update(&frame);
+        let mut stream = sponge.clone().finalize_xof();
+        let mut bytes = [0u8; 137];
+        stream.read(&mut bytes[..13]);
+        stream.read(&mut bytes[13..61]);
+        // This read begins inside the leaf digest and continues past it.
+        stream.read(&mut bytes[61..]);
+        assert_eq!(&bytes[..64], leaf.as_ref());
+        let mut restarted = [0u8; 137];
+        sponge.finalize_xof().read(&mut restarted);
+        assert_eq!(bytes, restarted);
+    }
+    let mut verifier = AuxZkVerifier::<F, E, Shake256Hash>::new(15, 4, 106, 0, root).unwrap();
     let transcript = || {
         let mut t = Transcript::<E>::new_classical_extension::<F>(&[38u8; 64]);
         t.append_message(
@@ -161,11 +210,11 @@ fn adaptive_aux_prefix_keeps_prover_and_verifier_in_sync() {
     let params = whir::Parameters::<F, E>::new_zk(9, 4, 16, 0).unwrap();
     let n = 1 << params.num_vars;
     let row = (0..n).map(|_| F::random(&mut rng)).collect();
-    let (comm, state) = whir::commit::<F, E, Sha512>(&params, row).unwrap();
+    let (comm, state) = whir::commit::<F, E, Shake256Hash>(&params, row).unwrap();
     let weights = vec![E::one(); n];
     let claim = E::dot_base(&weights, &state.evals);
     let masked = vec![claim + witness_pad];
-    let (proof, eta, sigma) = whir::prove_shared_multi_root_zk_blinded::<F, E, Sha512, _>(
+    let (proof, eta, sigma) = whir::prove_shared_multi_root_zk_blinded::<F, E, Shake256Hash, _>(
         &params,
         &mut sender,
         &[&state],
@@ -181,7 +230,7 @@ fn adaptive_aux_prefix_keeps_prover_and_verifier_in_sync() {
         .append_message(
             b"WHIR shared multi-root instance v2",
             &(
-                params.context::<Sha512>(),
+                params.context::<Shake256Hash>(),
                 vec![comm.root],
                 &proof.tree_roots,
                 &proof.group_indices,
@@ -202,7 +251,7 @@ fn adaptive_aux_prefix_keeps_prover_and_verifier_in_sync() {
         .challenge_extension::<F, E>(b"WHIR shared multi-root eta v1", 1)
         .unwrap();
     assert_eq!(eta, scalar[0]);
-    let checked = whir::verify_shared_multi_root_zk_blinded::<F, E, Sha512, _>(
+    let checked = whir::verify_shared_multi_root_zk_blinded::<F, E, Shake256Hash, _>(
         &params,
         &mut receiver,
         &[comm],
