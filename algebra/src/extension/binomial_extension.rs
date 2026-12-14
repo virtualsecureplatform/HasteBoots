@@ -29,6 +29,13 @@ pub struct BinomialExtensionField<F, const D: usize> {
     pub(crate) value: [F; D],
 }
 
+#[inline]
+fn copy_extension<F: Copy, const D: usize>(bs: &[F]) -> BinomialExtensionField<F, D> {
+    BinomialExtensionField {
+        value: bs.try_into().expect("slice has wrong length"),
+    }
+}
+
 // Draw in basis order, sharing one stateful source across all coordinates.
 #[inline]
 fn draw_extension<F: Copy, const D: usize, S: FnMut() -> F>(
@@ -145,9 +152,7 @@ impl<F: Field + BinomialExtensionParameters<D> + Packable, const D: usize> Abstr
 
     #[inline]
     fn from_base_slice(bs: &[F]) -> Self {
-        Self {
-            value: bs.to_vec().try_into().expect("slice has wrong length"),
-        }
+        copy_extension(bs)
     }
 
     #[inline]

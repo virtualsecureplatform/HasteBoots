@@ -47,3 +47,14 @@ fn babybear_existing_montgomery_encoding_is_unchanged() {
         assert_eq!(wire(&value), wire(&value.canonicalized()));
     }
 }
+
+#[test]
+fn extension_slice_requires_exact_width_and_preserves_lazy_words() {
+    type E = GoldilocksExtension3;
+    let xs = [0, 1, 2, 3].map(|i| Goldilocks::new(Goldilocks::MODULUS_VALUE + i));
+    for width in [0, 2, 4] {
+        assert!(std::panic::catch_unwind(|| E::from_base_slice(&xs[..width])).is_err());
+    }
+    let value = E::from_base_slice(&xs[..3]);
+    assert_eq!(wire(&value.as_base_slice()), wire(&xs[..3].to_vec()));
+}
