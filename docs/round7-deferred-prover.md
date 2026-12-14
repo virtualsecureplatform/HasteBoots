@@ -3821,6 +3821,40 @@ same directory.
   this model, and proving hiding for the remaining transcript.
   Concrete RNG and hash security and the underlying extraction
   guarantees remain assumptions.
+* `LiftAuxPad.lean.in` handles the fact that the prover commits the
+  auxiliary table before it allocates the mask claim pad. For a fixed
+  successful four-word reservation in the calibrated 32,768-word
+  table, `AuxPad.gold` bounds the probability that an observer can
+  include the pad in a list of at most `L` guesses. The observer sees
+  the Merkle view and can interleave up to 106 adaptive block reads
+  with `q` public leaf hash probes. The bound is
+  `L / |K| + q / |B|`, where a block `B` contains four base elements.
+  Here `|B| = |K|`. The list can depend on all the replies.
+
+  `allocated` derives the range and final cursor from the translated
+  `reserve_aux` call. `reindex` splits the ideal uniform table into
+  the words before the reservation, one quartic pad, the remaining
+  words below the tail and 488 random tail words. This bijection
+  accounts for the four draws overwritten with zeros at offset 32,264.
+  `previous` preserves all earlier words and `slice` recovers the pad
+  in the extension basis. The bound holds for every fixed choice of
+  the other words below the tail. The simulator uses the tail to
+  hide the head and pays for guesses of unopened leaf contents.
+
+  `earlier_exact` specializes the terminal test to a previous read of
+  the eta input for the pad plus a shift. The shift, request and log
+  can depend on the observed view. Each distinct previously read input
+  contributes at most one guess. This result covers the auxiliary
+  tree in the indexed ideal leaf model. Applying it to a full session
+  requires justifying the reservation position and representing
+  earlier transcript activity, including other trees sharing the hash,
+  as allowed observations. The guess bound alone does not prove
+  conditional uniformity after arbitrary transcript leakage.
+
+  `snarks/tests/aux_mask_pad.rs` reproduces the upfront commitment,
+  checks the last usable reservation and verifies the shared opening
+  with the resulting pad. The audit checks the auxiliary constructor,
+  returned slice, prover callbacks and plain opening path for changes.
 * Both `scripts/check-hasteboots-lift-budget` and
   `scripts/check-hasteboots-whir-check` in FormalProof4FHE use
   `GoldQuarticProof.lean.in`. They extract the same four wide
