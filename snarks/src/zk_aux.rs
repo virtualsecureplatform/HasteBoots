@@ -68,6 +68,49 @@ fn borrow_aux<'a, F>(
     }
 }
 
+fn own_aux<F: Copy>(
+    xs: &[F],
+    cursor: &mut usize,
+    len: usize,
+    limit: usize,
+) -> Result<(usize, Vec<F>), AuxCursorError> {
+    match borrow_aux(xs, cursor, len, limit) {
+        Ok((off, slice)) => Ok((off, slice.to_vec())),
+        Err(e) => Err(e),
+    }
+}
+
+fn aux_alloc_error(e: AuxCursorError, limit: usize, m_pad: usize) -> Error {
+    match e {
+        AuxCursorError::Overflow => err("aux_mask cursor overflow"),
+        AuxCursorError::Capacity(end) => err(format!(
+            "aux_mask capacity exceeded: need {end} > usable_limit {limit} (m_pad={m_pad})"
+        )),
+    }
+}
+
+#[test]
+fn owned_aux_preserves_interval_and_cursor() {
+    let mut xs = [7, 11, 13, 17, 19];
+    let mut cursor = 1;
+    let Ok((off, words)) = own_aux(&xs, &mut cursor, 3, 4) else {
+        panic!("valid interval rejected");
+    };
+    xs.fill(0);
+    assert_eq!((off, cursor), (1, 4));
+    assert_eq!(words, [11, 13, 17]);
+    assert!(matches!(own_aux(&xs, &mut cursor, 0, 4), Ok((4, v)) if v.is_empty()));
+    assert!(matches!(
+        own_aux(&xs, &mut cursor, 1, 4),
+        Err(AuxCursorError::Capacity(5))
+    ));
+    assert!(matches!(
+        own_aux(&xs, &mut cursor, usize::MAX, 4),
+        Err(AuxCursorError::Overflow)
+    ));
+    assert_eq!(cursor, 4);
+}
+
 #[test]
 fn aux_cursor_boundaries() {
     let mut cursor = 32260;
@@ -614,18 +657,14 @@ where
     fn alloc_slice(&mut self, len: usize) -> Result<(usize, &[F]), Error> {
         let limit = self.usable_limit;
         let m_pad = self.m_pad;
-        borrow_aux(&self.aux_state.evals, &mut self.cursor, len, limit).map_err(|e| match e {
-            AuxCursorError::Overflow => err("aux_mask cursor overflow"),
-            AuxCursorError::Capacity(end) => err(format!(
-                "aux_mask capacity exceeded: need {end} > usable_limit {limit} (m_pad={m_pad})"
-            )),
-        })
+        borrow_aux(&self.aux_state.evals, &mut self.cursor, len, limit)
+            .map_err(|e| aux_alloc_error(e, limit, m_pad))
     }
 
     /// Allocate `len` consecutive uniform base-field elements from `aux_mask`.
     pub fn alloc_base(&mut self, len: usize) -> Result<(usize, Vec<F>), Error> {
-        let (off, slice) = self.alloc_slice(len)?;
-        Ok((off, slice.to_vec()))
+        own_aux(&self.aux_state.evals, &mut self.cursor, len, self.usable_limit)
+            .map_err(|e| aux_alloc_error(e, self.usable_limit, self.m_pad))
     }
 
     /// Allocate one uniform extension-field element (`EF::D` base elements) from `aux_mask`.
