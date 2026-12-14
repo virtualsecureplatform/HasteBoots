@@ -3263,9 +3263,25 @@ same directory.
   `independent` proves field equality across modeled serial and
   parallel schedules and initial scratch contents. The wrapper
   still supplies the buffer shapes. The correspondence between the
-  model and the pinned iterator and Rayon sources, the binding of
-  coordinate operations and batched query accumulation remain
-  review boundaries.
+  model and the pinned iterator and Rayon sources and the binding
+  of coordinate operations remain review boundaries.
+* `LiftQueryBatch.lean.in` models the active slices of
+  `build_batched_weights_for` before lane padding. Given one seed
+  row per query, `build_exact` proves that the decoded output equals
+  the sum of independent full expansions. This covers empty and
+  singleton batches, distinct suffixes and fully shared queries.
+  The proof computes the shared length by taking the minimum of
+  zipped matching runs over decoded matrices. It derives the shape
+  of each suffix and prefix from the full sequence of active slices.
+  `execute_exact` composes the verified extension dispatches in
+  reverse query order. `add_exact` covers coordinate-wise addition
+  of equal-length buffers. Linearity lets the common prefix run once
+  on their sum. The model assumes square matrices, correctly sized
+  active slices, a positive width and a final length that fits in
+  `usize`. The pinned Rust wrapper still supplies the query/value
+  pairing, gamma powers, total claim, buffer slicing and swaps,
+  matrix equality and final padding. The proof models these loops
+  around the extracted row operations.
 
 Run `cargo test --locked -p pcs --lib whir::tests` in HasteBoots to
 compare the Rust paths on all four coordinates and check the adjoint
@@ -3276,6 +3292,10 @@ The extension-row regression compares scalar, dense, mixed and
 all-zero pairs against direct multiplication on both sides of the
 1024- and 2048-cell cutoffs, including odd counts immediately above
 each cutoff. It also covers empty buffers.
+The batched regression checks every shared length for six matrices,
+including a final query that shortens the prefix. It compares the
+weights and claim with independent dense expansions using a single
+sequence of gamma powers across queries.
 The scratch regression checks the degree-three and degree-four
 extensions with lazy words and a distinct rotation per coordinate.
 Run `cargo test --locked -p algebra --lib goldilocks_ntt` to check

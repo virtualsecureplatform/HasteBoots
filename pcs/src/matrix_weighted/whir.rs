@@ -6162,6 +6162,62 @@ mod tests {
     }
 
     #[test]
+    fn batched_weights_match_independent_dense_queries_at_every_prefix() {
+        use algebra::GoldilocksExtension4 as E;
+        use num_traits::{One, Zero};
+
+        let (logical, w) = (6usize, 4usize);
+        let params = Parameters::<F, E>::new(logical, w, 4, 32).unwrap();
+        let gamma = E::from_base_fn(|d| F::new(17 + 71 * d as u64));
+        let first: Vec<_> = (0..logical).map(|i| random_pair(w, i as u64 + 70)).collect();
+        let total = logical + w.ilog2() as usize;
+        for prefix in 0..=logical {
+            let mut other = first.clone();
+            for (i, pair) in other[prefix..].iter_mut().enumerate() {
+                *pair = random_pair(w, 101 + i as u64);
+            }
+            // The last query can shorten the prefix found for the first two.
+            let batch = [first.as_slice(), first.as_slice(), other.as_slice()];
+            for count in [0, 1, 3] {
+                let queries = &batch[..count];
+                let values: Vec<Vec<_>> = (0..count)
+                    .map(|i| (0..w).map(|j| F::new((1 + i * w + j) as u64)).collect())
+                    .collect();
+                let mut expected = vec![E::zero(); 1 << total];
+                let mut claim = E::zero();
+                let mut power = E::one();
+                for (query, value) in queries.iter().zip(&values) {
+                    let mut rows = Vec::new();
+                    for &v in value {
+                        rows.push(power);
+                        claim += power * v;
+                        power *= gamma;
+                    }
+                    for pair in query.iter().rev() {
+                        let mut next = Vec::with_capacity(2 * rows.len());
+                        for row in rows.chunks_exact(w) {
+                            for m in [&pair.zero, &pair.one] {
+                                for j in 0..w {
+                                    next.push((0..w).fold(E::zero(), |sum, i| {
+                                        sum + row[i] * m.values()[i * w + j]
+                                    }));
+                                }
+                            }
+                        }
+                        rows = next;
+                    }
+                    assert_eq!(rows.len(), expected.len());
+                    for (dst, v) in expected.iter_mut().zip(rows) {
+                        *dst += v;
+                    }
+                }
+                let result = params.build_batched_weights_for(logical, total, queries, &values, gamma);
+                assert_eq!(result, (expected, claim), "prefix={prefix}, count={count}");
+            }
+        }
+    }
+
+    #[test]
     fn final_cube_matches_materialized_weights_at_every_split() {
         use algebra::{Goldilocks as F, GoldilocksExtension4 as E};
         use num_traits::Zero;
