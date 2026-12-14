@@ -180,6 +180,112 @@ fn distinct_blocks(bytes: &[u8], blocks: usize) -> Vec<usize> {
         .collect()
 }
 
+#[cfg(feature = "transcript-audit")]
+#[derive(Debug, PartialEq)]
+struct AuxDraw {
+    tag: &'static [u8],
+    input: Vec<u8>,
+    bytes: Vec<u8>,
+}
+
+#[cfg(feature = "transcript-audit")]
+impl AuxDraw {
+    fn requests() -> Vec<(&'static [u8], Vec<u8>)> {
+        use algebra::Goldilocks as F;
+        let tags: &[&[u8]] = &[
+            b"AuxZkBatch gamma_lin v1",
+            b"AuxZkBatch gate zerocheck r",
+            b"AuxZkBatch gate zerocheck rho",
+            b"AuxZkBatch gate sc z",
+            b"AuxZkBatch root fold gamma v1",
+            b"AuxZkBatch stage beta v1",
+            b"WHIR shared multi-root eta v1",
+        ];
+        tags.iter()
+            .map(|&tag| {
+                let mut request = vec![4];
+                request.extend_from_slice(&(tag.len() as u64).to_le_bytes());
+                request.extend_from_slice(tag);
+                request.extend_from_slice(&24u64.to_le_bytes());
+                request.extend_from_slice(&(F::MODULUS_VALUE as u128).to_le_bytes());
+                request.extend_from_slice(&4u64.to_le_bytes());
+                (tag, request)
+            })
+            .collect()
+    }
+
+    fn record(
+        log: &mut Vec<Self>,
+        requests: &[(&'static [u8], Vec<u8>)],
+        input: &[u8],
+        offset: u128,
+        bytes: &[u8],
+    ) {
+        for (tag, request) in requests {
+            if input.ends_with(request) {
+                if offset == 0 {
+                    log.push(Self {
+                        tag,
+                        input: input.to_vec(),
+                        bytes: vec![],
+                    });
+                }
+                let draw = log.last_mut().unwrap();
+                assert_eq!(draw.input, input);
+                assert_eq!(draw.bytes.len() as u128, offset);
+                assert_eq!(bytes.len(), 8);
+                draw.bytes.extend_from_slice(bytes);
+                return;
+            }
+        }
+    }
+
+    fn decode(&self) -> algebra::GoldilocksExtension4 {
+        use sha3::{
+            Shake256,
+            digest::{ExtendableOutput, Update, XofReader},
+        };
+        let mut sponge = Shake256::default();
+        sponge.update(&self.input);
+        let mut expected = vec![0; self.bytes.len()];
+        sponge.finalize_xof().read(&mut expected);
+        assert_eq!(self.bytes, expected);
+        Self::coefficients(&expected)
+    }
+
+    fn coefficients(bytes: &[u8]) -> algebra::GoldilocksExtension4 {
+        use algebra::{Goldilocks as F, GoldilocksExtension4 as E};
+        assert_eq!(bytes.len() % 8, 0);
+        let mut accepted = Vec::new();
+        for word in bytes.chunks_exact(8) {
+            assert!(
+                accepted.len() < 4,
+                "reader continued past the fourth coefficient"
+            );
+            let value = u64::from_le_bytes(word.try_into().unwrap());
+            if value < F::MODULUS_VALUE {
+                accepted.push(F::new(value));
+            }
+        }
+        assert_eq!(accepted.len(), 4);
+        E::from_base_slice(&accepted)
+    }
+}
+
+#[cfg(feature = "transcript-audit")]
+#[test]
+fn auxiliary_draw_decoder_skips_noncanonical_candidates() {
+    use algebra::{Goldilocks as F, GoldilocksExtension4 as E};
+    let p = F::MODULUS_VALUE;
+    let words = [p, 0, p - 1, u64::MAX, 1, p + 1, 2];
+    let bytes = words
+        .into_iter()
+        .flat_map(u64::to_le_bytes)
+        .collect::<Vec<_>>();
+    let expected = E::from_base_slice(&[F::zero(), -F::one(), F::one(), F::new(2)]);
+    assert_eq!(AuxDraw::coefficients(&bytes), expected);
+}
+
 fn check_adaptive_prefix(groups: &[usize], order: &[usize], shared_context: bool) {
     use algebra::{Goldilocks as F, GoldilocksExtension4 as E};
     use helper::classical_transcript::ClassicalTranscript;
@@ -740,12 +846,17 @@ fn check_adaptive_prefix(groups: &[usize], order: &[usize], shared_context: bool
     #[cfg(feature = "transcript-audit")]
     let draws = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
     #[cfg(feature = "transcript-audit")]
+    let fields = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    #[cfg(feature = "transcript-audit")]
     let audit = {
         let draws = draws.clone();
+        let fields = fields.clone();
+        let requests = AuxDraw::requests();
         helper::classical_transcript::audit::observe_with_output_chunks(
             |_| {},
             |_| {},
             move |input, offset, bytes| {
+                AuxDraw::record(&mut fields.lock().unwrap(), &requests, input, offset, bytes);
                 // Match the entire trailing challenge request frame.
                 let label = b"WHIR coset queries v1";
                 let mut frame = vec![2];
@@ -833,7 +944,7 @@ fn check_adaptive_prefix(groups: &[usize], order: &[usize], shared_context: bool
             }
         }
     }
-    check_cross_evaluations(
+    let _challenges = check_cross_evaluations(
         parent(),
         pos,
         shared_context,
@@ -841,6 +952,17 @@ fn check_adaptive_prefix(groups: &[usize], order: &[usize], shared_context: bool
         [&state, &other_trees[0], &other_trees[1], &other_trees[2]],
         &batch,
     );
+    #[cfg(feature = "transcript-audit")]
+    {
+        let log = fields.lock().unwrap();
+        assert_eq!(log.len(), 2 * _challenges.len());
+        let (prover, verifier) = log.split_at(_challenges.len());
+        assert_eq!(prover, verifier);
+        for (draw, (tag, challenge)) in prover.iter().zip(_challenges) {
+            assert_eq!(draw.tag, tag);
+            assert_eq!(draw.decode(), challenge);
+        }
+    }
     batch.shared_proof.base_blocks[0][0][0] += F::one();
     assert!(replayed.verify(&mut parent(), &batch).is_err());
 }
@@ -858,7 +980,7 @@ fn check_cross_evaluations(
         algebra::GoldilocksExtension4,
         pcs::utils::hash::Digest512,
     >,
-) {
+) -> Vec<(&'static [u8], algebra::GoldilocksExtension4)> {
     use algebra::{Goldilocks as F, GoldilocksExtension4 as E};
     let roots = tables.map(|st| st.bound_root);
     let first = usize::from(user_gate);
@@ -1082,4 +1204,16 @@ fn check_cross_evaluations(
         .rev()
         .fold(mask.mask_claim, |a, &v| a * eta + v);
     assert_eq!(proof.initial_sumcheck[0].boolean_sum(), target);
+    let mut challenges: Vec<(&'static [u8], E)> = vec![(b"AuxZkBatch gamma_lin v1", linear)];
+    for x in r {
+        challenges.push((b"AuxZkBatch gate zerocheck r", x));
+    }
+    challenges.push((b"AuxZkBatch gate zerocheck rho", rho));
+    for x in z {
+        challenges.push((b"AuxZkBatch gate sc z", x));
+    }
+    challenges.push((b"AuxZkBatch root fold gamma v1", gamma));
+    challenges.push((b"AuxZkBatch stage beta v1", beta));
+    challenges.push((b"WHIR shared multi-root eta v1", eta));
+    challenges
 }
