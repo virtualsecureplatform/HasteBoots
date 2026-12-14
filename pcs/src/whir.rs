@@ -10157,6 +10157,67 @@ mod tests {
     }
 
     #[test]
+    fn blinded_mixed_groups_preserve_global_rows_and_local_slots() {
+        use rand::{SeedableRng, rngs::StdRng};
+
+        let params = Parameters::<F, E4>::new_zk(9, 4, 16, 0).unwrap();
+        let n = 1 << params.num_vars;
+        let mut src = StdRng::seed_from_u64(308);
+        let mut states = Vec::new();
+        for arity in [1, 2, 2, 4] {
+            let rows = (0..arity)
+                .map(|_| (0..n).map(|_| F::random(&mut src)).collect())
+                .collect();
+            let (_, group) = commit_group::<F, E4, Sha512>(&params, rows).unwrap();
+            states.extend(group);
+        }
+        // Challenge powers follow this order. Leaf serialization follows local slot order.
+        let refs: Vec<_> = [8, 2, 3, 0, 5, 4, 7, 1, 6].iter().map(|&i| &states[i]).collect();
+        let comms: Vec<_> = refs.iter().map(|s| s.commitment()).collect();
+        let weights = vec![E4::one(); n];
+        let claims: Vec<_> = refs.iter().map(|s| E4::dot_base(&weights, &s.evals)).collect();
+        let pads: Vec<_> = refs.iter().map(|_| E4::random(&mut src)).collect();
+        let masked: Vec<_> = claims.iter().zip(&pads).map(|(&c, &p)| c + p).collect();
+        let pad = E4::random(&mut src);
+        let mut rng = StdRng::seed_from_u64(309);
+        let mut prover = Transcript::<E4>::new_direct_extension::<F>();
+        let (proof, eta, offset) = prove_shared_multi_root_zk_blinded::<F, E4, Sha512, _>(
+            &params, &mut prover, &refs, weights, &claims, &masked, &pads, pad, &mut rng,
+        )
+        .unwrap();
+        assert_eq!(proof.group_sizes, [4, 2, 2, 1, 4, 2, 4, 2, 4]);
+        assert_eq!(proof.group_indices, [3, 1, 0, 0, 0, 1, 2, 0, 1]);
+        let groups = resolve_lift_groups(&proof.tree_roots, &proof.group_indices, &proof.group_sizes)
+            .unwrap();
+        assert_eq!(groups, vec![
+            (states[5].tree.root, vec![4, 8, 6, 0]),
+            (states[1].tree.root, vec![7, 1]),
+            (states[3].tree.root, vec![2, 5]),
+            (states[0].tree.root, vec![3]),
+        ]);
+        assert_eq!(proof.base_multiproofs.len(), 4);
+        assert_eq!(proof.base_blocks.len(), refs.len());
+        assert_eq!(offset, pads.iter().rev().fold(pad, |sum, &p| sum * eta + p));
+        let width = 1 << params.folding_factors[0];
+        let mask = proof.zk_mask.as_ref().unwrap();
+        assert!(!mask.mask_blocks.is_empty());
+        for (j, block) in proof.base_blocks[0].iter().enumerate() {
+            let addr = refs[0].codeword.chunks_exact(width).position(|x| x == block).unwrap();
+            for (s, openings) in refs.iter().zip(&proof.base_blocks) {
+                assert_eq!(openings.len(), mask.mask_blocks.len());
+                assert_eq!(openings[j], s.codeword[addr * width..(addr + 1) * width]);
+            }
+        }
+        let mut verifier = Transcript::<E4>::new_direct_extension::<F>();
+        let checked = verify_shared_multi_root_zk_blinded::<F, E4, Sha512, _>(
+            &params, &mut verifier, &comms, &masked, offset, &proof,
+            |_| Ok(vec![E4::one(); 1 << params.final_vars]),
+        )
+        .unwrap();
+        assert_eq!(checked, eta);
+    }
+
+    #[test]
     fn blinded_mask_and_group_share_exactly_one_leaf() {
         use rand::{SeedableRng, rngs::StdRng};
 

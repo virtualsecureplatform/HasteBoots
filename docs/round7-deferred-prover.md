@@ -3715,8 +3715,50 @@ same directory.
   `X^b - 1` to one witness polynomial so only the first leaf matches.
   It checks the leaf digests, distinct roots and blinded verification.
   This exercises collision handling outside the independent sampling
-  model. Multiple witness groups and transcript freshness still need
-  separate arguments.
+  model.
+
+* `LiftMaskedGroups.lean.in` covers multiple witness groups of
+  arbitrary positive sizes, including repeated sizes, singleton
+  commitments and groups with the same shape as the mask. It fixes
+  the context and group layout. A group's ordered list of global
+  row indices determines its leaf bytes. Different groups must use
+  disjoint rows. The observer sees all leaf labels, the wire mask
+  claim, challenge and combined table. It can interleave joint
+  openings with arbitrary byte queries to one shared oracle.
+
+  With `g` witness groups, `q` queries, `A` addresses and block width
+  `b`, `MaskedGroups.gold` bounds the difference in acceptance
+  probability by
+  `((g+1)*q + A*g*(g+1)) / |K|^b + Pr[eta = 0]`.
+  The challenge term is averaged over independent simulated labels
+  and the wire mask claim. `shifted` evaluates it for a fresh uniform
+  additive shift. The single-group bounds above are tighter.
+
+  `address` shows that equal frames imply equal 64-bit addresses.
+  For each address and ordered witness/tree pair, `thin` fixes all
+  witness rows except the first row of the selected group. A match
+  determines that row's block. `collisions` sums this cost before
+  exchanging the public oracle entries with independent labels.
+  This deliberately overcounts impossible and duplicate pairs.
+  `compile_eq` handles one byte query with at most one probe per
+  tree. A probe checks the entire frame, including the other rows.
+
+* `LiftMaskedLayout.lean.in` derives the layout from fixed table
+  descriptors accepted by `WhirTableWire.parse` with one row per
+  table. The first occurrence of a tree key determines its position
+  in the multiproof list. `lookup` proves that selecting a group and
+  slot returns a table with that key and slot. `cover` proves that
+  every global table appears. `MaskedLayout.gold` applies the mixed
+  group bound directly to the resulting layout.
+
+  The Rust test `blinded_mixed_groups_preserve_global_rows_and_local_slots`
+  interleaves nine rows from groups of sizes one, two, two and four.
+  It checks the resolver's group and slot order, multiproof count,
+  opened blocks, blinded offset and verification. The proof fixes
+  the descriptor layout before sampling the oracle. Relating that
+  layout to Rust's resolution of actual sampled roots, establishing
+  transcript freshness and composing the full transcript remain
+  separate work.
 * Both `scripts/check-hasteboots-lift-budget` and
   `scripts/check-hasteboots-whir-check` in FormalProof4FHE use
   `GoldQuarticProof.lean.in`. They extract the same four wide
