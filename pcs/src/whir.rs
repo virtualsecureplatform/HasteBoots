@@ -10442,6 +10442,39 @@ mod tests {
     }
 
     #[test]
+    fn staged_fft_prefix_and_chunk_boundaries() {
+        // Exercise the base case, the serial cutoff, and both parallel schedules.
+        // A prefix just past half forces the first dense butterfly.
+        for (bits, active, stages) in [
+            (5, 17, 4),
+            (6, 64, 4),
+            (7, 64, 4),
+            (7, 65, 4),
+            (8, 0, 2),
+            (8, 63, 2),
+            (12, 512, 3),
+            (12, 513, 3),
+            (14, 2047, 3),
+            (14, 2048, 3),
+            (14, 2049, 3),
+            (16, 8193, 4),
+            (16, 65536, 4),
+        ] {
+            let params = Parameters::<F, E4>::new(bits - 1, 2, 16).unwrap();
+            let n = params.domain_len(0);
+            let coeffs: Vec<F> = (0..active)
+                .map(|i| F::new((i as u64 * 37 + 13) % 997))
+                .collect();
+            let expected = fft_bit_reversed_base(&coeffs, n, params.domain_root);
+            let actual = fft_bit_reversed_ntt_staged(&coeffs, n, params.domain_root, stages);
+            assert_eq!(
+                actual, expected,
+                "bits={bits}, active={active}, stages={stages}"
+            );
+        }
+    }
+
+    #[test]
     fn whir_concrete_ntt_matches_reference_dif_fft() {
         for &(m0, blowup) in &[(6usize, 4usize), (8usize, 8usize), (15usize, 4usize)] {
             let params = Parameters::<F, E4>::new(m0, blowup, 16).unwrap();
