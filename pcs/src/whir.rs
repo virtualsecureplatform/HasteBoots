@@ -10118,6 +10118,45 @@ mod tests {
     }
 
     #[test]
+    fn masked_leaf_frames_match_scalar_and_batched_hashes() {
+        let context = Parameters::<F, E4>::new(10, 4, 16).unwrap().context::<Sha512>();
+        for width in [1, 2, 4] {
+            for count in [7, 16] {
+                let mut frames = std::collections::HashSet::new();
+                let mut rows = Vec::new();
+                for arity in 1..=5 {
+                    // Repeat each block so the address is the only difference within a tree.
+                    rows.push((0..width * count)
+                        .map(|j| F::from(arity * width + j % width))
+                        .collect::<Vec<_>>());
+                    let hashes = hash_plain_group_leaves_8x::<F, Sha512>(&context, &rows, width, count);
+                    assert_eq!(hashes.len(), count);
+                    for (i, digest) in hashes.iter().enumerate() {
+                        let mut bytes = if arity == 1 { b"WHB1" } else { b"WHG1" }.to_vec();
+                        bytes.extend_from_slice(context.as_ref());
+                        if arity == 1 {
+                            bytes.extend_from_slice(&0u32.to_le_bytes());
+                        }
+                        bytes.extend_from_slice(&(i as u64).to_le_bytes());
+                        bytes.extend_from_slice(&((arity * width) as u64).to_le_bytes());
+                        let blocks: Vec<_> = rows.iter()
+                            .map(|row| &row[i * width..(i + 1) * width])
+                            .collect();
+                        for x in blocks.iter().flat_map(|block| block.iter()) {
+                            bytes.extend_from_slice(&x.value().to_le_bytes());
+                        }
+                        let mut h = Sha512::new();
+                        h.update_hash_value(&bytes);
+                        assert!(frames.insert(bytes));
+                        assert_eq!(*digest, h.output_reset());
+                        assert_eq!(*digest, hash_plain_group_leaf::<F, Sha512>(&context, i, &blocks));
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
     fn shared_mask_and_group_use_the_same_leaf_table() {
         use rand::{SeedableRng, rngs::StdRng};
 

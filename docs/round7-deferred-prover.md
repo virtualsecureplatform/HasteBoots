@@ -3647,9 +3647,9 @@ same directory.
 * `LiftMaskedProbe.lean.in` lets the observer see the wire mask
   claim and normalized combined table. It may interleave round-zero
   openings with `q` yes-or-no guesses. Each guess names an address
-  and targets either one witness row's block or the entire mask
-  block across all four coordinates. Opening an address reveals
-  all witness blocks there. The observer can reconstruct the mask
+  and targets one witness row's block, the whole witness group,
+  or the entire mask block across all four coordinates. Opening an
+  address reveals all witness blocks there. The observer can reconstruct the mask
   block using `actual_mask`.
 
   For a nonempty batch and the same fixed public blinded claims
@@ -3666,9 +3666,36 @@ same directory.
   of the whole mask block determines the remaining witness block.
   `pivot` counts these successes and `compare` bounds adaptive
   probes without assuming independence after each missed guess.
-  This argument covers equality tests on decoded blocks. Relating
-  them to the shared byte oracle still requires accounting for
-  coincident leaf inputs and the challenge's dependence on roots.
+  This argument covers equality tests on decoded blocks.
+
+* `LiftMaskedWire.lean.in` extends the same bound to arbitrary byte
+  queries for one nonempty witness group and the quartic mask in a
+  fixed context, with 64-bit leaf indices. The witness group must
+  have a size other than four. `injective` uses the distinct singleton
+  tag for one witness and the length of the group payload otherwise.
+  `label_bytes` identifies both trees' leaf labels with responses
+  from the same byte oracle. Canonical leaf inputs have independent
+  uniform labels. Other inputs use an arbitrary fixed function.
+  The Rust test `masked_leaf_frames_match_scalar_and_batched_hashes`
+  checks the frame bytes against both hashing paths at arities one
+  through five, with identical blocks repeated at different addresses.
+
+  The observer sees both trees' labels, the wire mask claim, the
+  batching challenge and the combined evaluation table. It can
+  request joint openings and interleave them with hash queries.
+  `exchange` permutes the oracle draws so each committed leaf has
+  a fresh label. `compile_eq` translates queries to block guesses.
+  The batching challenge can depend on all leaf labels and wire
+  claims. `MaskedWire.gold` charges `q / |K|^b` plus the probability
+  of a zero challenge, averaged over the labels and wire mask claim.
+  `shifted` gives the latter term as `1 / |E|` given an independent
+  uniform additive shift.
+
+  This leaves the freshness of the transcript challenge, multiple
+  witness groups and the four-row case open. A four-row group and
+  the mask can have identical leaf inputs, so independently swapping
+  their labels would be unsound. The earlier shared-tree result
+  allows such collisions without revealing the combined table.
 * Both `scripts/check-hasteboots-lift-budget` and
   `scripts/check-hasteboots-whir-check` in FormalProof4FHE use
   `GoldQuarticProof.lean.in`. They extract the same four wide
