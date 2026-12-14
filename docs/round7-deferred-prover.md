@@ -3517,10 +3517,38 @@ same directory.
   For either Boolean outcome, `gold` bounds the real probability
   by the simulator probability plus `q / |K|^b` and one seeded
   sampler advantage. Here `q` counts public leaf queries. The proof
-  concerns decoded blocks in a single fixed context. It still
-  needs a connection to the actual stored field representatives
-  before it can cover public queries on arbitrary serialized bytes.
-  It does not establish hiding of the rest of the transcript.
+  concerns decoded blocks in a single fixed context.
+* `LiftWireLeaf.lean.in` extends the single-round simulation to
+  serialized Goldilocks blocks. Plain WHIR now normalizes each
+  base codeword in place after the FFT, before computing the
+  leaves. Hashing and openings read the same buffer. The prover
+  also normalizes plain grouped, batch and mask codewords. This
+  adds one linear pass, parallel at 65,536 words. Newly generated
+  roots can change where the FFT previously left a lazy word.
+  Verification and the general Goldilocks serializer are unchanged.
+
+  `serialized` uses the extracted normalization loop to show that
+  every block in the ordered output has exactly the eight-byte
+  little-endian encoding of each decoded value, including across
+  chunk boundaries. `frame_inj` distinguishes address and block
+  pairs in round-zero `WHB1` frames when the address fits in 64 bits.
+
+  `run_eq` and `sim_eq` translate observers that see and query
+  payload bytes into observers on decoded blocks. A query outside
+  the canonical image gets an answer from a separate fixed table,
+  even if a lazy word would decode to an already opened value.
+  The result holds for every choice of that independent table.
+  `WireLeaf.gold` preserves the same query budget and seeded bound.
+
+  This covers one plain commitment at a fixed context and round.
+  The grouped and mask changes share the normalization routine,
+  but their joint hiding is outside this theorem. The proof still
+  relies on the FFT correspondence, ordered chunk writeback and
+  the source bindings for serialization and hashing. The Rust test
+  `plain_codewords_have_unique_wire_bytes` checks both serial and
+  parallel normalization, equivalent input representatives, direct
+  byte access and agreement between scalar and eight-way hashing.
+  Other rounds and full transcript hiding remain open.
 * Both `scripts/check-hasteboots-lift-budget` and
   `scripts/check-hasteboots-whir-check` in FormalProof4FHE use
   `GoldQuarticProof.lean.in`. They extract the same four wide
