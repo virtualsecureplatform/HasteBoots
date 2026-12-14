@@ -4529,8 +4529,12 @@ same directory.
   particular the even and odd entries needed at the next cursor
   still have their original values.
 
-  `prefix_ok` models the five subsequent vector truncations by
-  taking the live prefixes and iterates the extracted loop.
+  The prover keeps the backing vectors and passes mutable
+  slices to each round. `live_half` proves that the extracted
+  `gate_prefix` returns the first half of a slice and specifies
+  how subsequent writes affect the backing table. `advance_ok`
+  verifies the extracted `gate_step` combining the fold and all
+  five slice operations. `prefix_ok` iterates that step.
   `evals_eq` checks the four samples obtained by successive
   additions, including subtraction of the output pad before
   interpolation. `GateUpdate.online` connects these messages and
@@ -4609,14 +4613,22 @@ same directory.
   triple in order. `too_large` covers both arithmetic failure
   before reservation and rejection with an unchanged cursor.
 
+* `LiftOwnedAux.lean.in` checks the extracted `own_aux` used
+  by the public allocation callback. `copied` uses the generated
+  Goldilocks clone operation to prove equality of all stored
+  words with the borrowed slice. `failure` proves that an
+  oversized request returns the same cursor and allocation error
+  as the verifier. For a successful reservation trace and a table
+  representing the auxiliary memory, `schedule` identifies the
+  returned words at every row, cross-evaluation and mask offset.
+
   The model takes the circuit, earlier transcript, linear
   challenge, multiplicity data, representation choices and
   oracle world as inputs. The composition of the helpers is
   written in Lean. The Rust caller still has to establish the
-  initial table contents and cursor position. Native arithmetic
-  dispatch (including inversion), vector truncation and the
-  owned copy in the public allocation callback still need a
-  full correspondence proof.
+  initial table contents, cursor position and request trace.
+  Native arithmetic dispatch (including inversion) still needs
+  a full correspondence proof.
   The proof also needs to compose earlier
   commitment observations in one SHAKE world and cover the
   later WHIR rounds. The finite counts use ideal draws.
