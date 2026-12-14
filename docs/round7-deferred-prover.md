@@ -4326,15 +4326,46 @@ same directory.
 
   All four adaptive regressions finish and verify
   a four-root auxiliary proof using a test transcript seeded with
-  the earlier root, eta and sigma. They reconstruct the first
-  tree independently and check the ordered blocks and Merkle
-  multiproof. A second verifier repeats the same allocations and
-  rejects a change to the first opened field element. The early
-  test reads are diagnostic. They do not
-  enforce the combined budget on a production transcript.
-  The Lean results leave the full Rust schedule, the three other
-  auxiliary roots and later WHIR rounds outside this argument.
-  Concrete RNG and hash security and extraction remain assumptions.
+  the earlier root, eta and sigma. They reconstruct all four
+  trees from the auxiliary tape and replayed randomness, including
+  the two masked multiplicities and the four dummy gates. They
+  check the ordered blocks and Merkle multiproofs at common
+  addresses. A second verifier repeats the same allocations and
+  rejects a change to the first opened field element. Early reads
+  in these tests are diagnostic. The tests do not enforce the
+  combined budget on a production transcript.
+* `LiftRanked.lean.in` connects sampled coset positions to the
+  opening game. `direct_eq` handles the current transcript with
+  zero grinding. `after_nonce` and `transcript` handle the state
+  after a nonce. These deterministic identities need no
+  distribution assumption on the challenge bytes.
+
+  `native` proves that the 32-bit fast path decodes the original
+  24-bit block and 8-bit draw index. `correct` covers both packed
+  keys and the fallback pairs for any sorted permutation. It
+  proves that the record loop produces the same ascending list
+  as sorting and deduplicating the raw positions and that every
+  draw has the correct rank. `lanes` recovers each element of the
+  corresponding contiguous block. `shift_eq` replays the shift
+  accumulator in draw order, preserving separate gamma powers
+  for repeated positions.
+
+  `schedule_eq` realizes the common witness and mask openings
+  followed by auxiliary reads in `LateWire.Game`. The auxiliary
+  draws may depend on the earlier replies. Each phase uses at
+  most one read per raw draw, including in the single-round
+  case where Rust sorts and deduplicates directly. The Rust
+  functions are guarded by source checks. The sort contract
+  and the correspondence of the Rust callers to the model
+  remain outside the Lean proof.
+
+  Run `cargo test --locked -p snarks --test aux_mask_pad --features transcript-audit`
+  to replay the SHAKE queries and compare the prover and verifier
+  draws for every auxiliary round. The test checks later opening
+  counts and block lengths. The general hiding argument still
+  needs the other three roots, later WHIR messages and the full
+  Rust execution schedule. Concrete RNG and hash security and
+  extraction remain assumptions.
 * Both `scripts/check-hasteboots-lift-budget` and
   `scripts/check-hasteboots-whir-check` in FormalProof4FHE use
   `GoldQuarticProof.lean.in`. They extract the same four wide
