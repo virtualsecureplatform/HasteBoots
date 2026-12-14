@@ -660,9 +660,28 @@ fn check_adaptive_prefix(groups: &[usize], order: &[usize], shared_context: bool
     assert_eq!(checked, eta);
     // Finish the same auxiliary session after the witness opening.
     // Both multiplicity registrations consume the next unused slots.
+    let aux_params = prover.params().clone();
+    let mut tails = rng.clone();
+    let mut rebuild = |stage: usize, mut head: Vec<F>| {
+        head.resize_with(1 << 15, || F::random(&mut tails));
+        let blind = 32264 + 4 * stage;
+        head[blind..blind + 4].fill(F::zero());
+        whir::commit::<F, E, Shake256Hash>(&aux_params, head).unwrap()
+    };
+    let mut other_trees = Vec::new();
+    let mut pos = cursor + 4;
     for stage in [1, 2] {
         let values = vec![F::one(); 8 * stage];
         let (commitment, offset) = prover.commit_masked_mult(stage, &values, &mut rng).unwrap();
+        assert_eq!(offset, pos);
+        let mut head = state.evals[pos..pos + values.len() + 4].to_vec();
+        for (word, &value) in head.iter_mut().zip(&values) {
+            *word = (*word + value).canonicalized();
+        }
+        pos += head.len();
+        let (bound, tree) = rebuild(stage, head);
+        assert_eq!(bound.root, commitment);
+        other_trees.push(tree);
         let weights = vec![E::one(); values.len()];
         let claim = prover.set_mult_weights(stage, weights.clone()).unwrap();
         for verifier in &mut verifiers {
@@ -677,13 +696,20 @@ fn check_adaptive_prefix(groups: &[usize], order: &[usize], shared_context: bool
                 .unwrap();
         }
     }
+    // The test has only the four terminal dummy gates. The first three
+    // allocations are u1, u2 and u3, followed by the four output pads.
+    // The only nonzero product is 1 * u3 in the third gate.
+    let mut gate = state.evals[pos + 12..pos + 28].to_vec();
+    for (word, &value) in gate[8..12].iter_mut().zip(&state.evals[pos + 8..pos + 12]) {
+        *word = (*word + value).canonicalized();
+    }
+    let (gate_root, gate_tree) = rebuild(3, gate);
+    other_trees.push(gate_tree);
     let parent = || {
         let mut t = Transcript::<F>::new_classical(&[38u8; 64]);
         t.append_message(b"test completed witness opening", &(root, eta, sigma));
         t
     };
-    #[cfg(feature = "transcript-audit")]
-    let aux_params = prover.params().clone();
     #[cfg(feature = "transcript-audit")]
     let draws = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
     #[cfg(feature = "transcript-audit")]
@@ -715,6 +741,7 @@ fn check_adaptive_prefix(groups: &[usize], order: &[usize], shared_context: bool
     };
     let mut batch = prover.finish(&mut parent(), &mut rng).unwrap();
     assert_eq!(batch.aux_mask_root, root);
+    assert_eq!(batch.gate_c_root, gate_root.root);
     assert_eq!(batch.shared_proof.base_blocks.len(), 4);
     let opened = &batch.shared_proof.base_blocks[0];
     assert!(!opened.is_empty() && opened.len() <= 106);
@@ -731,11 +758,18 @@ fn check_adaptive_prefix(groups: &[usize], order: &[usize], shared_context: bool
         indices.push(index);
         start = index + 1;
     }
-    assert_eq!(batch.shared_proof.tree_roots[0], state.tree.root);
-    assert_eq!(
-        batch.shared_proof.base_multiproofs[0].aux_hashes,
-        state.tree.query_multi(&indices).aux_hashes
-    );
+    assert_eq!(batch.shared_proof.base_multiproofs.len(), 4);
+    for (i, st) in std::iter::once(&state).chain(&other_trees).enumerate() {
+        assert_eq!(batch.shared_proof.tree_roots[i], st.tree.root);
+        assert_eq!(batch.shared_proof.base_blocks[i].len(), indices.len());
+        for (&j, words) in indices.iter().zip(&batch.shared_proof.base_blocks[i]) {
+            assert_eq!(words, &st.codeword[4 * j..4 * j + 4]);
+        }
+        assert_eq!(
+            batch.shared_proof.base_multiproofs[i].aux_hashes,
+            st.tree.query_multi(&indices).aux_hashes
+        );
+    }
     let [verifier, replayed] = verifiers;
     verifier.verify(&mut parent(), &batch).unwrap();
     #[cfg(feature = "transcript-audit")]
