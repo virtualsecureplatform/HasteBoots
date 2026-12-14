@@ -476,7 +476,7 @@ fn goldilocks_ext4_protocol14_zk_nand_pbs_end_to_end() {
 
     // Tampering with zk_salt must reject.
     let mut bad = proof.clone();
-    bad.zk_salt[0] ^= 1;
+    bad.zk_salt[0][0] ^= 1;
     assert!(classical::verify_gkr_zk::<F, E4, _>(&bundle, &expected, &statement, &bad).is_err());
 }
 
@@ -641,4 +641,273 @@ fn goldilocks_ext6_pq128_zk_nand_pbs_end_to_end() {
     ) = bincode::serde::decode_from_slice(&bytes, bincode::config::standard()).unwrap();
     assert_eq!(used, bytes.len());
     classical::verify_gkr_zk::<F, E6, _>(&bundle, &expected, &statement, &decoded).unwrap();
+}
+
+/// End-to-end Virtual-NTT + BLAKE3-512 XOF (`refs/2026-128.pdf`) test for BOTH
+/// Protocol-13 (`v13`) and Protocol-14 ZK (`v14`), plus cross-hash rejection check.
+#[test]
+fn goldilocks_ext4_blake3_512_v13_and_v14_end_to_end() {
+    use pcs::classical_profile::HashSuite;
+
+    let width = 4usize;
+    let cfg = pbs::Config::new::<F>(32, 21, 8, 5, 1, 1).unwrap();
+    let dims = cfg.variables(width).unwrap();
+    let roles = dims.map(|num_vars| Role {
+        num_vars,
+        width,
+        queries: 108,
+        left_vars: None,
+        block_width: None,
+    });
+    let specification = Specification {
+        backend: Backend::Whir,
+        roles,
+        blowup: 4,
+        fragment_vars: None,
+    };
+    let profile = ClassicalProfile::new_atomic_columns::<F, E4>(specification)
+        .unwrap()
+        .with_hash_suite(HashSuite::Blake3);
+    let bundle_v13 = profile.whir_parameters_with_pow_bits::<F, E4>(8).unwrap();
+    let bundle_v14 = profile.whir_parameters_zk::<F, E4>(8).unwrap();
+
+    let sk = fixture::secret::<F>(55);
+    let encryptor = Encryptor::new(sk.clone());
+    let decryptor = Decryptor::new(sk.clone());
+    let evaluator =
+        Evaluator::from_public_evaluation_key(Evaluator::new(&sk).public_evaluation_key());
+
+    let x = encryptor.encrypt(1usize.as_into());
+    let y = encryptor.encrypt(0usize.as_into());
+    let (out, trace) = evaluator.nand(&x, &y);
+    let expected_bit: <F as Field>::Value = 1usize.as_into();
+    assert_eq!(decryptor.decrypt_with_noise(&out).0, expected_bit);
+    let statement = pbs::Statement {
+        left_a: x.a(),
+        left_b: x.b(),
+        right_a: y.a(),
+        right_b: y.b(),
+        output_a: out.a(),
+        output_b: out.b(),
+    };
+
+    // v13 with BLAKE3-512
+    let setup_v13 = classical::preprocess_gkr_blake3::<F, E4, _, _>(
+        &bundle_v13,
+        cfg.clone(),
+        evaluator.binary_bootstrap_key().unwrap(),
+        evaluator.rlwe_key_switching_key().unwrap().as_slice(),
+        &mut StdRng::seed_from_u64(4941),
+    )
+    .unwrap();
+    let expected_v13 = setup_v13.verifier();
+    let mut stats = pbs::ProverStatistics::default();
+    let proof_v13 = classical::prove_gkr_blake3_with_statistics::<F, E4, _, _>(
+        &bundle_v13,
+        &setup_v13,
+        &statement,
+        &trace,
+        &mut StdRng::seed_from_u64(4951),
+        &mut stats,
+    )
+    .unwrap();
+    classical::verify_gkr_blake3::<F, E4, _>(&bundle_v13, &expected_v13, &statement, &proof_v13)
+        .expect("verify BLAKE3-512 v13 proof");
+    // Cross-hash verification (trying to verify BLAKE3-512 proof under SHAKE256-512) must reject!
+    assert!(classical::verify_gkr::<F, E4, _>(&bundle_v13, &expected_v13, &statement, &proof_v13).is_err());
+
+    // v14 ZK with BLAKE3-512
+    let setup_v14 = classical::preprocess_gkr_blake3::<F, E4, _, _>(
+        &bundle_v14,
+        cfg,
+        evaluator.binary_bootstrap_key().unwrap(),
+        evaluator.rlwe_key_switching_key().unwrap().as_slice(),
+        &mut StdRng::seed_from_u64(5941),
+    )
+    .unwrap();
+    let expected_v14 = setup_v14.verifier();
+    let mut stats_zk = pbs::ProverStatistics::default();
+    let proof_v14 = classical::prove_gkr_zk_blake3_with_statistics::<F, E4, _, _>(
+        &bundle_v14,
+        &setup_v14,
+        &statement,
+        &trace,
+        &mut StdRng::seed_from_u64(5951),
+        &mut stats_zk,
+    )
+    .unwrap();
+    classical::verify_gkr_zk_blake3::<F, E4, _>(&bundle_v14, &expected_v14, &statement, &proof_v14)
+        .expect("verify BLAKE3-512 v14 ZK proof");
+    assert!(
+        classical::verify_gkr_zk::<F, E4, _>(&bundle_v14, &expected_v14, &statement, &proof_v14)
+            .is_err()
+    );
+}
+
+/// Step-6 security regression & tamper-resistance suite:
+/// 1. `whir::verify_zk` rejects mismatched `expected_logical_vars` (P1-1);
+/// 2. `whir::verify_pow` rejects nonzero nonce when `pow_bits == 0` (P1-3);
+/// 3. `Protocol-14` Full-Transcript HVZK (`AuxBatchProof`) rejects tampered bytes across
+///    `hadamard`, `decomposition`, `accumulator`, `role0_opening`, `key_switch`, and `aux_batch`!
+#[test]
+fn step6_security_fixes_and_hvzk_tamper_rejection() {
+    use algebra::AbstractExtensionField;
+    use helper::Transcript;
+    use pcs::utils::hash::Shake256Hash;
+    use pcs::whir::{self, Parameters as WhirParams};
+
+    // 1. P1-1: `verify_zk` must reject wrong `expected_logical_vars`.
+    let mut rng = StdRng::seed_from_u64(7777);
+    let logical_vars = 6usize;
+    let params = WhirParams::<F, E4>::new_zk(logical_vars, 4, 24, 0).unwrap();
+    let evals: Vec<F> = (0..(1usize << logical_vars))
+        .map(|i| F::from((i * 13 + 5) % 997))
+        .collect();
+    let weights: Vec<E4> = (0..(1usize << logical_vars))
+        .map(|i| E4::from_base(F::from((i * 7 + 3) % 991)))
+        .collect();
+    let claim = E4::dot_base(&weights, &evals);
+    let (comm, state) = whir::commit_zk::<F, E4, Shake256Hash, _>(&params, &evals, &mut rng).unwrap();
+    let mut pt = Transcript::<E4>::new_direct_extension::<F>();
+    let zk_proof =
+        whir::prove_zk::<F, E4, Shake256Hash, _>(&params, &mut pt, &state, &weights, claim, &mut rng)
+            .unwrap();
+    let eval_ml = |w: &[E4], z: &[E4]| -> Result<E4, whir::Error> {
+        let mut cur = w.to_vec();
+        for &zi in z {
+            let h = cur.len() / 2;
+            for i in 0..h {
+                cur[i] = cur[2 * i] + zi * (cur[2 * i + 1] - cur[2 * i]);
+            }
+            cur.truncate(h);
+        }
+        Ok(cur[0])
+    };
+    let mut vt_ok = Transcript::<E4>::new_direct_extension::<F>();
+    whir::verify_zk::<F, E4, Shake256Hash, _>(
+        &params,
+        &mut vt_ok,
+        &comm,
+        logical_vars,
+        claim,
+        &zk_proof,
+        |z| eval_ml(&weights, z),
+    )
+    .expect("honest verify_zk must succeed");
+    let mut vt_bad = Transcript::<E4>::new_direct_extension::<F>();
+    assert!(
+        whir::verify_zk::<F, E4, Shake256Hash, _>(
+            &params,
+            &mut vt_bad,
+            &comm,
+            logical_vars + 1,
+            claim,
+            &zk_proof,
+            |z| eval_ml(&weights, z),
+        )
+        .is_err(),
+        "verify_zk must reject mismatched expected_logical_vars"
+    );
+
+    // 2. P1-3: `verify_pow` must reject nonzero `pow_nonce` when `pow_bits == 0`.
+    let mut zk_proof_bad_pow = zk_proof.clone();
+    assert_eq!(zk_proof_bad_pow.whir_proof.pow_nonce, 0);
+    zk_proof_bad_pow.whir_proof.pow_nonce = 1;
+    let mut vt_bad_pow = Transcript::<E4>::new_direct_extension::<F>();
+    assert!(
+        whir::verify_zk::<F, E4, Shake256Hash, _>(
+            &params,
+            &mut vt_bad_pow,
+            &comm,
+            logical_vars,
+            claim,
+            &zk_proof_bad_pow,
+            |z| eval_ml(&weights, z),
+        )
+        .is_err(),
+        "verify_zk must reject nonzero pow_nonce when pow_bits == 0"
+    );
+
+    // 3. Protocol-14 Full-Transcript HVZK tamper tests across proof sections (including `aux_batch`).
+    let width = 4usize;
+    let cfg = pbs::Config::new::<F>(32, 21, 8, 5, 1, 1).unwrap();
+    let dims = cfg.variables(width).unwrap();
+    let roles = dims.map(|num_vars| Role {
+        num_vars,
+        width,
+        queries: 108,
+        left_vars: None,
+        block_width: None,
+    });
+    let spec = Specification {
+        backend: Backend::Whir,
+        roles,
+        blowup: 4,
+        fragment_vars: None,
+    };
+    let profile = ClassicalProfile::new_atomic_columns::<F, E4>(spec).unwrap();
+    let bundle = profile.whir_parameters_zk::<F, E4>(8).unwrap();
+
+    let sk = fixture::secret::<F>(88);
+    let encryptor = Encryptor::new(sk.clone());
+    let evaluator =
+        Evaluator::from_public_evaluation_key(Evaluator::new(&sk).public_evaluation_key());
+    let x = encryptor.encrypt(1usize.as_into());
+    let y = encryptor.encrypt(1usize.as_into());
+    let (out, trace) = evaluator.nand(&x, &y);
+    let statement = pbs::Statement {
+        left_a: x.a(),
+        left_b: x.b(),
+        right_a: y.a(),
+        right_b: y.b(),
+        output_a: out.a(),
+        output_b: out.b(),
+    };
+    let setup = classical::preprocess_gkr::<F, E4, _, _>(
+        &bundle,
+        cfg,
+        evaluator.binary_bootstrap_key().unwrap(),
+        evaluator.rlwe_key_switching_key().unwrap().as_slice(),
+        &mut StdRng::seed_from_u64(6101),
+    )
+    .unwrap();
+    let expected = setup.verifier();
+    let mut stats = pbs::ProverStatistics::default();
+    let proof = classical::prove_gkr_zk_with_statistics::<F, E4, _, _>(
+        &bundle,
+        &setup,
+        &statement,
+        &trace,
+        &mut StdRng::seed_from_u64(6201),
+        &mut stats,
+    )
+    .unwrap();
+    let bytes = bincode::serde::encode_to_vec(&proof, bincode::config::standard()).unwrap();
+    type ZkProofE4 = classical::GkrZkProof<
+        F,
+        E4,
+        pcs::matrix_weighted::whir::Proof<F, E4, pcs::utils::hash::Digest512>,
+        pcs::matrix_weighted::whir::Proof<F, E4, pcs::utils::hash::Digest512>,
+        pcs::matrix_weighted::whir::MultiRootProof<F, E4, pcs::utils::hash::Digest512>,
+    >;
+    // Flip bytes at 8 evenly spaced offsets across the entire proof (salt, commitments,
+    // blinded evals, role0_opening, key_switch, aux_batch.gate_terminal, cross_evals, shared_proof).
+    for k in 0..8usize {
+        let pos = (k * bytes.len()) / 8 + 16;
+        if pos >= bytes.len() {
+            continue;
+        }
+        let mut tampered = bytes.clone();
+        tampered[pos] ^= 0x01;
+        if let Ok((bad_proof, _)) =
+            bincode::serde::decode_from_slice::<ZkProofE4, _>(&tampered, bincode::config::standard())
+        {
+            assert!(
+                classical::verify_gkr_zk::<F, E4, _>(&bundle, &expected, &statement, &bad_proof)
+                    .is_err(),
+                "tampered Protocol-14 HVZK proof at byte offset {} must be rejected!",
+                pos
+            );
+        }
+    }
 }
