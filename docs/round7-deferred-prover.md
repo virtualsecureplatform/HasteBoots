@@ -4519,12 +4519,32 @@ same directory.
   observation. It makes no claim about the probability of
   exhausting fuel.
 
+* `LiftGateUpdate.lean.in` uses the Aeneas translation of
+  `fold_gate_pair` and `fold_gate_tables` in `snarks/src/zk_aux.rs`.
+  With the arithmetic operations interpreted in the quartic
+  field, `step` proves both indices are in bounds, the update
+  writes the correct field element, and the remaining entries
+  are unchanged. `loop_run` carries this invariant across the
+  equality, left, right, masked output and pad tables. In
+  particular the even and odd entries needed at the next cursor
+  still have their original values.
+
+  `prefix_ok` models the five subsequent vector truncations by
+  taking the live prefixes and iterates the extracted loop.
+  `evals_eq` checks the four samples obtained by successive
+  additions, including subtraction of the output pad before
+  interpolation. `GateUpdate.online` connects these messages and
+  the final four entries to the ordered transcript receipts.
+  The Rust test `gate_folds_preserve_unwritten_slots` checks
+  all twelve rounds starting at 4096 rows, including challenges
+  zero and one.
+
   The model takes the circuit, earlier transcript, linear
   challenge, multiplicity data, representation choices and
-  oracle world as inputs. The lift audit checks source digests
-  for the Rust caller and its arithmetic helpers. A proof of the
-  Rust loops, indexing and memory updates against this field
-  model remains open. The proof also needs to compose earlier
+  oracle world as inputs. The caller, initial table construction,
+  native arithmetic dispatch, vector truncation and sample
+  accumulation still need a full Rust correspondence proof.
+  The proof also needs to compose earlier
   commitment observations in one SHAKE world and cover the
   later WHIR rounds. The finite counts use ideal draws.
   Applying them to the concrete RNG requires the separate
