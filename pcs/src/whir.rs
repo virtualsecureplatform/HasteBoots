@@ -226,8 +226,8 @@ where
             .ok_or(Error("zk random suffix overflow"))?;
         let full_len = logical_len
             .checked_add(min_randoms)
-            .ok_or(Error("zk padded length overflow"))?
-            .next_power_of_two();
+            .and_then(usize::checked_next_power_of_two)
+            .ok_or(Error("zk padded length overflow"))?;
         let padded_vars = (full_len.ilog2() as usize).max(logical_vars + 1);
         let mut p = Self::with_first_folding(
             padded_vars,
@@ -9402,6 +9402,20 @@ mod tests {
     type F = Goldilocks;
     type E = GoldilocksExtension3;
     type E4 = GoldilocksExtension4;
+
+    #[test]
+    fn zk_padded_length_checks_rounding() {
+        // The sum fits, but the next power of two does not.
+        assert!(matches!(
+            Parameters::<F, E4>::new_zk(usize::BITS as usize - 1, 4, 1, 0),
+            Err(Error("zk padded length overflow"))
+        ));
+        // 32 + 4 * 8 + 64 is exactly 128. One more query needs 256.
+        for (queries, bits) in [(8, 7), (9, 8)] {
+            let params = Parameters::<F, E4>::new_zk(5, 4, queries, 0).unwrap();
+            assert_eq!(params.num_vars, bits);
+        }
+    }
 
     #[test]
     fn monomial_stages_recover_evaluations() {
