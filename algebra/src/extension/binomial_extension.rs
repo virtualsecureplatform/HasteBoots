@@ -31,8 +31,9 @@ pub struct BinomialExtensionField<F, const D: usize> {
 
 #[inline]
 fn copy_extension<F: Copy, const D: usize>(bs: &[F]) -> BinomialExtensionField<F, D> {
-    BinomialExtensionField {
-        value: bs.try_into().expect("slice has wrong length"),
+    match bs.try_into() {
+        Ok(value) => BinomialExtensionField { value },
+        Err(_) => panic!("slice has wrong length"),
     }
 }
 
