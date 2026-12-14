@@ -10157,6 +10157,50 @@ mod tests {
     }
 
     #[test]
+    fn blinded_resolver_checks_repeated_roots_before_mask_sampling() {
+        use rand::{SeedableRng, rngs::StdRng};
+
+        let params = Parameters::<F, E4>::new_zk(9, 4, 16, 0).unwrap();
+        let n = 1 << params.num_vars;
+        let mut src = StdRng::seed_from_u64(310);
+        for size in [1, 2, 4] {
+            // Commit the same rows twice to force equal roots with real Merkle trees.
+            let rows: Vec<Vec<F>> = (0..size)
+                .map(|_| (0..n).map(|_| F::random(&mut src)).collect())
+                .collect();
+            let (_, left) = commit_group::<F, E4, Sha512>(&params, rows.clone()).unwrap();
+            let (_, right) = commit_group::<F, E4, Sha512>(&params, rows).unwrap();
+            assert_eq!(left[0].tree.root, right[0].tree.root);
+            let refs: Vec<_> = left.iter().chain(right.iter().rev()).collect();
+            let weights = vec![E4::one(); n];
+            let claims: Vec<_> = refs.iter().map(|s| E4::dot_base(&weights, &s.evals)).collect();
+            let pads: Vec<_> = refs.iter().map(|_| E4::random(&mut src)).collect();
+            let masked: Vec<_> = claims.iter().zip(&pads).map(|(&c, &p)| c + p).collect();
+            let mut rng = StdRng::seed_from_u64(311);
+            let mut untouched = rng.clone();
+            let mut prover = Transcript::<E4>::new_direct_extension::<F>();
+            let result = prove_shared_multi_root_zk_blinded::<F, E4, Sha512, _>(
+                &params, &mut prover, &refs, weights, &claims, &masked, &pads, E4::one(), &mut rng,
+            );
+            if size > 1 {
+                assert_eq!(result.unwrap_err().0, "inconsistent or duplicate LiftWHIR group slot");
+                assert_eq!(rng.next_u64(), untouched.next_u64());
+                continue;
+            }
+            let (proof, eta, offset) = result.unwrap();
+            assert_eq!(proof.base_multiproofs.len(), 2);
+            let comms: Vec<_> = refs.iter().map(|s| s.commitment()).collect();
+            let mut verifier = Transcript::<E4>::new_direct_extension::<F>();
+            let checked = verify_shared_multi_root_zk_blinded::<F, E4, Sha512, _>(
+                &params, &mut verifier, &comms, &masked, offset, &proof,
+                |_| Ok(vec![E4::one(); 1 << params.final_vars]),
+            )
+            .unwrap();
+            assert_eq!(eta, checked);
+        }
+    }
+
+    #[test]
     fn blinded_mixed_groups_preserve_global_rows_and_local_slots() {
         use rand::{SeedableRng, rngs::StdRng};
 

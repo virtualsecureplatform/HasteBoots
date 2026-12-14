@@ -3754,11 +3754,36 @@ same directory.
   The Rust test `blinded_mixed_groups_preserve_global_rows_and_local_slots`
   interleaves nine rows from groups of sizes one, two, two and four.
   It checks the resolver's group and slot order, multiproof count,
-  opened blocks, blinded offset and verification. The proof fixes
-  the descriptor layout before sampling the oracle. Relating that
-  layout to Rust's resolution of actual sampled roots, establishing
-  transcript freshness and composing the full transcript remain
-  separate work.
+  opened blocks, blinded offset and verification.
+
+* `LiftMaskedRoots.lean.in` starts with a valid planned partition
+  of the tables. Its initial tree identifiers distinguish the
+  intended joint groups. `refresh` replaces those identifiers with
+  Merkle roots computed by `AuthPath.view` from the sampled leaf
+  labels. The internal node function can be arbitrary.
+
+  `roots_exact` proves that reparsing succeeds exactly when distinct
+  joint groups have distinct roots. A singleton keeps its own key
+  even if its root repeats. If two joint groups merge, `duplicate`
+  exhibits two tables with slot zero under the same key. On success,
+  `resolved_slots` proves that every table retains its original
+  multiproof position and slot.
+
+  `MaskedRoots.gold` applies the mixed-group bound including observable
+  rejection. The observer can report a Boolean function of the labels
+  on rejection. The bound is unconditional over both outcomes and
+  needs no estimate for root collisions. Conditioning on successful
+  proofs would require a separate argument. `rejected` and `shifted`
+  charge zero challenge loss on rejection and one bad value per
+  accepted claim pair under an independent uniform shift.
+
+  The Rust test `blinded_resolver_checks_repeated_roots_before_mask_sampling`
+  commits the same rows twice. It verifies two singleton openings
+  and checks that repeated two-row and four-row groups fail before
+  mask sampling. The audit pins `resolve_lift_groups` and
+  `reserve_lift_slots` for review. The Lean proof covers the parser
+  model. Full equivalence to the Rust resolver, transcript freshness
+  and full transcript hiding remain separate obligations.
 * Both `scripts/check-hasteboots-lift-budget` and
   `scripts/check-hasteboots-whir-check` in FormalProof4FHE use
   `GoldQuarticProof.lean.in`. They extract the same four wide
