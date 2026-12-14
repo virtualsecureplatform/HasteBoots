@@ -10037,6 +10037,87 @@ mod tests {
     }
 
     #[test]
+    fn blinded_combination_reconstructs_offset_sumcheck_and_mask_blocks() {
+        use rand::{SeedableRng, rngs::StdRng};
+
+        for bits in [7, 11, 12] {
+            let params = Parameters::<F, E4>::new_zk(bits, 4, 16, 0).unwrap();
+            let n = 1 << params.num_vars;
+            let mut src = StdRng::seed_from_u64(101);
+            let rows: Vec<Vec<F>> = (0..3)
+                .map(|_| (0..n).map(|_| F::random(&mut src)).collect())
+                .collect();
+            let weights: Vec<_> = (0..n).map(|_| E4::random(&mut src)).collect();
+            let claims: Vec<_> = rows.iter().map(|x| E4::dot_base(&weights, x)).collect();
+            let pads: Vec<_> = rows.iter().map(|_| E4::random(&mut src)).collect();
+            let masked: Vec<_> = claims.iter().zip(&pads).map(|(&c, &p)| c + p).collect();
+            let pad = E4::random(&mut src);
+            let (_, states) = commit_group::<F, E4, Sha512>(&params, rows).unwrap();
+            let refs: Vec<_> = states.iter().collect();
+            let mut rng = StdRng::seed_from_u64(209);
+            let mut transcript = Transcript::<E4>::new_direct_extension::<F>();
+            let (proof, eta, offset) = prove_shared_multi_root_zk_blinded::<F, E4, Sha512, _>(
+                &params, &mut transcript, &refs, weights.clone(), &claims, &masked,
+                &pads, pad, &mut rng,
+            )
+            .unwrap();
+            let mask = proof.zk_mask.as_ref().unwrap();
+            let mut seed_rng = StdRng::seed_from_u64(209);
+            let mut combined = vec![E4::zero(); n];
+            let mut wire_sum = E4::zero();
+            let mut power = E4::one();
+            for (row, &wire) in states.iter().zip(&masked) {
+                for (z, &x) in combined.iter_mut().zip(&row.evals) {
+                    *z += power * x;
+                }
+                wire_sum += power * wire;
+                power *= eta;
+            }
+            wire_sum += power * mask.mask_claim;
+            for (i, seed) in mask_row_seeds(&mut seed_rng, E4::D).into_iter().enumerate() {
+                let mut local = StdRng::from_seed(seed);
+                for z in &mut combined {
+                    *z += power * E4::monomial(i) * F::random(&mut local);
+                }
+            }
+            let sigma = combined.iter().zip(&weights).fold(E4::zero(), |s, (&f, &w)| s + f * w);
+            assert_eq!(wire_sum - sigma, offset);
+            let first = &proof.initial_sumcheck[0];
+            assert_eq!(first.boolean_sum(), sigma);
+            for a in [E4::zero(), E4::one(), eta] {
+                let mut expected = E4::zero();
+                for (f, w) in combined.chunks_exact(2).zip(weights.chunks_exact(2)) {
+                    expected += (f[0] + a * (f[1] - f[0])) * (w[0] + a * (w[1] - w[0]));
+                }
+                assert_eq!(first.eval(a), expected);
+            }
+            let inv = E4::one() / power;
+            for z in &mut combined {
+                *z *= inv;
+            }
+            evals_to_monomial_coeffs(&mut combined);
+            let code = fft_bit_reversed_ext::<F, E4>(&combined, params.domain_len(0), params.domain_root);
+            let width = 1 << params.folding_factors[0];
+            assert!(!mask.mask_blocks.is_empty());
+            for (i, block) in mask.mask_blocks.iter().enumerate() {
+                let addr = states[0].codeword.chunks_exact(width)
+                    .position(|b| b == proof.base_blocks[0][i]).unwrap();
+                for j in 0..width {
+                    let mut value = code[addr * width + j];
+                    let mut factor = inv;
+                    for row in &proof.base_blocks {
+                        value -= factor * row[i][j];
+                        factor *= eta;
+                    }
+                    for (d, &x) in value.as_base_slice().iter().enumerate() {
+                        assert_eq!(block[d * width + j], x);
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
     fn shared_mask_and_group_use_the_same_leaf_table() {
         use rand::{SeedableRng, rngs::StdRng};
 

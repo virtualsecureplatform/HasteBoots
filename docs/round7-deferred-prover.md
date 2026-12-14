@@ -3611,8 +3611,38 @@ same directory.
 
   This is a round-zero hiding bound. It does not justify revealing
   the mask together with a linear combination of witness and mask.
-  The combined sumcheck, later rounds, mixed group shapes and full
-  transcript hiding need separate arguments.
+  Composition with the combined sumcheck, later rounds, mixed group
+  shapes and full transcript hiding still need separate arguments.
+* `LiftMaskedBatch.lean.in` studies the field values in
+  `prove_shared_multi_root_inner`. The observer sees the mask claim,
+  batching challenge and entire combined evaluation table, then
+  adaptively opens witness and mask blocks at common addresses.
+  This covers deterministic computations on those values, including
+  the initial sumcheck input.
+
+  For fixed public blinded claims `v`, `MaskedBatch.gold` uses fresh
+  uniform witness suffixes, four uniform mask rows and an independent
+  uniform mask claim pad. Each witness pad is determined by its true
+  claim and `v`. The simulator samples a wire mask claim `c` and a
+  normalized table `z` independently. With `r` witnesses and nonzero
+  `eta = pick(v, c)`, the combined table is `eta^r * z`. The simulator
+  uses zero witness heads and fresh suffixes, then subtracts the
+  normalized witness contributions from the encoded blocks of `z`
+  to recover the corresponding mask blocks. The offset is the batched
+  wire claim minus the weighted sum of the combined table.
+  For unblinded true claims, `padded` instead needs weights that
+  vanish on the suffix and preserves the mask claim during simulation.
+
+  The blinded bound charges the probability of zero `eta`.
+  `zero_count` gives `1 / |E|` for a fresh uniform additive challenge
+  shift. This freshness requires a separate transcript argument.
+  The field proof also leaves open how public claims depend on prover
+  randomness and how to simulate Merkle queries given the combined
+  table. Concrete RNG security remains an assumption.
+  The Rust test
+  `blinded_combination_reconstructs_offset_sumcheck_and_mask_blocks`
+  checks the offset, first sumcheck polynomial and opened mask
+  coordinates against the prover.
 * Both `scripts/check-hasteboots-lift-budget` and
   `scripts/check-hasteboots-whir-check` in FormalProof4FHE use
   `GoldQuarticProof.lean.in`. They extract the same four wide
