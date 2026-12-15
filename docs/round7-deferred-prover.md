@@ -4580,9 +4580,25 @@ same directory.
   For arbitrary weights, `MultWords.claim` proves that the
   inner product with the four appended basis elements equals
   the weighted multiplicities plus the weighted masks plus the
-  quartic pad. Connecting the native `dot_base` implementation
-  and the Rust weight construction to that inner product remains
-  a separate obligation.
+  quartic pad.
+
+* `LiftDot160.lean.in` verifies the extracted Goldilocks dot
+  product loops for any lane count and a common input prefix of
+  length `n < 2^30`. Each group of four splits products between
+  two carry chains. Remaining products enter the first chain.
+  The proof tracks the exact integer sum in each lane and bounds
+  the combined high words by the number of products consumed.
+  The final carry leaves the high word below `2^32`, as required
+  by the verified `reduce160` routine.
+
+  `Dot160.quartic` identifies the four reduced coordinates with
+  the quartic inner product. `Dot160.multiplicity` applies this
+  to the completed BR or KS row from `MultWords.build`, given
+  the four-lane representation of the extended weights. The
+  Rust weight construction and the transparent slice cast still
+  need correspondence proofs. The source checks pin the dispatch,
+  length guard, constructor and assembly of the final lanes.
+  The separately tiled multi-vector kernel is outside this proof.
 
 * `LiftGateOnline.lean.in` starts immediately after gamma_lin.
   `GateFold.causal` proves that later challenges cannot change
