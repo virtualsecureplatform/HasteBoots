@@ -2092,6 +2092,31 @@ for every successful released prelude log. The generic prelude
 permits arbitrary layer functions and job assignments, so this
 certificate still needs to be established for a specific instance.
 
+`WhirBranchReview.rebuild` derives the registered groups and sums
+from a successful branch. The review compares the delta field and
+the expected chain inputs, including the top data and table and
+layer draws. Each replayed phase must have its observations in
+order within the branch log. `WhirPreludeReview.review_iff` proves
+that this Boolean check on the completed path is equivalent to the
+trace requirement. `WhirReviewBudget.guarded` gives the joint bound
+for the resulting guard.
+
+The unchanged verifier can tolerate some missing evidence.
+`WhirReviewBudget.unchanged` retains the joint **`2^-81`** bound
+when the probability of accepting without that evidence is at most
+`q × 2^-133`. This spends the reserve from `withStages` on the
+prelude alone. A report that also charges the stage checks needs
+to account for both costs.
+
+The test in `WhirReviewBudget.allowance_iff` uses integer arithmetic.
+Among distinct reachable failing acceptance logs, let `d` count
+the distinct shared bytes in a log and let `D` be the largest such
+count (zero for no failures). The test checks
+`2^133 × Σ 256^(D-d) ≤ q × 256^D`. This is an exact finite
+specification in Lean. It uses the noncomputable oracle model and
+can require exhaustive enumeration. No production instance has
+been shown here to satisfy the inequality.
+
 Only the early ledger charge depends on n. Regrouping that charge
 as `2^33 × (q × n) / goldExt4Size` lets the proof bound it separately
 from the terms that grow with q alone. At q = 2^46 the joint limit
