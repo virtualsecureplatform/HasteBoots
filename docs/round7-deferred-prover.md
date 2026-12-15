@@ -1533,9 +1533,12 @@ With no rows both cancellation terms vanish.
 `WhirStageTrial.numeric` bounds these terms, the charged cache events
 and the inner batch term together by q / 2^135 when q ≤ 2^128,
 g ≤ 2^64 groups and either r = 0 or h + t ≤ 2^48. This is a conditional
-per-application estimate. It replaces the single-stage gamma and
-inner-batch estimate above for this route. The machine budget still
-applies.
+per-application estimate. `WhirStageTrial.bounded` also covers
+decoders that cannot supply a present row, regardless of r, h or t.
+In that case the inner batch measurement still applies. A failure
+of the circuit identity would supply a registered row discrepancy.
+Registration would then supply a present row, contradicting the
+decoder restriction. The machine budget still applies.
 
 The construction takes a fixed public shape, stage book, registration,
 and a fixed map from the row-fold prefix to the batch inputs. It uses
@@ -2077,7 +2080,8 @@ It does not establish 128-bit security or quantify an attack.
 include cache agreement at eta and the two `WhirStageTrial.Safe`
 events in the same `2^-81` bound. Fix one public stage plan and its
 prefix reader per branch before sampling. `Plan.DegreeBound` requires
-`h + t ≤ 2^48` when there are rows. This supplies the sampling premise for
+`h + t ≤ 2^48` when the selected stage routes a present row. This
+supplies the sampling premise for
 `WhirStageWire.finish`. It still takes a matching registration,
 schema, physical layout, actual draw receipts, batch data, OTP
 equation and masked inner claim to apply that theorem. No Rust
@@ -2714,7 +2718,7 @@ WhirProbePrice.extra(q) + WhirAdaptiveAudit.penalty(q) ≤ 2^-81
 
 The other half of the error budget covers the existing stage audit.
 The parameter bounds are `q × n ≤ 2^140`, at most `2^64` groups per
-side and `degree + t ≤ 2^48` on each nonempty stage plan.
+side and `degree + t ≤ 2^48` for each selected stage with a present route.
 
 The local theorem uses the Lean verifier with enforced prelude,
 draw and mu checks. For the original verifier, `WhirProbeAudit.original`
@@ -2793,28 +2797,30 @@ The request bounds count observations in the oracle model.
 
 `WhirTableAudit.verified` specializes the completed-digest verifier to
 registered table layouts. Each table has at least one physical row.
-The theorem requires only `Plan.DegreeBound` for each side. A plan
-with zero physical rows meets it automatically. Otherwise the gamma
-and beta degrees must sum to at most `2^48`. The original product
-check still suffices by `Plan.Fits.degreeBound`.
+The stage premise `Plan.DegreeBound` requires the gamma and beta
+degrees to sum to at most `2^48` only if the selected stage routes
+a physical row to a present record. A stage with exclusively missing
+routes satisfies it automatically, even with a positive physical row
+count. The original product check suffices by `Plan.Fits.degreeBound`.
 
-For the packed reader, `WhirStageDimensions.reader` derives the
-degree bound from the existing allocation capacity when each stage
-has at least one table with a positive payload width. A present row
-in each stage suffices by `of_routes`. The packed rows occupy at most
-32,260 cells before the four mask cells. Both the stage count and
-the selected query count are at most 32,260. Each query's lane width
-is at most 2^18 by its physical fit proof, so the sum of the gamma
-and beta degrees is below 2^33. This argument does not require
-distinct physical row routes.
+For a present route, `WhirStageDimensions.routed` proves
 
-`WhirStageDimensions.sparse` also handles stages with zero row
-payload. The number of these stages must fit in the total number of
-base-field cells allocated to cross values. Each other stage consumes
-at least one row cell. The selected query count must be no larger
-than that of some stage with a positive-width table, which can be
-the selected stage itself. These two conditions give the same
-`2^33` bound. Other layouts can use the direct degree check.
+```text
+gamma degree + beta degree + 1 ≤ total row cells + stages with zero row cells.
+```
+
+The referenced table stores at least one full row per query. Its
+cells therefore cover the gamma degree plus one. Each other stage
+contributes at least one cell or counts as empty. The proof allows
+repeated routes and different query counts across stages.
+
+For a packed reader, `WhirStageDimensions.sparse` derives the stage
+premise if the empty stage count fits in the number of base-field
+cells allocated to cross values. The row and cross blocks together
+occupy at most 32,260 cells before the four mask cells, so the degree
+sum for a present route is at most 32,259. If every stage has a
+positive-width table, `reader` already suffices. Other layouts can
+use `by_size` or the direct degree check.
 
 The remaining numerical premises are the two plan bounds, `q × n ≤ 2^140`
 for the ledger and `q ≤ 2^46` for the primary run. The
@@ -6613,6 +6619,43 @@ same budget and stage limits and the accepting-log transfer therefore
 apply without any additional probability loss. This result concerns
 the optional Lean wrapper. Concrete hash and extraction guarantees
 remain separate assumptions.
+
+### Checking the relaxed bounds before witness recovery
+
+`WhirGuardedWitness.verifier` checks the public parameters before
+making any request. It requires `q ≤ 2^46`, `q × n ≤ 2^140` and
+`Plan.DegreeBound` for each side. The stage test checks for missing
+routes only if the two degrees exceed their allowance. The ledger
+check uses Lean natural numbers. The gate capacity alone bounds the
+number of gates and leaves the length of the equation list open.
+
+`exact_check` proves equivalence with these numerical conditions.
+`compatible` and `unchanged` prove that every input passing the older
+`WhirPlanBudget.preflight` keeps the same completed program as
+`WhirAuxFinish.verifier`, including its result and observations.
+A failed new check gives immediate rejection and an empty log.
+`calls` bounds the completed run by `2^47` observations.
+
+For this wrapper, `risk` bounds acceptance without a returned
+witness by `2^-80` under the shared ideal oracle, without additional
+numerical premises. Outside that event, `valid` certifies the actual
+output using the data selected from the completed log.
+
+For any measure μ on response functions, `mass` expresses the
+probability mass of this event exactly as a sum over the accepted
+logs on which `recover` returns `none`. Let R denote these logs,
+C(L) the response functions giving log L, and b(L) its number of
+distinct observed byte coordinates. For any nonnegative factor ρ,
+`transfer` gives
+
+```text
+μ(missed) ≤ ρ × 2^-80 + Σ_{L ∈ R} max(0, μ(C(L)) − ρ × 256^(-b(L))).
+```
+
+Rejected logs and successful recoveries contribute no comparison
+term. The identity and bound are mathematical statements. Computing
+R can require classical witness selection. Bounding the excess for a
+concrete hash remains an external assumption.
 
 ### Remaining Rust correspondence
 
