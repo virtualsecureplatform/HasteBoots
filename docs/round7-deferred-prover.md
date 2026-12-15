@@ -7340,6 +7340,48 @@ There is no per-run input cap. The degree d still needs justification
 for the selector. Counting distinct inputs alone does not limit how
 many cases can depend on one response.
 
+### Deriving the influence bound from allowed cases
+
+`WhirInputIncidence.work` derives B and D from any fixed finite set
+of allowed cases. B is the largest individual charge. For each input
+x, sum the charges of cases with at least one accepting joint verifier
+log that reads a byte of x. Count a case once per input, regardless
+of repeated reads or how many accepting logs use it. D is the largest
+of these sums. Hashes use the corresponding stream coordinates.
+`risk` retains the 80-bit guarantee when `B + D × E[R] ≤ 4096`.
+This test needs the allowed cases and an expected read bound. It
+requires no separate assumption about the number of alternatives.
+
+The per-input calculation has a converse for bounds below
+`255 × 227` units, which includes the entire 4096-unit allowance.
+`WhirInputIncidence.sharp` proves that a proposed cap in this range
+holds for **every selector** on the domain exactly when D is at most
+that cap. For an unweighted degree below 255, `exact_degree` gives
+the analogous test by counting cases. These tests extend to infinite
+domains by checking every finite subset. A particular selector may
+have much lower costs.
+
+For the general degree test, fix one input and a background reply.
+Count the cases with an accepting log that disagrees with that reply
+at some byte of the input. `WhirInputDegree.computed` takes the maximum
+over inputs and finite reply assignments. `WhirSharpDegree.optimal`
+shows that this is the least uniform degree. For the smaller caps
+above, one can skip the reply search. A violating group can be reduced
+to at most 255 cases of positive charge. Choose one read byte per case.
+At least one of the 256 byte values is absent from this list, so a
+constant reply conflicts with every case in the group.
+
+`WhirDegreeWitness` shows why counting input names cannot improve this
+uniform cap. For a nonempty finite group with conflicting logs, the
+selector reads one input far enough to include all relevant positions.
+On a different reply it reads a suffix of the same input beyond those
+positions to choose a case. At the two-command prefix every case in
+the group can appear as an alternative to the same observed path.
+The selector finishes within three commands on every tape, but a single
+command may request many bytes. This proves tightness of the switch
+count. It establishes neither a high failure probability nor a lower
+bound on physical hash work. Enumerating accepting logs can be costly.
+
 ### Deterministic grinding schedules
 
 For a deterministic sequence of inputs, `WhirPowRetries.scan` issues
