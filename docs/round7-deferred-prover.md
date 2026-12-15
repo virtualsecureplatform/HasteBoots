@@ -7415,6 +7415,38 @@ this overlap, retain the output allowance or use the case union directly.
 These are mathematical tests on the Lean selector. Enumerating all
 prefix logs and switch witnesses may be impractical.
 
+### Checking certification risk without a completion deadline
+
+`WhirCertificateEvent.wrappers` identifies the joint recovery failure
+event exactly. A world is in that event if and only if at least one
+wrapper fails to certify. This concerns the Lean certificate definition.
+A missed certificate alone does not establish acceptance of a false claim.
+
+Fix any selector prefix length `q`. Let `L(q)` count the probability
+of returning a case by that prefix and failing certification, and let
+`R(q)` be the probability of still running. Both are finite sums.
+
+* For each completed selector log, pair it with every residual log of
+  the returned case in joint mode. Discard pairs that assign different
+  values to a shared byte. For every remaining pair add `256^(-k)` to
+  `L(q)`, with `k` the number of distinct coordinates across both logs.
+* For each unfinished selector log add `256^(-k)` to `R(q)`, counting
+  only coordinates in that log.
+
+`WhirCertificateInterval.interval` puts lifetime uncertified acceptance
+probability between `L(q)` and `L(q) + R(q)`. For a target such as
+`2^(-80)`, an upper endpoint at or below the target suffices. A lower
+endpoint above it disproves the bound. Otherwise the prefix alone is
+inconclusive. These sums can require many logs and access to the
+residual predicate, which the earlier charge test avoids.
+
+The supremum of the lower endpoints equals the true probability, even
+if the selector can diverge. The upper endpoints decrease to that
+probability plus the probability of never returning a case
+(`WhirCertificateLimit.limit`). Thus with almost sure termination
+and a strict gap from the target, some finite prefix settles the test.
+At equality, a finite prefix need not suffice.
+
 ### Deterministic grinding schedules
 
 For a deterministic sequence of inputs, `WhirPowRetries.scan` issues
