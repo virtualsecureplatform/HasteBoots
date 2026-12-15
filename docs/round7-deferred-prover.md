@@ -8917,9 +8917,34 @@ requires a separate auxiliary group, isolation of the gate row and
 the placement inequalities above. It bounds failure on the event of
 terminal prefix compatibility.
 
-The registry and serialized prelude are constructed per world. This
-result covers the combined prefix. It leaves the remaining verifier
-checks and the security argument for a fixed verifier open.
+The registry and serialized prelude are constructed per world. The
+sampling bound covers the combined prefix. Security for a fixed
+verifier remains open.
+
+### Conditional completeness after installation
+
+`WhirHonestLocalReader.linked` characterizes reader linkage after a
+successful package sample. On each emitted frame, compare the reader's
+gamma and beta at the frame prefix with the two scalars in the payload.
+These four equalities are necessary and sufficient. No agreement on
+unused prefixes is required.
+
+`WhirHonestRegistryWriter.valid_iff` uses the original seed's two
+encoded source banks and row equalities to prove DEEP compatibility
+after installation. The refreshed recipe retains the source headers
+and rows. The successful guarded producer supplies the two padding
+exclusions for the actual draws. With positive attempts, successful
+routing, an isolated gate row, a matched recipe, sufficient space and
+selection of the installed packet, writer validity is equivalent to
+the circuit template condition, the claimed output equation and the
+four scalar equalities.
+
+`WhirHonestRegistryComplete.single` derives packet selection and
+reduces completeness to `draws` under these conditions. For grouped
+rows, `grouped` uses an auxiliary-only first group and reduces
+completeness to `draws` together with `Clean`. The prefix failure
+bound above does not bound failures of the additional conditions,
+including the four reader comparisons.
 
 ### Isolating the response distribution for the whole run
 
