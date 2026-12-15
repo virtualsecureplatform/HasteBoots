@@ -7265,6 +7265,43 @@ all reachable alternative failures touched by its selector trace
 already belong to that case. A proof using only completed traces must
 also cover divergent runs or establish that they have probability zero.
 
+### Full oracle replies and replayed choices
+
+`WhirForcedSelection` sharpens the touched-log bound without filtering
+the replies delivered to the selector. Start from one shared background
+tape w. For each candidate failure log r, replace only the coordinates
+of r by their recorded bytes and rerun selection. Keep r if this replay
+returns a case for which r is a failure log. Add the ideal probabilities
+of the kept logs, counting each log once.
+
+`WhirForcedLifetime.exact_joint` proves that the expected supremum of
+this sum over finite prefixes **equals** the probability that selection
+ever returns a case with a joint recovery miss. The proof uses the same
+background tape for all replays. It requires neither independent trials
+nor termination. `sharper` bounds the sum on each tape by the earlier
+charge for all touched or nominated logs. The exact formula involves
+the recovery predicate.
+
+`WhirReplayPool` provides an upper bound using accepting logs alone.
+At each prefix include a case if imposing any one of its accepting
+joint logs makes the selector return that case. Equivalently, `by_logs`
+matches an ordinary selector log returning that case with an accepting
+joint verifier log. They must agree on shared coordinates, and the
+background tape must match the selector elsewhere. This is an analysis
+procedure with no claim of efficient enumeration.
+
+Charge each included case once at the rates in `WhirCompactSelection`.
+The pool grows by inclusion as the selector runs. `risk` retains
+`2^-80` for both witness modes if the expected lifetime sum of charges
+is at most 4096. Individual tapes may exceed this limit. The total
+number of globally reachable cases and the number of shared bytes can
+both be unbounded. In particular, `stable` proves the bound if imposing
+an accepting log of a case never makes the selector newly return that
+case at the same prefix. For other selectors the expected charge still
+needs to be bounded.
+
+### Deterministic grinding schedules
+
 For a deterministic sequence of inputs, `WhirPowRetries.scan` issues
 one digest request per trial and stops at the first passing input.
 If the first q requests contain D distinct inputs, the exact chance
