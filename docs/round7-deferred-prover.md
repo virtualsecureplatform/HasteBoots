@@ -4700,6 +4700,33 @@ same directory.
   probability used for rejection in `gold_reads`. These finite
   sums can be too large to enumerate. The earlier bounds remain
   useful when a count of guesses suffices.
+
+  `Reads.adaptive_bytes` bounds the same overlap without summing
+  over digest pairs. Choose a budget of Q distinct guesses and
+  require at least k unread bytes in the first parameter stream.
+  On a first miss, require at least l unread bytes in the second
+  stream only if the actual reply selects a different input.
+  A repeated query after a miss must miss again.
+
+  Let δ be the probability that any applicable budget check fails.
+  With a = Q · 256^(−k) and b = Q · 256^(−l), the bound is
+
+  ```text
+  Pr[accepted and overlapping] ≤ δ + (1 − b) · a + b.
+  ```
+
+  Subtraction here truncates at zero. The bound is useful when
+  both a and b are small. For example, Q = 2^32, k = 48 and l = 56
+  give δ + 2^(−352) + 2^(−416) − 2^(−768). The value of δ depends
+  on the prefix and schedule choices.
+
+  `Reads.adaptive_limit` also accepts bounds a and b on the match
+  probabilities computed from consistent guesses. This can reduce
+  δ when many guesses conflict with observed bytes. For each log,
+  `Reads.second_bound` partitions first misses by the actual first
+  reply. Each reply fixes the next input while leaving its unread
+  bytes uniform when the inputs differ. The proof charges b only
+  against the probability of a first miss.
 * `LiftAuxLate.lean.in` lets the two stages share one auxiliary
   opening budget. For a fixed split `before + u ≤ 106`, each stage
   can select addresses adaptively. The second stage can use the
