@@ -3443,6 +3443,18 @@ same directory.
   `exhaustion` gives the complementary count, so the ideal
   exhaustion probability is 1 − p^s W(f,s) / M^f.
 
+  `SeedHybrid.blocks` removes the requirement that every seed
+  eventually completes. It compares the two tables in each
+  direction. To bound the first acceptance rate minus the second,
+  one test checks that the prefix completes and the first table
+  is rejected. Another checks that it completes and the second
+  table is accepted. The absolute gap uses the larger of the two
+  sums obtained by switching roles. If each test has advantage at
+  most ε, the absolute gap is at most 2ε plus the ideal exhaustion
+  probability. The observer may count a nonreturn as acceptance
+  or rejection, using the same convention for both tables.
+  These are unconditional probabilities over the original seeds.
+
   This argument covers block values alone. The separate leaf
   oracle model below adds the Merkle root and authentication paths.
 * `LiftStagedFFT.lean.in` supplies a Goldilocks encoder for the
@@ -3643,7 +3655,15 @@ same directory.
   the same. No numerical advantage for the deployed RNG is assumed
   by the reduction itself.
 
-  `LiftSeedHybrid.lean.in` also handles a parent generator that
+  `LiftSeedHybrid.lean.in` removes the per-seed completion premise.
+  `run` gives the unique suffix whenever some finite prefix produces
+  it. Otherwise it gives no result. `prefix_agrees` proves that any
+  completed prefix fixes the result for the whole stream. The
+  analysis length f can be shorter than the actual run.
+  For a single serialized tree with a uniform seed, `SeedHybrid.wire`
+  charges one test of the raw stream plus 1 − ρ.
+
+  The grouped and shared-tree proofs handle a parent generator that
   supplies all L seeds from one random input. For the one-sided
   probability bounds in `SeedHybrid.grouped_leaf` and
   `SeedHybrid.shared_leaf`, the entire sampler cost is at most
@@ -3665,9 +3685,16 @@ same directory.
   argument covers g trees of G rows with L = gG. It requires no
   separate joint child-stream advantage or assumption that the
   seeds are distinct. The bound still requires independent observer
-  coins, completion of each seeded expansion and concrete RNG
-  security for the indicated tests. It leaves the implementation
-  of the parent and child generators abstract.
+  coins and concrete RNG security for the indicated tests. It leaves
+  the implementation of the parent and child generators abstract.
+
+  `forest_none` identifies a missing batch result with at least
+  one row for which every finite prefix fails to fill the suffix.
+  `nontermination` bounds this probability by the same expression
+  δ + L ε + (1 − ρ^L), using the completion test alone. The hiding
+  bounds already charge for this possibility. No second failure
+  term is needed. This gives neither a worst-case running time nor
+  a guarantee about the distribution conditional on termination.
 
   The result holds for every fixed auxiliary codeword independent
   of the witness tapes and the oracle. In particular, for a mask
@@ -5685,9 +5712,9 @@ incorrect draw counts or a mismatch between the Rust and Lean
 samplers. The verifier's random-oracle law is independent of this
 prover-side assumption. For the adaptive Goldilocks block-value
 game and the serialized, grouped and shared-tree leaf games,
-`WordTape.seeded` and `RawLeaf` allow the assumption to be stated
-on raw RNG streams alone. Their application requires the actual
-sampler to complete and consume each stream in the modeled order.
+`SeedHybrid` allows the assumption to be stated on raw RNG streams
+alone, even if some seeds never produce the required suffix.
+Application to the prover requires the modeled draw order.
 
 `WhirPointwiseAudit.accepts_iff` and `Instance.deterministic` hold
 for every fixed response function. They use the shared byte-stream
