@@ -6532,6 +6532,27 @@ term as above computed on those logs. No extra coverage hypothesis
 is needed. The wrapper and failure test use noncomputable Lean
 definitions. No requests were added to the Rust verifier.
 
+### A common extraction witness for each completed log
+
+For fixed public parameters and verifier inputs, `WhirLogWitness.recover`
+uses the completed log alone to select five polynomials and four
+decoded memories. It tests candidates on the zero-filled tape.
+`WhirScopedReplay.reportVia_eq` preserves the report with a specified
+witness, so the selection remains valid when unread responses change.
+
+For an accepting run outside the original failure event, `uniform`
+proves that every response function producing that log accepts the
+same output and satisfies the full report with the selected data.
+This allows multiple valid witnesses. The proof uses classical choice
+and gives no running-time bound for finding one.
+
+By `missed_eq`, acceptance with no returned witness is exactly the
+original failure event, pointwise. The ideal 2^-80 bound under the
+same budget and stage limits and the accepting-log transfer therefore
+apply without any additional probability loss. This result concerns
+the optional Lean wrapper. Concrete hash and extraction guarantees
+remain separate assumptions.
+
 ### Remaining Rust correspondence
 
 The script checks the enclosing call sites and closure bodies textually.
