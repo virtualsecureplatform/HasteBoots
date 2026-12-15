@@ -7992,6 +7992,44 @@ operation. They do not prove acceptance by the full verifier, fit
 for production parameters, correspondence to Rust or decryption
 correctness.
 
+### Honest multiplication checks and folded openings
+
+`WhirGateHonest` proves that the constructed gate memory satisfies the
+multiplication identity at every Boolean point. Unused slots through
+the next power of two contribute zero. The sum of the masked polynomial
+on that cube is therefore exactly the initial mask contribution.
+
+`WhirGateMessages` constructs a cubic for each round. In round `i`
+the full cube sum repeats each suffix `2^(i+1)` times, so the prover
+divides by that factor. The endpoint sum matches the incoming claim,
+and evaluating at the new challenge gives the next claim. The theorem
+`causal` proves that changing this or later round challenges leaves
+the message unchanged. This is an existence construction using
+polynomial coefficients in Lean. It gives no runtime estimate.
+
+`WhirGateBalance` fills the dedicated gate blind slot to cancel the
+constant coefficient of the linear ledger. The slot lies beyond the
+padded gate array, so the adjustment preserves the gate polynomial.
+`WhirHonestBatch` encodes the messages and terminal values in quartic
+words. The resulting batch satisfies the loop checks for nonzero
+`rho` and the terminal consistency equations.
+
+`WhirHonestMatrix` constructs all sixteen entries of the opening
+matrix. The two folded diagonals follow from the ledger and terminal
+equations. `WhirHonestWire.opened` uses the registered multiplicity
+words for the other two diagonals under both group separation
+conditions. With the twelve encoded cross terms, the verifier stage
+satisfies `WhirAuxBatch.Opened` for every batching challenge.
+
+`WhirHonestStatement.compiled` supplies the gate batch witnessing
+`WhirStatement.holds` for the correct PBS output given a valid base
+assignment, gate separation, and both lookup branches' group separation
+and measurement identities. The statement only examines the batch
+field of the output. Constructing this witness does not establish
+that an oracle run returns it. In particular, challenge sampling,
+authentication paths and the remaining opening protocol still need
+an honest execution argument.
+
 ### Isolating the response distribution for the whole run
 
 `WhirStatementMiner.machine` allows any probability measure μ on shared
