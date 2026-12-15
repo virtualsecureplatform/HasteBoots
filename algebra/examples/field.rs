@@ -25,7 +25,9 @@ use rand::prelude::*;
 //
 // It's based the Derive macro `Prime`.
 
-#[derive(Field, Prime, DecomposableField, FheField, NTT)]
+// The concrete NTT backend views field buffers as slices of u64.
+#[repr(transparent)]
+#[derive(Field, Prime, DecomposableField, FheField, NTT, bytemuck::TransparentWrapper)]
 #[modulus = 132120577]
 pub struct FF(u64);
 
@@ -57,6 +59,9 @@ fn main() -> Result<(), algebra::AlgebraError> {
     // uniform random on all values of [`FF`]
     let uniform = <FieldUniformSampler<FF>>::new();
     let mut a = uniform.sample(&mut rng);
+    while a.is_zero() {
+        a = uniform.sample(&mut rng);
+    }
 
     // other distributions
     let _binary_sampler = FieldBinarySampler;
@@ -97,9 +102,9 @@ fn main() -> Result<(), algebra::AlgebraError> {
     // you can check whether the modulus is a prime number
     FF::is_prime_field();
 
-    // through NTT, you can comput polynomial multiplication
+    // The concrete 64-bit NTT requires at least 16 coefficients.
     type PolyFF = Polynomial<FF>;
-    const N: usize = 8;
+    const N: usize = 16;
     let a = PolyFF::random(N, &mut rng);
     let b = PolyFF::random(N, &mut rng);
 
