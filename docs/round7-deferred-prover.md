@@ -4852,6 +4852,40 @@ same directory.
   tail. `parameter_clean` rules out leaf overlap for parameter
   streams even when inputs repeat. Repeating an input can repeat
   a rejection forever, so the recurrence requires distinct inputs.
+
+  **Adaptive retries.** `continuation_total` gives another way to
+  prove almost-sure termination for any `Retry.Process`. For every
+  reachable pending log, exhibit one way to finish that agrees with
+  the recorded replies and reads at most k additional distinct byte
+  coordinates. The same k must work for all logs. The finishing
+  round can depend on the log, with no common deadline. By replay,
+  fixing those new bytes forces completion. This accounts for at
+  least 256^(−k) of each log's probability. `pending_limit` proves
+  that the probability of still waiting converges to the probability
+  of never finishing. `local_total` then forces that limit to zero.
+  When the witness guarantees completion in the very next round,
+  `escape_tail` also gives a tail bound of (1 − 256^(−k))^i after
+  i rounds.
+
+  `necessary` proves that almost-sure termination requires some
+  finishing continuation from every reachable pending log. It
+  gives no uniform byte bound. If no continuation can finish,
+  `trapped` lower-bounds nontermination by 256^(−b), where b is
+  the number of distinct bytes already read on that log.
+  `pending_exact` sums these log probabilities at any finite cutoff
+  for arbitrary adaptive byte and digest queries.
+
+  `adaptive` lets the current state choose the next digest input and
+  lets the reply select the new state or a final result. For a pending
+  log, let C count the replies consistent with the log that would cause
+  a retry. If k digest bytes are unread, `retry_on` proves that the
+  retry probability on that log is C · 256^(−k). `adaptive_mass`
+  averages over the pending logs. `adaptive_tail` uses any common
+  upper bound on their retry probabilities. A repeated digest has
+  k = 0 and a deterministic reply. `compatible_total` proves
+  almost-sure termination if each pending log has at least one
+  consistent accepting reply. `adaptive_clean` separately excludes
+  leaf overlap for parameter inputs chosen from the state.
 * `LiftAuxLate.lean.in` lets the two stages share one auxiliary
   opening budget. For a fixed split `before + u ≤ 106`, each stage
   can select addresses adaptively. The second stage can use the
