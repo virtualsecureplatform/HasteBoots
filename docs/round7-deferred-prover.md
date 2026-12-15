@@ -6756,6 +6756,40 @@ term. The identity and bound are mathematical statements. Computing
 R can require classical witness selection. Bounding the excess for a
 concrete hash remains an external assumption.
 
+### Recovering the witness and four round indices from one log
+
+`WhirJointWitness.verifier` is an optional Lean wrapper with the
+same result as `WhirGuardedWitness.verifier`. It runs the same
+parameter checks. On acceptance it completes the full primary
+digest cache so that the round trace can also be replayed.
+The two wrappers can return different logs.
+
+After the column completion, `WhirDigestClosure` requests one digest
+for each remaining exposed key with a gap in its first 64 bytes.
+It skips keys whose bytes are already available across several
+observations. It makes no additional requests on rejection.
+`minimal` proves that any list of whole-digest requests appended to
+the same column log and covering the full primary cache must include
+these keys. This leaves open whether a smaller part of the cache
+would suffice for the chain alone. The primary log and both completion
+steps together use at most `2q` observations, hence at most `2^47`
+after the parameter checks.
+
+`WhirJointWitness.recover` selects the five polynomials and four
+memories together with a round trace and four list indices from
+the completed log. `WhirChainReplay.replay` preserves those specific
+indices, including the last round whose seed depends on the oracle.
+`WhirJointWitness.uniform` proves that every response function
+agreeing with the recorded observations gives the same output and
+certifies the selected data. The selection uses classical choice
+and makes no claim of efficient extraction or witness uniqueness.
+
+For fixed inputs under the shared ideal oracle, `risk` bounds
+acceptance without joint recovery by **`2^-80`**. This is one
+exception bound for both conclusions. `mass` and `transfer` give
+the same formula above using this wrapper's logs and joint recovery
+failures. The concrete distribution comparison is still required.
+
 ### Choosing guarded verifier inputs after oracle queries
 
 `WhirLogSelection` allows a finite Lean oracle program to choose an
