@@ -4886,6 +4886,40 @@ same directory.
   almost-sure termination if each pending log has at least one
   consistent accepting reply. `adaptive_clean` separately excludes
   leaf overlap for parameter inputs chosen from the state.
+* `LiftAuxRetryContexts.lean.in` lets an unbounded public retry
+  process select both WHIR context schedules when it finishes.
+  `cut_contexts` shows that the two digest queries run once on
+  completion, in the same SHAKE world as the prefix. The first
+  reply may select the second input. Adding these queries changes
+  neither the probability of still waiting at any round nor the
+  set of executions that never finish.
+
+  `work` measures the expected number of distinct streams touched
+  below offset 64 by a given round, including runs still waiting.
+  `work_sum` expresses this expectation as a sum over the recorded
+  logs. If B bounds it at every cutoff, `gold_contexts` adds at most
+  the following overlap error after averaging over private coins.
+
+  ```text
+  B · (256^(−k) + 256^(−l))
+  ```
+
+  The disclosure conditions of `Reads.projected_overlap` apply only
+  to logs that have finished. `sampled_protected` proves them with
+  l = 64 when each round skips k selected bytes of the fixed first
+  input and the second schedule copies those bytes. Its tag may
+  depend on the prefix result. The proof takes the increasing union
+  of collision events over cutoffs, so an early success contributes
+  once even if it appears at every later cutoff.
+
+  `work_bound` charges a round only while the process is pending.
+  With at most R counted requests per round and probability at most
+  ρ^i of still waiting after i rounds, `work_geometric` gives
+  B = R / (1 − ρ) for ρ < 1. For example, R = 8 and ρ = 1/2 give
+  B = 16 with no limit on the total number of requests. This bound
+  concerns the additional overlap error for completed observations.
+  The original clean branch costs and public rejection probabilities
+  remain in the hiding bound.
 * `LiftAuxLate.lean.in` lets the two stages share one auxiliary
   opening budget. For a fixed split `before + u ≤ 106`, each stage
   can select addresses adaptively. The second stage can use the
