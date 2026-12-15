@@ -8581,6 +8581,42 @@ that a verifier fixed before oracle sampling implements these readers
 or that a world-dependent registry can enter a fixed-verifier security
 bound.
 
+### Proving stage routing before sampling
+
+`WhirHonestDestinations.check` compares the destinations of all
+logical stage rows. Present rows use a stage, table and row number.
+Missing rows use a global vector and row number. For a book admitting
+a source, `criterion` proves that the check succeeds exactly when
+every source satisfies `WhirHonestRoutes.Compatible`. Necessity uses a
+source that distinguishes any two logical row indices. An intentional
+alias can still work for a particular source. In that case use the
+source-specific proof in `WhirHonestRegisteredWriter`.
+
+`WhirHonestDenseBook` constructs a layout that passes the check. It
+keeps the requested tables and vectors, then assigns consecutive rows
+in stage and source order. A table starts counting at its stage.
+A cross vector counts requests from all stages. The input shape must
+have space for each request, including ones that previously shared
+a row. The allocator can change row numbers and pad addresses.
+`WhirHonestDenseRows.bijective` recovers the logical source for each
+allocated table row. `WhirHonestDenseStage` uses that inverse and the
+existing cursor to build a matching reader and terminal registration.
+It still needs the cursor capacity, query selection and cube layout.
+
+`WhirHonestCheckedRoutes.automatic` transfers the two public book
+checks to every recipe, including resized specifications and the
+shared-world readers. The dense constructors discharge both checks.
+The Boolean check quantifies over pairs of logical rows. It is a Lean
+layout check and introduces no Rust runtime work.
+
+`WhirHonestStaticWriter.single` and `grouped` give a sufficient
+condition for the remaining per-parent arithmetic checks. Each base
+reader must supply two distinct nonzero DEEP points for every input,
+and both source plans must satisfy `ValidPadding`. Under these stronger
+conditions the proof derives DEEP compatibility and padding exclusions
+for the selected parent. The other production, sampling, template
+and layout requirements of the registered writer remain in force.
+
 ### Isolating the response distribution for the whole run
 
 `WhirStatementMiner.machine` allows any probability measure μ on shared
