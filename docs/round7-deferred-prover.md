@@ -6362,6 +6362,43 @@ All probabilities here are unconditional. The event is acceptance
 together with failed extraction. Conditioning on acceptance would
 require accounting for the probability of acceptance.
 
+### Comparing one byte at a time
+
+`WhirByteTransfer.extraction` gives another bound for any probability
+law μ on response functions, including correlated bytes. It uses the
+joint command and ledger limit and both stage plan bounds. The only
+ideal extraction estimate it uses is B = 2^-80 from
+`WhirPointwiseAudit.risk`.
+
+For each accepting log, reveal distinct stream coordinates in order
+of first observation. Within an observation the proof uses the
+coordinate set's list order. Include the cache reveals. Each step
+extends an assignment P by fixing one previously unseen byte to
+its recorded value, giving a smaller event C. Write I(C) for its
+ideal probability, 256^(-d) after d distinct coordinates. Take the
+union of the steps across accepting logs, counting equal triples
+of coordinate, C and P once. Then
+
+```text
+δ(P,C) = max(0, μ(C) − μ(P) / 256)
+μ(accept and fail extraction) ≤ B + Σ min(δ(P,C), δ(P,C) × B / I(C)).
+```
+
+This uses joint probabilities even when μ(P) is zero. Rejected
+logs need no separate test, though their probability can contribute
+to a shared prefix. If μ(C) ≤ μ(P) / 256 on these steps,
+`loss_zero` recovers the ideal bound. `ideal` verifies this for the
+ideal law. No independent digest distribution is needed.
+
+`telescoping` adds the positive increases in the likelihood ratio
+along each log. For a shared step, the failing logs that use it
+are disjoint and lie inside C. Their total ideal probability is
+bounded by both I(C) and B, giving the minimum in the sum.
+For example, if the first byte has probability 1/128 for one value
+and no other step has positive excess, this step contributes at
+most B even if many accepted logs use it. The bound does not
+establish a small error for a concrete hash.
+
 ### Remaining Rust correspondence
 
 The script checks the enclosing call sites and closure bodies textually.
