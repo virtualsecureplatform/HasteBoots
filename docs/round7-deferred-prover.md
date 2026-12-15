@@ -7963,11 +7963,34 @@ the following equivalence for each parent.
   the claimed output equals reference evaluation and all equations
   outside the reserved PBS region hold.
 
-This settles satisfiability of the PBS block for the generated
-assignment. It leaves the other equations, the rest of the protocol
-and honest verifier acceptance to be established. The result does
-not show that production parameters fit, that the Rust verifier
-uses these rows or that the evaluated ciphertext decrypts correctly.
+### Preserving the base circuit during PBS compilation
+
+`WhirPbsFrame` proves that every equation outside the reserved rows
+and every gate outside the patch retain their original definitions
+through all stages of verifier assembly. Gate memory can still change.
+`WhirGateFrame` proves that a retained equation keeps its value if
+each gate it reads has the same definition, the auxiliary memory is
+unchanged and the two gate memories satisfy their respective circuits'
+multiplication checks.
+
+`WhirPbsTransfer.Separate` tests this condition on the original
+equations. For every term in a retained equation's gate list, divide
+its base-field address by four and check that the resulting gate
+index is absent from the PBS patch. Bounding all those addresses
+below four times the end of the GKR gate region suffices.
+
+With this separation and a valid base assignment using the same
+auxiliary pads, `compiled` proves that the constructed circuit
+assignment is valid exactly when the output matches reference
+evaluation. If the reserved rows originally held zero equations,
+`equivalent` also proves the converse for the base circuit. In that
+case the compiled assignment is valid exactly when the original
+assignment is valid and the output is correct.
+
+These results still require a satisfying base assignment for honest
+operation. They do not prove acceptance by the full verifier, fit
+for production parameters, correspondence to Rust or decryption
+correctness.
 
 ### Isolating the response distribution for the whole run
 
