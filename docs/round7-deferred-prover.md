@@ -8385,6 +8385,49 @@ branch to the registered job, so the proof uses its actual child
 prefix. An arbitrary prelude without this link still needs separate
 evidence for the retry draws.
 
+### Recovering the polynomial tails and composing the logs
+
+`WhirHonestCompiledFields.single` and `grouped` take source plans.
+The caller no longer supplies polynomial tails or a common observation
+log. For each branch, `WhirHonestLogs.local_iff` shows that checking
+the branch against its own replay log is equivalent to finding a
+truthful containing log. `WhirHonestCombined.combined` runs the checked
+prelude and then replays the two registered stages in BR, KS order.
+Its observation log is exactly the concatenation of the three local
+logs. Repeated observations are allowed. The prelude must still return
+the parent determined by the plans, and both stage samplers must
+produce its registered messages with matching challenge readers.
+
+There are two different questions about the two DEEP evaluations.
+
+* **Arithmetic completeness.** `WhirHonestResolved.exact_branch`
+  characterizes existence of a tail for the branch equations. At a
+  zero point the reported value must equal the source polynomial at
+  zero. Equal points must have equal reported values in every row.
+  These are the only restrictions from the two equations. A tail
+  of degree at most one suffices. At distinct nonzero points these
+  conditions hold for any reported values. This explains why the
+  arithmetic argument alone cannot bind the reports to a commitment.
+* **Consistency with a given word.** For a known source row, subtract
+  its evaluation from each selected symbol and divide by the domain
+  point raised to `2^18`. All main-domain points are nonzero. Any 228
+  distinct positions then determine a unique tail of degree below
+  228 by interpolation. `WhirHonestSampledDeep.criterion` tests both
+  reported values against that same polynomial, including when a point
+  coincides with a selected node. `WhirHonestResolved.bound_word`
+  additionally requires re-encoding to match the entire word. Fitting
+  only the selected positions gives no guarantee for the rest. These
+  are algebraic statements given the word and source row. They do
+  not authenticate the word or require 228 new protocol queries.
+
+`WhirHonestCompiledFields.automatic` discharges the arithmetic DEEP
+and padding checks for distinct nonzero points in each branch and
+valid padding. The general theorem allows the exact exceptional-point
+conditions and the draw-dependent padding test. Source layout, bank,
+remaining arithmetic fields, template validity, output correctness
+and auxiliary draw conditions remain explicit. The composed replay
+does not sample the entire parent.
+
 ### Isolating the response distribution for the whole run
 
 `WhirStatementMiner.machine` allows any probability measure μ on shared
