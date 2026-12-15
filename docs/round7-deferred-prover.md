@@ -4671,6 +4671,35 @@ same directory.
   previous charge times the log probability. Summing gives an upper
   bound on leaf overlap. Even a matching context can occur on a
   rejected parse or at an address outside the selected layout.
+
+  `Reads.adaptive` allows either schedule to depend on the other
+  digest. After the prefix, `Schedules.witnessFirst` chooses the
+  auxiliary input from the witness reply. `Schedules.auxiliaryFirst`
+  reverses the order. The prefix result selects the order and the
+  functions that choose the inputs.
+
+  `Reads.adaptive_overlap` gives the exact probability of overlap
+  with the selected cells in the random oracle model. For each
+  accepted result and reachable prefix log, apply these steps.
+
+  1. Check that the log produced the required prefix result.
+     The proposed first reply fixes the second input. Check that
+     the prefix or either digest query touched a selected cell.
+     If either check fails, the contribution is zero.
+  2. Discard any proposed digest that conflicts with a recorded
+     byte. If both inputs coincide, the two replies must agree.
+  3. Multiply the log probability by 256^(−k), where k counts
+     unread digest bytes across the distinct inputs. Sum the
+     contributions over the logs and accepted results.
+
+  For example, if the second query repeats the first and only
+  one byte remains unread, each consistent equal pair contributes
+  1/256 of the log probability when the overlap check passes.
+  `Reads.adaptive_clean` uses the disjointness check instead.
+  `Reads.adaptive_result` drops the cell check, giving the result
+  probability used for rejection in `gold_reads`. These finite
+  sums can be too large to enumerate. The earlier bounds remain
+  useful when a count of guesses suffices.
 * `LiftAuxLate.lean.in` lets the two stages share one auxiliary
   opening budget. For a fixed split `before + u ≤ 106`, each stage
   can select addresses adaptively. The second stage can use the
