@@ -7553,6 +7553,58 @@ verifier. In particular, a log that records the winning digest with
 passing bytes can violate condition 2. The exact first-cycle identity
 still holds in that situation.
 
+### When the verifier reads the winning digest
+
+For the same fixed seed and index-to-case function, two further tests
+allow unrestricted overlap with verifier reads. They apply to 17-bit
+and 18-bit grinding. Neither requires a compact case or a cap on the
+number of earlier attempts touched.
+
+On a realizable verifier log `r`, let `p(j,r)` be the probability that
+attempt `j` passes given the bytes in that log. A recorded byte that
+fails its test makes this zero. Otherwise multiply the allowed fractions
+of the unread test bytes. A fully recorded passing digest gives one.
+For example, if only the first two tested bytes are recorded and both
+are zero, the chance of passing at 18 bits is `64 / 256`.
+
+Before wraparound, distinct nonce inputs use disjoint coordinates.
+`WhirNoncePosterior.exact` therefore gives the conditional probability
+that attempt `i` wins as
+
+```text
+score(i,r) = p(i,r) × product over j < i of (1 - p(j,r))
+```
+
+`WhirNonceSparse.exact` groups all untouched earlier attempts into one
+power of the usual miss probability. The remaining indices can be
+recovered from observed input names. This avoids enumerating all
+earlier digests for each log.
+
+**Exact test.** For each index below the cutoff, sum `score(i,r)`
+times the log probability over joint residual logs of its case.
+`WhirNonceRisk.interval` bounds the remaining uncertainty by the
+probability of still waiting at that cutoff. For a full cycle,
+`WhirNonceRisk.exact` gives equality with lifetime uncertified acceptance.
+The residual predicate may be expensive to evaluate.
+
+**Accepting-log test.** Group indices that select the same case.
+For each accepting log of that case, let `P(r)` be the sum of its
+scores at those indices. With a threshold `t`, the case contributes at most
+
+```text
+t × charge(case) / 2^92 + sum over accepting logs r of
+    max(P(r) - t, 0) × probability(r)
+```
+
+`WhirNonceBudget.optimal` proves it suffices to minimize this expression
+over zero and the observed values of `P(r)`. The minimum never exceeds
+the original case charge divided by `2^92`. Sum the minima over distinct
+cases. For a partial cycle, add the probability of still waiting.
+`risk` and `cycle_risk` prove the target when the resulting bound is at
+most `2^(-80)`. The minimization is optimal for this expression only.
+These Lean results do not establish that a particular case assignment
+meets the numerical target or that enumerating its logs is practical.
+
 ### From the framed seed to the ordered query vector
 
 `WhirGroundQueries.mine` samples the 32-byte seed from the transcript
