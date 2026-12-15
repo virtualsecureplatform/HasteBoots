@@ -3696,6 +3696,34 @@ same directory.
   term is needed. This gives neither a worst-case running time nor
   a guarantee about the distribution conditional on termination.
 
+  `LiftSuffixBudget.lean.in` bounds the ideal exhaustion term
+  without evaluating W on large inputs. For Goldilocks suffixes
+  of length s, take f = s + r raw words per row in the analysis.
+  `SuffixBudget.bits` proves that 1 − ρ^L is at most 2^(−b) for
+  L rows when a positive integer a satisfies both inequalities
+
+  * 2 (s + r) (2^a − 1) ≤ 2^32
+  * L 2^b ≤ 2^(ar)
+
+  The proof weights the rejection recurrence by powers of 2^a.
+  The first inequality bounds the resulting growth factor by 2,
+  giving a per-row exhaustion probability at most 2^(−ar).
+  The second inequality budgets for the whole batch.
+
+  The following Lean theorems each give an exhaustion term at most
+  2^(−128) for any L ≤ 2^32.
+
+  | Maximum s | Extra words r per row | a | Theorem |
+  | --- | --- | --- | --- |
+  | 2^20 | 15 | 11 | `SuffixBudget.upto_20` |
+  | 2^24 | 23 | 7 | `SuffixBudget.upto_24` |
+  | 2^30 | 160 | 1 | `SuffixBudget.upto_30` |
+
+  These are sufficient analysis lengths. The prover still stops
+  drawing when it has filled the suffix. The RNG tests must be
+  budgeted for f words per row. Their distinguishing advantages
+  and the public leaf query cost remain separate terms.
+
   The result holds for every fixed auxiliary codeword independent
   of the witness tapes and the oracle. In particular, for a mask
   tree with the same number of rows, one may fix the mask draws
