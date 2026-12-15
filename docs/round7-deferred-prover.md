@@ -9139,8 +9139,33 @@ remain fixed. The theorem uses the seed checks and layout conditions
 of `WhirHonestSeedRisk.bound` and difficulty 17 or 18. It bounds
 failure jointly with terminal compatibility and reader agreement.
 For standalone layouts with flat template seeds, `single` removes
-terminal compatibility. The result for readers reconfigured per
-world still gives the sampling equivalence separately.
+terminal compatibility.
+
+### Completing the proof with readers from the seed transcript
+
+`WhirHonestReaderTape.messages` reconstructs a response tape from the
+seed sampler's observations. The two stage messages agree on this
+tape and the live oracle after reader configuration. The proof uses
+the exact sampler runs, including their logs. On successful sampling,
+`agree` therefore supplies the four gamma and beta comparisons.
+No premise about responses outside the recorded transcript is needed.
+
+`WhirHonestReaderPlan.selected` recovers the matching installation
+with the original prelude fields and the reconstructed readers.
+It uses one producer attempt and observes the seed sampler once.
+Replaying the recorded bytes locally leaves the selector budget at
+`J`. The verifier and later draws still run on the live oracle.
+`WhirHonestAdaptiveRisk.taped` allows the selector to return both
+the reader configuration and the package at this cost.
+
+`WhirHonestReaderCompletion.bound` gives the same combined estimate
+with only terminal compatibility in the joint failure event. For
+standalone layouts with the original template seeds and zero lift
+depths, `single` bounds failure directly. Both results retain the
+fuel, retry, routing, seed row, source, candidate cover, claimed
+output and difficulty hypotheses above. The installed verifier can
+vary with the transcript. The estimate does not guarantee acceptance
+by a single immutable reader configuration across all worlds.
 
 ### Isolating the response distribution for the whole run
 
