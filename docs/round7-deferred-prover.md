@@ -4920,6 +4920,45 @@ same directory.
   concerns the additional overlap error for completed observations.
   The original clean branch costs and public rejection probabilities
   remain in the hiding bound.
+* `LiftAuxRetryCutoff.lean.in` gives a finite sum for each cutoff
+  even when the expected work is infinite. `gold_cutoff` keeps the
+  setup, domain and accepted-table checks of `Retry.Process.gold`.
+  It needs no termination, freshness or disclosure hypothesis.
+
+  At cutoff i, `outcomes` lists exactly the reachable completed
+  results. `exact_mass` counts each matching log once with weight
+  256^(−b) for b distinct byte coordinates. The log records the
+  replies, so repeated reads cost no extra probability factor.
+  For each accepted result, `capped_split` caps the clean branch's
+  simulation bound at the probability of that branch and charges
+  the full overlap probability once. Rejections contribute only
+  when they match the observation.
+
+  Write E(i) for this sum averaged over private coins. The theorem
+  sums over coins on both sides. After normalization, the probability
+  of a completed observation is at most supᵢ E(i) and, for every i,
+
+  ```text
+  E(i) + Pr[pending after i] − Pr[never finishes].
+  ```
+
+  `before_limit` proves convergence of the completed observation
+  probabilities. By `late_mass` and `late_limit`, the correction
+  counts only runs that finish later and tends to zero even with
+  positive probability of divergence. This gives no convergence
+  rate or guarantee that E(i) is small.
+
+  To bound the correction using only finite logs, replay each
+  pending log and discard histories that repeat a state. With the
+  oracle fixed, the same state repeats the same steps forever.
+  `late_le_unresolved` and `unresolved_le` place the remaining sum
+  between the correction and the full pending probability. With N
+  possible states, any run still pending after N rounds has visited
+  N + 1 pending states counting the initial state. Thus `finite_cutoff`
+  gives zero correction at N and `finite_divergence` gives the exact
+  divergence probability as the pending log sum at N. These sums
+  can be impractically large. Observable timeouts still need their
+  own accounting.
 * `LiftAuxLate.lean.in` lets the two stages share one auxiliary
   opening budget. For a fixed split `before + u ≤ 106`, each stage
   can select addresses adaptively. The second stage can use the
