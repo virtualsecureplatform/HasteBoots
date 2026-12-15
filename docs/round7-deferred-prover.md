@@ -3643,6 +3643,32 @@ same directory.
   the same. No numerical advantage for the deployed RNG is assumed
   by the reduction itself.
 
+  `LiftSeedHybrid.lean.in` also handles a parent generator that
+  supplies all L seeds from one random input. For the one-sided
+  probability bounds in `SeedHybrid.grouped_leaf` and
+  `SeedHybrid.shared_leaf`, the entire sampler cost is at most
+
+  `δ + L ε + (1 − ρ^L)`.
+
+  Here δ bounds one test distinguishing the parent's output from
+  L independent uniform seeds. The test expands at most f words per
+  seed and checks that all suffixes complete and the observer's
+  chosen event is false. This one test suffices because the theorem
+  bounds the probability of the event from above. A bound for the
+  opposite event uses its corresponding test.
+
+  The hybrid replaces one child stream at a time. Each test uses
+  one challenge stream, independent seeds for the other real streams
+  and independent uniform words for streams already replaced.
+  ε bounds each such single-stream advantage, including the work
+  needed to simulate the other streams and the observer. The nested
+  argument covers g trees of G rows with L = gG. It requires no
+  separate joint child-stream advantage or assumption that the
+  seeds are distinct. The bound still requires independent observer
+  coins, completion of each seeded expansion and concrete RNG
+  security for the indicated tests. It leaves the implementation
+  of the parent and child generators abstract.
+
   The result holds for every fixed auxiliary codeword independent
   of the witness tapes and the oracle. In particular, for a mask
   tree with the same number of rows, one may fix the mask draws
