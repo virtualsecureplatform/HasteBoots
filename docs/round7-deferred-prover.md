@@ -7349,9 +7349,46 @@ the stated source recovery is at most `2^-71`. The `2^-130` result
 in `WhirRoundFinal.strengthened` uses a 51-draw terminal program
 after the existing 47-draw third exchange. It does not change the
 deployed schedule. Both proofs use the shared random-oracle model.
-The first three rounds still have separate reader and replay
-conditions in the four-round result. Linking all four sources and
-identifying the application witness remain separate obligations.
+
+### Recovering all four sources from executed folds
+
+`WhirRoundExecuted.simultaneous` covers a successful
+`WhirForkVerifier.verify` followed by `WhirContinuation.program`
+in the same machine log. Fix the machine, starting state, profile,
+public parameters and auxiliary configuration. The parent, proof
+and successful trace may vary with the oracle world.
+
+The accepted group table fixes the length of the first instance
+frame. Its contents determine the commitments. The mask frame
+supplies the mask root, and the protected receipt supplies the
+mixing challenge. Each later source uses the preceding exchange's
+root. At every fold, `WhirRoundCascade` reconstructs earlier draws
+from the cache at the first exposure of that fold's oracle input.
+This allows the machine to expose keys out of verifier order.
+
+For up to `2^46` commands the probability of any recovery failure
+**above the passing-block thresholds** is at most `2^-139`.
+This covers all nine fold challenges and all target polynomials,
+including targets selected after the folds. It does not bound the
+chance of reaching a threshold.
+
+`WhirRoundLinked.current` adds sampling for the current
+106/78/47/34 schedule and uses the checked final generator. It
+derives the source words, challenge histories and authentication
+checks from the two successful programs. Its combined exception
+bound is `2^-67`. Outside that exception the final source is
+recovered, and each earlier source is recovered if the corresponding
+opened responses agree with its target at every queried position.
+The three target selection functions must be fixed in advance.
+Each receives the query input and the cache at first exposure.
+
+The remaining cross-round obligation is to derive these target
+polynomials from the next commitments and establish agreement with
+the opened responses. A polynomial chosen after learning the query
+answers need not satisfy the sampling theorem's selection condition.
+Identifying the application witness also remains separate. The
+51-draw terminal variant and the four-round candidate budget above
+do not change the schedule covered by `WhirRoundLinked.current`.
 
 ### Remaining Rust correspondence
 
