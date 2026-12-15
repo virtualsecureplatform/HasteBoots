@@ -4507,6 +4507,20 @@ same directory.
   the rejection probability is R times 2^(−512). These bounds are
   unconditional. They do not describe a prover that retries until
   a descriptor passes.
+
+  `gold_pair` allows different serialized schedule tails for the
+  witness and auxiliary contexts on the same 15-variable Goldilocks
+  domain. Descriptors, public rejection responses and successful
+  continuations may depend on both digests. For distinct parameter
+  inputs, `pair_mass` gives each ordered digest pair weight 2^(−1024),
+  including equal digests. For identical inputs, only equal pairs
+  occur, with weight 2^(−512) each. `pair_bound` uses the shared
+  table exactly when the digests match and a singleton is present.
+  It uses the disjoint simulation otherwise. This eliminates the
+  extra context-collision term from `AuxContext.mixed` in this case.
+  The query and payload coincidence terms still apply. The two
+  schedule tails are fixed inputs, and callbacks are fixed once
+  the pair is known.
 * `LiftAuxLate.lean.in` lets the two stages share one auxiliary
   opening budget. For a fixed split `before + u ≤ 106`, each stage
   can select addresses adaptively. The second stage can use the
