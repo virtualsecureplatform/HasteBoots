@@ -7265,6 +7265,65 @@ and its submitted rows must pass the modeled checks. The result does
 not establish existence of a nearby source, honest completion or a
 bound for unrelated verifier checks.
 
+### Recovering a source from authenticated passing blocks
+
+The preceding bounds apply to every nearby source if one exists.
+`WhirRoundProximity.recover` also proves existence when enough blocks
+pass and the fold challenges have recorded executions. It uses the
+four checked auxiliary line certificates and the concrete domain
+generator. Outside the challenge exception, the reconstructed source
+folds to the target and agrees in every lane of every passing block.
+Any two sources matching all those blocks have identical coefficients
+on the active range. This permits other codewords that agree on
+different sets of positions. It does not identify the intended
+application witness.
+
+| Round | Required coordinates | Required passing blocks | Current draws | Candidate draws |
+| --- | ---: | ---: | ---: | ---: |
+| 1 | 62,259 | 15,565 | 106 | 164 |
+| 2 | 21,626 | 2,704 | 78 | 110 |
+| 3 | 5,570 | 697 | 47 | 69 |
+| 4 | 1,489 | 745 | 34 | 51 |
+
+`WhirRoundRecovery` combines challenge, authentication and sampling
+risk for all four rounds at up to `2^46` machine commands. For each
+round let B be the required block count, N the number of blocks and
+t the draw count. The proof charges
+
+```
+q / 2^189 + (q + 1) × (cache failure bound + ((B - 1) / N)^t).
+```
+
+This counts every possible first exposure and one designated final
+request per round. It gives no discount for grinding success. The
+current 265 draws give an upper bound of `2^-67` for this stronger
+recovery claim. The candidate 394 draws give `2^-128`.
+`WhirRoundAllocation.optimal` proves that every allocation meeting
+this particular summed bound at `q = 2^46` needs at least 394 draws.
+It compares the marginal decrease in each round's sampling term
+against one common price per additional draw. The optimization fixes
+the certificates, domain sizes and command budget. It says nothing
+about minimum runtime or the tightness of other security reductions.
+The Rust schedule is unchanged.
+
+The bounds use a fixed claim reader and fold replay plan per round.
+A reader may depend on the query input and the cache at first
+exposure. The recorded challenges must correspond to the authenticated
+word. `WhirRoundProximity.of_block` derives this replay condition
+from a public fold block with matching generator and initial size.
+The proof covers each round independently of whether other rounds
+pass. Linking the recovered sources across rounds remains separate.
+
+`WhirRoundTerminal` specializes the last round. Its 34-draw program
+equals `WhirProofRounds.finish` at the checked generator. A successful
+execution supplies the positive query read, verified extension
+multiproof and fold comparisons. The query input determines the
+seed transcript and the final polynomial without an external nonce
+width or polynomial reader. The remaining reader supplies the context
+digest, tree root and fold challenge. Under the replay condition the
+terminal bound alone is `2^-71` at 34 draws and `2^-130` at 51.
+Neither terminal estimate is an end-to-end HasteBoots bound.
+
 ### Remaining Rust correspondence
 
 The script checks the enclosing call sites and closure bodies textually.
