@@ -7300,6 +7300,46 @@ an accepting log of a case never makes the selector newly return that
 case at the same prefix. For other selectors the expected charge still
 needs to be bounded.
 
+### Charging the inputs a selector actually reads
+
+`WhirInputSwitch.locate` connects the replay pool to an ordinary
+selector run. Consider an alternate case selected after imposing one
+of its accepting verifier logs. Restore the selector's original replies
+one input at a time, in the order the actual run read them. Once all
+observed bytes have been restored, the selector follows the actual path.
+At some step it must stop returning the alternate case. That step
+identifies a byte shared by both logs on which the replies differ.
+
+`WhirSwitchLogs.exact_test` checks this change using the actual log,
+one accepting verifier log and two possible selector logs for the runs
+immediately before and after restoring the input. The test is finite
+at each prefix. Enumerating these logs may be expensive.
+
+`WhirSwitchWork` charges the actual case if the selector has returned
+and sums the charges of the alternate cases for each distinct input.
+Hash and stream reads of the same input count once. Empty replies do
+not count. An alternate case can contribute under several inputs, so
+this sum can exceed the replay pool's charge. The theorem `risk`
+retains the 80-bit bound if the average bill at every prefix is at most
+4096 units. The bill itself need not increase with prefix length.
+
+For a simpler work bound, let B bound the returned case's charge and
+D bound the sum of alternate charges at any one input on any reachable
+selector path. Let R count distinct inputs with nonempty replies over
+the run's lifetime. The theorem `work` gives
+
+```text
+2^92 × Pr[selector returns a case lacking either certificate] ≤ B + D × E[R].
+```
+
+If every reachable case satisfies the smaller command and ledger
+bounds and uses the same grinding setting, let d bound the number of
+alternates per input. Then `compact` retains the 80-bit bound for
+`d × E[R] ≤ 10` with 17 grinding bits or `d × E[R] ≤ 17` with 18.
+There is no per-run input cap. The degree d still needs justification
+for the selector. Counting distinct inputs alone does not limit how
+many cases can depend on one response.
+
 ### Deterministic grinding schedules
 
 For a deterministic sequence of inputs, `WhirPowRetries.scan` issues
