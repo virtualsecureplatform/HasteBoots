@@ -6916,6 +6916,54 @@ A selector log of length at most m gives q = m + 1.
   and target. Counting only inputs would fail when the selector copies
   a reply into its target, which guarantees a match.
 
+### Search bounds without a supplied trial budget
+
+For a finite selector, `WhirSearchSurvival` computes two quantities
+from its reachable paths. Let C(L) count the charged tests on path L,
+M be the maximum C(L), and A be the sum of C(L) times the probability
+of path L. The counts include the selected test even if the selector
+never read it. Multiple reads of one test count once. A test is charged
+only if it can be nominated on some reachable path.
+
+If every test has probability at most r, `expected` bounds success by
+A × r even for overlapping tests. If the coordinate sets of distinct
+tests are disjoint and each test has probability r < 1, `automatic`
+bounds success by the smaller of A × r and `1 - (1-r)^M`. Both A and
+M are defined from the program. Evaluating them by enumerating every
+possible reply can be impractical.
+
+The proof allows early stopping. Write D(L) for the event of taking
+path L and failing every test charged on that path. The exact identity
+proved by `WhirSearchSurvival.identity` is
+
+```
+sum over L of Pr[D(L)] / (1-r)^C(L) = 1.
+```
+
+To see why, consider failure of all N reachable tests. On each path
+the N - C(L) uncharged tests use bytes outside both the observations
+and the charged tests. Their failure contributes an independent factor
+of `(1-r)^(N-C(L))` to Pr[D(L)]. Summing and dividing by `(1-r)^N`
+gives the identity. This argument avoids conditioning on a fixed
+stopping time.
+
+For WHIR, `WhirSearchWork.geometric` gives `1 - (1 - 2^(-b))^q`
+when a cap q is available for b = 17 or 18. Without a supplied cap,
+`work` proves that A is at least the success probability times
+`2^b`. The rounds audit checks that a selector passing the 18-bit
+predicate at least half the time charges at least 131,072 distinct
+candidates on average. The unit is a candidate, including any final
+guess. This result does not estimate CPU cycles or hardware cost.
+`finite_search` also proves success has probability strictly less
+than one for every finite program. An unbounded retry loop needs a
+separate termination argument.
+
+For byte-match overrides with a positive length n and one prescribed
+offset and target per input, `WhirSearchWork.override_bound` uses the
+same minimum with `r = 256^(-n)` for the risk added to the fallback.
+The disjointness argument does not extend to arbitrary overlapping
+targets on a single input. The expected bound remains available there.
+
 ### Remaining Rust correspondence
 
 The script checks the enclosing call sites and closure bodies textually.
