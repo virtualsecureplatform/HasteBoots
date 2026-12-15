@@ -7218,6 +7218,53 @@ opened blocks and the table fixed before sampling. The bounds do
 not cover a prover choosing among extra transcript branches outside
 the modeled schedule.
 
+### Authenticated fold checks after adaptive prequeries
+
+`WhirRoundMachine` applies to a machine with at most `2^46`
+commands on the shared oracle. It includes both cache binding and
+sampling risk. The machine may read the same input repeatedly, read
+only part of the stream, or use a hash request on that input.
+
+A reader takes a complete query input and the cache just before its
+first exposure. It specifies the commitments, mixing parameter for
+base rows, fold challenges and target coefficients. The first exposure
+may precede the verifier's request. If the input was never exposed,
+the reader uses the final cache. The proof decodes the reference
+table from this cache snapshot. It does not supply the table to the
+reader as an extra argument.
+
+`WhirRoundBinding` checks the four base groups and mask through
+`WhirOpeningRows.Accepted`, or an extension multiproof through
+`WhirMultiProof.Verified`. It computes the fold responses from the
+submitted rows. Outside the exceptional event, the decoded table
+agrees at every position with the table decoded from the final cache.
+If the proof and the sampled fold equations pass, the minimum passing
+count and the conclusion for every nearby source apply to that final
+table.
+
+| Error limits by round | Reader choices | Combined upper bound |
+| --- | ---: | ---: |
+| 512, 128, 64, 128 | 1 | `2^-137` |
+| 512, 128, 64, 128 | 512 | `2^-128` |
+| 2,107, 676, 174, 158 | 1 | `2^-128` |
+
+The 1/64 limits in the first two rows give minimum passing counts of
+8,704, 1,152, 192 and 192. The larger limits allocate `2^-177` per
+sampling attempt. Each row covers all four rounds. The proof counts
+at most `q + 1` opportunities per round, including a final input
+selected from the final machine history and cache. For each opportunity
+it adds a cache failure bound of `q × max(q, 5 × 2^16) / 2^512`.
+The estimates use no probability discount for finding a valid nonce.
+
+`selected` covers every exposed key and a designated final key per
+round and policy. `returned` covers the designated seed and nonce
+even without a prior read. Selection among 512 fixed readers may
+use all answers and differ for each round. To apply this result to
+a verifier, its intended claims must be recoverable by those readers
+and its submitted rows must pass the modeled checks. The result does
+not establish existence of a nearby source, honest completion or a
+bound for unrelated verifier checks.
+
 ### Remaining Rust correspondence
 
 The script checks the enclosing call sites and closure bodies textually.
