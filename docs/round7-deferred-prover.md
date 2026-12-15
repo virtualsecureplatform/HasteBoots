@@ -4468,6 +4468,18 @@ same directory.
   uses callbacks fixed once the digest is known. The more general
   `restricted` theorem takes measurability and a finite bound
   for callbacks that also read the cleared world.
+
+  For a fixed set of table descriptors, `gold_contextual`
+  derives both uniformity conditions from the Goldilocks setup,
+  root check and domain dimensions. One successful table parse
+  suffices because changing the context leaves the group order
+  unchanged. By `singleton_iff`, the shared-table case applies
+  exactly when at least one descriptor has count one, given the
+  common context, dimension and domain above. The auxiliary
+  policy, witness row prefixes and opening plan may depend on the
+  sampled digest. The proof uses the setup's padding bound for
+  the witness and the 488 reserved coefficients for the auxiliary
+  codeword, covering 106 auxiliary queries plus a fresh block.
 * `LiftAuxLate.lean.in` lets the two stages share one auxiliary
   opening budget. For a fixed split `before + u ≤ 106`, each stage
   can select addresses adaptively. The second stage can use the
