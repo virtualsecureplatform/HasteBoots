@@ -4626,6 +4626,28 @@ same directory.
   identical schedules are covered. For example, if every prefix
   is eligible with Q = 2^32, the overlap term is at most 2^(−479).
   Other terms in the hiding bound still apply.
+
+  `Reads.weighted_overlap` handles partial disclosure without a
+  separate eligibility assumption. On each prefix trace let G be
+  the number of distinct context guesses. Let k and l count the
+  unread bytes among offsets 0 through 63 of the two chosen
+  parameter streams. Repeated reads of a byte remove it only once.
+  `Reads.partial_match` bounds the probability of completing one
+  guess using only the bytes that remain unread. The overlap bound
+  averages the following quantities over the actual trace distribution.
+
+  | Parameter inputs | Charge per trace |
+  | --- | --- |
+  | Identical | min(1, G · 256^(−k)) |
+  | Distinct | min(1, G · (256^(−k) + 256^(−l))) |
+
+  `Reads.charge_le` and `Reads.uniform_overlap` also allow a
+  common bound across traces. For example, with at most 2^32
+  guesses and at least 48 unread bytes in each stream, the extra
+  overlap error is at most 2^(−351), or 2^(−352) for identical
+  inputs. A fully disclosed digest can still give a charge of one.
+  Both inputs are selected from the prefix before the two final
+  digest queries in `Reads.contexts`.
 * `LiftAuxLate.lean.in` lets the two stages share one auxiliary
   opening budget. For a fixed split `before + u ≤ 106`, each stage
   can select addresses adaptively. The second stage can use the
