@@ -8278,6 +8278,48 @@ check alone accepts any two answers. The honest construction evaluates
 the specified tails directly. The interpolation argument supplies no
 evidence that a polynomial was chosen before the challenges.
 
+### Constructing base validity and separating PBS gates
+
+`WhirHonestArithmetic.single` and `grouped` derive the base assignment
+and the separation required by `WhirHonestBranches`. The gate memory is
+computed from the installed multiplications and the auxiliary pads.
+There is no need to supply a separate gate-memory witness.
+
+`WhirHonestPrefixRows.covered` proves that each installed equation
+either reads only gates before the PBS suffix or equals the original
+template equation at the same index. Both GKR branches fit in that
+prefix. The terminal, lift, mask and multiplicity equations use no
+gate memory. The reserved PBS rows also retain their original template
+values before compilation.
+
+For a blank template, `WhirHonestBaseCircuit.blank` discharges the
+template conditions. For a gate-free template, `linear` additionally
+requires its constants to cancel its auxiliary evaluations. For a
+custom template, `Template` checks that rows outside the reserved PBS
+positions avoid the written PBS gates and that all template equations
+vanish on the computed base gate memory. This sufficient condition
+also checks template equations later replaced by verifier rows.
+The more general `WhirHonestBranches` theorem remains available if
+only the assembled equations hold.
+
+The arithmetic construction uses the same source rows for both the
+decoded stage frames and the physical lift. It computes the masked
+source openings, top sums, products and inverses, child words, cubic
+messages and multiplicity claims. For a fixed layer oracle each cubic
+message uses only the preceding coordinates. The generated messages
+give both endpoints of every layer and the last tree evaluation,
+including the case with no inner layers.
+
+The caller must still show that the actual transcript contains the
+generated fields at the resulting parent. In particular the stage
+frames, source bank, masked words, mask right-hand sides and deep
+evaluations must agree. The construction requires nonzero leaf
+denominators at **all** cells, including inactive ones. It also retains
+source membership, layout and capacity requirements, the correct PBS
+output and the draw conditions of the auxiliary prover. It supplies
+no probability bound on zero denominators and no complete transcript
+sampler.
+
 ### Isolating the response distribution for the whole run
 
 `WhirStatementMiner.machine` allows any probability measure μ on shared
