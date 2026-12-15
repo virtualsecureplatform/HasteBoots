@@ -9001,6 +9001,42 @@ output equation. This result concerns the existence of an honest
 installation in each world. It does not show that one immutable
 verifier accepts across worlds or bound the remaining draw failures.
 
+### Scalar draws through eta for a fixed verifier case
+
+`WhirHonestDrawHeader.bound` bounds failure of `WhirHonestDraws.Samples`
+for a fixed case, header, three memories and mask values. It requires
+positive scalar fuel and an initial commitment group that excludes the
+gate row. The parent and seed are computed in the sampled world.
+`WhirHonestDrawRoots.scheduled` retains both the raw tree descriptors
+and the committed digests in one pass, including grouped layouts.
+
+For fuel `F` and gate dimension `k`, the observation budget is
+
+```text
+Q = WhirHonestFourRoots.budget l + 7 + (2^16 - 1) + (2*k + 5)*(F + 3)
+```
+
+The four roots cost 262140 observations for standalone rows. The
+next two terms cover the child fork and the mask Merkle tree. The
+last term covers the two gate series and the linear, rho, fold, beta
+and eta requests. The failure probability is at most
+`Q * WhirHonestScalarLoss.loss F + Q / (2^64 - 2^32 + 1)^4`.
+The first term covers scalar exhaustion and the second covers a zero
+rho. Both charges use first exposure in the same history, so repeated
+stream keys need no independence assumption.
+
+`WhirHonestDrawHeader.completion` applies this bound to the joint
+event that circuit validity, lookups and group cleanliness hold and
+some nonce choice passes the remaining post-eta checks yet fails
+completion. The exceptional set works for all nonce choices at once.
+The estimate does not bound post-eta rejection itself.
+
+`WhirHonestDrawRisk.bound` also allows an oracle program to select the
+task. It replaces the four-root cost with a selector budget and bounds
+failure on the event that this budget is met. Applying it to the
+per-world installation above still needs a bounded program for the
+installed inputs or a proof that the same observations suffice.
+
 ### Isolating the response distribution for the whole run
 
 `WhirStatementMiner.machine` allows any probability measure μ on shared
