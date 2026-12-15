@@ -4550,6 +4550,23 @@ same directory.
   hold for every represented auxiliary table, independently of
   how its words were sampled.
 
+* `LiftAuxComplete.lean.in` verifies the extracted
+  `complete_aux_table` used for the auxiliary, BR, KS and gate
+  commitments. For a prefix of length `L ≤ 32264` and a
+  successful draw sequence, the helper consumes exactly
+  `32768 - L` field draws. It overwrites its own four-word slot
+  after drawing those words. The other three slots and all 488
+  Shamir tail words retain their original positions in the stream.
+
+  `AuxComplete.table` identifies the full vector with the row
+  used by the hiding proof. `AuxComplete.gate` starts with the
+  stage-zero draws, reads the recorded gates and their pads from
+  the resulting table, and derives the entire stage-three vector.
+  `AuxComplete.packet` recovers the four diagonal claims and
+  twelve masked cross-evaluations from the completed rows for
+  arbitrary weights. These identities hold for fixed draws.
+  They supply no independence or uniformity guarantee.
+
 * `LiftGateOnline.lean.in` starts immediately after gamma_lin.
   `GateFold.causal` proves that later challenges cannot change
   the current polynomial. The prover appends each polynomial
@@ -4668,11 +4685,12 @@ same directory.
   challenge, multiplicity data, representation choices and
   oracle world as inputs. The composition of the helpers is
   written in Lean. The Rust caller still has to establish the
-  auxiliary table contents, cursor position and request trace.
-  It must also connect the registered gates to the circuit and
-  show that the committed table uses the computed prefix with
-  the prescribed random tail and cleared blind slot. The source
-  checks pin gate registration and the caller for review.
+  cursor position and request trace, connect the registered
+  gates to the circuit, and establish the BR and KS prefixes.
+  Linking the callback states across stages and proving that
+  WHIR commits to the exact completed vectors remain caller
+  obligations. The source checks pin gate registration and
+  the commitment callers for review.
   Native arithmetic dispatch (including inversion) still needs
   a full correspondence proof.
   The proof also needs to compose earlier
