@@ -8972,6 +8972,35 @@ cost as above. For original standalone seeds at zero lift depth,
 supplies `Clean`. This estimate does not divide by the probability of
 reader agreement or assert that the remaining draws succeed.
 
+### Deriving reader agreement in each oracle world
+
+`WhirHonestReaderFixed.fixed` replaces the gamma and beta readers
+on both branches with readers computed from the sampled world.
+It maps every registry template and its parent-dependent messages
+to the new specifications. The jobs, wiring, source rows and pointer
+plans stay the same. `WhirHonestReaderBranch.failure` proves that
+the stage failure event is unchanged, even when evaluated in a
+different world from the one used to configure the readers.
+
+The sampling experiment still uses the original fixed inputs.
+`WhirHonestReaderReplay.replay` keeps the fields chosen from the
+original commitments. Isolation of the gate row preserves the three
+roots consumed by the lookup producer, so the same program and
+observation log work for any retry limit. The updated gate root is
+used when forming the parent. `WhirHonestReaderSampling.matched`
+then transports successful sampling to the new instance.
+
+`WhirHonestReaderRisk.bound` removes reader agreement from the
+joint event above at the same sampling cost. It retains terminal
+prefix compatibility. For standalone rows with original template
+seeds and zero lift depths, `single` bounds the probability that
+no matched installation gives the completeness equivalence. It
+still requires positive fuel and attempts, routing and seed row
+checks, encoded sources, a common candidate cover and the claimed
+output equation. This result concerns the existence of an honest
+installation in each world. It does not show that one immutable
+verifier accepts across worlds or bound the remaining draw failures.
+
 ### Isolating the response distribution for the whole run
 
 `WhirStatementMiner.machine` allows any probability measure μ on shared
