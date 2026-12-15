@@ -7128,6 +7128,48 @@ change. `WhirPriorQueries.completion` still bounds exhaustion by
 `2^-128` at the simultaneous limits for all seeds. These results
 use the shared random oracle and the modeled bounded nonce search.
 
+### Multiple rounds on one shared oracle
+
+`WhirRoundSequence` starts from a new transcript and carries it across
+a fixed finite schedule. Each round fixes the grinding difficulty
+(17 or 18), index width (at most 64 bits) and draw count. Messages
+and intervening sequential transcript operations can depend on earlier
+results. The proof of `fresh` allows the same grinding seed to occur
+again. Each coset request still has a fresh oracle input.
+
+The model budgets `385 × 2^b` attempts per search. For each difficulty,
+the probability that *any* 32-byte seed exhausts that budget is at
+most `2^-129`. Taking the union over both difficulties gives one
+`2^-128` bound for all schedules together, with no factor for the
+round count (`WhirRoundCompletion.simultaneous`). This is a proof
+budget. It does not change the Rust search.
+
+The stopping program returns no result on exhaustion. An auxiliary
+program continues with nonce zero on that branch alone.
+`WhirRoundDistribution.exact_history` proves the auxiliary program's
+full ordered history has the law of independent uniform vectors
+sampled with replacement. For any event E on those histories,
+`stopped_history` proves
+
+```
+P(success and E) ≤ P(ideal E) ≤ P(success and E) + 2^-128.
+```
+
+These probabilities are unconditional. Conditioning on success of
+later rounds could change the distribution of earlier draws.
+
+`WhirRoundProduct.stopped_product` bounds the probability of
+completion and agreement in every round by the product of
+`rate(round)^count`. The agreement set may depend on the earlier
+state and the current seed and nonce, and must be fixed before
+the current coset request. The rate is the supremum of its
+fraction of the index domain over those inputs. A useful numerical
+bound still requires controlling that fraction. For example, two
+rounds with rates at most one half and 128 draws in total give
+an upper bound of `2^-128` on this event. Checking the sorted
+unique indices preserves the event, so repeated draws still count
+in the exponent. This bound covers the query agreement test alone.
+
 ### Remaining Rust correspondence
 
 The script checks the enclosing call sites and closure bodies textually.
