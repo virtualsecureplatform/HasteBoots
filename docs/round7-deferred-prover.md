@@ -4397,9 +4397,10 @@ same directory.
   restores the original table, including when the earlier
   replies determine the witness heads and reserved slot.
 
-  With `A_aux` auxiliary leaf addresses, the cost of this step is
-  at most `((A_aux + p) g + A P) / N`. Only witness
-  groups can hit an earlier WHB1 input. The mask uses WHG1.
+  With `A_aux` auxiliary leaf addresses and S singleton witness
+  trees, the cost of this step is at most `((A_aux + p) S + A P) / N`.
+  `base_only` proves that only singleton trees can hit an earlier
+  WHB1 input. Joint groups and the quartic mask use WHG1.
   The first term accounts for hits on the prior inputs and the
   second for coincidences within the new commitments. This step
   still uses the real pad and witness blocks. The joint proof
@@ -4430,7 +4431,7 @@ same directory.
   normalized error bound is
 
   ```text
-  (p + q) / |K| + (W q + A P + (A + p) g) / N
+  (p + q) / |K| + (W q + A P + (A + p) S) / N
   ```
 
   This covers singleton trees with identical schedules through the
@@ -4463,7 +4464,7 @@ same directory.
   2 (p + q) / |K| + (W q + A P) / N
   ```
 
-  Identical schedules add `(A + p) g / N`. When there are no
+  Identical schedules add `(A + p) S / N`. When there are no
   late reads, the earlier theorems give a tighter bound.
 
   All four adaptive regressions finish and verify
