@@ -6407,19 +6407,35 @@ every primary observation, including short reads at arbitrary
 offsets. For each distinct exposed input, `trace` appends its
 first 64 bytes only if the input passes one of these tests.
 
-* `WhirLoggedColumns.relevant` recognizes possible Merkle nodes,
-  Lift columns and Lift descriptors used by the final checks.
-* The prefixes `WHB1` and `WHG1` cover the plain WHIR leaves used
-  in the auxiliary extraction frame, including mask leaves.
-* The length-prefixed WHIR group bound root tag covers the
-  auxiliary commitment descriptors.
+* The final cache uses `WhirLoggedColumns.relevant` throughout the
+  primary run. These conservative tests recognize possible Merkle
+  nodes, Lift columns and Lift descriptors.
+* The auxiliary cache uses the commitment context and the prefix
+  before the first exposure of the eta request key. The key comes
+  from the primary result's `preEta` and the public profile. If
+  there is no such exposure, the prefix is the whole bounded run.
+  Within this prefix, `auxiliary` recognizes a WHIR group descriptor
+  encoding or a plain leaf encoding for that context. A leaf uses
+  a 15-bit address, a positive 32-bit row count and four base
+  elements per row. This includes the mask leaves. The encoding
+  test is a mathematical predicate and can be expensive to decide.
 
-The tests conservatively include some malformed encodings.
-`outside` proves that for other inputs every coordinate in the
-shorter log was actually read. For example, if a transcript key
-outside these classes was read only at offsets 0 through 7, its
-other 56 digest bytes disappear from the comparison. For retained
-keys, overlaps with primary reads still count only once.
+`window_eq` and `needed_eq` prove that the primary observations
+determine the cutoff and the selected inputs even though the eta
+key is chosen from the result. For a byte absent from the primary
+log, `added` gives the exact rule for its inclusion. Its offset
+must be below 64 and its input must be exposed and pass one of
+the two tests. For example, suppose an auxiliary leaf first appears
+after the cutoff and only offsets 0 through 7 are read. Unless it
+also matches a final-cache test, `late` excludes the other 56 bytes.
+
+`covered_iff` proves that the shorter log and the primary log have
+identical byte footprints exactly when the primary reads already
+cover offsets 0 through 63 of every selected exposed input. Several
+overlapping reads can supply this coverage. In that case,
+`primary_iff` proves that fixing only the primary bytes preserves
+acceptance for each output and preserves extraction failure. Only
+the original run needs to satisfy the coverage condition.
 
 `prior` proves agreement on the relevant cache entries at the
 earlier challenge. `report_eq` uses equality of the decoded
