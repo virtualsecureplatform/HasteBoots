@@ -3855,11 +3855,12 @@ same directory.
   With `g` witness groups, `q` queries, `A` addresses and block width
   `b`, `MaskedGroups.gold` bounds the difference in acceptance
   probability by
-  `((g+1)*q + A*P) / |K|^b + Pr[eta = 0]`.
-  Here P counts unordered pairs of distinct trees with the same
-  number of rows, including the four-row mask. For example, witness
-  group sizes 1, 2, 2 and 4 give P = 2. The two pairs are the two
-  size-two groups and the size-four group with the mask.
+  `(W*q + A*P) / |K|^b + Pr[eta = 0]`.
+  Count the four-row mask as one tree. W is the largest number of
+  trees with the same row count. P counts unordered pairs of
+  distinct trees with the same row count. For example, witness
+  group sizes 1, 2, 2 and 4 give W = 2 and P = 2. The two pairs
+  are the two size-two groups and the size-four group with the mask.
   The challenge term is averaged over independent simulated labels
   and the wire mask claim. `shifted` evaluates it for a fresh uniform
   additive shift. The single-group bounds above are tighter.
@@ -3873,8 +3874,15 @@ same directory.
   witness rows except the first row of the selected group. A match
   determines that row's block. `collisions` sums this cost before
   exchanging the public oracle entries with independent labels.
-  `compile_eq` handles one byte query with at most one probe per
-  tree. A probe checks the entire frame, including the other rows.
+  For each byte query, `target_mem` proves that every matching tree
+  has the same row count as any possible source of the frame.
+  `unpack_exact` reconstructs all match bits from that class alone.
+  The simulation uses false replies for incompatible trees and pads
+  unused probe slots with guesses that always fail. Malformed inputs
+  cannot match any tree. `compile_eq` preserves the adaptive observer's
+  result with W probes per byte query. `width_le` gives W ≤ g+1.
+  With pairwise distinct witness sizes excluding four, `unique_width`
+  gives W ≤ 1. These bounds concern the simulator's guesses.
 
 * `LiftMaskedLayout.lean.in` derives the layout from fixed table
   descriptors accepted by `WhirTableWire.parse` with one row per
@@ -4239,14 +4247,14 @@ same directory.
   The probability difference for either Boolean result is at most
 
   ```text
-  p / |K| + ((g + 1) q + A P) / N
+  p / |K| + (W q + A P) / N
   ```
 
   Here `p` counts probes of the auxiliary leaf table, `g` counts
   witness trees, `A` counts block addresses and `N` is the number
   of possible single-row blocks. As in `MaskedGroups`, P counts
-  equal-size tree pairs including the mask. Each byte query costs at most
-  one guess per tree including the mask. The last term charges
+  equal-size tree pairs including the mask. Each byte query costs at
+  most W guesses for the largest equal-size class. The last term charges
   coincident payloads at a common address. The four-row result
   above retains a tighter collision bound for its special case.
 
@@ -4360,7 +4368,7 @@ same directory.
   the notation of `AuxMixed.gold`, the resulting error bound is
 
   ```text
-  (p + q) / |K| + ((g + 1) q + A P) / N
+  (p + q) / |K| + (W q + A P) / N
   ```
 
   Each of the `q` later queries costs one auxiliary probe even
@@ -4422,7 +4430,7 @@ same directory.
   normalized error bound is
 
   ```text
-  (p + q) / |K| + ((g + 1) q + A P + (A + p) g) / N
+  (p + q) / |K| + (W q + A P + (A + p) g) / N
   ```
 
   This covers singleton trees with identical schedules through the
@@ -4452,7 +4460,7 @@ same directory.
   actual path. The normalized error for disjoint domains is
 
   ```text
-  2 (p + q) / |K| + ((g + 1) q + A P) / N
+  2 (p + q) / |K| + (W q + A P) / N
   ```
 
   Identical schedules add `(A + p) g / N`. When there are no
@@ -4585,10 +4593,10 @@ same directory.
   in the simulator with independent leaf labels.
 
   ```text
-  (5 q + 6 A) / N + Pr[eta = 0]
+  (4 q + 6 A) / N + Pr[eta = 0]
   ```
 
-  The four singleton trees contribute six pairs. Their frames
+  The four singleton trees give W = 4 and contribute six pairs. Their frames
   cannot match the four-row mask. This is a standalone experiment.
   It fixes the four active
   prefixes before sampling the slots, tails, mask and leaf table.
