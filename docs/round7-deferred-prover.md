@@ -8320,6 +8320,28 @@ output and the draw conditions of the auxiliary prover. It supplies
 no probability bound on zero denominators and no complete transcript
 sampler.
 
+### Discharging denominator checks with reciprocal retries
+
+`WhirHonestRetryProver.single` and `grouped` use the accepted
+reciprocal challenges for both branches. The retry predicate excludes
+zero and the negative compression of every entry in the registered
+table. Source membership therefore supplies the nonzero denominator
+check for every active cell. `sampled` derives the branch condition
+from a successful challenge run when each inactive entry belongs to
+its table or compresses to zero for every tuple challenge. A list of
+zero field elements suffices. For an affine column the offset is part
+of the entry, so zero source lanes alone need not suffice.
+
+For arbitrary padding, `WhirHonestPadding.criterion` characterizes
+the remaining check exactly for accepted draws. Fix the plan, group
+and tuple challenge. Collect the negative compressions of inactive
+entries assigned to the group, skipping table entries and zero
+compressions. All leaf denominators are nonzero exactly when each
+group's reciprocal shift avoids its set. Duplicate values contribute
+once. The set size is at most the number of inactive positions in that
+group. This is a counting bound. A probability estimate would also
+need the distribution of the shift after retries.
+
 ### Isolating the response distribution for the whole run
 
 `WhirStatementMiner.machine` allows any probability measure μ on shared
