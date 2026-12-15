@@ -7804,6 +7804,51 @@ retain the `2^-80` bound under the local test. The table gives
 sufficient conditions. Whether a particular assignment satisfies
 them remains to be checked.
 
+### A different pool for every nonce index
+
+`WhirIndexMiner.machine` allows the preparation program, miner and
+verifier to share all their oracle inputs. At each nonce index i,
+fix a family of cases. The family can change completely at the next
+index. The preparation result, seed and i may determine any slot in
+that family. The preparation result may also determine the transcript,
+and the difficulty can depend on the result and the seed. The bound
+covers arbitrary retry limits.
+
+For at most n preparation commands before the seed and q commands
+per case, set `m = n + 2 + q`. The seed adds two observations.
+`WhirVerifierKeys.same` proves that both digest-completion passes
+reread keys in the original history. The joint verifier therefore
+exposes at most q distinct keys, even when its log is longer.
+
+A combined trace can reveal the winning nonce and at most m distinct
+earlier tests. At least `max(0, i - m)` earlier failures remain
+unobserved. `WhirNonceEnvelope.point` bounds the first-hit probability
+conditional on the trace by `(1 - 2^-18)^max(0, i - m)`. The sum of
+these bounds over the nonce cycle is at most `m + 2^18`. Summing over
+preparation traces at each index charges the union of that index's
+case failures once. Thus `WhirIndexPool.risk` suffices if each pool
+has total fee at most `⌊2^58 / (m + 2^18)⌋`.
+
+`WhirIndexMiner.counts` verifies these sufficient family sizes for
+either grinding setting and at most `2^64` ledger equations per case.
+Each entry applies separately at every index.
+
+| Commands per case | Cases per index with n = 0 | Cases per index with n = 2^20 |
+| ---: | ---: | ---: |
+| 2^16 | 423 | 100 |
+| 2^18 | 205 | 68 |
+| 2^19 | 105 | 45 |
+| 2^20 | 43 | 24 |
+| 2^21 | 14 | 10 |
+| 2^22 | 4 | 3 |
+| 2^23 | 1 | 1 |
+
+Even one slot permits a distinct case for every 64-bit nonce. The
+`2^-80` guarantee concerns uncertified acceptance in the Lean model.
+Using it for an implementation requires identifying the families
+and establishing the preparation and case bounds. No test of verifier
+log overlap or conditional selection probabilities is needed here.
+
 ### From the framed seed to the ordered query vector
 
 `WhirGroundQueries.mine` samples the 32-byte seed from the transcript
