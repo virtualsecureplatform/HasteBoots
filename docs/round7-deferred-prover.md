@@ -7849,6 +7849,74 @@ Using it for an implementation requires identifying the families
 and establishing the preparation and case bounds. No test of verifier
 log overlap or conditional selection probabilities is needed here.
 
+### From mining to registered circuit soundness
+
+`WhirStatement.holds` is a relation on the case, parent and accepted
+output. A single tuple of four memories must satisfy the terminal
+consistency check, every registered linear equation, the multiplication
+gates and the GKR checks for both sides. Each side must also have a
+measurement of its registered table that satisfies the lookup identity,
+including nonzero denominators. The relation contains no oracle response
+function or recovery algorithm.
+
+`WhirStatement.verifier` runs the public guard and the input verifier
+with its column checks. `accepted` proves it returns the same accepted
+result as the joint witness wrapper. `sound` projects the joint
+certificate to the relation above. Thus the additional digest fetches
+for joint recovery can be omitted when comparing the distribution
+of **false acceptance**. The column checks remain part of the model.
+
+`WhirStatementMiner.machine_ideal` gives probability at most `2^-80`
+for a mined, accepted result with no such memories. It uses the
+nonce-indexed families above, allows arbitrary retry limits and
+requires no separate recovery-success hypothesis. The statement
+concerns the registered equations. Establishing that they implement
+the intended FHE computation and matching the deployed verifier to
+these checks remain separate obligations.
+
+### Isolating the response distribution for the whole run
+
+`WhirStatementMiner.machine` allows any probability measure μ on shared
+response functions. Its comparison uses the accepting traces of one
+program covering preparation, the framed seed request, nonce search
+and verification. All traces include the earlier failed attempts.
+`fixed` uses exactly the specified retry cap. `lifetime` covers arbitrary
+stopping rules by comparing a full nonce cycle, since any first winner
+must occur in that cycle.
+
+For each accepting trace L, C(L) is the event that the response function
+agrees with every distinct observed byte. `WhirAcceptTransfer.stream`
+proves that the comparison uses stream coordinates only. Hash requests
+use the same bytes, including on repeated or overlapping reads. Write
+w(L) for the ideal probability `256^(-number of distinct bytes)`.
+`WhirPathFactor.exact` proves that μ(C(L)) equals w(L) times the product
+R(L) of the conditional byte probabilities divided by 1/256. A prefix
+of zero μ-mass gives a zero product, with no positivity assumption.
+
+For any nonnegative ρ and ideal bound B, Lean proves all three upper
+bounds below and takes their minimum. The machine theorem uses
+`B = 2^-80`.
+
+* `B + WhirByteTransfer.loss` charges shared byte transitions once
+  across the accepting traces.
+* `ρ × B + Σ_L max(0, μ(C(L)) − ρ × w(L))` charges only excess mass
+  on accepting traces.
+* `ρ × B + μ(acceptance and R(L) > ρ)` allows an exceptional set of
+  accepting traces. The product accounts for increases and decreases
+  on the same trace.
+
+All three comparisons use accepting traces without evaluating which
+ones lack witnesses. At the ideal law and ρ equal to one, the minimum
+is exactly B. The argument gives no small numerical loss for a concrete
+hash. In particular, an information-theoretic comparison can be loose
+for a deterministic function.
+
+For the stronger event of missing a joint certificate,
+`WhirMinerAudit.exact` proves equality with the failure event for a
+retry cap determined by the preparation log and clipped to one cycle.
+`mass` gives its exact probability under any response law. This
+comparison retains the joint verifier's extra reads.
+
 ### From the framed seed to the ordered query vector
 
 `WhirGroundQueries.mine` samples the 32-byte seed from the transcript
