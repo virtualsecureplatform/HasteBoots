@@ -7750,6 +7750,60 @@ condition still needs to be established for the chosen assignment.
 When traces share many bytes, the conditional probabilities themselves
 or the common pool bound may give a better result.
 
+### Accounting for earlier failures and the winning nonce
+
+A verifier may read all three tested bytes of a nonce. For an earlier
+attempt, selecting a later winner tells us only that the earlier
+attempt failed. For the winner, the pass probability depends on the
+grinding difficulty. Charging all shared bytes can overestimate both
+effects.
+
+`WhirDiscountMiner.allowed` lets each compatible branch use any of
+three selection multipliers. Each must fit within
+`⌊2^58 / max(1, fee(c))⌋` when used. Let S be the product of the
+conditional failure probabilities of earlier nonce tests touched by
+the verifier, given the preparation trace. Lean checks the inequalities
+by multiplication, so it never needs to divide by zero.
+
+* The original byte count gives `256^k` for k shared coordinates across
+  preparation and all tests through the winner.
+* `WhirNonceDiscount.factor` removes the touched earlier tests at cost
+  `1/S`. The multiplier is `256^k / S` with k now counting shared
+  coordinates in preparation and the winner only.
+* `WhirWinnerCost.passing` proves that on a possible winning branch,
+  preparation leaves pass probability at least `2^-b` for b grinding
+  bits. This gives `256^k × 2^b / S` with k counting only shared
+  preparation coordinates.
+
+`WhirNonceDiscount.half` proves `S ≥ 1/2` when the sum of the
+conditional pass probabilities of those earlier tests is at most
+one half. Tests already ruled out by preparation contribute zero.
+If preparation has read none of the remaining tests' coordinates,
+up to `2^(b-1)` such tests fit. With this allowance the second rule
+permits 0, 1, 2 or 3 shared preparation and winner bytes at command
+limits of `2^45`, `2^37`, `2^29` or `2^21`, respectively, with at
+most `2^64` equations.
+
+For a simpler sufficient test, `WhirDiscountMiner.check_inputs`
+requires disjoint preparation and verifier input keys. For each
+preparation trace, check the following bounds on each reachable case
+and its accepting verifier traces, again with at most `2^64` equations.
+The first column refers to the miner's difficulty. Either case
+grinding setting is allowed.
+
+| Mining bits | Maximum commands per case | Maximum distinct nonce tests touched |
+| ---: | ---: | ---: |
+| 17 | 2^28 | 65,536 |
+| 18 | 2^27 | 131,072 |
+
+The count includes the whole nonce cycle for the selected seed,
+including any winning test. `WhirNonceSparse.touched` obtains candidate
+indices from the observed inputs. There is no need to scan all
+`2^64` nonces to calculate this count. `prefix_risk` and `lifetime`
+retain the `2^-80` bound under the local test. The table gives
+sufficient conditions. Whether a particular assignment satisfies
+them remains to be checked.
+
 ### From the framed seed to the ordered query vector
 
 `WhirGroundQueries.mine` samples the 32-byte seed from the transcript
