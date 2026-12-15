@@ -7903,12 +7903,45 @@ bounds the probability of accepting **any** registered claim with an
 incorrect output by `2^-80`. The claim may depend on the accepted parent.
 For other response laws, `machine` inherits the distribution loss below.
 
-An application must establish registration for its actual public claim
-and accepted parent or reject that claim. A circuit with no matching
-layout gives no PBS guarantee. These theorems provide neither a layout
-for the tuned Rust circuit nor a proof that a particular parameter set
-fits the available rows. They establish evaluation correctness relative
-to the reference algorithm, independent of any decryption guarantee.
+For a preexisting circuit, the application must establish registration
+for its public claim and accepted parent or reject the claim. A circuit
+with no matching layout gives no PBS guarantee.
+
+### Compiling a PBS claim into the Lean verifier
+
+`WhirPbsCase.build` constructs a verifier case from a base case, a
+fixed public PBS claim and a choice of wires for each root digest.
+The registry selects the compiled template before the parent payloads
+are filled. The base case retains its work budget, equation count and
+difficulty setting.
+
+* `WhirPbsEmit` links a literal with one equation. A hidden word uses
+  65 multiplication gates and 67 linear equations. Each bit uses one
+  squaring gate linked to its input. One more gate checks the high
+  and low halves, with two linear links. The last equation links the
+  packed word to its source.
+* `WhirPbsCompiler` generates all rotation and key-switch equations.
+  It uses the previous state for each input and the supplied next
+  state for each output. It can omit zero rotations.
+* `WhirPbsPlacement` writes the equations consecutively after the
+  right mask check. The template must have room there. Gate indices
+  must be distinct and lie after the last GKR layer. The proof shows
+  that the mask, lift, terminal, GKR and multiplicity checks preserve
+  these writes. The caller should reserve these slots because the
+  compiler replaces their previous contents.
+
+Under these placement conditions, `WhirPbsCase.registered` proves
+registration for every parent. `WhirPbsCase.machine_ideal` bounds
+the probability of mining a nonce and accepting a wrong output by
+`2^-80` under the same base-case eligibility and routing conditions.
+The event itself requires only acceptance and a mismatch with the
+reference output. `machine` carries over the response-law loss below.
+
+This is a soundness result. It does not show that an honest prover
+can satisfy a particular wiring, that the hidden-word construction
+fits production parameters, or that the deployed Rust verifier uses
+these rows. Reference evaluation correctness also leaves decryption
+correctness as a separate question.
 
 ### Isolating the response distribution for the whole run
 
@@ -8516,11 +8549,11 @@ The earlier `WhirCandidateLedger` and `WhirMachinePrefixes.Checks`
 approaches still require a false-claim invariant. The separate
 `WhirFinishedAudit.verified` result above proves the two measured
 circuit identities for its extended verifier. For canonical PBS, the
-outstanding application step is to establish registration on the
-actual layout. Rust serialization, acceptance and work accounting
-still need to be connected to the Lean program. In particular, the
-extra checks need a justification
-for the deployed verifier. A physical hash-call budget does not
+Lean compiler establishes registration. Applying the result to Rust
+requires matching the actual layout to a registered circuit.
+Rust serialization, acceptance and work accounting still need to be
+connected to the Lean program. In particular, the extra checks need
+a justification for the deployed verifier. A physical hash-call budget does not
 automatically bound Q. The proofs assume ideal oracle outputs and
 do not establish hiding, simulation or quantum security.
 
