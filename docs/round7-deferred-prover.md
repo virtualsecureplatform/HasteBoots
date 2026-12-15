@@ -7674,9 +7674,10 @@ The accepting-log alternative, `WhirAdaptiveNonceBudget`, groups every
 way of returning the same case across seed histories. It divides the
 joint probability of selecting the case and realizing a verifier log
 by the probability of that verifier log. The finite threshold search
-then uses these conditional probabilities. The optimized contribution
-is at most the original charge for that case, independent of how many
-seed histories select it.
+then uses these conditional probabilities and the command-sensitive
+fee. For every threshold, `previous_curve` bounds the optimized cost by
+the old formula evaluated at that threshold. Repeated selection across
+seed histories still incurs only one optimized contribution per case.
 
 `WhirMinedCase` connects these tests to `WhirGroundQueries.mine`.
 
@@ -7705,6 +7706,49 @@ either difficulty. Applying this result to a specific implementation
 requires establishing the corresponding assignment and parameter
 bounds. The probability here concerns uncertified acceptance by the
 Lean model on the shared oracle.
+
+### A local test without a pool-size limit
+
+`WhirNonceInflation.normalized` proves that, for any fixed trace,
+the conditional probabilities of selecting the distinct cases sum
+to at most one. No winner is possible on some paths. The empty trace
+gives the unconditional selection probabilities.
+
+Suppose each accepting trace of case c increases its selection
+probability by at most a factor K(c) over the unconditional value.
+The theorem `weighted` then needs only `K(c) × fee(c) ≤ 2^58` for
+each case. For example, at most `2^41` commands and `2^64` equations
+allow a factor of 43 for mixed cases or 44 for PoW18 cases. These
+factors bound the increase in probability. There is no limit here
+on the number of distinct cases.
+
+`WhirNonceReuse.inflation` derives a factor of `256^k` from a bound
+of k shared oracle bytes. For each accepting verifier trace, compare
+its coordinates with the union of the preparation trace (including
+the seed) and every nonce test through the first winner that selects
+that case. Count each shared coordinate once. Skip combinations
+that cannot occur on the same tape. The proof uses independence
+only for the remaining verifier bytes and allows the preparation
+itself to read nonce coordinates.
+
+`WhirMinerReuse.check` calculates k for each case as the integer
+base-256 logarithm of `⌊2^58 / max(1, fee(c))⌋`. Lean verifies these
+sufficient allowances for either grinding setting and at most
+`2^64` ledger equations.
+
+| Maximum commands per case | Shared bytes allowed |
+| ---: | ---: |
+| 2^38 | 1 |
+| 2^30 | 2 |
+| 2^22 | 3 |
+
+With zero shared bytes the price always fits. `prefix_risk` uses
+the local test through a retry cap computed from the preparation log.
+`lifetime` uses it over one nonce cycle and covers arbitrary retry
+limits. Both give `2^-80` for uncertified acceptance. The local
+condition still needs to be established for the chosen assignment.
+When traces share many bytes, the conditional probabilities themselves
+or the common pool bound may give a better result.
 
 ### From the framed seed to the ordered query vector
 
