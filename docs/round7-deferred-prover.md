@@ -8807,6 +8807,54 @@ successful guarded run whose BR or KS chain differs from the recipe.
 They leave chain matching open. The command cap, template, output,
 layout and routing conditions still apply.
 
+### Deriving the observation budget from the producer
+
+For a fixed branch let G be the number of lookup challenge groups,
+including repetitions, and H the number of GKR layers. With scalar
+fuel F and reciprocal limit A, `WhirHonestProducerCost.cap` is
+
+    7 + (G × (1 + A) + 3 + ∑_{j=0}^{H−1} (j + 3)) × (F + 3).
+
+The child fork costs seven observations. Each group samples a tuple
+challenge and at most A reciprocals. The remaining draws cover initial
+mu, the mask challenge, delta, and alpha, j + 1 coordinates and mu
+in each layer j. The sum of both branch caps bounds the producer log
+even on failure. `WhirHonestProducerCost.failure` uses that sum for Q
+in the guarded failure estimate, without an excess-length term.
+
+`WhirHonestRetryExtension.guarded` proves that raising the reciprocal
+limit preserves a successful output and its exact log. Consequently
+the analysis can set A = 1 and cover every positive retry limit with
+one exceptional event. This leaves the actual retry policy unchanged.
+
+`WhirHonestFixedSampling.bound` applies this result to a fixed
+compiled assignment with the auxiliary row alone in its first group.
+The recipe can depend on that digest. The fields and both seed chains
+can depend on all four commitment roots. The proof computes the first
+root before selecting the multiplicity memories and gate template.
+It then computes the remaining three roots and proves agreement with
+the compiled writer's commitments.
+
+For this result use Q equal to the sum of
+
+* the four Merkle costs from `WhirHonestFourRoots.budget` (262,140
+  observations for standalone rows, counting hashes without caching),
+* both branch caps at A = 1, and
+* the stage sampler cap (L + R + 8) × (F + 3).
+
+With positive F and a fixed cover of size T for every recipe's table
+and padding pool, the probability of failure is at most
+Q × T / (2^64 − 2^32 + 1)^4 + Q × loss(F). Outside this event both
+stages are ready and the checked producer returns the same output and
+log for every positive retry limit. `WhirHonestJointHistory.logs`
+derives coverage by executing the selection, production and sampling
+programs together, including their failure paths.
+
+This result does not establish that the returned chains match the
+recipe. For compiled inputs with additional dependence on the oracle
+world, the earlier history coverage condition still applies unless
+that dependence is accounted for by a selection program.
+
 ### Isolating the response distribution for the whole run
 
 `WhirStatementMiner.machine` allows any probability measure μ on shared
