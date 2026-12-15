@@ -9097,6 +9097,14 @@ the first group to exclude the gate row. Both results use positive
 fuel and difficulty 17 or 18. They combine the exceptional sets on
 one oracle tape without assuming independence.
 
+For the grouped layouts used in recipe selection, `FirstOnly`
+places the auxiliary row in its own group. `WhirHonestClean.leader`
+proves that any two groups of width at least two share a row among
+the other three, so they have the same leader. This gives `Clean`
+for every world without a hash collision assumption.
+`WhirHonestClean.bound` therefore drops the cleanliness condition
+from the grouped failure event at the same cost.
+
 The case, header, memories and mask values are fixed before sampling.
 The estimate does not bound failures of circuit validity or lookups,
 or establish the same bound for a registry selected per world.
