@@ -8648,6 +8648,39 @@ not authenticate the generated word against a separate commitment or
 prove independence of the source selection from the oracle world.
 The per-world restriction of the registered writer still applies.
 
+### Testing actual denominators and constructing padding
+
+`WhirHonestDenominators.exact_row` proves that the unmasked product
+written for a top row is nonzero exactly when every leaf denominator
+below that row is nonzero. After the table retry succeeds, active rows
+are covered. For a matching recipe the two top tests therefore reject
+exactly the remaining padding hits for the actual draws.
+
+`WhirHonestGuardedProducer.checked` filters the output of the paired
+producer. The complete observation log is unchanged on success and
+failure. The filter introduces no oracle calls or retries. A rejection
+returns no output. `WhirHonestGuardedWriter.single` and `grouped`
+require successful guarded production of the recipe chains. They need
+no separate universal padding premise. `of_valid` transfers the earlier
+encoded-writer conditions, and `recipe_run` characterizes success for
+arbitrary padding. This does not bound the probability of a rejection.
+
+`WhirHonestSparseRecipe.clear` gives a way to rule out these
+rejections before sampling. It zeros source-domain cells unused by
+active columns and keeps the active tuples and affine values. Suppose
+no padded column reads a cell used by an active column. In this case
+`WhirHonestSparsePadding.criterion` proves that the cleared plan has
+valid padding exactly when each affine column with padding has zero
+offset or its singleton offset belongs to its lookup table. Tuple
+columns automatically give zero. Aliasing among active columns is fine.
+
+For a fixed compiled assignment and registry, clearing preserves the
+masked multiplicity memories and the four commitment roots. Apply it
+before generating the lookup and stage messages. The codewords and
+oracle history can change when source values change. The no-rejection
+result compares the guarded and original producers on the same cleared
+recipe. All of these constructions are in Lean.
+
 ### Isolating the response distribution for the whole run
 
 `WhirStatementMiner.machine` allows any probability measure μ on shared
