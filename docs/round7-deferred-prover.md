@@ -3589,8 +3589,8 @@ same directory.
   openings. It can compute the public slot roots from the common
   root and the slot metadata. `seeded` compares independent
   uniform seeds of 32 bytes each against independent uniform
-  field tapes. The concrete assumption covers this joint test
-  and the parent RNG that supplies the seeds.
+  field tapes. The raw-word reduction below also applies to this
+  joint test. The parent RNG still has to supply fresh seeds.
 
   The serial encoder uses `SparseFFT.evaluation` with a zero-padded
   input buffer and any cache schedule. `serialized` concatenates
@@ -3623,6 +3623,25 @@ same directory.
   Boolean outcome by `2*g*(q + (g-1+d)*N) / |K|^(G*b)` plus
   one joint seeded sampler advantage. Use the tighter one-tree
   bound above when auxiliary trees are absent and `g = 1`.
+
+  `LiftRawLeaf.lean.in` reduces the field-sampler term in the
+  serialized, grouped and shared-tree bounds to tests on raw
+  Goldilocks RNG words. For each seed, the expansion has to finish
+  on some finite prefix of that seed's stream, in the order modeled
+  by `WordTape.read`. The analysis takes the first f words per seed.
+  One test accepts when all suffixes finish and the observer's event
+  holds. The other accepts when all finish and the event is false.
+  Both reject on exhaustion.
+
+  Let ρ be the probability of completing one suffix on f uniform
+  words, given by p^s W(f,s) / M^f above. For L independent seeds,
+  the field-sampler term is bounded by the larger of the two joint
+  raw-word distinguishing advantages plus 1 − ρ^L.
+  `RawLeaf.wire` uses L = 1, `RawLeaf.group` uses L = G and
+  `RawLeaf.trees` uses L = gG. This replaces the sampler term once.
+  The public leaf query costs and the assumptions on the hash stay
+  the same. No numerical advantage for the deployed RNG is assumed
+  by the reduction itself.
 
   The result holds for every fixed auxiliary codeword independent
   of the witness tapes and the oracle. In particular, for a mask
@@ -5639,9 +5658,10 @@ no numerical advantage by itself. It does not cover seed reuse,
 incorrect draw counts or a mismatch between the Rust and Lean
 samplers. The verifier's random-oracle law is independent of this
 prover-side assumption. For the adaptive Goldilocks block-value
-game, `WordTape.seeded` above allows the assumption to be stated
-on the raw RNG stream alone. Its application requires the actual
-sampler to complete and consume that stream in the modeled order.
+game and the serialized, grouped and shared-tree leaf games,
+`WordTape.seeded` and `RawLeaf` allow the assumption to be stated
+on raw RNG streams alone. Their application requires the actual
+sampler to complete and consume each stream in the modeled order.
 
 `WhirPointwiseAudit.accepts_iff` and `Instance.deterministic` hold
 for every fixed response function. They use the shared byte-stream
