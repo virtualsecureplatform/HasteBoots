@@ -8166,6 +8166,54 @@ The theorem supplies no probability or runtime bound for obtaining
 valid nonces or completing the samplers. It does not construct the
 parent or prove the preceding lookup programs accept.
 
+### Constructing the parent from the registered rows
+
+`WhirHonestHeader.finish` takes the prior transcript and its three
+size fields, the auxiliary and multiplicity memories, and an ordered
+partition of the four rows. It fills all four parent roots.
+`WhirHonestParent.seed` constructs the descriptors and selects the
+lower field representatives. The other seed fields are placeholders
+that the prover fills during generation.
+
+The auxiliary root selects the registered multiplication gates.
+`WhirHonestTemplate.gates` proves that changing the lookup payloads
+while keeping this root fixed leaves those gates unchanged. The
+constructor first hashes the auxiliary group, then selects the gates
+and builds the balanced gate row. This order requires the gate row
+to be outside the auxiliary group. The gate row can share a different
+group with a multiplicity row.
+
+`WhirHonestLayout.filled` characterizes the one possible layout
+failure for these descriptors. Two distinct multi-row groups cannot
+use the same tree digest because the verifier would merge their
+slots. Standalone keys include the row index. With at most one
+multi-row group, no digest separation premise is needed.
+`WhirHonestGroups.committed` proves the verifier's table reconstructs
+the exact ordering used to hash the blocks.
+
+`WhirFixedAssignment.single` and `one_group` specialize compiled PBS
+to auxiliary memory fixed before selecting the root. Wiring can still
+depend on that root. Given a correct output, valid base equations,
+separation of the compiled slots and the lookup hypotheses, successful
+generation and verification are equivalent to the scalar, gate and
+nonce conditions on the reached path. `grouped` also covers multiple
+multi-row groups with the digest condition above. The general
+`WhirHonestHeader.compiled` permits root-dependent auxiliary memory
+when its value at the computed root agrees with the committed memory.
+These results leave the prior transcript and size fields as inputs.
+They do not show that the preceding lookup programs produced them.
+
+`WhirHonestRegistered.single` and `grouped` also construct the
+BR and KS multiplicity blind slots before commitment. For each row
+the prover writes the four coordinates of the auxiliary pad minus
+the multiplicity pad. The capacity condition places these writes
+outside the range read by every group sum. As a result the constant
+term cancels and both lookup measurements are unchanged.
+`WhirHonestMultiplicity.lookups` reduces the remaining lookup
+hypotheses to the group equations and measurements on the original
+rows, evaluated at the newly constructed parent. It does not assert
+that measurements for a different parent carry over.
+
 ### Isolating the response distribution for the whole run
 
 `WhirStatementMiner.machine` allows any probability measure μ on shared
