@@ -8562,6 +8562,28 @@ function total at every digest. `run_iff` proves that returning the
 registered package is equivalent to avoiding scalar exhaustion on both
 reached stage paths, even when a default payload is present.
 
+For a fixed profile, memory and package recipe with positive scalar
+fuel F and row counts L and R, `WhirHonestStageRisk.bound` proves
+
+    Pr[¬Ready] ≤ (L + R + 8) × (F + 3) × loss(F).
+
+Here L and R are the numbers of row-fold coefficients in the two
+stages. Each stage also samples four other scalars. Each scalar costs
+at most F + 3 logged commands, including setup and finalization.
+The bound covers early exits as well as completed paths.
+`WhirHonestScalarLoss.posterior` identifies loss(F) with the exact
+conditional probability of failing to collect four Goldilocks
+coefficients in F trials at a fresh stream under the shared ROM.
+
+`WhirHonestStageExposure.combined` locates a read of an exhausted
+stream whenever the package sampler fails. `WhirHonestScalarSearch.search`
+charges the first exposure of each stream in a fixed machine's history.
+This covers adaptive prefixes and all scalar labels together, even
+when two requests use the same stream. For a recipe selected after
+observing the oracle, applying the search bound requires accounting
+for the selected sampler's reads in that history. The fixed-recipe
+estimate alone does not justify such selection.
+
 When the first commitment group contains only the auxiliary row,
 `WhirHonestRecipeSelection.selected` proves that the final parent
 selects the recipe computed before filling the multiplicity and gate
