@@ -7073,6 +7073,61 @@ a nonce. A selector that probes those bytes first needs the separate
 adaptive search bounds. The probability of finding a passing nonce
 alone does not imply that subsequent queries are unbiased.
 
+### Adaptive starting transcripts and partially read query words
+
+`WhirSequentialQueries.sequential` removes the fixed starting
+transcript restriction for sequential framed operations. Start from
+`NativeTranscript.new`, append messages, draw challenge bytes and
+take checkpoints. Later actions and messages can depend on earlier
+replies. For any finite sequence of these actions, Lean derives both
+the exact grinding exhaustion probability and the uniform ordered
+query law above. The proof needs no separate freshness promise.
+
+The length argument in `limits` and `safe` uses the input length L
+of the resulting transcript. Every earlier response in this sequence
+has an input longer than 51 bytes and shorter than L + 41 bytes. A
+checkpoint adds only 34 bytes to the current input when it requests
+its digest. The next seed request has length L + 41, the grinding
+inputs have length 51, and the next coset request is at least L + 41
+bytes long. `uniform` and `failure` also apply to other programs for
+which these inequalities hold.
+
+For arbitrary prior oracle programs, `WhirPriorQueries.adaptive`
+computes the joint probability of returning a nonce and opening only
+agreeing cosets. The program chooses its transcript after any number
+of reads on a finite path. The agreement set may depend on the whole
+log up to and including grinding. Sum over successful paths, multiplying
+each path's probability by the product of its per-draw agreement
+probabilities. Sorting and deduplication leave this event unchanged.
+
+Each draw uses an eight-byte little-endian word. For each previously
+read byte of the selected query input, fill in the observed value.
+Digest queries expose the same first 64 bytes. Complete the remaining
+bytes uniformly, apply the index mask and count the fraction of
+completions landing in the path's agreement set. `WhirPartialQueries.posterior`
+proves the product formula. `cost_before` shows that only observations
+made before grinding need to be filled in.
+
+Two simpler estimates follow.
+
+* For masks of at most eight bits, a known draw outside the agreement
+  set makes success impossible. Otherwise the exact product is
+  `a^f` for agreement fraction a and f draws whose first byte remains
+  unread. For wider masks, counting only draws with all relevant bytes
+  unread gives an upper bound.
+* For a mask of d bits, a previously read byte at zero-based word
+  offset j contributes `min(8, max(0, d - 8j))` bits. Repeated reads
+  count once. With k bits exposed in a word, `WhirQueryBits.capped`
+  bounds that word's factor by `min(1, 2^k × a)`. If the total over
+  all words is at most K on each successful path and a bounds every
+  path's agreement fraction, `adaptive_bits` bounds joint success by
+  the grinding return probability times `2^K × a^t`.
+
+For arbitrary prequeries the exact grinding return probability can
+change. `WhirPriorQueries.completion` still bounds exhaustion by
+`2^-128` at the simultaneous limits for all seeds. These results
+use the shared random oracle and the modeled bounded nonce search.
+
 ### Remaining Rust correspondence
 
 The script checks the enclosing call sites and closure bodies textually.
