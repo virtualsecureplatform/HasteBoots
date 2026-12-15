@@ -4480,6 +4480,20 @@ same directory.
   sampled digest. The proof uses the setup's padding bound for
   the witness and the 488 reserved coefficients for the auxiliary
   codeword, covering 106 auxiliary queries plus a fresh block.
+
+  `gold_layouts` allows the digest to select the descriptors as
+  well. Each selected table must parse, with the same number of
+  rows and the same Goldilocks setup throughout. The layout can
+  contain singletons for some digests and none for others.
+  `same_event` proves that reordering the private coins preserves
+  the observation in both simulations. This lets `either_layout`
+  use the shared-table bound on singleton branches and the
+  disjoint-table bound on all other branches. Each contribution
+  includes its digest probability exactly once. There is no extra
+  context charge or independence assumption on the descriptors.
+  This covers choices determined by the parameter digest before
+  leaf sampling. It does not cover descriptors chosen in response
+  to the sampled leaf values.
 * `LiftAuxLate.lean.in` lets the two stages share one auxiliary
   opening budget. For a fixed split `before + u ≤ 106`, each stage
   can select addresses adaptively. The second stage can use the
