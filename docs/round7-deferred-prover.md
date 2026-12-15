@@ -8477,6 +8477,51 @@ with the generated family at the relevant parents. The proof does
 not establish that an arbitrary template, lookup prelude and auxiliary
 prover will produce mutually consistent challenges or the same parent.
 
+### Sampling the lookup and GKR challenges
+
+`WhirHonestCompiledGkr.single` and `grouped` use a generated lookup
+branch for each of BR and KS. Each producer starts at the child
+transcript, runs the table retries and uses the resulting table draws
+to compute the top frame. It then draws the initial fold and mask
+challenges and runs all layers in increasing order. The initial GKR
+coordinates in the seed are overwritten.
+
+Within each layer, `WhirHonestGkrLayer.generate` draws alpha, sends
+each cubic before drawing its rho coordinate, sends the child values
+and draws the next fold challenge. `WhirHonestGkrPrefix.poly` proves
+that the cubic depends only on the earlier coordinates for this
+layer, its alpha and the preceding state. The child frame is independent
+of the fold challenge it precedes. `WhirHonestGkrSampler.replay` proves
+exact verifier replay with the same ordered observations, including
+the case of zero layers.
+
+The terminal bytes must be available before sampling delta.
+`WhirHonestTerminalWriter` inverts the scalar row and lane layout to
+recover the physical tables from the source pointers. It folds them
+at the sampled point and applies the bank masks. For matching routes
+and openings, these bytes equal the later stage package's terminal
+frame. The producer can therefore sample delta without first obtaining
+that stage payload. Successful table retries guarantee that weight
+construction succeeds. `WhirHonestBranchProducer.replay` gives the
+same weights and observation log as branch verification.
+
+For a given world, the two branch runs and the stage run establish the
+alignment check on the actual prelude path. The original prelude gate
+must still allow that path. `WhirHonestPathHeader.parent_iff` takes
+the prior frames and counts from the finish record. Equality with the
+auxiliary prover's parent then amounts exactly to matching the auxiliary,
+BR multiplicity, KS multiplicity and gate roots. In standalone mode
+`single_iff` computes the first three roots before the gate row is filled.
+
+These are conditional completeness proofs. The caller still needs the
+initial, second and finish steps of the prelude, successful producer
+runs whose chains and weights match the recipe and path, and a
+successful stage run returning the registered package. Root agreement,
+active source membership, route and reader checks, DEEP and padding
+conditions, template validity, correct PBS output and auxiliary draw
+conditions remain explicit. The proof gives no probability bound on
+obtaining such a path.
+
 ### Isolating the response distribution for the whole run
 
 `WhirStatementMiner.machine` allows any probability measure μ on shared
