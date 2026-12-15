@@ -8428,6 +8428,55 @@ remaining arithmetic fields, template validity, output correctness
 and auxiliary draw conditions remain explicit. The composed replay
 does not sample the entire parent.
 
+### Generating the registered arithmetic package
+
+`WhirHonestCompiledPackage.single` and `grouped` use a successful run
+of `WhirHonestPackageRun.program` that returns the expected parent and
+its registered package. The program runs the checked lookup prelude,
+then samples BR and KS in the same world. A recipe supplies a template
+with the placement, roots, challenge coordinates, physical registration
+and terminal encoding choices, along with the two source plans, memory
+tails and encoding flags. The theorem still requires membership of
+active entries and compatible routes.
+
+The generator fills the following fields.
+
+* `WhirHonestRegisteredPlan` gets the column schema and pointer map from
+  the public registration. `WhirHonestChainWriter` computes the top
+  evaluations, rational sums, denominators, inverses, child words and
+  cubic messages. Rewriting with the same inputs gives the same chain.
+  The layer challenges are inputs to this construction.
+* `WhirHonestBank` clears the registered stage openings and finishes
+  the remaining folds for each root representative. Each occurrence of
+  a shared root uses the same clear result and its own mask address.
+  `WhirHonestRebind` preserves the payload and public layout when the
+  generated chain and bank are installed, including at depth zero.
+* `WhirHonestPackageWriter` combines the two chains, writes the
+  multiplicity claims and encodes the layer messages. The reader
+  recovers the generated cubic coefficients and child words.
+
+There are three distinct checks on a run. First,
+`WhirHonestCompiledPackage.success` characterizes the existence of an
+output by success of the checked prelude and absence of fuel exhaustion
+in either stage. Second, the output must match the expected parent and
+registered package. On such a match, `WhirHonestPackageRun.replay`
+reproduces the prelude result and the exact observation log without
+any assumption about the challenge readers. Third, the arithmetic
+proof uses agreement of the fixed gamma and beta readers, the route
+conditions, DEEP and padding checks, template validity and correct PBS
+output. The auxiliary draws and grouped layout conditions still apply.
+
+`WhirHonestRootFamily.criterion` characterizes when a proposed family
+of packages can be registered. For parents sharing a root, taking the
+first package and replacing its two stage payloads with the second
+package's payloads must give the second package. This allows different
+payloads for the same root. `register` uses a representative parent per
+root and `WhirHonestPackageRun.registered` connects this construction
+to the two sampled messages. A fixed registry still needs to agree
+with the generated family at the relevant parents. The proof does
+not establish that an arbitrary template, lookup prelude and auxiliary
+prover will produce mutually consistent challenges or the same parent.
+
 ### Isolating the response distribution for the whole run
 
 `WhirStatementMiner.machine` allows any probability measure μ on shared
