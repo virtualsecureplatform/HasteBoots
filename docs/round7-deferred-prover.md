@@ -6486,6 +6486,52 @@ There is no corresponding monotonicity claim for its sum of
 local charges. This changes the proof's probability comparison
 only. It makes no change to verifier requests or Rust execution.
 
+### Completing the log after acceptance
+
+`WhirAuxFinish.verifier` is an optional Lean wrapper for
+`WhirInputAudit.verifier`. It removes the early byte-coverage
+premise from replay by requesting any missing auxiliary digests
+after the verifier has decided. `preserves` proves that the wrapper
+returns the same result and preserves the original log as a prefix.
+The complete log is unchanged on rejection. On acceptance it is
+unchanged exactly when `earlyCovered` holds.
+
+The wrapper reconstructs the primary history from the observed
+log on a tape with zeroes at unread coordinates. `schedule` proves
+that this gives the same request list as the original world.
+An input appears on the list exactly when all of the following hold.
+
+* It is an auxiliary descriptor or leaf for the selected context
+  and was exposed before the eta cutoff.
+* It lies outside the existing column monitor.
+* At least one byte at offsets 0 through 63 is absent from the
+  primary log, counting all overlapping reads together.
+
+Each listed input gets one whole-digest request. `cover` proves
+that the resulting observations cover the replay footprint.
+`necessary` and `minimal` prove that every list of whole-digest
+requests appended to the same verifier log that covers that
+footprint must include all these inputs. This is a minimum for
+that coverage task. It makes no claim about the minimum work
+needed to decide extraction failure.
+
+The existing digest completions and the wrapper's requests are
+disjoint subsets of the distinct inputs exposed by the primary
+run. By `joint_count`, their combined count is at most the primary
+log length. Thus the total stays within **2q observations**,
+including both completion phases. Individual accepting runs can
+still make more requests than before.
+
+`observed_eq` proves that testing failure on the completed log's
+zero-filled tape gives exactly the original failure event for
+every response function. `risk` retains the ideal bound of 2^-80
+under the joint ledger and stage limits. `transfer` gives the
+likelihood comparison using only this wrapper's accepting logs.
+It holds for any response measure, with the same explicit excess
+term as above computed on those logs. No extra coverage hypothesis
+is needed. The wrapper and failure test use noncomputable Lean
+definitions. No requests were added to the Rust verifier.
+
 ### Remaining Rust correspondence
 
 The script checks the enclosing call sites and closure bodies textually.
