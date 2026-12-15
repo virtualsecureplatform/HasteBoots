@@ -8886,9 +8886,40 @@ prefixes are empty. For other depths this check remains open.
 
 The matched recipe can depend on the sampled world. The proof does
 not identify it with a preselected immutable recipe or establish that
-the original fixed registry already returns its new entry. Substituting
-that entry in the verifier still requires a registry and placement
-argument.
+the original fixed registry already returns its new entry.
+
+### Installing the matched entry and replaying the verifier prefix
+
+`WhirHonestRegistryUpdate.packet` replaces the package at the selected
+auxiliary digest. Every other digest retains its original template
+and parent-dependent payloads. `WhirHonestRegistryPlacement.transfer`
+shows that filling the chains and terminal bank preserves the space
+needed for the PBS equations and gates. It suffices that the seed
+package's right mask slot and final gate boundary are no later than
+those of the original registry template. Taking that template as
+the seed package satisfies both inequalities automatically.
+
+The new registry can change the gate commitment. When the gate row
+is separate from the other three rows, `WhirHonestRegistryReplay.roots`
+proves that the auxiliary and two multiplicity roots remain unchanged.
+The lookup producer uses only these three roots. The proof retains
+the prelude fields selected before installation, recomputes the four
+commitments, and supplies the new gate digest to the finish packet.
+`WhirHonestRegistryRun.registered` proves that the resulting parent
+selects the installed entry and that `WhirHonestCombined.program`
+executes the checked lookup prelude and both stage replays.
+
+`WhirHonestRegistryRisk.single` gives the same joint failure bound
+for this construction with standalone rows, original template seeds,
+zero lift depths, positive fuel and retry limit, a successful routing
+check and the fixed candidate cover. The grouped version `bound`
+requires a separate auxiliary group, isolation of the gate row and
+the placement inequalities above. It bounds failure on the event of
+terminal prefix compatibility.
+
+The registry and serialized prelude are constructed per world. This
+result covers the combined prefix. It leaves the remaining verifier
+checks and the security argument for a fixed verifier open.
 
 ### Isolating the response distribution for the whole run
 
