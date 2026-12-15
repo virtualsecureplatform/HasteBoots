@@ -6866,6 +6866,44 @@ overlap. They give no universal 80-bit guarantee for unrestricted
 adaptive proof selection. The residual sets involve classical
 witness selection and need not be efficiently enumerable.
 
+### Exact risk with unrestricted selection
+
+Fix any set S of allowed verifier cases. A miss means that verification
+accepts and recovery returns no witness in the chosen mode. Write U for
+the union of the miss events of all cases in S on the same oracle.
+
+`WhirUnrestricted.sharp` proves that for any measure μ, the supremum
+of miss probabilities over finite oracle programs returning cases in S
+is exactly μ(U). There is no common query cap. For a nonempty finite S,
+`attained` constructs a selector reaching the union. It runs cases in
+order and stops at the first miss. Its test uses only the observed log
+and the verifier result. Recovery uses classical choice, so this is an
+information bound with no guarantee of efficient computation.
+
+For infinite S, each miss has a finite observation log. These logs are
+countable even when the cases contain arbitrary functions. Finite groups
+of logs approximate the measure of U from below. Any strict violation
+of a proposed uniform bound therefore has a finite selector witness.
+By `unrestricted`, allowing an arbitrary function of the entire oracle
+to select the case gives the same uniform bounds.
+
+Under the shared ideal oracle, `WhirSelectionDensity.exact_test` gives
+a necessary and sufficient condition for a uniform bound of `2^-k`.
+For every finite collection T of possible miss logs from S, take the
+union of the byte coordinates in those logs. Let d be its size and H
+the number of assignments matching at least one of the logs. Check
+
+```text
+H × 2^k ≤ 256^d.
+```
+
+Each assignment counts once even if several logs match. If a collection
+violates the inequality, `violation` gives a selector exceeding the
+bound with at most `|T| × 2^47` observations before final verification.
+The test does not establish this inequality at k = 80 for all inputs.
+It can be expensive even for small collections, and membership in the
+set of possible miss logs itself uses the recovery predicate.
+
 ### Which shared bytes can affect selection
 
 `WhirSelectionBias` groups the selector paths by candidate failed
