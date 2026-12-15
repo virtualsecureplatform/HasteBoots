@@ -4494,6 +4494,19 @@ same directory.
   This covers choices determined by the parameter digest before
   leaf sampling. It does not cover descriptors chosen in response
   to the sampled leaf values.
+
+  `gold_checked` also covers descriptor families that fail the
+  parser on some or all digests. Only successful branches need a
+  policy, row prefixes and an opening plan. An invalid branch
+  returns a public observation determined by its digest before
+  reading any leaves. `rejected_mass` counts this observation on
+  both sides of the simulation. It contributes zero when the
+  observer asks for the opposite outcome. After averaging over
+  private coins, each matching rejected digest contributes
+  2^(−512). By `rejection`, if exactly R digests fail the parse,
+  the rejection probability is R times 2^(−512). These bounds are
+  unconditional. They do not describe a prover that retries until
+  a descriptor passes.
 * `LiftAuxLate.lean.in` lets the two stages share one auxiliary
   opening budget. For a fixed split `before + u ≤ 106`, each stage
   can select addresses adaptively. The second stage can use the
