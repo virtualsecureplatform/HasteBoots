@@ -1467,12 +1467,20 @@ from separate batches needs its own common agreement argument.
 `WhirJointWeights.verify` connects this result to the physical lane
 check. It expands the matrix weights into scalar addresses and proves
 that one weighted dot product equals the gamma combination of lane
-evaluations. For r rows with h + 1 coefficients per row it checks all
-2^36 × r candidate rows. `protect` constructs the list using the cache
-before the deferred gamma request and proves stability. The additional
-gamma term is q × 2^36 × r × h / |K|, plus the explicit parent and
-cache costs in `WhirJointWeights.cost`. For q ≤ 2^128, g ≤ 2^64 groups
-and r × h ≤ 2^64, `numeric` bounds this cost together with the inner
+evaluations. `protect` constructs at most 2^36 joint assignments using
+the cache before the deferred gamma request and proves stability.
+For any fixed assignment with an incorrect row, all rows must pass at
+the same gamma. Fix one incorrect row before considering gamma. Its
+nonzero difference polynomial has degree at most h and must vanish
+at every gamma that hides the error. `WhirJointWeights.Simultaneous.single`
+therefore charges at most h values for the entire assignment, regardless
+of the number of rows. The list still covers an assignment selected
+after gamma.
+
+The additional gamma term is q × 2^36 × h / |K| for a nonempty batch,
+plus the parent and cache costs in `WhirJointWeights.cost`. The
+cancellation term vanishes for an empty batch. For q ≤ 2^128,
+g ≤ 2^64 groups and h ≤ 2^64, `numeric` bounds this cost with the inner
 batch term by q / 2^155 per application. This includes the q / 2^183
 charge above. It is additional to the machine bound. These caps are
 hypotheses on the instance.
@@ -1506,7 +1514,11 @@ supplied after gamma. The proof follows the row and cross frames in
 - `WhirStageTrial.safe` protects both draws, including when the
   auxiliary memory is recovered later. It enumerates at most 2^36
   candidate memories together with at most 2^36 source assignments.
-  The beta reader replays gamma from the preceding transcript.
+  The beta reader replays gamma from the preceding transcript. Beta
+  checks every row, including cross claims. After beta separates the
+  stages, gamma checks all queried rows in the selected stage. This
+  set of rows is fixed by the gamma prefix. Missing rows impose no
+  gamma equality.
 - `WhirStageWire` proves injectivity and length independence of the
   modeled nested vectors at fixed public shape. It decodes the rows
   and cross claims and recovers the gamma position from the beta
@@ -1515,11 +1527,12 @@ supplied after gamma. The proof follows the row and cross frames in
   masked values. The four recorded OTP equations imply that unblinding
   after mixing gives the same row as mixing the unblinded inputs.
 
-For r rows, h + 1 gamma coefficients and t + 1 stages, the two
-cancellation terms together are q × 2^72 × r × (h + t) / |K|.
+For a nonempty batch with h + 1 gamma coefficients and t + 1 stages,
+the two cancellation terms together are at most q × 2^72 × (h + t) / |K|.
+With no rows both cancellation terms vanish.
 `WhirStageTrial.numeric` bounds these terms, the charged cache events
 and the inner batch term together by q / 2^135 when q ≤ 2^128,
-g ≤ 2^64 groups and r × (h + t) ≤ 2^48. This is a conditional
+g ≤ 2^64 groups and either r = 0 or h + t ≤ 2^48. This is a conditional
 per-application estimate. It replaces the single-stage gamma and
 inner-batch estimate above for this route. The machine budget still
 applies.
@@ -2063,9 +2076,8 @@ It does not establish 128-bit security or quantify an attack.
 `WhirCausalStages.localBound` and `WhirCausalStages.certified`
 include cache agreement at eta and the two `WhirStageTrial.Safe`
 events in the same `2^-81` bound. Fix one public stage plan and its
-prefix reader per branch before sampling. Each plan must satisfy
-`r * (h + t) ≤ 2^48` for its number of rows, gamma degree and beta
-degree. This supplies the cache and sampling premises for
+prefix reader per branch before sampling. `Plan.DegreeBound` requires
+`h + t ≤ 2^48` when there are rows. This supplies the sampling premise for
 `WhirStageWire.finish`. It still takes a matching registration,
 schema, physical layout, actual draw receipts, batch data, OTP
 equation and masked inner claim to apply that theorem. No Rust
@@ -2702,7 +2714,7 @@ WhirProbePrice.extra(q) + WhirAdaptiveAudit.penalty(q) ≤ 2^-81
 
 The other half of the error budget covers the existing stage audit.
 The parameter bounds are `q × n ≤ 2^140`, at most `2^64` groups per
-side and `r × (degree + t) ≤ 2^48` on each stage plan.
+side and `degree + t ≤ 2^48` on each nonempty stage plan.
 
 The local theorem uses the Lean verifier with enforced prelude,
 draw and mu checks. For the original verifier, `WhirProbeAudit.original`
@@ -2765,13 +2777,28 @@ The request bounds count observations in the oracle model.
 ### Physical tables, shared trees and slot allocation
 
 `WhirTableAudit.verified` specializes the completed-digest verifier to
-registered table layouts. The two separate group-count hypotheses drop
-out. Every table has a positive number of physical rows, and the stage
-width equation implies positive degree. The plan bound thus gives
+registered table layouts. Each table has at least one physical row.
+For each side, `Plan.Admissible` accepts a bound of 2^64 on either
+the table count or the physical row count, together with
+`Plan.DegreeBound`. Only the table count enters the cache estimate.
+The original preflight still suffices by `Plan.Fits.admissible`.
+The positive stage degree gives the following implication for that
+preflight.
 
 ```text
 number of tables ≤ physical rows ≤ physical rows × (degree + t) ≤ 2^48.
 ```
+
+For the packed reader, `WhirStageDimensions.reader` derives the
+degree bound from the existing allocation capacity when each stage
+has at least one table with a positive payload width. A present row
+in each stage suffices by `of_routes`. The packed rows occupy at most
+32,260 cells before the four mask cells. Both the stage count and
+the selected query count are at most 32,260. Each query's lane width
+is at most 2^18 by its physical fit proof, so the sum of the gamma
+and beta degrees is below 2^33. This argument does not require
+distinct physical row routes. For shapes with empty stages the
+direct degree check remains available.
 
 The remaining numerical premises are the two plan bounds, `q × n ≤ 2^140`
 for the ledger and `q ≤ 2^46` for the primary run. The
@@ -2889,7 +2916,9 @@ stages. All four dimensions must be positive. The check is equivalent to
 rows × ((queries × width − 1) + (stages − 1)) ≤ 2^48.
 ```
 
-This also covers generic matrix widths below four. The Lean stage
+This adapter still enforces the original product bound. The tighter
+Lean estimate above leaves the runtime check unchanged.
+The adapter also covers generic matrix widths below four. The Lean stage
 specialization uses `width = 4 + extra`. Checking every stage can reject
 a configuration even if one selected stage fits. In `snarks/src/zk_aux.rs`
 the auxiliary prover and verifier also check that the number of recorded
