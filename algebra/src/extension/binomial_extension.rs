@@ -5,6 +5,7 @@ use std::{
     ops::{Add, AddAssign, Div, DivAssign, Mul, MulAssign, Neg, Sub, SubAssign},
 };
 
+use bytemuck::TransparentWrapper;
 use itertools::Itertools;
 use num_traits::{Inv, One, Pow, Zero};
 use rand::{CryptoRng, Rng};
@@ -23,7 +24,7 @@ use crate::{
 use super::{BinomialExtensionParameters, Packable};
 
 /// Binomial extension field
-#[derive(Copy, Clone, Eq, PartialEq, PartialOrd, Ord, Hash, Debug)]
+#[derive(Copy, Clone, Eq, PartialEq, PartialOrd, Ord, Hash, Debug, TransparentWrapper)]
 #[repr(transparent)]
 pub struct BinomialExtensionField<F, const D: usize> {
     pub(crate) value: [F; D],
@@ -176,9 +177,7 @@ impl<F: Field + BinomialExtensionParameters<D> + Packable, const D: usize> Abstr
 
     #[inline]
     fn dot_base(ws: &[Self], xs: &[F]) -> Self {
-        // SAFETY: `BinomialExtensionField<F, D>` is `#[repr(transparent)]` over `[F; D]`.
-        let ws_raw: &[[F; D]] =
-            unsafe { core::slice::from_raw_parts(ws.as_ptr().cast::<[F; D]>(), ws.len()) };
+        let ws_raw = Self::peel_slice(ws);
         if let Some(value) = F::specialized_dot_base(ws_raw, xs) {
             return Self { value };
         }
@@ -191,11 +190,7 @@ impl<F: Field + BinomialExtensionParameters<D> + Packable, const D: usize> Abstr
 
     #[inline]
     fn dot_base_multi(ws_list: &[&[Self]], xs: &[F]) -> Vec<Self> {
-        // SAFETY: `BinomialExtensionField<F, D>` is `#[repr(transparent)]` over `[F; D]`.
-        let raw_list: Vec<&[[F; D]]> = ws_list
-            .iter()
-            .map(|ws| unsafe { core::slice::from_raw_parts(ws.as_ptr().cast::<[F; D]>(), ws.len()) })
-            .collect();
+        let raw_list: Vec<_> = ws_list.iter().map(|ws| Self::peel_slice(ws)).collect();
         if let Some(vals) = F::specialized_dot_base_multi(&raw_list, xs) {
             return vals.into_iter().map(|value| Self { value }).collect();
         }
@@ -220,13 +215,8 @@ impl<F: Field + BinomialExtensionParameters<D> + Packable, const D: usize> Abstr
 
     #[inline]
     fn combine_base_rows(out: &mut [Self], coeffs: &[Self], rows: &[&[F]]) {
-        // SAFETY: `BinomialExtensionField<F, D>` is `#[repr(transparent)]` over `[F; D]`.
-        let out_raw: &mut [[F; D]] = unsafe {
-            core::slice::from_raw_parts_mut(out.as_mut_ptr().cast::<[F; D]>(), out.len())
-        };
-        let coeffs_raw: &[[F; D]] = unsafe {
-            core::slice::from_raw_parts(coeffs.as_ptr().cast::<[F; D]>(), coeffs.len())
-        };
+        let out_raw = Self::peel_slice_mut(out);
+        let coeffs_raw = Self::peel_slice(coeffs);
         if F::specialized_combine_base_rows(out_raw, coeffs_raw, rows) {
             return;
         }
