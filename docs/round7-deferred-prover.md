@@ -9037,6 +9037,42 @@ failure on the event that this budget is met. Applying it to the
 per-world installation above still needs a bounded program for the
 installed inputs or a proof that the same observations suffice.
 
+### Bounded nonce search and rejection after eta
+
+`WhirHonestPostChain.program` searches for all four nonces on the
+shared oracle. Each of the first three rounds computes its quadratic
+messages, commits the folded table, draws the point and encodes the
+evaluation before searching. The winning nonce determines the query
+list and hence the gamma transcript. The last search follows the
+final polynomial commitment.
+
+`WhirHonestPostReplay.generated` proves that the chosen tuple passes
+the existing rejection check when the scalar streams have enough
+fuel and the searches succeed. The three state equalities show why
+the selector can omit authentication paths when computing the next
+state. The response uses the opened rows and masks. The full proof
+builder still supplies authentication paths.
+
+For difficulty `g` of 17 or 18 and positive scalar fuel `F`, the
+search cap is `N = 267 * 2^g` per nonce. For a fixed post-eta setup,
+`WhirHonestPostRisk.fixed` bounds the probability that no tuple with
+each nonce below `N` passes the rejection check. With `D` distinct
+profile digests among the four rounds the bound is
+
+```text
+Q = 40971 + 15*(F + 3) + 4*N
+failure ≤ D * Q * WhirHonestScalarLoss.loss F + 2^(-128)
+```
+
+The 40971 entries cover the three trees and seed and query requests.
+The all-seeds estimate from `WhirRoundTail.shorter` covers the four
+searches together, including adaptively selected transcripts.
+`WhirHonestPostRisk.bound` adds the setup selector's observation cap
+to `Q` and bounds the joint event that the selector succeeds within
+that cap, returns the specified fuel and has no successful tuple.
+Applying this to the earlier through-eta result requires a bounded
+selector that returns the actual continuation setup.
+
 ### Isolating the response distribution for the whole run
 
 `WhirStatementMiner.machine` allows any probability measure μ on shared
