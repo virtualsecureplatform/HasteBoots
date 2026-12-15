@@ -8617,6 +8617,37 @@ conditions the proof derives DEEP compatibility and padding exclusions
 for the selected parent. The other production, sampling, template
 and layout requirements of the registered writer remain in force.
 
+### Computing DEEP fields from the stage source
+
+`WhirHonestEncodedReader.spec` selects source rows and a bounded
+mask using the first `headBytes` of the stage input. It computes the
+entire main-domain word and both DEEP values from the same encoded
+polynomials. It preserves the challenge fields. The argument works
+at zero and at repeated points, where independently supplied evaluations
+could conflict. Any 228 distinct main-domain positions recover the
+selected mask from this word given the source rows.
+`WhirHonestEncodedSymbols.encode` also constructs the mask directly
+from 228 symbols per row. Extraction and construction are inverse for
+fixed rows and positions.
+
+`WhirHonestEncodedStage.header` derives the header from a successful
+sampler run. Changing only the reader's word and DEEP fields preserves
+the exact sampler log. `WhirHonestEncodedRecipe.recipe` takes the
+prover rows from the same header-indexed source as the reader. It
+requires active table membership for those rows. Recipes using the
+same header in one branch share that branch's rows and mask. Changing
+the source rows can change the sampler log.
+
+`WhirHonestEncodedWriter.single` and `grouped` derive arithmetic
+DEEP compatibility without the static writer's regularity premise.
+They retain valid padding, public routing checks, placement and template
+conditions, lookup production, successful stage sampling, correct PBS
+output and the draw and layout conditions. The reader construction
+establishes polynomial consistency for the generated fields. It does
+not authenticate the generated word against a separate commitment or
+prove independence of the source selection from the oracle world.
+The per-world restriction of the registered writer still applies.
+
 ### Isolating the response distribution for the whole run
 
 `WhirStatementMiner.machine` allows any probability measure μ on shared
