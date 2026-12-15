@@ -4814,6 +4814,44 @@ same directory.
   the unread-byte and disclosure conditions of `Reads.projected_overlap`.
   For the schedule that copies selected digest bytes, `Reads.sampled_budget`
   proves both conditions from the protected offsets with l = 64.
+* `LiftAuxRetry.lean.in` extends the Goldilocks hiding bound to a
+  public prefix with no fixed retry limit. Each round runs a finite
+  adaptive SHAKE computation in the same oracle world. It either
+  returns a new state for another round or finishes with a result.
+  The state and result types can both be infinite.
+
+  `Retry.Process.cut` runs up to a specified number of rounds.
+  `persistent` proves that once a run finishes, increasing the limit
+  preserves both its result and every recorded query coordinate.
+  The reachable results form a countable set. `total` proves that
+  their probabilities plus the probability of never finishing sum
+  to one. `cutoff` bounds the observation probability missed at a
+  finite cutoff by the probability of still waiting at that cutoff.
+
+  `Retry.Process.gold` sums the hiding costs over completed results.
+  Public rejections keep their original probabilities. For each
+  accepted result, the proof separates runs that read a selected
+  leaf from those that stayed disjoint through every retry. The
+  latter event is stable under leaf resampling. The bound uses
+  unconditional probabilities and excludes nontermination from
+  the observed outcomes. If a timeout itself is observable, its
+  probability must also be accounted for.
+
+  For a sampler that reads one digest at a distinct input on each
+  attempt, `retry_mass` gives the exact recurrence
+
+  ```text
+  Pr[pending after i+1] = Pr[pending after i] · |bad i| · 2^(−512).
+  ```
+
+  Here `bad i` is the set of replies that trigger another attempt.
+  `sampler_total` bounds the tail after i attempts by ρ^i for any
+  uniform upper bound ρ < 1 on these retry fractions. `proper_total`
+  proves almost-sure termination whenever each attempt has at least
+  one accepting reply. That condition alone can give a very slow
+  tail. `parameter_clean` rules out leaf overlap for parameter
+  streams even when inputs repeat. Repeating an input can repeat
+  a rejection forever, so the recurrence requires distinct inputs.
 * `LiftAuxLate.lean.in` lets the two stages share one auxiliary
   opening budget. For a fixed split `before + u ≤ 106`, each stage
   can select addresses adaptively. The second stage can use the
