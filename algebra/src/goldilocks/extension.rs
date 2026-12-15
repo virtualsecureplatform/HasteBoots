@@ -48,59 +48,110 @@ fn add160(lo: u128, hi: u64, prod: u128) -> (u128, u64) {
     (lo2, hi + u64::from(carry))
 }
 
-/// 4-way unrolled lazy 160-bit base-extension inner product `sum_i ws[i] * xs[i]` with ZERO
-/// intermediate Goldilocks reductions (valid for `len < 2^30`).
+type Dot160 = ((u128, u64), (u128, u64));
+
+#[inline(always)]
+fn dot_add_160(acc: (u128, u64), w: Goldilocks, x: Goldilocks) -> (u128, u64) {
+    add160(acc.0, acc.1, (w.0 as u128) * (x.0 as u128))
+}
+
+#[inline(always)]
+fn dot_step_160<const D: usize>(
+    ws: &[[Goldilocks; D]],
+    xs: &[Goldilocks],
+    i: usize,
+    d: usize,
+    wide: bool,
+    acc: Dot160,
+) -> Dot160 {
+    let even = dot_add_160(acc.0, ws[i][d], xs[i]);
+    if wide {
+        let odd = dot_add_160(acc.1, ws[i + 1][d], xs[i + 1]);
+        let even = dot_add_160(even, ws[i + 2][d], xs[i + 2]);
+        let odd = dot_add_160(odd, ws[i + 3][d], xs[i + 3]);
+        (even, odd)
+    } else {
+        (even, acc.1)
+    }
+}
+
+#[inline(always)]
+fn dot_finish_160(acc: Dot160) -> Goldilocks {
+    let ((a, h), (b, k)) = acc;
+    let (lo, hi) = add160(a, h + k, b);
+    use crate::modulus::reduce160;
+    Goldilocks::new(reduce160(lo, hi))
+}
+
+#[inline]
+fn dot_rows_160<const D: usize>(
+    ws: &[[Goldilocks; D]],
+    xs: &[Goldilocks],
+    n: usize,
+) -> [Dot160; D] {
+    let mut acc = [((0u128, 0u64), (0u128, 0u64)); D];
+    let mut i = 0;
+    while i < n {
+        let wide = i + 4 <= n;
+        let mut d = 0;
+        while d < D {
+            acc[d] = dot_step_160(ws, xs, i, d, wide, acc[d]);
+            d += 1;
+        }
+        i += if wide { 4 } else { 1 };
+    }
+    acc
+}
+
+/// Split each group of four products across two independent carry chains.
+/// At most 2^30 - 1 products enter a lane before reduction.
 #[inline]
 fn goldilocks_dot_base_160<const D: usize>(
     ws: &[[Goldilocks; D]],
     xs: &[Goldilocks],
 ) -> Option<[Goldilocks; D]> {
-    use crate::modulus::reduce160;
     let n = ws.len().min(xs.len());
     if n >= (1usize << 30) {
         return None;
     }
-    let mut lo0 = [0u128; D];
-    let mut hi0 = [0u64; D];
-    let mut lo1 = [0u128; D];
-    let mut hi1 = [0u64; D];
-    let n4 = n & !3;
-    let mut i = 0usize;
-    while i < n4 {
-        let x0 = xs[i].0 as u128;
-        let x1 = xs[i + 1].0 as u128;
-        let x2 = xs[i + 2].0 as u128;
-        let x3 = xs[i + 3].0 as u128;
-        let w0 = &ws[i];
-        let w1 = &ws[i + 1];
-        let w2 = &ws[i + 2];
-        let w3 = &ws[i + 3];
-        for d in 0..D {
-            let (l, h) = add160(lo0[d], hi0[d], (w0[d].0 as u128) * x0);
-            let (l, h) = add160(l, h, (w2[d].0 as u128) * x2);
-            lo0[d] = l;
-            hi0[d] = h;
-            let (l, h) = add160(lo1[d], hi1[d], (w1[d].0 as u128) * x1);
-            let (l, h) = add160(l, h, (w3[d].0 as u128) * x3);
-            lo1[d] = l;
-            hi1[d] = h;
+    let acc = dot_rows_160(ws, xs, n);
+    Some(core::array::from_fn(|d| dot_finish_160(acc[d])))
+}
+
+#[test]
+fn dot_160_matches_per_product_reduction() {
+    fn check<const D: usize>() {
+        let mut seed = 1234567u64;
+        let mut next = || {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
+            Goldilocks::new(seed)
+        };
+        for n in [0usize, 1, 2, 3, 4, 5, 6, 7, 31, 256, 32264] {
+            let ws: Vec<[Goldilocks; D]> = (0..n)
+                .map(|_| {
+                    core::array::from_fn(|d| {
+                        if d == 0 {
+                            Goldilocks::new(u64::MAX)
+                        } else {
+                            next()
+                        }
+                    })
+                })
+                .collect();
+            let xs: Vec<_> = (0..n + 1).map(|_| next()).collect();
+            for len in [n.saturating_sub(1), n, n + 1] {
+                let mut expected = [Goldilocks::zero(); D];
+                for (w, &x) in ws.iter().zip(&xs[..len]) {
+                    for d in 0..D {
+                        expected[d] += w[d] * x;
+                    }
+                }
+                assert_eq!(goldilocks_dot_base_160(&ws, &xs[..len]), Some(expected));
+            }
         }
-        i += 4;
     }
-    for j in n4..n {
-        let xv = xs[j].0 as u128;
-        let w = &ws[j];
-        for d in 0..D {
-            let (l, h) = add160(lo0[d], hi0[d], (w[d].0 as u128) * xv);
-            lo0[d] = l;
-            hi0[d] = h;
-        }
-    }
-    Some(core::array::from_fn(|d| {
-        let (l, c) = lo0[d].overflowing_add(lo1[d]);
-        let h = hi0[d] + hi1[d] + u64::from(c);
-        Goldilocks::new(reduce160(l, h))
-    }))
+    check::<4>();
+    check::<6>();
 }
 
 /// Cache-tiled lazy 160-bit multi-vector inner product `[sum_i ws_list[k][i] * xs[i]]_k`,
