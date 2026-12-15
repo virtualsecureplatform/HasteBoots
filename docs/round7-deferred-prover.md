@@ -2026,7 +2026,10 @@ the candidate slots. The three shifts have at most 107 points each.
 
 `WhirCausalExtraction.machine` shows that every completed accepting
 run supplies that row at the cache frozen before eta and the
-authenticated group openings. `WhirForkPath.Evidence` lets the
+authenticated group openings. Its proof uses the first source in
+the four-round chain proved by `WhirRoundChain.accepted`.
+`WhirCausalExtraction.detailed` retains the trace and the entire
+chain alongside the extraction evidence. `WhirForkPath.Evidence` lets the
 existing batching, multiplicity, lookup, GKR and lift proofs consume
 this evidence. Its other alternative retains the original
 `WhirFinalPath.Run` proof. The older theorems using
@@ -2055,6 +2058,15 @@ these limits.
   `q × n ≤ 2^140`. Each lift has at most `2^64` groups.
 * Both sources have 18 row variables, tail bound 228, 19 index bits
   and one fold bit.
+
+`WhirCausalVerifier.jointLocalBound` gives the extraction report
+and the authenticated four-round chain together at the same
+`2^-81` bound under these limits. The chain and report use one
+machine history, one final cache and one exceptional set. For the
+original pipeline, `jointUnchanged` retains the extra probability
+of accepting while failing the local prelude check. The joint
+theorem does not assert uniqueness of the extracted application
+witness.
 
 Only the early ledger charge depends on n. Regrouping that charge
 as `2^33 × (q × n) / goldExt4Size` lets the proof bound it separately
@@ -7382,13 +7394,43 @@ opened responses agree with its target at every queried position.
 The three target selection functions must be fixed in advance.
 Each receives the query input and the cache at first exposure.
 
-The remaining cross-round obligation is to derive these target
-polynomials from the next commitments and establish agreement with
-the opened responses. A polynomial chosen after learning the query
-answers need not satisfy the sampling theorem's selection condition.
-Identifying the application witness also remains separate. The
-51-draw terminal variant and the four-round candidate budget above
-do not change the schedule covered by `WhirRoundLinked.current`.
+For this generic log theorem, target selection and agreement are
+premises. A polynomial chosen after learning the query answers need
+not satisfy the sampling theorem's selection condition. The 51-draw
+terminal variant and the four-round candidate budget above do not
+change the schedule covered by `WhirRoundLinked.current`.
+
+### Cross-round consistency on the accepting machine
+
+`WhirRoundChain.accepted` derives target selection and agreement
+for the modeled verifier machine on the current schedule. It uses
+the causal sampling proof, including the grinding checks. It
+requires no external target functions, replay plan or agreement
+witness. For at most `2^46` commands, the probability of acceptance
+without a consistent chain is at most `2^-84` for grinding parameter
+17 and `2^-85` for parameter 18.
+
+The proof works backwards from the final polynomial. For each
+round, `WhirRoundWitness.Certified` gives a source polynomial that
+matches every lane of every passing block, satisfies the initial
+sumcheck state and folds to the target on its active coefficient
+range. Any other polynomial matching **the same passing blocks**
+has the same active coefficients. The statement allows other
+polynomials close to the committed word on different positions.
+
+At each of the three transitions, the next commitment supplies a
+list of nearby polynomials. The out-of-domain point and claimed
+value select a list entry. `WhirRoundWitness.Joined` proves that
+the selected target and the next recovered source have identical
+active coefficients and that every authenticated response at a
+queried position equals the evaluation of that source. The two
+rounds share the same list entry in the chain. The proof charges
+the existing sampling and sumcheck exceptions once.
+
+These bounds concern the auxiliary WHIR chain under the shared
+random-oracle law. The extraction report also accounts for the
+other verifier checks. Neither result supplies concrete hash or RNG
+security, or further Lean-to-Rust correspondence.
 
 ### Remaining Rust correspondence
 
