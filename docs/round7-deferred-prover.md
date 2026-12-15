@@ -8772,6 +8772,41 @@ exceptional set. The fixed digest-to-recipe restriction of the
 standalone selection estimate is unnecessary in this version.
 The original producer must still succeed and match the recipe.
 
+### Accounting for lookup producer failure
+
+`WhirHonestProducerRisk.bounded` includes failure to produce either
+chain as well as rejection by the denominator guard. For positive
+scalar fuel F and at least one reciprocal attempt, the probability
+that the original log has at most Q observations and the guarded
+producer fails is bounded by
+
+    Q × T / (2^64 − 2^32 + 1)^4 + Q × loss(F).
+
+T counts distinct raw rows in the union of both lookup tables and
+both padding candidate sets, with the empty row added to cover zero.
+The proof charges a forbidden first reciprocal even if a later retry
+would recover. This gives a sufficient bound independent of the
+positive retry cap. The smaller padding-only pool above still applies
+when estimating just the extra rejection of an already successful run.
+
+`WhirHonestFirstTry.allRows` handles the challenges of every group.
+`WhirHonestGkrProgress.generate` covers the initial draws and each
+layer of the GKR sweep. `WhirHonestProducerProgress.both` includes
+the child transcripts, delta draws and weight construction.
+`WhirHonestFirstGuard.recorded` shows that outside the exceptional
+event the accepted reciprocals in the chain are the first ones.
+Their exclusions therefore also cover the padding guard.
+
+For compiled inputs, `WhirHonestProducerCompletion.single` and
+`grouped` use the same bound with T equal to the size of a fixed
+cover. The machine history must include the actual producer and
+stage sampler logs, including any failed prefix. The scalar loss is
+charged once across these logs. Outside the exceptional set the
+theorems give either the earlier completeness equivalence or a
+successful guarded run whose BR or KS chain differs from the recipe.
+They leave chain matching open. The command cap, template, output,
+layout and routing conditions still apply.
+
 ### Isolating the response distribution for the whole run
 
 `WhirStatementMiner.machine` allows any probability measure μ on shared
