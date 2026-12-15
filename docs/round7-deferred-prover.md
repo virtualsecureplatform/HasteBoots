@@ -6399,6 +6399,45 @@ and no other step has positive excess, this step contributes at
 most B even if many accepted logs use it. The bound does not
 establish a small error for a concrete hash.
 
+### Which extra digest bytes enter the extraction bound
+
+`WhirScopedReplay.transfer` and `WhirScopedReplay.byte_transfer`
+give the two comparisons above with shorter replay logs. They keep
+every primary observation, including short reads at arbitrary
+offsets. For each distinct exposed input, `trace` appends its
+first 64 bytes only if the input passes one of these tests.
+
+* `WhirLoggedColumns.relevant` recognizes possible Merkle nodes,
+  Lift columns and Lift descriptors used by the final checks.
+* The prefixes `WHB1` and `WHG1` cover the plain WHIR leaves used
+  in the auxiliary extraction frame, including mask leaves.
+* The length-prefixed WHIR group bound root tag covers the
+  auxiliary commitment descriptors.
+
+The tests conservatively include some malformed encodings.
+`outside` proves that for other inputs every coordinate in the
+shorter log was actually read. For example, if a transcript key
+outside these classes was read only at offsets 0 through 7, its
+other 56 digest bytes disappear from the comparison. For retained
+keys, overlaps with primary reads still count only once.
+
+`prior` proves agreement on the relevant cache entries at the
+earlier challenge. `report_eq` uses equality of the decoded
+descriptors, frame and Lift words to preserve the full extraction
+report. `accept_stable` and `failure_stable` show that fixing the
+shorter record preserves both acceptance and extraction failure.
+The sets of response functions matching distinct records are
+disjoint, and `mass` sums their probabilities exactly.
+
+For any response measure and finite nonnegative factor ρ,
+`improvement` proves that the accepting-log likelihood error
+cannot increase. The proof groups full logs by their shorter
+record and compares the event consisting of records with positive
+excess. The byte-level estimate is valid on the shorter logs too.
+There is no corresponding monotonicity claim for its sum of
+local charges. This changes the proof's probability comparison
+only. It makes no change to verifier requests or Rust execution.
+
 ### Remaining Rust correspondence
 
 The script checks the enclosing call sites and closure bodies textually.
