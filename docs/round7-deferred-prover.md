@@ -8946,6 +8946,32 @@ completeness to `draws` together with `Clean`. The prefix failure
 bound above does not bound failures of the additional conditions,
 including the four reader comparisons.
 
+### Checking the seed before registry replacement
+
+`WhirHonestSeedRows.preserved` proves that the installed template has
+the original seed equations for every header. For rows with no gate
+reads, `exact_test` reduces the template condition to a finite check
+on the seed. Each constant must cancel the auxiliary terms evaluated
+on the fixed memory. Blank rows pass automatically. Templates that
+read gates can still use the general template condition above.
+
+`WhirHonestSeedReader.preserved` moves the four comparisons back to
+the stage messages sampled from the seed. These messages still depend
+on the oracle world. `WhirHonestSeedRisk.Agree` requires the comparisons
+only when both stage samplers succeed. Failed samples remain in scope
+regardless of the fallback payloads. Readers configured from the same
+world satisfy this implication.
+
+With the seed row test, encoded sources and correct output in addition
+to the registry sampling hypotheses, `WhirHonestSeedRisk.bound` bounds
+the probability of the joint event that terminal prefixes are compatible,
+readers agree and no matched installation satisfies the completeness
+equivalence for all values and nonces. The bound is the same sampling
+cost as above. For original standalone seeds at zero lift depth,
+`single` removes prefix compatibility and `WhirHonestParent.separate`
+supplies `Clean`. This estimate does not divide by the probability of
+reader agreement or assert that the remaining draws succeed.
+
 ### Isolating the response distribution for the whole run
 
 `WhirStatementMiner.machine` allows any probability measure μ on shared
