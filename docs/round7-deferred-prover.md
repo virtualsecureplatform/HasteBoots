@@ -4594,11 +4594,28 @@ same directory.
   `Dot160.quartic` identifies the four reduced coordinates with
   the quartic inner product. `Dot160.multiplicity` applies this
   to the completed BR or KS row from `MultWords.build`, given
-  the four-lane representation of the extended weights. The
-  Rust weight construction and the transparent slice cast still
-  need correspondence proofs. The source checks pin the dispatch,
+  the four-lane representation of the extended weights.
+  The source checks pin the dispatch,
   length guard, constructor and assembly of the final lanes.
   The separately tiled multi-vector kernel is outside this proof.
+
+* `LiftMultWeights.lean.in` verifies the extracted
+  `extend_mult_weights` loop shared by the prover and verifier.
+  It preserves the supplied weights and appends the four basis
+  elements in coordinate order. Each element is constructed by
+  setting one coordinate of a zero row to one. The binomial
+  implementation writes directly into its fixed-size array.
+  `MultWeights.multiplicity` derives the expected length, the
+  usable-limit check and the reduced BR or KS claim from the
+  original weights and the auxiliary table.
+
+  The Rust dot products and row combiner use bytemuck's derived
+  `TransparentWrapper` slice views. Lean models peeling a slice
+  by projecting each row's coefficient array in order. It proves
+  this projection gives the layout required by `Dot160`.
+  The correspondence relies on bytemuck's slice contract and
+  Rust's transparent representation. The audit pins the wrapper
+  declaration and single-vector dispatch for review.
 
 * `LiftGateOnline.lean.in` starts immediately after gamma_lin.
   `GateFold.causal` proves that later challenges cannot change
