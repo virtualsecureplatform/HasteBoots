@@ -4648,6 +4648,29 @@ same directory.
   inputs. A fully disclosed digest can still give a charge of one.
   Both inputs are selected from the prefix before the two final
   digest queries in `Reads.contexts`.
+
+  `Reads.recorded_overlap` tightens this bound using the actual
+  replies. `Reads.record_run` shows that recording them preserves
+  the result and the set of queried coordinates. For each reachable
+  log, `Reads.log_mass` gives its probability as 256^(−b), where
+  b counts distinct byte coordinates across all prefix requests.
+
+  For parameter input x, discard guesses that disagree with any
+  observed digest byte. If C distinct guesses remain and k bytes
+  are unread, the probability of a match given the log is
+  p(x) = C · 256^(−k). For example, if one byte is unread and
+  three guesses agree with the other 63 bytes, the probability
+  is 3/256. With all bytes known, it is one if the digest was
+  guessed and zero otherwise.
+
+  `Reads.exact_match` multiplies the log probability by p(x) for
+  identical inputs. For distinct inputs x and y, the factor is
+  p(x) + (1 − p(x)) · p(y). `Reads.miss_mass` proves that a miss
+  on x leaves the unread bytes of y uniform in the random oracle
+  model. `Reads.match_le_charge` bounds each contribution by the
+  previous charge times the log probability. Summing gives an upper
+  bound on leaf overlap. Even a matching context can occur on a
+  rejected parse or at an address outside the selected layout.
 * `LiftAuxLate.lean.in` lets the two stages share one auxiliary
   opening budget. For a fixed split `before + u ≤ 106`, each stage
   can select addresses adaptively. The second stage can use the
