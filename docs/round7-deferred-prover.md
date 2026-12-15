@@ -8681,6 +8681,44 @@ oracle history can change when source values change. The no-rejection
 result compares the guarded and original producers on the same cleared
 recipe. All of these constructions are in Lean.
 
+### Bounding the additional rejection from the denominator guard
+
+For a fixed paired producer under the shared random-oracle law,
+`WhirHonestGuardRisk.bound` bounds the probability that the producer
+succeeds within Q observation commands and the denominator guard
+rejects. Let A be the reciprocal retry cap and C the number of distinct
+candidate entries across both branches. The bound is
+
+    A × Q × C / (2^64 − 2^32 + 1)^4.
+
+`WhirHonestPaddingCandidates` counts a padded entry only if it is
+outside its table and can compress to a nonzero value. Repeated raw
+entries count once, even across groups and branches. An empty candidate
+set is equivalent to valid padding. The bound covers every successful
+producer output, including chains that differ from the recipe.
+
+The proof locates the accepted reciprocal request and counts preceding
+retry receipts. For each possible retry position it reconstructs the
+tuple challenge from an earlier prefix without reading the reciprocal
+stream. `WhirGamma.trials` charges the first exposure of that stream.
+The union over positions and the shared command history requires no
+independence between retries or between branches.
+
+`WhirHonestGuardBudget.bounded` gives a loss of at most 2⁻¹²⁸ when
+A × Q × C ≤ 2¹²⁷. For uncapped histories `total` adds the probability
+of exceeding Q commands. This is a sufficient threshold, with no claim
+that a particular runtime configuration meets it. This loss concerns
+additional guard rejection only. It does not cover failure to produce
+a chain, sampler exhaustion or failure to match the recipe.
+
+`WhirHonestGuardCompletion.single` and `grouped` use one exceptional
+set for a fixed machine, start state, profile, command and retry caps,
+and candidate cover. Outside it, a successful original producer run
+matching the recipe suffices if its observations form a sublist of the
+machine history and the cover contains the recipe's candidates. In
+this version C counts the entire fixed cover. Choosing a smaller cover
+after seeing the oracle world would require a separate argument.
+
 ### Isolating the response distribution for the whole run
 
 `WhirStatementMiner.machine` allows any probability measure μ on shared
