@@ -2104,9 +2104,9 @@ for the resulting guard.
 The unchanged verifier can tolerate some missing evidence.
 `WhirReviewBudget.unchanged` retains the joint **`2^-81`** bound
 when the probability of accepting without that evidence is at most
-`q × 2^-133`. This spends the reserve from `withStages` on the
-prelude alone. A report that also charges the stage checks needs
-to account for both costs.
+`q × 2^-133`. This proof spends the reserve from `withStages` on
+the prelude alone. The joint stage proof below accounts for both
+costs separately.
 
 The test in `WhirReviewBudget.allowance_iff` uses integer arithmetic.
 Among distinct reachable failing acceptance logs, let `d` count
@@ -2116,6 +2116,44 @@ count (zero for no failures). The test checks
 specification in Lean. It uses the noncomputable oracle model and
 can require exhaustive enumeration. No production instance has
 been shown here to satisfy the inequality.
+
+### Joint accounting for stages and the four-round chain
+
+`WhirStageReserve.capacity` keeps the full `q × 2^-133` charge for
+stage checks. It proves that the following additional allowances
+for missing evidence still fit within the **`2^-81`** bound.
+
+| Ledger range | Additional allowance |
+| --- | --- |
+| `q × n ≤ 2^137` | `5 × 2^-85` |
+| `2^137 < q × n ≤ 2^140` | `2^-85` |
+
+Every unsigned 64-bit ledger count falls in the first range at
+`q ≤ 2^46`. The other profile limits above still apply.
+`WhirStageJoint.unchanged` covers extraction, both stage recoveries,
+their recorded draws and the authenticated four-round chain.
+`WhirStageLoss.allowance_iff` charges the union of accepted runs with
+missing branch evidence or missing stage draws. A log missing both
+contributes once. The stage check uses the full accepting history.
+
+`WhirAnchorLoss.allowance_iff` adds missing challenge anchors to
+that union. For either union, use the same byte counts as above and
+check `2^85 × Σ 256^(D-d) ≤ units × 256^D`, where `units` is 5 or 1
+from the table. `WhirProbeJoint.unchanged` uses this single test for
+the adaptive opening proof. An arbitrary prelude still needs evidence
+for the test. For the existing guarded Lean wire verifier,
+`WhirAnchorLoss.automatic` proves it directly from the release checks.
+
+`WhirProbeJoint.wire` and `WhirInputJoint.verified` carry the chain
+through wire release and parsed table inputs. One exception set of
+probability at most **`2^-80`** covers the wire extraction report,
+both stage records and the chain. `WhirInputJoint.by_sizes` derives
+the ledger and degree conditions for unsigned 64-bit ledger counts
+when each side's total row cells plus empty stage count is at most
+`2^48 + 1`. These statements concern the Lean verifier. They add no
+runtime checks or Rust correspondence claims.
+
+### Ledger accounting
 
 Only the early ledger charge depends on n. Regrouping that charge
 as `2^33 × (q × n) / goldExt4Size` lets the proof bound it separately
