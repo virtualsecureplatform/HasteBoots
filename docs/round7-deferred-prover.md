@@ -7869,10 +7869,46 @@ of **false acceptance**. The column checks remain part of the model.
 `WhirStatementMiner.machine_ideal` gives probability at most `2^-80`
 for a mined, accepted result with no such memories. It uses the
 nonce-indexed families above, allows arbitrary retry limits and
-requires no separate recovery-success hypothesis. The statement
-concerns the registered equations. Establishing that they implement
-the intended FHE computation and matching the deployed verifier to
-these checks remain separate obligations.
+requires no separate recovery-success hypothesis. The application below specializes
+this result to a particular family of registered equations.
+
+### From registered rows to canonical PBS
+
+`WhirPbsRelation.Registered` describes where to find the equations for
+a public Goldilocks PBS claim in the final circuit selected by the
+accepted parent. The claim fixes the input, key, parameters and output.
+A layout names the accumulator wires and digit sources for each step.
+Registration only refers to public rows and gates. It does not require
+a hypothesis about what a satisfying assignment computes.
+
+* `WhirRadixRows` allows a linked public literal or a hidden word with
+  64 checked bits. For the hidden word the equation
+  `(2^32 - 1 - high) * y = low` forces a zero low half when the high
+  half is all ones. This excludes every 64-bit representation at or
+  above the Goldilocks modulus. Each digit then comes from the canonical
+  integer representative.
+* `WhirPbsRows` checks the sign on wrapped convolution coefficients,
+  decomposition of the negative mask, and the extracted output coordinates.
+* `WhirPbsRotation` links each rotation difference to both halves of
+  the external product and checks the next accumulator. The public
+  initialization and final body bias are included. A layout may retain
+  all rounds or omit zero exponents by `WhirPbsRelation.schedule_run`.
+
+Given registration and `WhirStatement.holds`, `WhirPbsRelation.output`
+proves equality to `CanonicalPBS.evaluate`. The theorem `relation`
+supplies a recomputed trace satisfying `CanonicalPBS.Relation`.
+These implications use no oracle law. Under the same eligibility and
+routing conditions as the mining theorem, `WhirPbsRelation.machine_ideal`
+bounds the probability of accepting **any** registered claim with an
+incorrect output by `2^-80`. The claim may depend on the accepted parent.
+For other response laws, `machine` inherits the distribution loss below.
+
+An application must establish registration for its actual public claim
+and accepted parent or reject that claim. A circuit with no matching
+layout gives no PBS guarantee. These theorems provide neither a layout
+for the tuned Rust circuit nor a proof that a particular parameter set
+fits the available rows. They establish evaluation correctness relative
+to the reference algorithm, independent of any decryption guarantee.
 
 ### Isolating the response distribution for the whole run
 
@@ -8479,10 +8515,11 @@ counts. The arithmetic alone does not justify changing default parameters.
 The earlier `WhirCandidateLedger` and `WhirMachinePrefixes.Checks`
 approaches still require a false-claim invariant. The separate
 `WhirFinishedAudit.verified` result above proves the two measured
-circuit identities for its extended verifier. Applying that result to
-HasteBoots requires establishing the intended circuit semantics and
-connecting Rust serialization, acceptance and work accounting to the
-Lean program. In particular, the extra checks need a justification
+circuit identities for its extended verifier. For canonical PBS, the
+outstanding application step is to establish registration on the
+actual layout. Rust serialization, acceptance and work accounting
+still need to be connected to the Lean program. In particular, the
+extra checks need a justification
 for the deployed verifier. A physical hash-call budget does not
 automatically bound Q. The proofs assume ideal oracle outputs and
 do not establish hiding, simulation or quantum security.
