@@ -8060,6 +8060,38 @@ at eta. It does not construct the remaining opening proof or prove
 acceptance by the later verifier stages. It gives no probability
 estimate for sampler exhaustion or a zero draw.
 
+### Constructing honest Merkle openings
+
+`WhirHonestSiblings.consume` proves that one verifier level consumes
+exactly the missing sibling digests, leaving the rest of the proof
+intact. A pair of requested siblings needs no extra digest.
+`WhirHonestTree.verified` iterates this argument up to the root for
+nonempty, strictly increasing lists of in-range indices at depths up
+to 32. The root is computed from the full table independently of the
+query list. Agreement with that table at the requested indices suffices.
+Correctness uses the same shared hash world on both sides and needs
+no collision-resistance hypothesis.
+
+`WhirHonestQueries.exchanged` derives these index conditions from a
+successful exchange with positive query count and at most 32 index
+bits. Repeated draws are allowed. Sorting and deduplication determine
+which blocks to send. This argument works for every returned byte
+string and gives no distributional guarantee about a concrete RNG.
+
+`WhirHonestRound.first` constructs the standalone or group-bound
+commitments from the descriptors, generates one path per group and
+a separate mask path, and proves both preparation and the first
+round succeed. It requires a valid group table and descriptor roots
+matching the corresponding full row trees. The generated mask root
+comes from the full mask table. `WhirHonestRound.extension` proves
+round acceptance with the extension tree and its generated opening.
+
+Both round results take successful sumcheck execution and challenge
+exchange as inputs. They do not establish that the prefix, successive
+rounds and final checks all succeed for one prover instance. The
+constructions describe values in a shared world and give no bound on
+the prover's oracle calls or running time.
+
 ### Isolating the response distribution for the whole run
 
 `WhirStatementMiner.machine` allows any probability measure μ on shared
