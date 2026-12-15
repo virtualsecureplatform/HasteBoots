@@ -4567,6 +4567,23 @@ same directory.
   arbitrary weights. These identities hold for fixed draws.
   They supply no independence or uniformity guarantee.
 
+* `LiftMultWords.lean.in` verifies the extracted
+  `masked_mult_words` loop for BR and KS. Given an auxiliary
+  table representing the mask memory and room for `n + 4`
+  words at the current cursor, `MultWords.build` derives the
+  same reservation on both sides. The first `n` words are the
+  canonical sums of the multiplicities and their masks. The
+  next four words encode the pad beginning at `cursor + n`.
+  The proof uses the extracted Goldilocks addition reducer and
+  canonicalization and then applies `AuxComplete.table`.
+
+  For arbitrary weights, `MultWords.claim` proves that the
+  inner product with the four appended basis elements equals
+  the weighted multiplicities plus the weighted masks plus the
+  quartic pad. Connecting the native `dot_base` implementation
+  and the Rust weight construction to that inner product remains
+  a separate obligation.
+
 * `LiftGateOnline.lean.in` starts immediately after gamma_lin.
   `GateFold.causal` proves that later challenges cannot change
   the current polynomial. The prover appends each polynomial
@@ -4686,7 +4703,8 @@ same directory.
   oracle world as inputs. The composition of the helpers is
   written in Lean. The Rust caller still has to establish the
   cursor position and request trace, connect the registered
-  gates to the circuit, and establish the BR and KS prefixes.
+  gates to the circuit, and supply the BR and KS multiplicities
+  and weights used by the protocol.
   Linking the callback states across stages and proving that
   WHIR commits to the exact completed vectors remain caller
   obligations. The source checks pin gate registration and
