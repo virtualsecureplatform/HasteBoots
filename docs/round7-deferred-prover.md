@@ -6657,6 +6657,62 @@ term. The identity and bound are mathematical statements. Computing
 R can require classical witness selection. Bounding the excess for a
 concrete hash remains an external assumption.
 
+### Choosing guarded verifier inputs after oracle queries
+
+`WhirLogSelection` allows a finite Lean oracle program to choose an
+entire guarded instance, including its proof data, public parameters,
+registry, machines and budget. The selector and verifier use the same
+response function. The selector's requests are additional to the
+guarded verifier's own command budget. The selected instance is fixed
+once selection ends.
+
+For each selector log L, write R(L) for the accepted logs of the
+selected verifier on which witness recovery fails. Write C(L) for the
+response functions agreeing with L. The event E is acceptance with
+no recovered witness after selection. Outside E, `certified` gives
+the witness and its certificate for the actual accepted output.
+For any measure μ, `mass` proves
+
+```text
+μ(E) = Σ_L Σ_{V ∈ R(L)} μ(C(L) ∩ C(V)).
+```
+
+In the shared ideal oracle, `joint` proves that conflicting answers
+give zero mass. For compatible logs the mass is 256 raised to the
+negative number of distinct byte coordinates in their union. Hashes
+and byte reads use the same coordinates. Repeated reads count once.
+
+The following bounds hold under the ideal law.
+
+* `fresh` retains `2^-80` if the selector and verifier footprints are
+  disjoint on compatible failed pairs. The selector can still make
+  queries and use their replies to choose the instance.
+* `risk` gives `256^k × 2^-80` if each such pair shares at most k
+  distinct byte coordinates. `tail` removes this worst-case condition
+  by adding the probability that the two actual logs share more than
+  k coordinates. For example, k = 0 charges the probability of any
+  overlap. The tail event can be defined without recovering witnesses.
+* `family_risk` gives `M × 2^-80` for M distinct sets R(L). This
+  applies even if the selector reads every byte that verification
+  uses. If all choices have the same failed logs the loss is zero.
+  `unique_logs` also lets a shared failed log be counted just once
+  across different sets.
+
+For arbitrary μ, `transfer` uses the actual selector marginal.
+For any nonnegative ρ, the bound is
+
+```text
+μ(E) ≤ μ(universe) × ρ × 2^-80
+       + Σ_L Σ_{V ∈ R(L)} max(0, μ(C(L) ∩ C(V)) − μ(C(L)) × ρ × ideal(C(V))).
+```
+
+The comparison only concerns pairs that can fail. It requires no
+uniformity assumption on the selector's own replies. The bounds can
+be vacuous if many choices have different failure sets and extensive
+overlap. They give no universal 80-bit guarantee for unrestricted
+adaptive proof selection. The residual sets involve classical
+witness selection and need not be efficiently enumerable.
+
 ### Remaining Rust correspondence
 
 The script checks the enclosing call sites and closure bodies textually.
