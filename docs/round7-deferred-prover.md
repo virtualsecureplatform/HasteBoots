@@ -7937,11 +7937,37 @@ the probability of mining a nonce and accepting a wrong output by
 The event itself requires only acceptance and a mismatch with the
 reference output. `machine` carries over the response-law loss below.
 
-This is a soundness result. It does not show that an honest prover
-can satisfy a particular wiring, that the hidden-word construction
-fits production parameters, or that the deployed Rust verifier uses
-these rows. Reference evaluation correctness also leaves decryption
-correctness as a separate question.
+### Honest assignments for the compiled PBS rows
+
+`WhirPbsWord` fills hidden words with the 64 bits of the canonical
+representative. For a nonzero high-half gap it supplies the low half
+divided by the gap. When the gap is zero the canonical low half is
+zero as well, so the same field expression works at the boundary.
+It also constructs the gate memory from the masked products, using
+the four base-field coordinates of each extension-field value.
+
+`WhirPbsWitness` and `WhirPbsHonest` follow the reference accumulator
+through the selected schedule, including the negative-mask key switch.
+For each root digest the caller supplies the auxiliary pad memory, cell
+locations, gate indices and a choice of hidden or literal sources.
+The construction fills the values in these locations. The placement
+conditions above still apply. The choice of pads is arbitrary for
+these arithmetic results and carries no hiding guarantee.
+
+`WhirPbsAssignment.zero` proves that every reserved equation vanishes
+at its installed position for the reference output and any correct
+gate memory. With the constructed gate memory, `constructed` proves
+the following equivalence for each parent.
+
+* All circuit equations and multiplication checks hold if and only if
+  the claimed output equals reference evaluation and all equations
+  outside the reserved PBS region hold.
+
+This settles satisfiability of the PBS block for the generated
+assignment. It leaves the other equations, the rest of the protocol
+and honest verifier acceptance to be established. The result does
+not show that production parameters fit, that the Rust verifier
+uses these rows or that the evaluated ciphertext decrypts correctly.
 
 ### Isolating the response distribution for the whole run
 
