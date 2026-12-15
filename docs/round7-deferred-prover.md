@@ -2727,9 +2727,9 @@ row addresses. They do not establish that Rust produces these traces.
 
 `WhirFinishedAudit.verified` gives a verifier whose successful result
 implies **both** circuit identities for the same extraction, outside
-an event of probability at most `2^-80`. The parameter bounds above
-still apply. This is a soundness result for an extended Lean oracle
-program. It includes the following checks.
+an event of probability at most `2^-80`. The extended Lean verifier
+derives the group limits from the primary observation budget. The
+ledger and degree bounds still apply. The verifier runs these checks.
 
 1. `WhirWirePrelude.extend` runs the two main openings after the
    prelude constructs the parent. The auxiliary root selects each
@@ -2747,6 +2747,21 @@ program. It includes the following checks.
    The release rule rejects a mismatch. `WhirWireAudit.receipts`
    supplies both executions with their registered addresses, so
    neither execution is a premise of the final circuit conclusions.
+
+`WhirWireAudit.command_floor` proves that every successful release
+satisfies
+
+```text
+21 × (left groups + right groups) + 40 ≤ q.
+```
+
+In the first round each group requires a binding hash, at least one
+leaf hash and 19 Merkle levels. Each branch also authenticates a mask
+with at least one leaf and 19 levels. `WhirGroupBudget.branch` counts
+observations even when they repeat a key. Since `q ≤ 2^46`, both
+group counts meet the cache bound. If the minimum cost exceeds `q`,
+release is impossible. The count applies to the Lean oracle program
+before digest completion.
 
 There are two ways to obtain the cache for the comparisons. The
 distinction matters because a short transcript read can expose a key
@@ -2778,16 +2793,10 @@ The request bounds count observations in the oracle model.
 
 `WhirTableAudit.verified` specializes the completed-digest verifier to
 registered table layouts. Each table has at least one physical row.
-For each side, `Plan.Admissible` accepts a bound of 2^64 on either
-the table count or the physical row count, together with
-`Plan.DegreeBound`. Only the table count enters the cache estimate.
-The original preflight still suffices by `Plan.Fits.admissible`.
-The positive stage degree gives the following implication for that
-preflight.
-
-```text
-number of tables ≤ physical rows ≤ physical rows × (degree + t) ≤ 2^48.
-```
+The theorem requires only `Plan.DegreeBound` for each side. A plan
+with zero physical rows meets it automatically. Otherwise the gamma
+and beta degrees must sum to at most `2^48`. The original product
+check still suffices by `Plan.Fits.degreeBound`.
 
 For the packed reader, `WhirStageDimensions.reader` derives the
 degree bound from the existing allocation capacity when each stage
@@ -2797,8 +2806,15 @@ in each stage suffices by `of_routes`. The packed rows occupy at most
 the selected query count are at most 32,260. Each query's lane width
 is at most 2^18 by its physical fit proof, so the sum of the gamma
 and beta degrees is below 2^33. This argument does not require
-distinct physical row routes. For shapes with empty stages the
-direct degree check remains available.
+distinct physical row routes.
+
+`WhirStageDimensions.sparse` also handles stages with zero row
+payload. The number of these stages must fit in the total number of
+base-field cells allocated to cross values. Each other stage consumes
+at least one row cell. The selected query count must be no larger
+than that of some stage with a positive-width table, which can be
+the selected stage itself. These two conditions give the same
+`2^33` bound. Other layouts can use the direct degree check.
 
 The remaining numerical premises are the two plan bounds, `q × n ≤ 2^140`
 for the ledger and `q ≤ 2^46` for the primary run. The
