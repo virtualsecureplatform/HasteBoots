@@ -2068,6 +2068,30 @@ of accepting while failing the local prelude check. The joint
 theorem does not assert uniqueness of the extracted application
 witness.
 
+The weaker check in `WhirPreludeJoint.guardedBound` gives the same
+joint bound under the same limits. Each successful lookup branch
+must record the expected challenges, GKR layers, terminal data and
+delta request in its own log. The layer function can behave freely
+on unused inputs. For example, the verifier always appends a nonempty
+top frame before calling the layer function. `WhirPreludeBranch.strict`
+proves that changing the empty-prefix case of an aligned branch can
+break the old condition while preserving the verifier program and
+the successful trace.
+
+The guard is a Lean predicate on the existing prelude log. It keeps
+the previous release condition, makes no additional oracle calls
+and can reject runs. No runtime cost estimate follows from this.
+For the original pipeline, `WhirPreludeJoint.unchangedBound` adds
+the probability of accepting without the required branch evidence.
+`WhirPreludeObserved.subset` proves this event is contained in the
+previous loss event. `exact_mass` sums the probabilities of its
+distinct reachable logs, counting each shared byte once per log.
+`zero_iff` characterizes zero loss by emptiness of that finite set.
+`WhirPreludeJoint.certified` also removes the term given evidence
+for every successful released prelude log. The generic prelude
+permits arbitrary layer functions and job assignments, so this
+certificate still needs to be established for a specific instance.
+
 Only the early ledger charge depends on n. Regrouping that charge
 as `2^33 × (q × n) / goldExt4Size` lets the proof bound it separately
 from the terms that grow with q alone. At q = 2^46 the joint limit
