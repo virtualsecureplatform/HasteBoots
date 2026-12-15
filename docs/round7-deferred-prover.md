@@ -7324,6 +7324,35 @@ digest, tree root and fold challenge. Under the replay condition the
 terminal bound alone is `2^-71` at 34 draws and `2^-130` at 51.
 Neither terminal estimate is an end-to-end HasteBoots bound.
 
+### Final-round recovery from verifier execution
+
+`WhirRoundFinal.continuation` removes the caller-supplied terminal
+reader and replay condition for the current 34-draw continuation.
+Fix the machine, starting state, auxiliary configuration and context
+digest. The last domain generator must equal `WhirRoundFold.root 3`.
+`WhirRoundFinal.concrete_root` proves this for the setup built with
+the checked generator. The theorem covers every successful Lean
+continuation whose observations occur in order in the machine log,
+including proofs selected after seeing the log.
+
+The proof recovers the third exchange's root from the prefix of
+the final fold request. It then recovers the fold challenge from
+the receipt digest in the terminal query transcript. The receipt
+covers rejected field samples too. Both steps allow variable nonce
+lengths. The proof protects the committed word at the first fold
+stream read and the receipt at the first terminal query read.
+Together these checks add at most `2 × WhirCacheAgreement.risk q`
+to the terminal estimate before rounding.
+
+For `q ≤ 2^46`, the probability of a successful continuation without
+the stated source recovery is at most `2^-71`. The `2^-130` result
+in `WhirRoundFinal.strengthened` uses a 51-draw terminal program
+after the existing 47-draw third exchange. It does not change the
+deployed schedule. Both proofs use the shared random-oracle model.
+The first three rounds still have separate reader and replay
+conditions in the four-round result. Linking all four sources and
+identifying the application witness remain separate obligations.
+
 ### Remaining Rust correspondence
 
 The script checks the enclosing call sites and closure bodies textually.
