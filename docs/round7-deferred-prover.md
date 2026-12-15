@@ -940,9 +940,9 @@ at most 2048 equations, `numeric` bounds the additional cost by
 
     Q · (2^-172 + 2^-180 + 2·2^-254).
 
-The general bound takes the equation count as a parameter. The 2048
-limit is a sufficient condition for this estimate and remains to be
-checked for the generated ledger.
+The 2048 limit is sufficient for this particular estimate. The
+combined causal verifier proof below uses the general bound directly
+and needs no 2048-equation check.
 
 `WhirGateLayout.valid` derives the weight bounds from the modeled
 allocation and index checks in `zk_aux.rs`. The capacity allows at
@@ -2021,10 +2021,22 @@ without the report by **`2^-81`** for both grinding profiles under
 these limits.
 
 * The modeled verifier executes at most `2^46` commands.
-* The equation count is at most `2^48`. Each lift has at most
-  `2^64` groups.
+* The command budget q and ledger equation count n satisfy
+  `q × n ≤ 2^101`. Each lift has at most `2^64` groups.
 * Both sources have 18 row variables, tail bound 228, 19 index bits
   and one fold bit.
+
+Only the early ledger charge depends on n. Regrouping that charge
+as `2^72 × (q × n) / goldExt4Size` lets the proof bound it separately
+from the terms that grow with q alone. At q = 2^46 the joint limit
+allows 2^55 equations. At q ≤ 2^37 it covers every unsigned 64-bit
+equation count. These are sufficient bounds for the model.
+
+`WhirExtractionReplay.transfer_joint` and `accepted_transfer_joint`
+carry the same product limit through the extraction bound with
+ideal term 2^-80. The existing preflight still checks n ≤ 2^48.
+`WhirCausalVerifier.ledger_limit` derives the product bound from
+that check and q ≤ 2^46, preserving the original transfer theorems.
 
 The combined bound includes the earlier auxiliary chain allowance
 `(q+1) / 2^128` inside `WhirGateTransfer.budget` as well as the new
@@ -2673,7 +2685,7 @@ WhirProbePrice.extra(q) + WhirAdaptiveAudit.penalty(q) ≤ 2^-81
 ```
 
 The other half of the error budget covers the existing stage audit.
-The parameter bounds remain `n ≤ 2^48`, at most `2^64` groups per
+The parameter bounds are `q × n ≤ 2^101`, at most `2^64` groups per
 side and `r × (degree + t) ≤ 2^48` on each stage plan.
 
 The local theorem uses the Lean verifier with enforced prelude,
@@ -2745,8 +2757,8 @@ width equation implies positive degree. The plan bound thus gives
 number of tables ≤ physical rows ≤ physical rows × (degree + t) ≤ 2^48.
 ```
 
-The remaining numerical premises are the two plan bounds, `n ≤ 2^48`
-for the circuit parameter and `q ≤ 2^46` for the primary run. The
+The remaining numerical premises are the two plan bounds, `q × n ≤ 2^101`
+for the ledger and `q ≤ 2^46` for the primary run. The
 theorem takes well-formed layouts. `WhirTableWire.parsed` characterizes
 success of the Lean layout check by the physical row total, nonempty
 tables, row and slot bounds, matching counts, distinct slots and
