@@ -8855,6 +8855,41 @@ recipe. For compiled inputs with additional dependence on the oracle
 world, the earlier history coverage condition still applies unless
 that dependence is accounted for by a selection program.
 
+### Filling recipe chains from the producer
+
+`WhirHonestRecipeRisk.flat` uses the selected template's two chains
+as producer seeds. When both registered lift depths are zero, the
+same joint failure bound covers the absence of a matched recipe.
+The auxiliary row must still have its own first group. The fixed
+assignment, positive scalar fuel and common candidate cover are the
+ones used for joint sampling.
+
+The construction populates the two chain fields after sampling.
+`WhirHonestChainPosition.pair` recovers the original circuit locations
+and multiplicity slots from the successful producer. The Boolean
+addresses of source cells depend on query dimensions and the split
+depth. `WhirHonestAddress.address` and `WhirHonestRechain.same` show
+that replacing the query coefficients leaves these addresses unchanged.
+This preserves the source plans and their lookup membership proofs.
+
+`WhirHonestMatchedSampling.filled` constructs the updated recipe.
+Under the same compiled assignment, its four commitments agree with
+those of the seed recipe in every oracle world. Its stage sampler
+returns its own registry entry. For every positive retry limit the
+guarded producer with the original seeds returns exactly the updated
+chains, with the same weights and observation log.
+
+For positive lift depth, `WhirHonestRecipeRisk.bound` covers failure
+on the event that the producer's first-attempt output preserves the
+registered prefix of each terminal matrix query. At depth zero these
+prefixes are empty. For other depths this check remains open.
+
+The matched recipe can depend on the sampled world. The proof does
+not identify it with a preselected immutable recipe or establish that
+the original fixed registry already returns its new entry. Substituting
+that entry in the verifier still requires a registry and placement
+argument.
+
 ### Isolating the response distribution for the whole run
 
 `WhirStatementMiner.machine` allows any probability measure μ on shared
