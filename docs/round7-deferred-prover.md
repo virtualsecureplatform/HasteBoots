@@ -7170,6 +7170,54 @@ an upper bound of `2^-128` on this event. Checking the sorted
 unique indices preserves the event, so repeated draws still count
 in the exponent. This bound covers the query agreement test alone.
 
+### Four auxiliary fold checks with concrete agreement counts
+
+`WhirRoundGuarantee` applies the shared-oracle proof to
+`round7Aux4M15C128Schedule`, after any scheduled prefix. Each round
+uses the checked Goldilocks generator at the corresponding domain
+shift. The block table, fold challenges and target may depend on
+the earlier state and the current seed and nonce. They must be fixed
+before that round's coset request. The proof allows arbitrary block
+tables and either grinding difficulty in each round.
+
+`wide_guarantee` bounds the probability of exhaustion or a violation
+in any of the four rounds by `2^-128`. Outside that event, every
+round whose sampled blocks pass has at least the indicated number
+of passing blocks across its entire domain. Its target also equals
+the fold of **every** source table within the indicated error limit.
+A block counts as erroneous if any lane differs from the source's
+encoding. A source can be chosen after seeing all queries.
+
+| Round | Blocks | Draws | Error limit | Minimum passing blocks |
+| --- | ---: | ---: | ---: | ---: |
+| 1 | 32,768 | 106 | 5,722 | 13,914 |
+| 2 | 8,192 | 78 | 1,534 | 2,558 |
+| 3 | 4,096 | 47 | 466 | 594 |
+| 4 | 8,192 | 34 | 503 | 567 |
+
+For a wrong target and a source with at most E erroneous blocks,
+`WhirRoundFold.card` bounds passing blocks by `E + 2^d - 1`, where
+d is the number of remaining variables after folding. Outside the
+errors, each passing block forces a root of a nonzero polynomial.
+The proof bounds the probability of sampling only passing blocks
+when their count is that small. It charges each round at most
+`2^-131` and adds the four probabilities. The regression checks that
+increasing any listed E by one exceeds that round's allocation in
+this estimate. Using E equal to 1/64 of the blocks in each round,
+`narrow_guarantee` gives a combined bound of `2^-183`.
+
+Both bounds include grinding exhaustion. `WhirRoundTail.sharp`
+tightens the shared bound at the existing `385 × 2^b` budget to
+`2^-298` using `exp(-1) ≤ 1000/2718`. For exhaustion alone,
+`shorter` gives `2^-128` at `267 × 2^b` attempts.
+
+These results concern the modeled fold checks. The minimum passing
+counts hold even if there is no nearby source. To recover a specific
+source, one still needs a proximity argument and a link between the
+opened blocks and the table fixed before sampling. The bounds do
+not cover a prover choosing among extra transcript branches outside
+the modeled schedule.
+
 ### Remaining Rust correspondence
 
 The script checks the enclosing call sites and closure bodies textually.
