@@ -8125,13 +8125,46 @@ It uses the same row for the committed table, sampled responses
 and next folded claim. Every draw maps to an authenticated position,
 even when repeated. The shift identity holds for every gamma.
 
-These results still need to be connected across all rounds of one
-prover run. In particular the first grouped rows and mask must yield
-the correct initial claim and responses, successive roots and
-out-of-domain values must come from the corresponding rows, and
-the actual scalar draws and nonce searches must succeed. The
-constructions describe values in a shared world and give no bound
-on the prover's oracle calls or running time.
+### Replaying one generated auxiliary proof from the compiled PBS prefix
+
+`WhirHonestSource` uses the first domain generator's half-order
+identity to show that evaluating the four base rows stays in
+Goldilocks. It encodes those rows and packs the four coordinates
+of each mask evaluation into the verifier's lane order.
+`WhirHonestInitial.initial` derives the mixed weighted claim from
+the opened matrix and the computed mask claim.
+`WhirHonestResponse.sampled` proves that the grouped rows and mask
+return the fold of this same mixture at each sampled index.
+`WhirHonestFirst.carry` uses that equation to prove the first shift.
+
+`WhirHonestStage.generate` computes each next root from the folded
+row before sampling the evaluation point. It then encodes the
+evaluation at that point and draws the queries and gamma.
+`WhirHonestChain.build` threads the actual replies through all
+three shifts and the terminal check. `WhirHonestReplay.generated`
+proves acceptance by `WhirContinuation.program` and derives the
+first path count from the generated proof.
+
+`WhirHonestMasked.generate` computes the path count from the group
+descriptors and fills the mask root and claim before eta. Replacing
+the temporary paths with the completed proof preserves the entire
+prefix observation log. `WhirHonestCompletion.compiled` gives a
+single generated wire, the PBS statement, prefix replay, and
+acceptance by the auxiliary program and its unit-returning check.
+The parent, group descriptors, representative flags, mask row and
+four nonces are inputs. The theorem requires the correct PBS output,
+the base and separation conditions, lookup hypotheses and agreement
+between the group roots and the encoded rows.
+
+`WhirHonestCompletion.available` characterizes exactly when the
+generator returns a result. The prefix needs completed scalar draws,
+gate generation (including a nonzero mask scalar), a valid group
+layout and matching parent commitments. After eta the remaining
+failure cases are scalar exhaustion and nonce rejection on the
+reached path. These are deterministic conditions on a shared world.
+The theorem supplies no probability or runtime bound for obtaining
+valid nonces or completing the samplers. It does not construct the
+parent or prove the preceding lookup programs accept.
 
 ### Isolating the response distribution for the whole run
 
