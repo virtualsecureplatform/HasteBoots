@@ -930,15 +930,29 @@ coordinates per row. The usable prefix ends at index 32264 (exclusive).
 The assignment preserves all contributions in that prefix, regardless
 of the contents of the blind slots.
 
-`WhirLedgerCandidates` considers both extracted rows together.
-For each gamma observation it takes the two lists from the stopped
-cache and covers all 2^72 pairs. This lets the extraction select rows
-after the challenges. `WhirLedgerTransfer.sound` recovers every
+`WhirJointPairs` counts pairs of polynomials of degree below 2^15
+that match the two stopped-cache rows on at least 62,259 **common**
+positions out of 2^17. The extraction's five rows already share
+that many positions. `covers` uses this fact and the two row bindings
+to recover both decoded memories from one pair.
+
+The pair list has at most 2^33 entries. Otherwise take 2^33 + 1
+distinct pairs and project each pair (p, r) to p + z r. Each two
+different pairs collide for at most one z. The field has more
+elements than the square of the subset size, so some z separates
+all of them. At their common positions the projected polynomials
+match the corresponding linear combination of the two rows.
+This contradicts the scalar list bound for the first auxiliary
+round. The proof chooses z locally and requires no oracle draw.
+
+`WhirLedgerCandidates` charges this joint list at each gamma
+observation, allowing the extraction to select rows after the
+challenges. `WhirLedgerTransfer.sound` recovers every
 linear equation, the four terminal openings and the initial and final
 masked claim equations for the same extraction. For Q ≤ 2^128 and
 at most 2048 equations, `numeric` bounds the additional cost by
 
-    Q · (2^-172 + 2^-180 + 2·2^-254).
+    Q · (2^-211 + 2^-219 + 2·2^-254).
 
 The 2048 limit is sufficient for this particular estimate. The
 combined causal verifier proof below uses the general bound directly
@@ -990,10 +1004,10 @@ single nonzero suffix polynomial bounds the exceptional set by one
 value. Reversing those requests proves D vanishes at every gate.
 
 `WhirGateTransfer.sound` charges both challenge labels for the same
-2^72 candidate pairs used in the ledger proof. For Q ≤ 2^128 its
+2^33 candidate pair bound used in the ledger proof. For Q ≤ 2^128 its
 additional cost over `WhirLedgerTransfer.budget` is at most
 
-    Q · (2^-183 + 2^-182 + 2·2^-254).
+    Q · (2^-222 + 2^-221 + 2·2^-254).
 
 Q already counts all machine commands. The bound uses a fixed reader
 that identifies the round and its inputs from each observed prefix.
@@ -1126,7 +1140,7 @@ same extracted words. The constant coefficient must vanish, and each
 group's reciprocal sum must equal the sum over its unmasked slots.
 For each lookup, `WhirDeltaParent` recovers the auxiliary and multiplicity
 commitments before delta. `WhirDeltaGroups` bounds the exceptional delta
-values over all pairs of candidate words by 2^72 times the group count.
+values over jointly admissible pairs by 2^33 times the group count.
 This allows the extraction to select a pair after seeing delta.
 `WhirDeltaTransfer` relates that selection to the earlier cache.
 For q ≤ 2^128 and at most 2^16 groups per lookup including repetitions,
@@ -2022,15 +2036,17 @@ these limits.
 
 * The modeled verifier executes at most `2^46` commands.
 * The command budget q and ledger equation count n satisfy
-  `q × n ≤ 2^101`. Each lift has at most `2^64` groups.
+  `q × n ≤ 2^140`. Each lift has at most `2^64` groups.
 * Both sources have 18 row variables, tail bound 228, 19 index bits
   and one fold bit.
 
 Only the early ledger charge depends on n. Regrouping that charge
-as `2^72 × (q × n) / goldExt4Size` lets the proof bound it separately
+as `2^33 × (q × n) / goldExt4Size` lets the proof bound it separately
 from the terms that grow with q alone. At q = 2^46 the joint limit
-allows 2^55 equations. At q ≤ 2^37 it covers every unsigned 64-bit
-equation count. These are sufficient bounds for the model.
+allows 2^94 equations. `WhirCausalVerifier.ledger_u64` proves the
+product limit automatically for every unsigned 64-bit equation count
+throughout the allowed command range. `WhirLogWitness.risk_u64`
+specializes the completed-log extraction result to this case.
 
 `WhirExtractionReplay.transfer_joint` and `accepted_transfer_joint`
 carry the same product limit through the extraction bound with
@@ -2685,7 +2701,7 @@ WhirProbePrice.extra(q) + WhirAdaptiveAudit.penalty(q) ≤ 2^-81
 ```
 
 The other half of the error budget covers the existing stage audit.
-The parameter bounds are `q × n ≤ 2^101`, at most `2^64` groups per
+The parameter bounds are `q × n ≤ 2^140`, at most `2^64` groups per
 side and `r × (degree + t) ≤ 2^48` on each stage plan.
 
 The local theorem uses the Lean verifier with enforced prelude,
@@ -2757,7 +2773,7 @@ width equation implies positive degree. The plan bound thus gives
 number of tables ≤ physical rows ≤ physical rows × (degree + t) ≤ 2^48.
 ```
 
-The remaining numerical premises are the two plan bounds, `q × n ≤ 2^101`
+The remaining numerical premises are the two plan bounds, `q × n ≤ 2^140`
 for the ledger and `q ≤ 2^46` for the primary run. The
 theorem takes well-formed layouts. `WhirTableWire.parsed` characterizes
 success of the Lean layout check by the physical row total, nonempty
