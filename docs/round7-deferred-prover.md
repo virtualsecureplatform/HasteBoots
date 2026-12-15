@@ -6823,6 +6823,56 @@ at most `2^-79`. This example does not imply that a selector using
 both cases always incurs a loss, or that an unrestricted prover uses
 only one bit.
 
+### Averaging adaptive selection over rare paths
+
+`WhirSelectionProfile` allows a fixed function at each byte coordinate
+to control what the selector sees. Examples include the full byte,
+a threshold decision and a low-bit projection. The verifier uses the
+original oracle throughout. For a visible selector log L, its branch
+contains the response functions that produce L after this mapping.
+The branch probability p(L) is the product, over distinct observed
+coordinates, of the fraction of byte values giving the recorded
+answer. Repeated reads of a coordinate use the same mapping.
+
+A failed verification log V is compatible with L if its bytes give
+the recorded answers after mapping at every shared coordinate. For
+compatible pairs, `joint` proves that the ideal joint probability is
+the ideal mass of V times the product for L over coordinates outside
+V. Incompatible pairs have zero mass. Let d(L) be the largest such
+remaining product over compatible failed logs for the chosen case,
+with zero for an empty set. Then `risk` proves
+
+```text
+P(acceptance without recovery) ≤ Σ_L min(p(L), d(L) × 2^-80).
+```
+
+This applies to the original selector by taking the identity mapping.
+It requires no common disclosure limit. The bound can still be large.
+For other oracle measures, `transfer` caps each contribution by the
+actual branch mass and charges excess only on compatible failed pairs.
+The comparison multiplier can differ by branch.
+
+For low-bit projections, `bit_average` allows d(L) to be replaced by
+p(L) times `2^k(L)`, where k(L) is the largest number of retained
+shared bits over compatible failed logs. `original_tail` avoids
+searching those logs. For any chosen threshold k, it bounds the
+original selector's loss by `2^k × 2^-80` plus the probability of
+the union of two events.
+
+* The projected selector reads more than k retained bits at distinct
+  coordinates.
+* The projected and original selectors choose different verifier
+  cases on the same underlying response function.
+
+A simpler exception rule, `override_bound`, permits an arbitrary
+adaptive program when a fixed n-byte stream segment matches a fixed
+target. The extra loss is at most `256^(-n)`, even if the fallback
+or the exceptional program reads the segment again. The regression
+in `HasteBootsWhirRoundsAudit` proves a bound of `2^-79` for a fixed
+fallback case and a ten-byte match. This estimate requires a public
+input, offset and target fixed before sampling. An adaptively chosen
+matching segment would need its own probability bound.
+
 ### Remaining Rust correspondence
 
 The script checks the enclosing call sites and closure bodies textually.
