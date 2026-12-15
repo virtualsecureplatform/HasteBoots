@@ -6964,6 +6964,68 @@ same minimum with `r = 256^(-n)` for the risk added to the fallback.
 The disjointness argument does not extend to arbitrary overlapping
 targets on a single input. The expected bound remains available there.
 
+### Unbounded selectors and grinding retries
+
+`WhirLifetimeSearch` extends the search bound to causal machines
+that can run forever. A suspended machine has no final candidate. It
+still pays for observed coordinates of reachable tests. A completed
+machine retains its answer and observations at every larger prefix.
+As the prefix grows, more tests can become reachable, so previously
+observed bytes can count towards tests first nominated at a later
+depth. The charged sets on each tape increase by inclusion.
+
+The lifetime success event is the union of completed successes over
+all finite prefixes. Its probability is bounded by the expected
+supremum of the summed test probabilities on each tape. For tests of
+probability at most r the bound simplifies to r times the expected
+lifetime number of charged tests. `mean` identifies this expectation
+with the supremum of the finite prefix expectations. These statements
+include nonterminating executions and require no retry limit.
+`WhirPowRetries.work_lower` thus gives the same expected candidate
+lower bound for a possibly unbounded miner that returns a passing
+input with probability p, namely p times `2^b`.
+
+`WhirLifetimeGuard.guarded` bounds the probability of returning an
+uncertified guarded WHIR instance by `2^-80` if, almost surely, each
+prefix's charged failure traces fit within one guarded case's
+residual set. The covering case may vary with the path and prefix.
+`after_return` supplies this cover from the final selected case when
+all reachable alternative failures touched by its selector trace
+already belong to that case. A proof using only completed traces must
+also cover divergent runs or establish that they have probability zero.
+
+For a deterministic sequence of inputs, `WhirPowRetries.scan` issues
+one digest request per trial and stops at the first passing input.
+If the first q requests contain D distinct inputs, the exact chance
+of still waiting is `(1 - 2^(-b))^D`. The expected number of requests
+is the sum of these probabilities over q starting at zero.
+
+* Infinitely many distinct inputs suffice for almost-sure completion.
+  An injective schedule uses exactly `2^b` requests in expectation.
+* For a fixed seed, cycling through the 64-bit nonce space leaves
+  probability `(1 - 2^(-b))^(2^64)` of never returning. This is
+  positive and at most `2^-128`. On those tapes further cycles
+  repeat the same failed requests. The expected number of requests
+  for indefinite cycling is therefore infinite.
+* Checking the first `128 × 2^b` nonces suffices to bound exhaustion
+  by `2^-128` for one fixed seed. A union bound over all `256^32`
+  seed strings extends the guarantee to a seed chosen after arbitrary
+  probes of the same tape by increasing the factor to 384.
+  `witness` proves that outside one exceptional set of mass at most
+  `2^-128`, every 32-byte seed has a passing nonce below the
+  corresponding exclusive limit.
+
+| Grinding bits | Fixed seed | All 32-byte seeds |
+| --- | ---: | ---: |
+| 17 | 16,777,216 | 50,331,648 |
+| 18 | 33,554,432 | 100,663,296 |
+
+These are sufficient ranges in the shared random oracle model.
+The witness applies to any order covering the range. The precise
+request counts above describe the sequential Lean machine. They
+exclude parallel scheduling, speculative requests and wall time.
+The Rust implementation and its retry behavior are unchanged.
+
 ### Remaining Rust correspondence
 
 The script checks the enclosing call sites and closure bodies textually.
