@@ -4542,8 +4542,20 @@ same directory.
   select both schedules and the subsequent callbacks. A `Public`
   program reads individual bytes at arbitrary offsets or 64-byte
   digests. Each request may depend on earlier replies, including
-  replies to repeated requests. Its inputs must have first byte
-  different from 87, the tag shared by the leaf encodings.
+  replies to repeated requests. `Readable` reserves offsets 0
+  through 63 of possible witness, mask and auxiliary leaf inputs.
+  `Public.read` permits offsets 64 and above on any input, even
+  on the very same SHAKE stream as a leaf. `Public.hash` permits
+  the full 64-byte digest of any input outside those leaf formats.
+  These exclusions cover all modeled layouts and contexts, even
+  when the public reads determine which layout will be selected.
+
+  `other_header` rules out inputs without a WHB1 or WHG1 prefix.
+  `other_length` rules out impossible lengths even with one of
+  those prefixes. In the 15-variable setup a singleton uses 120
+  bytes and a group of d ≥ 2 rows uses 84 + 32d bytes. The
+  existing `Public.byte` and `Public.digest` constructors still
+  accept a proof that the first byte differs from 87.
   `Public.contexts` retains the public result and both context
   digests. `Public.run_contexts` proves that the schedule choice
   and both queries use the original oracle.
@@ -4552,8 +4564,9 @@ same directory.
   result can determine descriptors, policies, row prefixes,
   opening plans and public rejection responses. `Public.paths`
   proves that a finite set of byte values fixes each execution,
-  giving measurability. `Public.replay` and `patch_stream` show
-  why leaf resampling preserves the result. Each branch uses its
+  giving measurability. `Public.replay`, `patch_public` and
+  `install_public` show why leaf resampling preserves the result
+  in both simulations. Each branch uses its
   actual probability, so reading a parameter digest in the public
   prefix requires no independence assumption. The 15-variable
   setup and common domain remain fixed. The public computation
