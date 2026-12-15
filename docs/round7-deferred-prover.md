@@ -8584,6 +8584,22 @@ observing the oracle, applying the search bound requires accounting
 for the selected sampler's reads in that history. The fixed-recipe
 estimate alone does not justify such selection.
 
+`WhirHonestSelectedRisk.bound` runs an oracle program before the
+sampler. Both memory and recipe can depend on its return value. If
+the program takes at most B observations, the resulting bound is
+
+    (B + (L + R + 8) × (F + 3)) × loss(F).
+
+For the actual first commitment, `WhirHonestRootProgram.computed`
+counts every leaf and internal hash. `WhirHonestRootSelector.exact_cost`
+adds the binding hash when required. This gives B = 65,535 for
+standalone commitments and B ≤ 65,536 for every layout.
+`WhirHonestRootRisk.bound` uses this cost with fixed initial rows
+and a fixed digest-to-recipe function. With the auxiliary row alone
+in its group, `registered` gives one exceptional set for all later
+parent and multiplicity choices. Outside that set, sampling returns
+the package registered under the final parent.
+
 When the first commitment group contains only the auxiliary row,
 `WhirHonestRecipeSelection.selected` proves that the final parent
 selects the recipe computed before filling the multiplicity and gate
@@ -8740,6 +8756,21 @@ matching the recipe suffices if its observations form a sublist of the
 machine history and the cover contains the recipe's candidates. In
 this version C counts the entire fixed cover. Choosing a smaller cover
 after seeing the oracle world would require a separate argument.
+
+`WhirHonestSampleCompletion.single` and `grouped` also account for
+stage sampler exhaustion in the compiled construction. For fixed
+positive fuel F, the combined exceptional probability is at most
+
+    A × Q × C / (2^64 − 2^32 + 1)^4 + Q × loss(F).
+
+Here Q covers one machine history. The original producer log and the
+stage sampler log must each be a sublist of that history. They may
+overlap. The sampler log is taken from its execution even if it
+returns no package. Under this coverage condition, the proof derives
+readiness for the selected world-dependent recipe outside the same
+exceptional set. The fixed digest-to-recipe restriction of the
+standalone selection estimate is unnecessary in this version.
+The original producer must still succeed and match the recipe.
 
 ### Isolating the response distribution for the whole run
 
