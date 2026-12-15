@@ -4537,6 +4537,27 @@ same directory.
   `coincidence` sums both cases. This calculation uses a single
   random oracle throughout. It does not assume that a repeated
   input yields an independent reply.
+
+  `gold_public` allows an earlier public SHAKE computation to
+  select both schedules and the subsequent callbacks. A `Public`
+  program reads individual bytes at arbitrary offsets or 64-byte
+  digests. Each request may depend on earlier replies, including
+  replies to repeated requests. Its inputs must have first byte
+  different from 87, the tag shared by the leaf encodings.
+  `Public.contexts` retains the public result and both context
+  digests. `Public.run_contexts` proves that the schedule choice
+  and both queries use the original oracle.
+
+  The program terminates with a result in a finite type. This
+  result can determine descriptors, policies, row prefixes,
+  opening plans and public rejection responses. `Public.paths`
+  proves that a finite set of byte values fixes each execution,
+  giving measurability. `Public.replay` and `patch_stream` show
+  why leaf resampling preserves the result. Each branch uses its
+  actual probability, so reading a parameter digest in the public
+  prefix requires no independence assumption. The 15-variable
+  setup and common domain remain fixed. The public computation
+  cannot select callbacks from private leaf replies.
 * `LiftAuxLate.lean.in` lets the two stages share one auxiliary
   opening budget. For a fixed split `before + u ≤ 106`, each stage
   can select addresses adaptively. The second stage can use the
