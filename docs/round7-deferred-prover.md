@@ -6940,6 +6940,47 @@ unless the original command or ledger check already forces rejection.
 logs implies a joint miss log from the pool. Establishing that coverage
 for arbitrary inputs remains open.
 
+### Pricing cases by their command budgets
+
+The four-round query loss in `WhirCausalExtraction` now retains the
+command count through the guarded verifier. For a case with budget q
+and at most `2^64` ledger equations, `WhirScaledPrice.price` bounds
+the loss in units of `2^-138` by
+
+* `3020 × (q + 2) + 7 × 2^28` for PoW17
+* `2943 × (q + 2) + 7 × 2^28` for PoW18
+
+The four rounds contribute 154 or 77 to the coefficient, respectively.
+The remaining 2866 covers other stage and opening costs. The fixed
+term allows for costs independent of q. The verifier's command limit
+remains `2^46`.
+
+`WhirScaledSelection.fee` takes the smaller of this bound and the
+previous charge multiplied by `2^46` to convert units. For larger
+ledgers it keeps the converted charge. The theorem `previous` proves
+that every pool passing the old test passes the new one. Sum the fees
+over distinct cases and check that the total is at most `2^58`.
+This gives the same `2^-80` bound for adaptive selection.
+
+For a common upper bound on q and at most `2^64` equations per case,
+`WhirScaledPool.counts` verifies these sufficient pool sizes. The mixed
+column allows either difficulty for each case.
+
+| Commands per case | Mixed | PoW18 only |
+| ---: | ---: | ---: |
+| 2^32 | 22,218 | 22,799 |
+| 2^36 | 1,388 | 1,425 |
+| 2^40 | 86 | 89 |
+| 2^41 | 43 | 44 |
+| 2^42 | 21 | 22 |
+| 2^43 | 10 | 11 |
+| 2^44 | 5 | 5 |
+| 2^45 | 2 | 2 |
+| 2^46 | 1 | 1 |
+
+These counts use the whole allowance for the pool. Reserving a share
+for late nonce winners changes the calculation below.
+
 ### Choosing a different pool after each selector history
 
 `WhirAdaptivePool` removes the fixed-pool requirement when the selector
@@ -7649,10 +7690,21 @@ seed histories select it.
   covers exhaustion across both difficulties and all 32-byte seeds.
   This spends the remaining eight units of the 4096-unit budget.
 
-The window is a sufficient analysis range. Establishing the numerical
-budget for a given case assignment still requires a proof or evaluation
-of its log contributions. These results concern the Lean miner and
-the probability of uncertified acceptance in the shared oracle model.
+For a common pool, `WhirScaledMiner.early_risk` avoids evaluating
+individual log contributions. It suffices to cover the early windows
+with cases whose fees sum to at most `4088 × 2^46`. The remaining
+`2^-89` covers all later winners, so their case assignments are
+unrestricted. The miner may also stop early.
+
+`WhirScaledMiner.routed` divides this reduced allowance by the
+per-case price. At `q = 2^41`, `counts` still gives 43 mixed cases
+or 44 PoW18 cases. An arbitrary function of the preparation result,
+seed and nonce index selects a slot in the fixed family. The PoW18
+restriction applies to cases in that family. The miner may choose
+either difficulty. Applying this result to a specific implementation
+requires establishing the corresponding assignment and parameter
+bounds. The probability here concerns uncertified acceptance by the
+Lean model on the shared oracle.
 
 ### From the framed seed to the ordered query vector
 
