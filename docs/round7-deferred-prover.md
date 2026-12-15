@@ -6799,6 +6799,20 @@ response function. The selector's requests are additional to the
 guarded verifier's own command budget. The selected instance is fixed
 once selection ends.
 
+The selector can set `Case.joint` to request the authenticated chain
+alongside extraction. It defaults to false. The bounds below use the
+actual logs for the selected mode, including digest completion in joint
+mode. `Case.mode_result` proves that both modes give the same verifier
+result and each uses at most `2^47` observations.
+
+The choice of mode alone can even be delayed until after seeing all
+oracle replies. For fixed inputs, `WhirJointWitness.guarded_subset`
+proves that every extraction miss is a joint miss on the same response
+function. A joint certificate would supply the missing extraction.
+Consequently `Case.both` bounds the probability that either certificate
+fails by **`2^-80`**. The observation cap applies to one run. Running
+both wrappers separately can cost more.
+
 For each selector log L, write R(L) for the accepted logs of the
 selected verifier on which witness recovery fails. Write C(L) for the
 response functions agreeing with L. The event E is acceptance with
@@ -6830,6 +6844,12 @@ The following bounds hold under the ideal law.
   uses. If all choices have the same failed logs the loss is zero.
   `unique_logs` also lets a shared failed log be counted just once
   across different sets.
+* `both_risk` covers both modes simultaneously for adaptively chosen
+  inputs. Count M using only the failed log sets of `jointPick`, which
+  retains the selector's log and sets the selected mode to joint.
+  The bound is `M × 2^-80` even if the final choice of mode uses
+  information outside the selector log. For any measure, `both_subset`
+  also lets a bound on joint misses cover both certification failures.
 
 For arbitrary μ, `transfer` uses the actual selector marginal.
 For any nonnegative ρ, the bound is
