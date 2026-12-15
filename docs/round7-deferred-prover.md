@@ -6904,6 +6904,42 @@ The test does not establish this inequality at k = 80 for all inputs.
 It can be expensive even for small collections, and membership in the
 set of possible miss logs itself uses the recovery predicate.
 
+### Adaptive choices that retain the 80-bit bound
+
+For a guarded case with command budget q and n ledger equations,
+`WhirGuardPrice.weighted` uses the smaller range
+`q ≤ 2^41` and `q × n ≤ 2^134`. The second inequality holds throughout
+that range for an unsigned 64-bit equation count. These are conditions
+for a tighter proof. The verifier still uses its original parameter
+checks. Each unit below represents a probability of `2^-92`.
+
+| Grinding bits | Units per case | Fixed-case upper bound | Cases fitting 4096 units |
+| --- | ---: | ---: | ---: |
+| 17 | 355 | 2^-83 | 11 |
+| 18 | 227 | 2^-84 | 18 |
+
+`WhirAnchorLoss.guarded_empty` proves that the guarded execution
+cannot accept with missing branch, stage or anchor evidence. This
+removes the reserve for that event. The other stage costs are at most
+`83 × 2^-93 + 2^-(67+g)` for g grinding bits. The opening checks and
+their associated costs add at most `115 × 2^-93`. Adding these before
+rounding gives the weights in the table.
+
+For a fixed pool of cases in this range, `WhirCompactSelection.mixed`
+checks whether `355 × N17 + 227 × N18 ≤ 4096`, where each N counts
+cases at that grinding setting. Under this condition, `adaptive`
+retains **`2^-80`** even when both the choice from the pool and the
+witness mode depend on the entire oracle. No independence, selector
+query bound or disjointness of the failure logs is required.
+`density` proves the counting inequality above for every finite
+collection of miss logs from the pool.
+
+For cases outside the smaller range, `charge` uses all 4096 units
+unless the original command or ledger check already forces rejection.
+`covered` also applies to an infinite input set if each of its miss
+logs implies a joint miss log from the pool. Establishing that coverage
+for arbitrary inputs remains open.
+
 ### Which shared bytes can affect selection
 
 `WhirSelectionBias` groups the selector paths by candidate failed
