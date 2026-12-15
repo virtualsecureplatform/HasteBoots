@@ -4597,6 +4597,35 @@ same directory.
   hiding guarantee for computations that always read a selected
   leaf digest. The finite output type, common domain and setup
   requirements of `gold_public` still apply.
+
+  `Reads.overlap_bound` gives a concrete bound for an adaptive
+  prefix followed by the two parameter queries in `Reads.contexts`.
+  Both schedule tails may depend on the prefix result. They must
+  be selected before either of these two queries. The descriptors
+  and layout can still depend on both replies. After averaging
+  over private coins, the overlap term in `gold_reads` is at most
+
+  ```text
+  Pr[prefix is ineligible] + 2 Q · 2^(−512).
+  ```
+
+  A prefix is ineligible if it read any of the first 64 bytes
+  of either chosen parameter stream or made more than Q distinct
+  context guesses. To count guesses, consider inputs beginning
+  with byte 87 that the prefix read at offsets below 64. Take the
+  distinct 64-byte strings in positions 4 through 67 of these
+  inputs. `Reads.guess_card` bounds this count by the number of
+  distinct candidate inputs. `Reads.touch` proves that a table
+  overlap requires a matching guess.
+
+  `Reads.fresh` factors the joint probability of a prefix trace
+  and an untouched digest value. `Reads.predict` then bounds a
+  match against the trace's guesses by Q · 2^(−512) on eligible
+  paths. The two-context bound adds the two estimates. No
+  independence between the two digests is needed, so even
+  identical schedules are covered. For example, if every prefix
+  is eligible with Q = 2^32, the overlap term is at most 2^(−479).
+  Other terms in the hiding bound still apply.
 * `LiftAuxLate.lean.in` lets the two stages share one auxiliary
   opening budget. For a fixed split `before + u ≤ 106`, each stage
   can select addresses adaptively. The second stage can use the
