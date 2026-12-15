@@ -9109,6 +9109,39 @@ The case, header, memories and mask values are fixed before sampling.
 The estimate does not bound failures of circuit validity or lookups,
 or establish the same bound for a registry selected per world.
 
+### Completing a registry selected by the producer
+
+`WhirHonestAdaptivePlan.selected` recovers every matched recipe,
+the original commitment fields, the auxiliary digest and the sampled
+package from a single bounded program. The first producer attempt
+suffices because the matched witness covers every positive retry limit.
+`bounded` charges at most the existing joint sampling budget `J`.
+The selector returns a fallback on failure. The recovery theorem
+ensures that a matched package with sufficient space takes the
+installation branch.
+
+`WhirHonestAdaptiveRisk.bound` charges this selection before both
+scalar sampling and nonce search. With the notation above, the added
+failure bound after sampling is
+
+```text
+(P + J) * L + (P + J) / (2^64 - 2^32 + 1)^4
+  + D * (J + P + 4 + Q) * L + 2^(-128)
+```
+
+`WhirHonestAdaptiveCompletion.bound` adds the joint sampling failure
+bound once. Success supplies a matched recipe, space for its package
+and four bounded nonces that complete the installed proof. There is
+no independence premise or sum over possible installed packages.
+
+The original assignment, recipe family, field function and mask
+remain fixed. The theorem uses the seed checks and layout conditions
+of `WhirHonestSeedRisk.bound` and difficulty 17 or 18. It bounds
+failure jointly with terminal compatibility and reader agreement.
+For standalone layouts with flat template seeds, `single` removes
+terminal compatibility. The result for readers reconfigured per
+world still gives the sampling equivalence separately.
+
 ### Isolating the response distribution for the whole run
 
 `WhirStatementMiner.machine` allows any probability measure μ on shared
