@@ -3417,6 +3417,32 @@ same directory.
   The seed must be fresh and independent of the observer's coins.
   The implementation still has to use the modeled seed and draw order.
 
+  For Goldilocks, `LiftWordTape.lean.in` reduces this assumption to
+  tests on raw RNG words. `WordTape.read` fills the whole suffix
+  from one tape, consuming rejected words without advancing the
+  output position. `gold_step` identifies the candidate with the
+  extracted Rust computation. For each fixed tape length, `fiber`
+  proves that every completed suffix has the same number of raw
+  preimages. `gold_hiding` then derives equal acceptance counts
+  directly from uniform 64-bit words. Both games count an exhausted
+  tape as a failure to accept.
+
+  `WordTape.seeded` bounds the gap for a sampler that completes on
+  some finite prefix of each seeded stream. For any analysis length
+  f, the bound adds the distinguishing advantages of three tests on
+  the first f raw words and the ideal probability of exhaustion.
+  Two tests run the observer with one of the two tables fixed.
+  The third checks whether the suffix was incomplete. If each raw
+  advantage is at most ε, the gap is at most 3ε plus the ideal
+  exhaustion probability. No retry limit is imposed on the prover.
+
+  For a suffix of length s, let W(f,s) count tapes producing a
+  particular suffix. With M = 2^64 and p = 18446744069414584321,
+  W(f,0) = M^f and W(0,s) = 0 for positive s. For positive f and s,
+  W(f,s) = (M − p) W(f−1,s) + W(f−1,s−1).
+  `exhaustion` gives the complementary count, so the ideal
+  exhaustion probability is 1 − p^s W(f,s) / M^f.
+
   This argument covers block values alone. The separate leaf
   oracle model below adds the Merkle root and authentication paths.
 * `LiftStagedFFT.lean.in` supplies a Goldilocks encoder for the
@@ -5612,7 +5638,10 @@ the ideal draws used by the hiding proofs. This assumption supplies
 no numerical advantage by itself. It does not cover seed reuse,
 incorrect draw counts or a mismatch between the Rust and Lean
 samplers. The verifier's random-oracle law is independent of this
-prover-side assumption.
+prover-side assumption. For the adaptive Goldilocks block-value
+game, `WordTape.seeded` above allows the assumption to be stated
+on the raw RNG stream alone. Its application requires the actual
+sampler to complete and consume that stream in the modeled order.
 
 `WhirPointwiseAudit.accepts_iff` and `Instance.deterministic` hold
 for every fixed response function. They use the shared byte-stream
