@@ -7512,6 +7512,47 @@ request counts above describe the sequential Lean machine. They
 exclude parallel scheduling, speculative requests and wall time.
 The Rust implementation and its retry behavior are unchanged.
 
+### Selecting a case by the first passing nonce
+
+Fix a seed before sampling the oracle tape and fix a function assigning
+a WHIR case to each attempt index. `WhirNonceSelector.step` returns the
+case at the first passing digest. After one full 64-bit cycle, even a
+selector with an unbounded retry counter cannot return a new answer.
+Every later digest has already failed on that tape. The lifetime
+probability of uncertified acceptance equals the exact first-cycle
+prefix probability (`WhirNonceSelector.cycle_exact`).
+
+There is a shorter sufficient check for the `2^(-80)` target.
+`WhirNonceWindow.risk` needs the following conditions only for indices
+below `62 × 2^b`, where `b` is the grinding difficulty. This covers
+8,126,464 indices at 17 bits or 16,252,928 at 18 bits.
+
+1. The cases in this range are compact and share a verifier PoW mode.
+2. For every accepting joint verifier log of the case at index `i`,
+   either the log leaves all three tested bytes of attempt `i` untouched
+   or it fixes at least one of them to a failing value. Thus replaying
+   the log cannot create a passing result at `i`.
+3. Count earlier indices where that log fixes at least one tested byte
+   to a failing value. Allow at most 17 in verifier PoW18 mode or 10
+   in PoW17 mode. `WhirNonceBill.exact` recovers this set by decoding
+   observed input names and rechecking the candidate indices against
+   the actual nonce tests. No scan of the preceding indices is required.
+
+To see why this works, consider the latest winner among replays on
+one tape. Every earlier replay winner already passed on the original
+tape. The latest winner's log must invalidate every such earlier hit.
+Including the latest winner costs at most `18 × 227 = 4086` units or
+`11 × 355 = 3905` units. A first hit beyond the checked range costs
+at most `(1000 / 2718)^62` in probability. Lean verifies that adding
+this to `4086 / 2^92` stays within the target.
+
+The range is an analysis bound. The selector may continue indefinitely,
+and cases beyond the range need no checks. This result does not cover
+adaptive seed selection or establish the log conditions for a particular
+verifier. In particular, a log that records the winning digest with
+passing bytes can violate condition 2. The exact first-cycle identity
+still holds in that situation.
+
 ### From the framed seed to the ordered query vector
 
 `WhirGroundQueries.mine` samples the 32-byte seed from the transcript
