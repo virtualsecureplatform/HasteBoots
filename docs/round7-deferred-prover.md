@@ -4571,6 +4571,32 @@ same directory.
   prefix requires no independence assumption. The 15-variable
   setup and common domain remain fixed. The public computation
   cannot select callbacks from private leaf replies.
+
+  `gold_reads` permits an unrestricted adaptive SHAKE computation
+  before leaf sampling. `Reads.run` records the byte coordinates
+  actually inspected, including all 64 bytes of each digest query.
+  For each successful parse, the proof tests the recorded set
+  against the witness, mask and auxiliary tables for that result's
+  contexts and layout. These tables include every possible payload
+  for their addresses. A query need not match the honest payload
+  to count as an overlap.
+
+  `reserved_context` proves that an overlap requires offset less
+  than 64 and one of the two selected contexts in bytes 4 through
+  67. A valid leaf from an unrelated context therefore costs
+  nothing. On disjoint paths `Reads.replay` preserves both the
+  result and the recorded set under leaf resampling. This works
+  even when the path itself determines the contexts and layout.
+
+  The bound weights each disjoint branch by its own probability.
+  After averaging over private coins, the additional error is at
+  most the probability of a successful parse and any overlap.
+  `Reads.hit_mass` counts each such execution once regardless of
+  repeated reads. A rejected parse still uses its public response.
+  The overlap probability can be one, so this bound alone gives no
+  hiding guarantee for computations that always read a selected
+  leaf digest. The finite output type, common domain and setup
+  requirements of `gold_public` still apply.
 * `LiftAuxLate.lean.in` lets the two stages share one auxiliary
   opening budget. For a fixed split `before + u ≤ 106`, each stage
   can select addresses adaptively. The second stage can use the
