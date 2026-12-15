@@ -8214,6 +8214,34 @@ hypotheses to the group equations and measurements on the original
 rows, evaluated at the newly constructed parent. It does not assert
 that measurements for a different parent carry over.
 
+### Building BR and KS multiplicities from lookup entries
+
+`WhirHonestHistograms.single` and `grouped` construct both multiplicity
+memories before computing the parent. Each branch supplies logical
+lengths, raw entries, membership of the active entries in their
+registered tables and a tail memory. The prover counts each active
+cell once, using the first matching index for duplicate entries.
+Requests sharing a table contribute to the same histogram. Each
+challenge checks one repetition of every matching request, so the
+histogram is independent of the repetition count. The prover adds
+the auxiliary pad and installs the blind slots as above.
+
+`WhirHonestEntries.checks` derives both group equations and both
+measurements at the resulting parent. The compiled equations give
+valid top fractions. Decoding the four masked tree values then gives
+nonzero leaf denominators and the sum of the leaf ratios. The proof
+handles both tuple and affine lookup columns.
+
+The caller still supplies evidence about the earlier stages. For each
+branch the physical rows must agree with the logical lengths and active
+entries. The transmitted top words must encode the computed tree values
+with their pads. The individual row claims and the two deep evaluations
+must agree with the source rows and polynomial tails. Individual claims
+are a stronger condition than the compressed equality alone. This
+theorem gives a sufficient construction for honest inputs and leaves
+the earlier transcript generation, base equations, slot separation
+and correct PBS output as obligations.
+
 ### Isolating the response distribution for the whole run
 
 `WhirStatementMiner.machine` allows any probability measure μ on shared
