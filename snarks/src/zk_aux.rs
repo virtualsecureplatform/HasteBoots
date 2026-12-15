@@ -360,6 +360,41 @@ fn blind_slot_offset(full_len: usize, shamir_min: usize, ext_deg: usize, stage: 
     full_len - shamir_min - (4 - stage) * ext_deg
 }
 
+// The last extension-degree words are a separate pad for the weighted claim.
+fn masked_mult_words<F: Field + core::ops::Add<Output = F>>(
+    mult: &[F],
+    masks: &[F],
+    full_len: usize,
+) -> Vec<F> {
+    let mut words = Vec::with_capacity(full_len);
+    let mut i = 0;
+    while i < masks.len() {
+        let r = masks[i];
+        let value = if i < mult.len() { mult[i] + r } else { r };
+        words.push(value.canonicalized());
+        i += 1;
+    }
+    words
+}
+
+#[test]
+fn masked_mult_preserves_the_extra_pad_and_canonicalizes() {
+    use algebra::Goldilocks as F;
+    use num_traits::One;
+
+    for n in [0, 1, 17, 32260] {
+        let mult = vec![-F::one(); n];
+        let masks: Vec<_> = (0..n + 4).map(|i| F::from(i + 1)).collect();
+        let words = masked_mult_words(&mult, &masks, 32768);
+        assert_eq!(words.len(), n + 4);
+        assert!(words.iter().all(|x| x.is_canonical()));
+        assert_eq!(&words[n..], &masks[n..]);
+        for (i, &word) in words[..n].iter().enumerate() {
+            assert_eq!(word, F::from(i));
+        }
+    }
+}
+
 // Consume a draw even for each cleared coordinate to preserve the RNG stream.
 fn complete_aux_table<F: Field, D: FnMut() -> F>(
     mut evals: Vec<F>,
@@ -1017,16 +1052,9 @@ where
         if total_r > self.usable_limit {
             return Err(err("multiplicity length exceeds aux usable limit"));
         }
-        let mut evals = Vec::with_capacity(self.full_len);
+        let full_len = self.full_len;
         let (r_off, r_slice) = self.alloc_slice(total_r)?;
-        for (&m, &r) in mult_base.iter().zip(&r_slice[..mult_base.len()]) {
-            evals.push((m + r).canonicalized());
-        }
-        // Unconditional `EF::D` blinding slot (`mult = 0`, `tilde_mult = r_extra`) so
-        // `tilde_claim = <mult, w> + <r_mult, w> + r_extra_ef` is 100% unconditionally uniform!
-        for &r in &r_slice[mult_base.len()..] {
-            evals.push(r.canonicalized());
-        }
+        let evals = masked_mult_words(mult_base, r_slice, full_len);
         let b_self = blind_slot_offset(self.full_len, self.shamir_min, EF::D, stage);
         let evals = complete_aux_table(evals, self.full_len, b_self, EF::D, &mut || F::random(rng));
         let (comm, state) =
