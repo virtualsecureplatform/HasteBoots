@@ -4595,8 +4595,22 @@ same directory.
   repeated reads. A rejected parse still uses its public response.
   The overlap probability can be one, so this bound alone gives no
   hiding guarantee for computations that always read a selected
-  leaf digest. The finite output type, common domain and setup
-  requirements of `gold_public` still apply.
+  leaf digest. The common domain and setup requirements of
+  `gold_public` still apply.
+
+  `gold_reads` sums over a finite output type. Its generalization
+  `gold_on` sums over any finite set containing every possible
+  output. `Reads.outputs` supplies such a set for every modeled
+  query tree, including one that returns variable-length byte
+  lists. `Reads.output_iff` proves that the set contains exactly
+  the reachable results. The tree can make a different number of
+  requests on different branches, but every tree has finite depth.
+  This argument does not cover an unbounded retry loop.
+
+  `gold_on` also permits additional public rejection checks before
+  reading leaves. Each accepted result must pass the descriptor
+  parser. Only accepted results require a policy, row prefixes and
+  an opening plan. Rejected results retain their public response.
 
   `Reads.overlap_bound` gives a concrete bound for an adaptive
   prefix followed by the two parameter queries in `Reads.contexts`.
@@ -4787,6 +4801,19 @@ same directory.
   Repeating those bytes does not improve the bound. This calculation
   concerns the overlap term alone. It does not justify shortening
   digests elsewhere in the protocol.
+
+  `gold_projected` applies this overlap analysis directly to the
+  Goldilocks hiding bound. It uses `Reads.outputs` for the adaptive
+  program and requires continuations only for reachable successful
+  parses. Both digests select the reserved tables. `Reads.sum_cost`
+  separates the probability of touching those tables from the
+  clean branch costs and public rejection responses. After averaging
+  over private coins, the additional error across all successful
+  results is at most R · (256^(−k) + 256^(−l)). The proof derives
+  the selected cells from the parser and layout. The caller supplies
+  the unread-byte and disclosure conditions of `Reads.projected_overlap`.
+  For the schedule that copies selected digest bytes, `Reads.sampled_budget`
+  proves both conditions from the protected offsets with l = 64.
 * `LiftAuxLate.lean.in` lets the two stages share one auxiliary
   opening budget. For a fixed split `before + u ≤ 106`, each stage
   can select addresses adaptively. The second stage can use the
