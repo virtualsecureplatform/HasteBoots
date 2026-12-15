@@ -4727,6 +4727,42 @@ same directory.
   reply. Each reply fixes the next input while leaving its unread
   bytes uniform when the inputs differ. The proof charges b only
   against the probability of a first miss.
+
+  **Bounding disclosure from the prefix program.** For a class of
+  adaptive schedules, `Reads.request_overlap` eliminates the separate
+  δ term. Let R be the maximum number of prefix requests along any
+  branch. `Reads.requests` counts a digest as one request and ignores
+  single-byte reads at offsets 64 and above. Assume the first input
+  has at least k unread bytes. Fix l ≤ 64. On each trace, consider
+  the first replies that would select a different second input with
+  fewer than l unread bytes. If those replies select distinct inputs,
+  the bound is
+
+  ```text
+  Pr[accepted and overlapping] ≤ R · 256^(−k) + R · 256^(−l).
+  ```
+
+  Each such reply accounts for a parameter stream already touched by
+  the prefix. Parameter streams begin with byte 29. Candidate leaf
+  inputs begin with byte 87. `Reads.combined_count` uses this
+  separation to bound the number of exceptional first replies plus
+  the number of leaf guesses by the number of distinct streams read
+  in the first block. `Reads.trial_bound` charges their union against
+  the first digest. The second term covers a match on a different
+  stream with at least l unread bytes. `Reads.pooled_overlap` also
+  accepts a direct bound on the combined count when requests repeat
+  or several replies select the same stream.
+
+  `Reads.appended_overlap` instantiates the bound for either query
+  order with a fixed first schedule and a second schedule formed by
+  appending the first digest to a fixed tag. This choice makes the
+  second input injective. `Reads.skips` checks a set of protected
+  byte offsets on the first input across every branch. With 48 such
+  offsets, l = 64 and at most 2^32 requests, the overlap probability
+  is at most 2^(−352) + 2^(−480), even if the prefix made full digest
+  queries on possible second inputs. This example describes a Lean
+  schedule. Applying it to a particular prover requires checking
+  its schedule encoding and prefix.
 * `LiftAuxLate.lean.in` lets the two stages share one auxiliary
   opening budget. For a fixed split `before + u ≤ 106`, each stage
   can select addresses adaptively. The second stage can use the
