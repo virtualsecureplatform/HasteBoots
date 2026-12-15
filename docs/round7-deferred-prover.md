@@ -3855,17 +3855,24 @@ same directory.
   With `g` witness groups, `q` queries, `A` addresses and block width
   `b`, `MaskedGroups.gold` bounds the difference in acceptance
   probability by
-  `((g+1)*q + A*g*(g+1)) / |K|^b + Pr[eta = 0]`.
+  `((g+1)*q + A*P) / |K|^b + Pr[eta = 0]`.
+  Here P counts unordered pairs of distinct trees with the same
+  number of rows, including the four-row mask. For example, witness
+  group sizes 1, 2, 2 and 4 give P = 2. The two pairs are the two
+  size-two groups and the size-four group with the mask.
   The challenge term is averaged over independent simulated labels
   and the wire mask claim. `shifted` evaluates it for a fresh uniform
   additive shift. The single-group bounds above are tighter.
 
-  `address` shows that equal frames imply equal 64-bit addresses.
-  For each address and ordered witness/tree pair, `thin` fixes all
+  `frame_size` and `address` show that equal frames imply equal row
+  counts and equal 64-bit addresses. `orient` puts the smaller group
+  index first and the mask last. `pair_bound` proves 2P ≤ g(g+1).
+  If all witness sizes are distinct and none is four, `separate`
+  proves that the collision charge vanishes.
+  For each address and compatible pair, `thin` fixes all
   witness rows except the first row of the selected group. A match
   determines that row's block. `collisions` sums this cost before
   exchanging the public oracle entries with independent labels.
-  This deliberately overcounts impossible and duplicate pairs.
   `compile_eq` handles one byte query with at most one probe per
   tree. A probe checks the entire frame, including the other rows.
 
@@ -4232,12 +4239,13 @@ same directory.
   The probability difference for either Boolean result is at most
 
   ```text
-  p / |K| + ((g + 1) q + A g (g + 1)) / N
+  p / |K| + ((g + 1) q + A P) / N
   ```
 
   Here `p` counts probes of the auxiliary leaf table, `g` counts
   witness trees, `A` counts block addresses and `N` is the number
-  of possible single-row blocks. Each byte query costs at most
+  of possible single-row blocks. As in `MaskedGroups`, P counts
+  equal-size tree pairs including the mask. Each byte query costs at most
   one guess per tree including the mask. The last term charges
   coincident payloads at a common address. The four-row result
   above retains a tighter collision bound for its special case.
@@ -4352,7 +4360,7 @@ same directory.
   the notation of `AuxMixed.gold`, the resulting error bound is
 
   ```text
-  (p + q) / |K| + ((g + 1) q + A g (g + 1)) / N
+  (p + q) / |K| + ((g + 1) q + A P) / N
   ```
 
   Each of the `q` later queries costs one auxiliary probe even
@@ -4382,7 +4390,7 @@ same directory.
   replies determine the witness heads and reserved slot.
 
   With `A_aux` auxiliary leaf addresses, the cost of this step is
-  at most `((A_aux + p) g + A g (g + 1)) / N`. Only witness
+  at most `((A_aux + p) g + A P) / N`. Only witness
   groups can hit an earlier WHB1 input. The mask uses WHG1.
   The first term accounts for hits on the prior inputs and the
   second for coincidences within the new commitments. This step
@@ -4414,7 +4422,7 @@ same directory.
   normalized error bound is
 
   ```text
-  (p + q) / |K| + ((g + 1) q + A g (g + 1) + (A + p) g) / N
+  (p + q) / |K| + ((g + 1) q + A P + (A + p) g) / N
   ```
 
   This covers singleton trees with identical schedules through the
@@ -4444,7 +4452,7 @@ same directory.
   actual path. The normalized error for disjoint domains is
 
   ```text
-  2 (p + q) / |K| + ((g + 1) q + A g (g + 1)) / N
+  2 (p + q) / |K| + ((g + 1) q + A P) / N
   ```
 
   Identical schedules add `(A + p) g / N`. When there are no
@@ -4577,10 +4585,12 @@ same directory.
   in the simulator with independent leaf labels.
 
   ```text
-  (5 q + 20 A) / N + Pr[eta = 0]
+  (5 q + 6 A) / N + Pr[eta = 0]
   ```
 
-  This is a standalone experiment. It fixes the four active
+  The four singleton trees contribute six pairs. Their frames
+  cannot match the four-row mask. This is a standalone experiment.
+  It fixes the four active
   prefixes before sampling the slots, tails, mask and leaf table.
   A preceding proof may already have used the same auxiliary
   commitment or queried that table.
