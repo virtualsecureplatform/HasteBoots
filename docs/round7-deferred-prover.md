@@ -6870,8 +6870,51 @@ target. The extra loss is at most `256^(-n)`, even if the fallback
 or the exceptional program reads the segment again. The regression
 in `HasteBootsWhirRoundsAudit` proves a bound of `2^-79` for a fixed
 fallback case and a ten-byte match. This estimate requires a public
-input, offset and target fixed before sampling. An adaptively chosen
-matching segment would need its own probability bound.
+input, offset and target fixed before sampling.
+
+### Charging adaptive search on the shared oracle
+
+`WhirAdaptiveSearch.risk` allows the selector to read the oracle
+before choosing which tests to run. A test specifies a finite set of
+coordinates and the allowed byte values at each one. Consider all
+tests that can be chosen on any reachable path. On each actual path,
+charge each such test once if the selector reads any of its coordinates
+or chooses it at the end. The probability that any chosen test passes
+is at most the expected sum of the charged tests' unconditional
+probabilities.
+
+The key step in `charge_mass` is to fix one test. On paths where it
+is uncharged, the trace fixes only bytes outside the test. Its joint
+mass there factors exactly. Subtracting those paths from the whole
+sample space gives the same factorization summed over charged paths.
+Individual charged paths can be highly correlated with the test.
+
+For guarded verification, `guarded` charges the chosen instance's
+failed traces at most `2^-80` in total. The additional term is the
+expected sum of the masses of reachable failed traces touched by
+the selector and absent from the chosen instance's failed traces.
+`no_extra` keeps the original bound whenever every touched reachable
+failed trace belongs to the chosen instance.
+
+`WhirAdaptiveInputs` specializes this result to stream reads and
+digest queries, which expose the same first 64 bytes at a given input.
+Let q bound the number of distinct inputs with nonempty responses
+on each path, including the final candidate even if previously unread.
+A selector log of length at most m gives q = m + 1.
+
+* `calibrated` bounds the probability of returning an input passing
+  the 18-bit or 17-bit proof-of-work predicate by `q / 2^18` or
+  `q / 2^17`, respectively. This includes choosing an encoded seed
+  and nonce from earlier replies. These are search bounds in the
+  shared random oracle model, separate from the guarded failure bound.
+* `override_bound` permits a different prescribed offset and n-byte
+  target for each input. Searching for the input adds at most
+  `q × 256^(-n)` to the fallback program's risk. For example, with
+  256 candidate inputs, eleven bytes keep this term at most `2^-80`.
+* `adaptive_match` also permits choosing the offset and target from
+  replies. Here q must count distinct charged triples of input, offset
+  and target. Counting only inputs would fail when the selector copies
+  a reply into its target, which guarantees a match.
 
 ### Remaining Rust correspondence
 
