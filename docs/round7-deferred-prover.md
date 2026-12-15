@@ -6775,6 +6775,54 @@ These are sufficient conditions and quantitative bounds for the
 Lean program. They do not establish the conditions for an arbitrary
 prover or provide an efficient test for membership in A(V).
 
+### Accounting for partial use of shared bytes
+
+A selector may read a whole digest but use only one bit to choose
+the case. `WhirSelectionBits` bounds the loss using the number of
+alternative values of each byte that preserve the selection event.
+
+For a candidate failed verification log V, let A(V) again mean that
+the selector chooses a case whose failed logs include V. At coordinate
+c of V, count a byte value as an alternative if replacing the recorded
+byte by that value preserves A(V) for every setting of all the other
+coordinates. Write m(V,c) for this count. The recorded byte itself
+always qualifies. `preserve` proves that these replacements can be
+made together. A selector can change its next query after seeing a
+replacement.
+
+For each selector log L that selects a case with V in its failed
+logs, let S be the intersection of their distinct byte coordinates.
+Only selector paths whose replies on S are all alternatives need
+to pass the following test. For a common allowance k, `risk` proves
+an ideal failure bound of `2^k × 2^-80` if every such pair satisfies
+
+```text
+256^|S| ≤ 2^k × ∏_{c ∈ S} m(V,c).
+```
+
+This integer comparison combines fractional costs before rounding.
+For example, 256 alternatives cost zero bits, 128 cost one bit,
+and one alternative costs eight bits. A coordinate that matters
+only through its low b bits has at least `2^(8-b)` alternatives for
+`0 ≤ b ≤ 8`, by an explicit injection into the residue class.
+
+`WhirSelectorView.restrict` gives a Lean selector whose continuations
+receive the chosen number of low bits at each coordinate. The raw
+observations retain all bytes. Hash positions use the same width
+as the corresponding stream positions. `result` proves that the
+selected case equals the original program's choice on the projected
+oracle. Verification itself still uses the full oracle.
+
+`comparison` also allows the projection to be used only in the proof
+if it preserves all candidate failed logs of the original choice.
+Equality of the chosen case suffices. The regression example in
+`HasteBootsWhirRoundsAudit` reads the same 64 bytes by hash and
+stream, then selects either of two arbitrary cases by the low bit
+of the first byte. The original selector has ideal failure probability
+at most `2^-79`. This example does not imply that a selector using
+both cases always incurs a loss, or that an unrestricted prover uses
+only one bit.
+
 ### Remaining Rust correspondence
 
 The script checks the enclosing call sites and closure bodies textually.
