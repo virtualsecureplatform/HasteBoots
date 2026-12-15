@@ -7026,6 +7026,53 @@ request counts above describe the sequential Lean machine. They
 exclude parallel scheduling, speculative requests and wall time.
 The Rust implementation and its retry behavior are unchanged.
 
+### From the framed seed to the ordered query vector
+
+`WhirGroundQueries.mine` samples the 32-byte seed from the transcript
+and tries successive 64-bit nonces starting at zero. It stops at the
+first passing digest or returns no nonce after q attempts. The seed
+read and grinding digests use the same random oracle. Lean proves
+that each returned nonce passes the configured predicate and is less
+than q. The simultaneous guarantee in `complete` applies even when
+the starting transcript depends on the tape.
+
+For a fixed starting transcript, `exact_failure` gives the exact
+exhaustion probability `(1 - 2^(-b))^q` for q at most `2^64` and
+b equal to 17 or 18. This holds for every transcript length.
+Even if the framed seed request is 51 bytes long, it differs from
+the 51-byte grinding input. At zero-based offset 10 the request has
+frame kind 2 and the grinding input has the last byte of
+`WHIR-POW-v2`. The proof also checks that appending the nonce and
+requesting coset queries uses an input absent from the entire search
+log, including the original seed read.
+
+`WhirGroundLaw.joint` proves a distributional identity. Select any
+subset of the successful seed and nonce pairs. For every event on
+the ordered vector of t coset indices, the probability of retaining
+a pair and observing the event equals the probability of retaining
+a pair times the event's probability under t uniform draws with
+replacement. The identity includes a zero probability of retaining
+a pair. It needs no lower bound on grinding success.
+
+`WhirGroundAgreement.far` allows each reachable successful pair to
+specify a different agreement set. If each set covers at most a
+fraction a of the coordinates, the probability of returning a nonce
+and opening only wholly agreeing cosets is bounded by
+
+```
+(1 - (1 - 2^(-b))^q) × a^t.
+```
+
+Sorting and deduplicating the openings preserves the exponent t.
+The rounds audit checks the case of 128 draws where the winning pair
+can select any 16 of 32 positions.
+
+The exact query law concerns a fixed starting transcript and this
+search program, which does not inspect the coset queries when choosing
+a nonce. A selector that probes those bytes first needs the separate
+adaptive search bounds. The probability of finding a passing nonce
+alone does not imply that subsequent queries are unbiased.
+
 ### Remaining Rust correspondence
 
 The script checks the enclosing call sites and closure bodies textually.
