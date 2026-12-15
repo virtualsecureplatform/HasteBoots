@@ -9070,8 +9070,36 @@ searches together, including adaptively selected transcripts.
 `WhirHonestPostRisk.bound` adds the setup selector's observation cap
 to `Q` and bounds the joint event that the selector succeeds within
 that cap, returns the specified fuel and has no successful tuple.
-Applying this to the earlier through-eta result requires a bounded
-selector that returns the actual continuation setup.
+
+### Combining the draw bounds for the actual continuation
+
+`WhirHonestEtaSelector.hit` proves that the bounded selector returns
+the actual continuation setup whenever the honest through-eta program
+returns a wire and verifier output. The selector computes all four
+descriptors and commitments, the mask tree and the child transcript.
+It runs the same scalar and table checks with the computed mask root.
+The selector costs at most four observations beyond the through-eta
+budget because each group binding checks at most one hash.
+
+Let `P` be the through-eta observation budget above and `Q` the
+post-eta budget for a fixed setup. With `L = WhirHonestScalarLoss.loss F`
+and `D` distinct continuation profiles, the combined bound is
+
+```text
+P * L + P / (2^64 - 2^32 + 1)^4 + D * (P + 4 + Q) * L + 2^(-128)
+```
+
+`WhirHonestEtaCompletion.single` bounds the probability that circuit
+validity and lookups hold at the computed parent but no nonce tuple
+below the stated cap achieves honest completion. For grouped layouts,
+`grouped` includes group cleanliness in the joint event and requires
+the first group to exclude the gate row. Both results use positive
+fuel and difficulty 17 or 18. They combine the exceptional sets on
+one oracle tape without assuming independence.
+
+The case, header, memories and mask values are fixed before sampling.
+The estimate does not bound failures of circuit validity or lookups,
+or establish the same bound for a registry selected per world.
 
 ### Isolating the response distribution for the whole run
 
