@@ -4521,6 +4521,22 @@ same directory.
   The query and payload coincidence terms still apply. The two
   schedule tails are fixed inputs, and callbacks are fixed once
   the pair is known.
+
+  `gold_schedules` lets either the auxiliary or witness schedule
+  be chosen after reading the other context digest. The first
+  schedule is fixed. The second is a function of that first reply.
+  On each pair of replies, `sample_event` reduces the adaptive
+  selection to two fixed inputs. The same hiding bound and public
+  rejection accounting then apply, including deliberate input reuse.
+
+  For example, if F of the 2^512 possible first replies select a
+  fresh input, `fresh_match` gives the unconditional probability
+  of a fresh input and equal digests as F times 2^(−1024).
+  Each of the remaining replies selects the original input and
+  contributes 2^(−512) to the probability of equal digests.
+  `coincidence` sums both cases. This calculation uses a single
+  random oracle throughout. It does not assume that a repeated
+  input yields an independent reply.
 * `LiftAuxLate.lean.in` lets the two stages share one auxiliary
   opening budget. For a fixed split `before + u ≤ 106`, each stage
   can select addresses adaptively. The second stage can use the
