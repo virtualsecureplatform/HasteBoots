@@ -5140,6 +5140,25 @@ The bindings to the RNG and constructors are source checked.
 The probability result assumes ideal words and does not prove
 the behavior of `StdRng` or other field samplers.
 
+`LiftRetryCost.lean.in` tracks how many words one draw consumes.
+For every finite prefix of the ideal word stream, `FieldDraw.timed_law`
+gives the joint probability of a successful return, its word count
+and its residue. `FieldDraw.length_uniform` proves that restricting
+successful returns to any set of word counts preserves the uniform
+residue law whenever the selected event has positive probability.
+This includes observing the exact number of retries. It says nothing
+about other timing information or the internal state of a concrete RNG.
+
+For a draw consuming `T` words, `gold_cost` and `baby_cost` give
+the following ideal probabilities and expectations for every natural
+number `f`. The prefix length `f` is only used in the analysis.
+The Rust sampler continues until acceptance.
+
+| Field | Probability that T exceeds f | Expected words |
+| --- | --- | --- |
+| Goldilocks | (4294967295 / 2^64)^f | 2^64 / 18446744069414584321 |
+| BabyBear | (268435454 / 2^32)^f | 2^32 / 4026531842 |
+
 The algebra test `uniform_words` compares 65,536 outputs per field
 and the next RNG word with the previous sampler. It also forces two
 rejections followed by the maximum input word for each field and
