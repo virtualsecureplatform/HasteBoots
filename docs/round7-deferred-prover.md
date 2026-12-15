@@ -7447,6 +7447,37 @@ probability plus the probability of never returning a case
 and a strict gap from the target, some finite prefix settles the test.
 At equality, a finite prefix need not suffice.
 
+### Excluding paths that loop forever
+
+The selector runs deterministically on a fixed shared oracle tape.
+If it reaches the same suspended state twice, resuming from either visit
+gives the same future outputs. Any first return after the second visit
+would therefore have occurred earlier. Such paths can never return
+a case and contribute zero to lifetime uncertified acceptance.
+
+For each unfinished log at prefix length `q`, replay prefixes 0 through
+`q` on its canonical tape. Every tape realizing the log gives the same
+sequence of states (`WhirOpenLogs.replay`). Keep only logs with no
+repeated state. Let `W(q)` be the sum of their probabilities. Then
+
+* `WhirOpenLogs.bound` replaces `R(q)` above with `W(q) ≤ R(q)`.
+* `WhirPrefixCharge.calibrated` proves the same `2^(-80)` target if
+  the case union average at `q` plus `2^92 * W(q)` is at most 4096.
+  This test avoids enumerating residual recovery failures.
+* If the selector has `N` possible states, a still-running path at
+  `q = N` has visited `N + 1` suspended states including the initial
+  state. Some state repeats. Hence `L(N)` is exact
+  (`WhirOpenPath.finite_exact`). The same conclusion holds earlier
+  whenever the retained log set is empty (`WhirOpenLogs.exact`).
+
+For an infinite state space, the upper endpoints decrease to the true
+risk plus the probability of running forever without repeating a state
+(`WhirOpenLimit.limit`). It suffices for almost every run to visit only
+finitely many distinct states, with no common bound, for the limiting gap
+to be zero. State equality here includes every field used by the selector,
+including any retry counter. The cutoff concerns analysis of the Lean
+machine and gives no runtime bound for a looping execution.
+
 ### Deterministic grinding schedules
 
 For a deterministic sequence of inputs, `WhirPowRetries.scan` issues
