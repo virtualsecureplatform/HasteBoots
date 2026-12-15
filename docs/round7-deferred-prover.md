@@ -8024,11 +8024,41 @@ satisfies `WhirAuxBatch.Opened` for every batching challenge.
 `WhirHonestStatement.compiled` supplies the gate batch witnessing
 `WhirStatement.holds` for the correct PBS output given a valid base
 assignment, gate separation, and both lookup branches' group separation
-and measurement identities. The statement only examines the batch
-field of the output. Constructing this witness does not establish
-that an oracle run returns it. In particular, challenge sampling,
-authentication paths and the remaining opening protocol still need
-an honest execution argument.
+and measurement identities. The statement examines only the batch
+field of the output. The next argument connects it to execution.
+
+### Replaying an honest verifier prefix through eta
+
+`WhirHonestLoop.draw` obtains challenges sequentially on the shared
+oracle. It fills unknown future coordinates with zeros when choosing
+the next frame. Causality ensures that replacing those zeros by the
+eventual draws leaves the frame unchanged. For valid messages,
+`replay` proves equality of the returned series and the ordered log
+of oracle observations, including repetitions.
+
+`WhirHonestGate.generate` first draws the gate evaluation point and
+mask scalar, then the cubic challenges. `WhirGateFailure.reason`
+characterizes failure exactly. Either a scalar sampler on the actual
+path exhausts its fuel or the mask scalar is zero. The profile check
+always succeeds for a finished extension request. No assumption about
+the distribution of oracle responses enters this argument.
+
+`WhirHonestFork.generate` keeps the supplied parent and the remaining
+opening fields of the supplied wire. It fills the multiplicity, gate
+and cross words in transcript order. `WhirHonestPrefix.ready_iff`
+reduces successful generation through eta to the individual draws,
+the nonzero mask scalar, valid group slots, the first path count
+and agreement with the four commitment roots. For grouped rows this
+agreement uses the hash from the same shared world.
+
+`WhirHonestCompiled.compiled` shows that under these conditions and
+the base, separation, lookup and correct-output hypotheses above,
+`WhirForkVerifier.verify` returns the generated output with exactly
+the generator's log. The opening matrix and `WhirStatement.holds`
+both hold for that output. The theorem covers the prefix ending
+at eta. It does not construct the remaining opening proof or prove
+acceptance by the later verifier stages. It gives no probability
+estimate for sampler exhaustion or a zero draw.
 
 ### Isolating the response distribution for the whole run
 
