@@ -7605,6 +7605,55 @@ most `2^(-80)`. The minimization is optimal for this expression only.
 These Lean results do not establish that a particular case assignment
 meets the numerical target or that enumerating its logs is practical.
 
+### Adaptive seeds and the Lean nonce miner
+
+`WhirAdaptiveNonce` allows a finite oracle program to choose the seed,
+17-bit or 18-bit difficulty, and nonce-to-case assignment after probing
+the same tape. The assignment is fixed by the preparation result before
+the scan. In the framed version, the preparation log includes the
+32-byte WHIR seed challenge on the chosen transcript. Even a probe of
+a future nonce input is allowed.
+
+For each preparation log and candidate verifier log, check agreement
+on shared bytes. Conflicting pairs contribute zero. For compatible
+pairs, compute the first-hit score above on the concatenated log.
+Multiply by the probability of the combined byte assignments, counting
+each coordinate once. Summing over preparation logs, winning indices
+and joint residual logs gives the exact failure probability through
+the cutoff (`WhirNonceJoin.branch` and `WhirAdaptiveNonce.interval`).
+
+For a shorter analysis of an unbounded scan, add the probability of
+a later first hit. On each preparation log, subtract the probability
+of exhausting all `2^64` nonces from the probability of exhausting
+the checked prefix. Both probabilities include the mass of that log.
+`WhirNonceSurvival.exact` justifies this subtraction. Tapes with no
+winner contribute zero. The cutoff can depend on the preparation log.
+
+The accepting-log alternative, `WhirAdaptiveNonceBudget`, groups every
+way of returning the same case across seed histories. It divides the
+joint probability of selecting the case and realizing a verifier log
+by the probability of that verifier log. The finite threshold search
+then uses these conditional probabilities. The optimized contribution
+is at most the original charge for that case, independent of how many
+seed histories select it.
+
+`WhirMinedCase` connects these tests to `WhirGroundQueries.mine`.
+
+* For a retry cap determined by the preparation log and clipped to one
+  nonce cycle, `prefix_exact` gives the exact risk. `prefix_risk` needs
+  only the accepting-log budget through the cap to be at most `2^(-80)`.
+* For arbitrary retry limits, `risk` suffices if the accepting-log
+  budget through `240 × 2^b` attempts is at most `4088 / 2^92`.
+  These windows cover 31,457,280 attempts at 17 bits and 62,914,560
+  at 18 bits. A single exceptional set of probability at most `2^(-89)`
+  covers exhaustion across both difficulties and all 32-byte seeds.
+  This spends the remaining eight units of the 4096-unit budget.
+
+The window is a sufficient analysis range. Establishing the numerical
+budget for a given case assignment still requires a proof or evaluation
+of its log contributions. These results concern the Lean miner and
+the probability of uncertified acceptance in the shared oracle model.
+
 ### From the framed seed to the ordered query vector
 
 `WhirGroundQueries.mine` samples the 32-byte seed from the transcript
