@@ -6407,9 +6407,15 @@ every primary observation, including short reads at arbitrary
 offsets. For each distinct exposed input, `trace` appends its
 first 64 bytes only if the input passes one of these tests.
 
-* The final cache uses `WhirLoggedColumns.relevant` throughout the
-  primary run. These conservative tests recognize possible Merkle
-  nodes, Lift columns and Lift descriptors.
+* The final cache uses `finalKeys` throughout the primary run.
+  The auxiliary root in the primary output selects one layout
+  for each branch. For every physical row, `table` allows a
+  descriptor encoding for its assigned group's context or a
+  column encoding with that context and the group's row count.
+  Mask columns use four rows and one of the two mask contexts.
+  Column addresses have 19 bits and each row has two base
+  elements. Merkle node encodings must have a valid level and
+  parent index for a depth-19 tree.
 * The auxiliary cache uses the commitment context and the prefix
   before the first exposure of the eta request key. The key comes
   from the primary result's `preEta` and the public profile. If
@@ -6417,8 +6423,16 @@ first 64 bytes only if the input passes one of these tests.
   Within this prefix, `auxiliary` recognizes a WHIR group descriptor
   encoding or a plain leaf encoding for that context. A leaf uses
   a 15-bit address, a positive 32-bit row count and four base
-  elements per row. This includes the mask leaves. The encoding
-  test is a mathematical predicate and can be expensive to decide.
+  elements per row. This includes the mask leaves. Merkle nodes
+  must fit a depth-15 tree. These encoding tests are mathematical
+  predicates and can be expensive to decide.
+
+`path` proves that the recursive Merkle lookup stays within these
+level and index bounds. `result_eq` uses the root equality in
+each extraction witness to select the same layout as the primary
+output. Even if the witness uses a different parent, its auxiliary
+root agrees. No agreement on columns from other layouts is needed
+unless their encodings are also selected by these tests.
 
 `window_eq` and `needed_eq` prove that the primary observations
 determine the cutoff and the selected inputs even though the eta
@@ -6436,6 +6450,24 @@ overlapping reads can supply this coverage. In that case,
 `primary_iff` proves that fixing only the primary bytes preserves
 acceptance for each output and preserves extraction failure. Only
 the original run needs to satisfy the coverage condition.
+
+The modeled input verifier also makes digest requests after the
+primary run. `observations_eq` identifies its complete observation
+log, with hashes represented as 64-byte stream reads. The monitor
+uses the broader `WhirLoggedColumns.relevant` tests. `final_relevant`
+and `fetched` prove that these requests and the original reads
+together cover all selected final-cache inputs. They also cover
+the auxiliary Merkle nodes.
+
+`finished_iff` characterizes when the replay footprint is contained
+in that completed log. For each auxiliary descriptor or leaf input
+exposed before the eta cutoff and outside the monitor, the primary
+log must cover its first 64 bytes. Those bytes may be read later
+in the same run. Under this condition, `verifier_iff` proves that
+agreement on the modeled verifier's observed bytes preserves both
+acceptance and extraction failure. This condition concerns byte
+coverage. The probability bounds above also apply when it fails,
+with the missing bytes included in the replay comparison.
 
 `prior` proves agreement on the relevant cache entries at the
 earlier challenge. `report_eq` uses equality of the decoded
