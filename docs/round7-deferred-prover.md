@@ -6940,6 +6940,50 @@ unless the original command or ledger check already forces rejection.
 logs implies a joint miss log from the pool. Establishing that coverage
 for arbitrary inputs remains open.
 
+### Choosing a different pool after each selector history
+
+`WhirAdaptivePool` removes the fixed-pool requirement when the selector
+discloses limited information about verification. It permits an oracle
+machine with unbounded retries and any number of possible pools. The
+selector sees a fixed function of each response byte, which can vary
+by coordinate. It returns a finite pool and assigns each member an
+allowance. The allowances must sum to at most 4096 units on that path.
+The final choice within the pool and the witness mode can then use
+the entire oracle.
+
+`WhirDisclosure.admits` uses the actual selector log and the completed
+joint verification log. For each distinct coordinate i they share, let
+F(i) count how many of the 256 byte values yield the selector's observed
+answer. Let m be the number of these coordinates. The test is
+
+```text
+case charge × 256^m ≤ case allowance × product of F(i).
+```
+
+Hash bytes and stream bytes at the same position share one coordinate.
+The test needs no recovery predicate. For a selector that sees only low
+bits, each shared bit doubles the required allowance. Unshared bytes
+are free. For example, if one case receives all 4096 units and meets
+the smaller command and ledger bounds, `WhirLiveSelector.single_risk`
+allows three shared bits at 17 grinding bits or four at 18.
+
+Under the shared ideal oracle, `lifetime` bounds the probability of
+any certification failure passing the test by the probability the
+selector finishes times `2^-80`. The same event covers all stopping
+times and both witness modes. For unmodified verification, `tail`
+adds the probability of an accepted pool member exceeding its allowance.
+This extra term can be large for selectors that see many full bytes.
+
+`WhirLiveSelector.replay` proves that applying the byte function to
+selector continuations gives the same result as running on the
+transformed oracle. It preserves the request count and footprint of
+that run. Verification uses the original oracle. For an independent
+analysis of an existing input selection rule, `comparison` adds the
+probability of an accepted choice missing from the returned pool or
+failing the disclosure test, including when the selector never returns.
+These statements concern Lean programs. They do not establish the
+disclosure limit for the deployed verifier.
+
 ### Which shared bytes can affect selection
 
 `WhirSelectionBias` groups the selector paths by candidate failed
