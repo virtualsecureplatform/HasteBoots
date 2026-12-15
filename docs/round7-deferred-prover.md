@@ -8547,6 +8547,40 @@ as do the layout conditions for grouped commitments. This construction
 is per world. It gives no acceptance guarantee for an independently
 chosen prelude or probability bound for sampling a matching recipe.
 
+### Selecting and registering an honest stage package
+
+`WhirHonestWorldReader.reader` computes gamma and beta using the shared
+response function at the corresponding frame boundaries. For each
+successful sample, `WhirHonestReaderPair.linked` proves agreement with
+the combined BR and KS observation log. Each branch history is a sublist
+of that log. The proof needs no disjointness between the two histories.
+
+`WhirHonestReaderSetup.fixed` constructs an instance for one world from
+a recipe family indexed by the auxiliary digest. The registry samples
+both stages for the selected recipe. Default payloads keep its template
+function total at every digest. `run_iff` proves that returning the
+registered package is equivalent to avoiding scalar exhaustion on both
+reached stage paths, even when a default payload is present.
+
+When the first commitment group contains only the auxiliary row,
+`WhirHonestRecipeSelection.selected` proves that the final parent
+selects the recipe computed before filling the multiplicity and gate
+rows. This covers standalone commitments. Other rows can share groups.
+For a first group containing multiplicity rows, the more general
+`WhirHonestRegisteredWriter.verified` requires explicit agreement
+between the recipe and the parent's registry entry.
+
+For the constructed instance, `WhirHonestRegisteredWriter.single` and
+`grouped` derive reader alignment and package registration. They retain
+placement and source membership, successful lookup production matching
+the recipe chains, stage non-exhaustion, routing, DEEP and padding checks,
+template validity, correct output and the draw and layout conditions.
+The registry and reader functions depend on the world. These theorems
+give conditional completeness for that construction. They do not prove
+that a verifier fixed before oracle sampling implements these readers
+or that a world-dependent registry can enter a fixed-verifier security
+bound.
+
 ### Isolating the response distribution for the whole run
 
 `WhirStatementMiner.machine` allows any probability measure μ on shared
