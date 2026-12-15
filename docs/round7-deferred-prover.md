@@ -4455,6 +4455,19 @@ same directory.
   This covers singleton trees with identical schedules through the
   initial sumcheck and the modeled openings when all auxiliary
   blocks are disclosed before pad reservation.
+
+  `contextual` covers identical parameter bytes when the shared
+  context is itself read from the same random oracle. The layout,
+  policy, stages and rows can depend on that digest. Each layout
+  must contain a singleton, and the row and auxiliary codeword
+  uniformity conditions still apply. `unchanged` shows that
+  resampling leaves preserves the parameter digest. `restricted`
+  applies the simulation on each such event, and `weighted`
+  gives its contribution with weight 2^(−512). Summing these
+  contributions adds no context-collision term. This result
+  uses callbacks fixed once the digest is known. The more general
+  `restricted` theorem takes measurability and a finite bound
+  for callbacks that also read the cleared world.
 * `LiftAuxLate.lean.in` lets the two stages share one auxiliary
   opening budget. For a fixed split `before + u ≤ 106`, each stage
   can select addresses adaptively. The second stage can use the
