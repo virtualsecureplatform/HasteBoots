@@ -79,9 +79,7 @@ pub trait AbstractExtensionField<Base: Field>:
     /// different f might have been used.
     fn monomial(exponent: usize) -> Self {
         assert!(exponent < Self::D, "requested monomial of too high degree");
-        let mut vec = vec![Base::zero(); Self::D];
-        vec[exponent] = Base::one();
-        Self::from_base_slice(&vec)
+        Self::zero().with_base_component(exponent, Base::one())
     }
 
     /// Inner product `sum_i ws[i] * xs[i]` between extension weights and base-field values.

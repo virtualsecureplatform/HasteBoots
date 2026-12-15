@@ -360,6 +360,39 @@ fn blind_slot_offset(full_len: usize, shamir_min: usize, ext_deg: usize, stage: 
     full_len - shamir_min - (4 - stage) * ext_deg
 }
 
+// Append the claim pad weights in the same basis order on both sides.
+fn extend_mult_weights<F: Field, T: AbstractExtensionField<F>>(
+    mut weights: Vec<T>,
+    zero: T,
+    one: F,
+) -> Vec<T> {
+    let mut d = 0;
+    while d < T::D {
+        weights.push(zero.with_base_component(d, one));
+        d += 1;
+    }
+    weights
+}
+
+#[test]
+fn claim_weights_append_one_basis_in_order() {
+    use algebra::{Goldilocks as F, GoldilocksExtension4 as E};
+    use num_traits::{One, Zero};
+
+    for n in [0, 1, 7, 32260] {
+        let weights = vec![-E::one(); n];
+        let out = extend_mult_weights(weights.clone(), E::zero(), F::one());
+        assert_eq!(&out[..n], &weights);
+        assert_eq!(out.len(), n + 4);
+        for d in 0..4 {
+            assert_eq!(out[n + d], E::monomial(d));
+            for (j, &x) in out[n + d].as_base_slice().iter().enumerate() {
+                assert_eq!(x, if d == j { F::one() } else { F::zero() });
+            }
+        }
+    }
+}
+
 // The last extension-degree words are a separate pad for the weighted claim.
 fn masked_mult_words<F: Field + core::ops::Add<Output = F>>(
     mult: &[F],
@@ -1077,16 +1110,14 @@ where
     /// Finalize the evaluation weights for `tilde_br_mult` (`stage = 1`) or `tilde_ks_mult` (`stage = 2`),
     /// appending the unconditional `EF::monomial(d)` blinding weights and returning
     /// `tilde_claim = <tilde_mult, ext_weights>` (100% unconditionally uniform in `EF`!).
-    pub fn set_mult_weights(&mut self, stage: usize, mut weights: Vec<EF>) -> Result<EF, Error> {
+    pub fn set_mult_weights(&mut self, stage: usize, weights: Vec<EF>) -> Result<EF, Error> {
         let reg = match stage {
             1 => self.br_mult.as_mut().ok_or_else(|| err("missing br_mult"))?,
             2 => self.ks_mult.as_mut().ok_or_else(|| err("missing ks_mult"))?,
             _ => return Err(err("invalid mult stage")),
         };
         let st = reg.state.as_ref().ok_or_else(|| err("missing mult state"))?;
-        for d in 0..EF::D {
-            weights.push(EF::monomial(d));
-        }
+        let weights = extend_mult_weights(weights, EF::zero(), F::one());
         if weights.len() != reg.expected_len || weights.len() > self.usable_limit {
             return Err(err("mult weights length mismatch or exceeds usable limit"));
         }
@@ -1589,12 +1620,10 @@ where
     pub fn set_mult_weights(
         &mut self,
         stage: usize,
-        mut weights: Vec<EF>,
+        weights: Vec<EF>,
         tilde_claim: EF,
     ) -> Result<(), Error> {
-        for d in 0..EF::D {
-            weights.push(EF::monomial(d));
-        }
+        let weights = extend_mult_weights(weights, EF::zero(), F::one());
         if weights.len() > self.usable_limit {
             return Err(err("mult weights exceed usable limit"));
         }
