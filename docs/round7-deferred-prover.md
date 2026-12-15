@@ -4763,6 +4763,30 @@ same directory.
   queries on possible second inputs. This example describes a Lean
   schedule. Applying it to a particular prover requires checking
   its schedule encoding and prefix.
+
+  **When several replies select the same input.** The same request
+  bound holds under a weaker condition in `Reads.projected_overlap`.
+  On each prefix log, at least k bytes of the first digest must
+  remain unread. For each different second input with fewer than l
+  unread bytes that an exceptional reply can select, knowing that
+  input and the log must determine at least k unread first-digest
+  bytes. The offsets can depend on the input and the log.
+
+  `Reads.selection_bound` fixes one execution selecting each such
+  input, when one exists. All executions on the same log selecting
+  that input agree on the specified bytes. Their combined probability
+  is at most 256^(−k) times the log probability, regardless of how
+  many first replies select the input. `Reads.distinct_count` thus
+  counts each second input once alongside the leaf guesses.
+
+  For example, `Reads.sampled_overlap` allows a fixed tag followed
+  by any fixed sequence of bytes from the first digest, in either
+  query order. Only distinct copied offsets protected by `Reads.skips`
+  count toward k. Copying 32 protected bytes gives an overlap bound
+  of 2^(−224) + 2^(−480) for at most 2^32 requests and l = 64.
+  Repeating those bytes does not improve the bound. This calculation
+  concerns the overlap term alone. It does not justify shortening
+  digests elsewhere in the protocol.
 * `LiftAuxLate.lean.in` lets the two stages share one auxiliary
   opening budget. For a fixed split `before + u ≤ 106`, each stage
   can select addresses adaptively. The second stage can use the
