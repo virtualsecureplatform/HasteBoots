@@ -8086,11 +8086,52 @@ matching the corresponding full row trees. The generated mask root
 comes from the full mask table. `WhirHonestRound.extension` proves
 round acceptance with the extension tree and its generated opening.
 
-Both round results take successful sumcheck execution and challenge
-exchange as inputs. They do not establish that the prefix, successive
-rounds and final checks all succeed for one prover instance. The
-constructions describe values in a shared world and give no bound on
-the prover's oracle calls or running time.
+### Generating the sumcheck and checking the final polynomial
+
+`WhirHonestDraw.evaluate` computes the query result from the actual
+transcript and nonce. The draw fails exactly when the seed-dependent
+proof-of-work check fails. The exchange can also exhaust scalar fuel
+at the evaluation point or at gamma. `WhirRoundFailure.first` and
+`extension` characterize acceptance with generated openings by these
+conditions and the preceding sumcheck checks, following the scalar
+requests actually reached.
+
+`WhirHonestExecute.generate` encodes each honest quadratic before
+drawing its challenge. For an initially correct weighted claim and
+a row size divisible by the full folding factor, `exists_replay`
+proves that the verifier accepts the generated messages and preserves
+correctness whenever generation avoids scalar exhaustion.
+
+`WhirHonestFinal.verified` reduces the final opening check to nonce
+validity, the sampled fold equations and the final weighted sum.
+`WhirFinalCode.accepted` constructs the last table and all 64
+coefficients from one row. The table is fixed before the terminal
+challenge. The exact coset fold identity then proves the comparison
+at every index, including every sampled one.
+
+`WhirHonestWeights.rebuilt` derives the 64 verifier weights from
+the three actual shifts and the last challenge. Given a correct
+claim on the 128-entry row after the third shift, the matching
+committed root, a completed terminal scalar draw and a valid final
+nonce, `WhirHonestTerminal.continuation` completes the actual
+auxiliary verifier program after its three round checks. It installs
+the generated terminal polynomial and final proof in the same wire.
+
+`WhirHonestShift.carry` gives a way to establish both an extension
+round check and correctness of the next claim. It starts with a
+correct claim on the input row, completed honest sumcheck generation,
+a successful exchange and the correct out-of-domain evaluation.
+It uses the same row for the committed table, sampled responses
+and next folded claim. Every draw maps to an authenticated position,
+even when repeated. The shift identity holds for every gamma.
+
+These results still need to be connected across all rounds of one
+prover run. In particular the first grouped rows and mask must yield
+the correct initial claim and responses, successive roots and
+out-of-domain values must come from the corresponding rows, and
+the actual scalar draws and nonce searches must succeed. The
+constructions describe values in a shared world and give no bound
+on the prover's oracle calls or running time.
 
 ### Isolating the response distribution for the whole run
 
