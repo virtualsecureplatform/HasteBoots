@@ -7382,6 +7382,39 @@ command may request many bytes. This proves tightness of the switch
 count. It establishes neither a high failure probability nor a lower
 bound on physical hash work. Enumerating accepting logs can be costly.
 
+### Computing the budget from selector logs
+
+For a selector with a known completion bound `q`, enumerate its
+realizable logs at that prefix. Weight each log by the ROM probability
+of its observed byte assignments. Two useful quantities follow.
+
+* Weighting the number of distinct input names gives the exact expected
+  read count (`WhirReadExpectation.stable`). For unbounded selectors,
+  `exact_reads` takes the supremum of the prefix averages. This includes
+  reads on paths that never return.
+* For each log, take the union of its selected case, if any, and all
+  reachable alternatives from the input switch test. Sum the charges
+  of the distinct cases in this union, then average over logs.
+  `WhirCaseUnion.finite_risk` gives the uncertified-event bound
+  `1 / 2^80` if this average is at most 4096. Without a completion
+  bound, `WhirCaseUnion.risk` requires that inequality at every prefix.
+  Both tests derive reachable cases from the selector.
+
+For example, if two input names can both switch to the same alternative
+of charge 227, its contribution to that log drops from 454 to 227.
+`no_increase` proves the new cost is at most the old bill on every log.
+The average cost bounds risk and need not equal the actual failure rate.
+
+There is also a shortcut for a finite allowed case set. Suppose every
+returned case has some accepting verifier log using an input that the
+selector read on that path. Suspended paths satisfy the condition
+automatically. The returned case is already in the union of incident
+cases. Then `WhirCaseUnion.read_risk` only needs the expected distinct
+read count times the peak incident charge to be at most 4096. Without
+this overlap, retain the output allowance or use the case union directly.
+These are mathematical tests on the Lean selector. Enumerating all
+prefix logs and switch witnesses may be impractical.
+
 ### Deterministic grinding schedules
 
 For a deterministic sequence of inputs, `WhirPowRetries.scan` issues
