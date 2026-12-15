@@ -8242,6 +8242,42 @@ theorem gives a sufficient construction for honest inputs and leaves
 the earlier transcript generation, base equations, slot separation
 and correct PBS output as obligations.
 
+### Generating the lookup frames from source rows
+
+`WhirHonestBranches.single` and `grouped` take a source plan and
+explicit polynomial tails for each branch. The plan gives the public
+column schema, row pointers, Goldilocks rows and unused multiplicity
+memory. Active entries loaded through the pointers must belong to their
+registered tables. Agreement with the schema and the pointers at each
+registered root then gives the physical entries, including repeated
+uses of a root. The same rows and the lookup challenges determine the
+four masked GKR top words.
+
+`WhirHonestPayload.values` writes the masked query lanes before gamma.
+Direct stages fold the source rows. For a virtual NTT stage the prover
+first applies the forward transform to each block. The transpose proof
+covers a successfully constructed table with block size dividing the
+row of length 2^18. After gamma, `WhirHonestPayload.cross` supplies the
+missing cross evaluations. Writes to a shared destination must agree.
+Injective destinations satisfy this automatically. The reader recovers
+the individual claims from the two frames at their actual byte offsets.
+
+The remaining transcript obligations include agreement with those
+frames and the gamma challenge, the generated top words, and the deep
+evaluations of the encoded rows with the supplied tails. The theorem
+also retains the base equations, slot separation and correct PBS output.
+It does not prove that a particular sampling program issued these bytes
+or that a commitment binds the supplied tails.
+
+`WhirHonestDeep.criterion` describes the weaker existential tail check
+in the public measurement relation. At a zero challenge the answer must
+equal the base polynomial at zero. Equal challenges must receive equal
+answers. These conditions suffice because a line can interpolate the
+residuals at two distinct points. For distinct nonzero challenges this
+check alone accepts any two answers. The honest construction evaluates
+the specified tails directly. The interpolation argument supplies no
+evidence that a polynomial was chosen before the challenges.
+
 ### Isolating the response distribution for the whole run
 
 `WhirStatementMiner.machine` allows any probability measure μ on shared
