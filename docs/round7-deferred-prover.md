@@ -4330,6 +4330,24 @@ same directory.
   `different` separates unequal counts below 251. For equal counts,
   `schedule` reduces input equality to equality of the remaining bytes.
 
+  `AuxContext.mixed_all` includes equal digest pairs in the simulation.
+  It requires the finite guarantee and measurability on all pairs.
+  On each equal pair, either the block widths must differ or the
+  witness layout must have no singleton tree. Either condition keeps
+  the leaf inputs disjoint. In this case the parameter encodings can
+  be identical and the context step adds zero error. The leaf query,
+  payload coincidence and private randomness terms still apply.
+
+  For layouts that depend on the digests, `selected` allows a
+  separate choice of which pairs to simulate. It charges the
+  probability of the excluded pairs once after normalization.
+  If all unequal pairs are simulated and H equal pairs are excluded,
+  `excluded` evaluates this probability exactly in the shared
+  random-oracle model. It is H times 2^(−1024) for distinct parameter
+  inputs and H times 2^(−512) for identical inputs. Each equal pair
+  has the form (h,h) for one 64-byte digest h. This calculation
+  uses no independence assumption between a layout and its digests.
+
   For plain ZK matrix setups with at most 106 initial queries,
   `dimension` proves that padding reaches exactly 15 variables
   if and only if the logical variable count plus the lane exponent
