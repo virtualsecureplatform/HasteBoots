@@ -8342,6 +8342,49 @@ once. The set size is at most the number of inactive positions in that
 group. This is a counting bound. A probability estimate would also
 need the distribution of the shift after retries.
 
+### Sampling both stage messages
+
+`WhirHonestStageSampler.generate` writes the masked source rows, draws
+gamma, writes the cross frame and draws beta. After drawing the row
+coefficients it computes the mask right-hand side and passes it to
+the suffix writer. The two final mixing draws follow the suffix.
+`exact_run` characterizes success by equality to the constructed message
+and verifier replay with exactly the same observation log.
+
+`WhirHonestStagePair.both` samples BR then KS in one world. Its log
+is the concatenation of the two stage logs. For fixed plans and world,
+`succeeds` holds exactly when neither sampler exhausts its fuel on a
+request it reaches. This gives no numerical estimate of failure.
+`WhirHonestRoutes.consistent` allows two present routes to reuse a
+table row in a stage if their source values and mask offsets agree.
+For a shared missing entry the stages must also agree under this
+sufficient condition. These checks are independent of the sampled
+challenges. Direct consistency of the written words also suffices.
+
+`WhirHonestStageRun` derives the frame boundaries, mask equality and
+zero mask residual. `WhirHonestGenerated.single` and `grouped` apply
+the result to both compiled branches. Given stage runs and successful
+lookup retries in a common truthful log, the caller can drop separate
+proofs of the frame and mask equalities and retry acceptance. The
+caller still supplies the padding condition, source and layout checks,
+bank, arithmetic and deep evaluation fields, template validity, correct
+output and the auxiliary draw conditions described above.
+
+A fixed verifier must read gamma and beta at the corresponding prefixes.
+`WhirHonestStageReplay.recorded` constructs readers from the observation
+log for replay. It does not establish this property for arbitrary fixed
+readers. The two final mixing draws do not determine the earlier deep
+evaluation points. The compiled theorem still requires matching the
+sampled payloads to the registered parent. It does not generate the
+entire parent.
+
+For the prelude using `WhirPreludeObserved.guardMode`,
+`WhirHonestPrelude.transcript` derives both retry traces from one
+successful checked prelude in the common log. The guard links each
+branch to the registered job, so the proof uses its actual child
+prefix. An arbitrary prelude without this link still needs separate
+evidence for the retry draws.
+
 ### Isolating the response distribution for the whole run
 
 `WhirStatementMiner.machine` allows any probability measure μ on shared
