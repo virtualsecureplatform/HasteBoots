@@ -6713,6 +6713,68 @@ overlap. They give no universal 80-bit guarantee for unrestricted
 adaptive proof selection. The residual sets involve classical
 witness selection and need not be efficiently enumerable.
 
+### Which shared bytes can affect selection
+
+`WhirSelectionBias` groups the selector paths by candidate failed
+verification log V. Write A(V) for the event that the selector picks
+a case whose failed logs include V. This event depends on the choice
+alone. The actual verifier may produce some other log. Let C(V) be
+the set of oracles agreeing with V, and let E be acceptance without a
+recovered witness for the chosen case.
+
+`mass` proves the following identity for any measure μ, summing
+over distinct candidate logs from all reachable choices.
+
+```text
+μ(E) = Σ_V μ(A(V) ∩ C(V)).
+```
+
+For any nonnegative ρ, `transfer` bounds this by
+
+```text
+μ(universe) × ρ × 2^-80
+  + Σ_V max(0, μ(A(V) ∩ C(V)) − μ(A(V)) × ρ × ideal(C(V))).
+```
+
+`sharper` proves this excess is at most the earlier sum over pairs
+of logs. Grouping allows offsets between paths selecting cases that
+can fail on the same V.
+
+For the ideal law P, let F(V,w) replace exactly the coordinates
+recorded in V by their recorded values in oracle w. All other answers
+remain as in w. `exact_risk` gives
+
+```text
+P(E) = Σ_V P(C(V)) × P({w | F(V,w) ∈ A(V)}).
+```
+
+* `balanced` preserves the 80-bit bound if forcing each V does not
+  increase the probability of A(V). The choice can still change.
+* `gains` adds to the 80-bit bound only the sum, weighted by P(C(V)),
+  of the probabilities that forcing V moves w from outside A(V)
+  into A(V).
+* `influential` counts a coordinate of V only if setting that single
+  byte to its recorded value can move some oracle into A(V) from
+  outside. `prune` proves all other replacements can be omitted
+  when bounding the probability of entering A(V). If each selector
+  path choosing a case with V among its failed logs reads at most k
+  distinct influential coordinates for V, `risk` gives
+  `256^k × 2^-80`. This test covers all such selector paths,
+  including ones whose other replies conflict with V. `stable`
+  gives the 80-bit bound when no byte can cause such a change.
+
+For example, arbitrary extra oracle probes after selection can
+read the whole verifier log. If their results are discarded,
+`discard` proves pointwise equality of the failure events, even
+for nonideal oracles. More generally, `refine_failure` allows a
+later adaptive phase to change the chosen case if every actual
+failed log of that refinement also belongs to the earlier case's
+failed logs. `covered_iff` makes this a pointwise implication.
+
+These are sufficient conditions and quantitative bounds for the
+Lean program. They do not establish the conditions for an arbitrary
+prover or provide an efficient test for membership in A(V).
+
 ### Remaining Rust correspondence
 
 The script checks the enclosing call sites and closure bodies textually.
