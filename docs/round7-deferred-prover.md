@@ -8522,6 +8522,31 @@ conditions, template validity, correct PBS output and auxiliary draw
 conditions remain explicit. The proof gives no probability bound on
 obtaining such a path.
 
+### Constructing the prelude from the commitments
+
+For a newly constructed honest proof, `WhirHonestCompiledWriter.install`
+computes all four roots from the compiled assignment, source plans and
+layout in one oracle world. It supplies the proof packets while keeping
+the registry, claim and wiring fixed. `attached` proves that the resulting
+parent agrees with the one used by the arithmetic package.
+
+`WhirHonestCommitPlan.write` takes the prior and intervening frames,
+sizes, header and body as input. Its initial, second and finish steps
+return the serialized fields without querying the oracle. The writer
+uses no optional observation filter. The package guard still applies.
+`WhirHonestProducerPair.exact_log` proves that replay through
+`rawBefore` consumes exactly the BR log followed by the KS log whenever
+the paired producer returns the recipe's chains and the given weights.
+
+For this writer, `single` and `grouped` dispense with the separate
+prelude path, filter permission and four root equalities. They still
+require successful production of the recipe chains, a stage run matching
+the registry, source membership, routing, reader and arithmetic checks,
+template validity and correct PBS output. The draw conditions remain,
+as do the layout conditions for grouped commitments. This construction
+is per world. It gives no acceptance guarantee for an independently
+chosen prelude or probability bound for sampling a matching recipe.
+
 ### Isolating the response distribution for the whole run
 
 `WhirStatementMiner.machine` allows any probability measure μ on shared
