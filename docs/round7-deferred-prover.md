@@ -9220,6 +9220,20 @@ uses the header chosen by the plan. Template space and source agreement
 then follow by construction. The designs still need room for PBS rows
 and distinct available multiplication gates.
 
+`WhirHonestGateInputs.build` allocates the PBS gates starting at
+`gateEnd`, immediately after the last GKR layer. For a PBS of dimension
+n with output mask length d, let k be the number of scheduled rotations
+after applying the configured zero-skip rule. Let H count hidden wires
+across both digit vectors of those k rotations and the final key switch.
+`WhirHonestGateLayout.compiled` proves that the compiler uses exactly
+65H consecutive gates and 4nk + n + d + 1 + 66H linear rows. A hidden
+wire uses 64 bit gates and one guard gate. Literals consume no gates.
+The allocation preserves the pad offsets. `WhirHonestGateInputs.check`
+tests that these counts fit after the GKR gates and right mask row
+respectively. Passing both inequalities per design supplies the two
+placement proofs. This construction changes gate indices and does not
+certify an arbitrary pre-existing numbering.
+
 `WhirHonestQueryOutput.preserved` proves that replacing the output with
 the canonical PBS evaluation preserves the multiplication gate list
 and the number of linear rows. This lets the honest producer reuse the
