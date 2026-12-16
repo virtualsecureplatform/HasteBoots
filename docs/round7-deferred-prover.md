@@ -11817,6 +11817,60 @@ with no extra passes required by the existing verifier.
 The result covers PBS outputs. The joint table measurements and full
 statement still use the separate bounds above.
 
+#### Adaptive full-statement soundness across verifier profiles
+
+A preparation program can select any checked design and either audit
+on the same random oracle. The route from preparation answers to
+requests is fixed before the run. For this result the designs may
+differ in profile, dimensions and verifier budget. The preparation
+has no 2^29 stream limit. Its overlap with the selected audit matters.
+
+`WhirHonestStreamVerdict.loss` means that the audit returns an assignment
+and its compiled verifier violates the full statement. The `determined`
+theorem proves this event depends only on the actual audit log, including
+the collector. The `certified` theorem recovers the accepted parent,
+wire and output outside this event. This covers both lookup measurements,
+the circuit checks and every registered PBS claim with its canonical trace.
+The semantic test in the proof adds no verifier operation.
+
+Count distinct byte coordinates shared by preparation and the chosen
+audit. Hash replies use the first 64 bytes of the corresponding stream.
+Repeated reads count once. `WhirHonestStreamScreen.bounded` proves
+
+    Pr[full statement failure and at most k shared bytes] ≤ 256^k / 2^78.
+
+With zero shared bytes throughout, `fresh` gives **2^-78**. For the
+original program with unrestricted overlap, `original` adds the
+probability of acceptance with more than k shared bytes. These are
+joint bounds over the shared oracle. Conditioning on a particular
+preparation outcome can change the failure probability.
+
+`WhirHonestStreamExposure.weighted` also allows the preparation to
+return a finite set of candidates. It bounds the probability that
+**any** candidate fails within the overlap limit by the same expression
+times the expected number of distinct candidates. Even choosing the
+candidate after inspecting all their results is covered. The proof
+partitions by preparation log, then by the actual log of each audit,
+and applies the shared-byte bound only on compatible pairs.
+
+Two Lean variants remove the need to assume a bound on overlap.
+
+- `WhirHonestStreamScreen.checked` rejects when the observed overlap
+  exceeds k. It retains the original log and all decisions within the
+  limit. It may reject additional honest runs. Monitoring and counting
+  coordinates could cost memory and time.
+- `WhirHonestStreamDomain.isolated` tags preparation inputs on the
+  same oracle and leaves audit inputs unchanged. It proves **2^-78**
+  for any preparation and route. The `separated` theorem works for
+  any tag whose input domain is unused by all reachable audits.
+  The existence proof uses a tag longer than every reachable audit
+  input carrying an observed byte. Enumerating those logs and using
+  that tag can be impractical. Tagging preserves the preparation
+  command count on the relabeled oracle and can change its replies.
+
+These variants are formal experiments. The Rust verifier and its
+transcript format are unchanged.
+
 #### Separately installed package with unrestricted collection
 
 `WhirHonestStreamInstalled.registered` bounds the probability that the
