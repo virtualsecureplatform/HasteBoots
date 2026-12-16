@@ -9938,6 +9938,44 @@ random-oracle law. The extraction report also accounts for the
 other verifier checks. Neither result supplies concrete hash or RNG
 security, or further Lean-to-Rust correspondence.
 
+### Distinct probes on the accepting machine
+
+`WhirRoundChain.accepted_ranked` bounds the joint event that the
+machine accepts without a consistent chain and stays within a
+chosen probe cap. Fix the cap before the run. For each request
+length (106, 78, 47 or 34 cosets), count distinct inputs of either
+of the following forms, using every 32-byte seed and nonce pair.
+
+* The PoW input for the pair counts against all four caps.
+* The coset input for the pair counts against its request length.
+
+Each of the four counts must fit the same cap. Hash calls and
+nonempty partial reads count even when the attempt is abandoned.
+Repeated reads of one input count once. A pair can therefore
+contribute two distinct inputs to a count.
+
+For at most `2^46` commands and grinding parameter 17 or 18,
+`WhirRoundChain.ranked_prices` gives the following upper bounds
+when the cap is at most the command budget.
+
+| Cap per request length | Joint probability |
+| ---: | ---: |
+| 4 | `2^-128` |
+| `2^17` | `2^-113` |
+| `2^33` | `2^-97` |
+
+`WhirHonestRankedTrial.rank` identifies the first probe of either
+stream by the number of distinct relevant inputs already exposed.
+`replayable` proves that earlier observations determine this
+stopping point. The machine can still choose the next command
+using earlier replies. Other checks retain the full command budget.
+
+These figures give neither a conditional probability given a low
+count nor a bound on how often the cap is exceeded. In particular,
+grinding can involve many distinct PoW inputs. Taking the command
+budget itself as the cap recovers the unrestricted chain result
+above via `WhirCausalQueries.within_all`.
+
 ### Remaining Rust correspondence
 
 The script checks the enclosing call sites and closure bodies textually.
