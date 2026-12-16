@@ -12258,6 +12258,54 @@ These bounds can still be loose if many alternatives survive at
 the same digest and tuple. Computing W is a proof device and adds
 no verifier work.
 
+#### Joint count for unrestricted request selection
+
+`WhirHonestStreamSchemaRisk.statement` and `output` apply to the
+original routing program with any finite public preparation and any
+function from its result to a request. Preparation can change the
+claim, case, encoded banks, auxiliary memory, layout, advice and
+collector on the same oracle. There is no fixed menu or bound on the
+number of shared bytes in these two theorems.
+
+Consider only requests selected on at least one accepting run.
+Group them by case, claim, auxiliary memory, encoded reader banks,
+first generator, layout predecessor map and effective collector.
+A rejected table cannot contribute because acceptance implies
+that its capacity check passed.
+
+For each group, use the advice, layout and collector of one of its
+members. Keep each request's own seed and wiring function and its
+header function. `WhirHonestStreamSchemaKeys.normalize` proves that
+this replacement preserves the audit result on every oracle world
+for requests in the group. The roots used for counting are those
+of the normalized request. The proof requires equality of results
+without requiring equality of the query traces.
+
+Compute W from the preceding section separately in each group.
+Include a run in a group's count only if its original preparation
+selects that group and its audit accepts. Let **S** be the sum of
+the resulting widths, with S = 0 if no request can accept.
+
+| Event | Bound |
+| --- | --- |
+| Incorrect accepted PBS output | S × 2^-81 |
+| Full statement violation | S × 2^-78 |
+
+`WhirHonestStreamSchemaRisk.certificate` gives one exceptional set
+for the full statement. Outside it, each accepted assignment gives
+the terminal, gate, GKR and lookup guarantees on one memory witness.
+`WhirHonestStreamSchemaCount.total` bounds S by the number of distinct
+requests that can accept. At any first digest, each group's payloads
+split by the selected entry. The maximum header count for an entry
+cannot exceed the number of payloads in its part. The groups in
+turn partition the accepting requests.
+
+This bound can improve on counting whole tables when selected
+requests differ at unused digests. It can still be vacuous if many
+groups or many alternatives at one digest are possible. In particular,
+it does not give a uniform small constant for arbitrary public
+preparation.
+
 #### Separately installed package with unrestricted collection
 
 `WhirHonestStreamInstalled.registered` bounds the probability that the
