@@ -9730,6 +9730,72 @@ for every program. It still fixes the setup, dimensions, flag and
 digests and requires the primary and combined budgets. It does not
 extend the model to arbitrary Rust proof submissions.
 
+#### Removing infeasible paths and counting compatible configurations
+
+Two further bounds use the fact that the preparation and the verifier
+read one shared oracle. Both apply to a terminating preparation projected
+to its chosen verifier configuration. They preserve the same setup,
+dimensions, proof-of-work flag and input digests.
+
+**Pruning during replay.** `WhirHonestFeasible.trim` starts with a set
+of worlds S. At each read or hash it keeps worlds selecting the same
+remaining program, even if their raw replies differ. It redirects
+impossible choices to a feasible one and drops a request if all
+remaining continuations coincide. A subtree with a constant selection
+can return that selection immediately. For every world in S, `replay`
+proves that the selection is unchanged and neither the number of
+retained reads nor the observed branch product increases.
+
+`WhirHonestFeasibleRisk.accepted` uses the set of worlds where the
+primary run completes within both original budgets. This yields an
+unconditional bound on F using the tree of the pruned preparation.
+The set includes every failure in F. There is no conditioning on
+acceptance and no need to assume that an accepted claim is correct.
+For arbitrary S, `bits` bounds a joint event that also requires
+membership in S and the specified branch limit.
+
+**Counting possible configurations directly.** Fix all allowed streams
+in a world w and vary all reserved streams coherently. Let O(w) be the
+set of distinct configurations the preparation can now return.
+`WhirHonestViewOptions.possible` proves this characterization exactly.
+Define M as the largest size of O(w). A guarded selector sees the same
+allowed replies throughout each such set of worlds and can provide only
+one configuration there. Conversely, `WhirHonestViewScan.exactView`
+recovers O(w) from allowed reads. Enumerating its elements gives a
+family of M guarded selectors. `WhirHonestViewRank.necessary` and
+`exactSize` prove optimality for families covering the selection on
+every world, without a query cap. This does not assert a lower bound
+on the security error or on the cost of other proof methods.
+
+An allowed input is essential if changing just that stream can change
+O(w). Let E count these inputs. The scan reads a finite prefix of each
+essential stream at most once and stops once O(w) is determined. The
+prefix length comes from the finite set of possible preparation logs.
+Each read counts as one oracle command regardless of byte length.
+The construction is noncomputable and serves only in the proof.
+`WhirHonestViewOverlap.equivalent` proves that programs returning the
+same configuration in every world have identical O and E. In particular,
+`noExtra` proves this for replacing a stream read within offsets 0
+through 63 by the corresponding slice of an earlier digest at that
+input. The shared machine uses the first 64 stream bytes as its digest.
+
+For E + b ≤ 2^128, `WhirHonestViewRisk.automatic` gives
+
+```text
+law {primary completes within b with an incorrect registered claim}
+  ≤ M * price pow18 (E + b) b n.
+```
+
+This bound has no cap on the original preparation's command count.
+When E + b ≤ 19 * 2^42, b * n ≤ 2^140 and M ≤ 2^d for d ≤ 81,
+`bits` gives 2^-(81-d). If varying reserved streams never changes the
+configuration, `independent` gives 2⁻⁸¹ even if those streams are read.
+The family size cannot exceed the original tree size, by `treeLimit`.
+The scan can still cost more than a single execution path because
+different paths can consult different allowed inputs. In that case
+the path bound may be tighter. Large M can still make the result
+vacuous.
+
 #### Adaptive PBS output bound for the outer rule
 
 Let `Q = commands l u + budget l + u.base.budget`. For any layout with
