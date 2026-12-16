@@ -10341,10 +10341,30 @@ pair and machine are fixed in this theorem. The selected queries can
 depend on the collector output. The bound has no factor for the
 number of possible jobs.
 
-The stronger table measurement claim still needs to carry seed
-framing through the accepted opening traces, bound the adaptive
-alpha and gamma checks, and combine these results with wire recovery.
-These obligations do not enter the public output bound above.
+`WhirHonestMainHeads.prepared` derives both initial transcript bytes
+from the recovered table locations, the mu anchors and scalar
+uniqueness. `WhirHonestMainObserved.stage` carries that byte through
+the stage draws. Its `chain` theorem retains the transcript that
+produced each seed through the three transitions and the final
+polynomial commitment. `WhirHonestMainBack.price` then applies the
+framed query tests to the same tickets used in backward transport.
+
+`WhirHonestMainProtection.selected` uses the actual stage readers,
+including the gamma and beta functions configured from the sampled
+state. It covers all final root assignments for the selected job.
+`WhirHonestMainRelease.atState` uses this protection and both sets
+of round checks to obtain the wire report, stage draws and round
+report from the joint extraction, stage, cache and binding guarantees.
+There is no separate main opening or seed framing premise.
+
+Under `FirstOnly`, positive group counts and base preflight,
+`WhirHonestMainRelease.selected` bounds the joint exceptional event
+plus twice `WhirProbeRound.total q` by `2^-80`, where q is the base
+budget. This reserves space for the adaptive alpha and gamma checks.
+Proving those checks for the selected readers and establishing wire
+cache binding on the accepted run remain necessary for the stronger
+table measurement result. The public output bound above is independent
+of these steps.
 
 ### Remaining Rust correspondence
 
