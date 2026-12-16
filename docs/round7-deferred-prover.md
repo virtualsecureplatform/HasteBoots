@@ -9401,6 +9401,48 @@ Even at these minima, setting J, E and U to zero cannot make F ≤ 8
 pass. This establishes a limit of the bound. It gives no lower bound
 on the actual failure probability.
 
+#### Charging only the recipe selected by the first root
+
+`WhirHonestSelectedPool.reciprocal` allows the candidate set to depend
+on the initial commitments. Suppose each possible selected set contains
+at most E candidates. The probability of a bad reciprocal in the first
+attempt is at most J × E / M, even when the sets for different roots
+are disjoint.
+
+The commitment program reads only inputs of at most 220 bytes. The
+reciprocal request includes the earlier tuple challenge and its
+receipt, so its input is longer than 220 bytes. Stopping the commitment
+program just before it would read this key therefore recovers the
+actual selection. The proof reconstructs the tuple challenge from the
+same prefix and counts at most E forbidden reciprocal values. Both
+computations use the same oracle as the sampler.
+
+`WhirHonestSelectedTable.test` uses the integer comparison above with
+the following choice of E. Let L and R be the lookup table lengths
+and let P(j) count padding positions on both sides of entry j.
+
+    E = L + R + 1 + max_j P(j)
+
+The previous test sums P(j) across the registry. The `previous`
+theorem proves that all previously passing tables still pass.
+`perEntry` and `perDigest` retain the **2^-128** honest completion
+failure bound with the corresponding capacity check. Duplicating a
+recipe leaves the new maximum unchanged.
+
+For example, the Lean arithmetic check uses two padding counts of
+2^79 and a shared contribution of one. At F = 9, J = 2^48,
+U = J + 2^20, T = J + 2^30 and D = 4, the test passes with the
+maximum and fails with the sum. This example exercises the score
+comparison only.
+
+For an arbitrary digest-indexed family, `WhirHonestSelectedCells.calibrated`
+uses the sum of the two lookup cell counts in place of the maximum.
+Each count is the number of request keys times 2^(layers + 1). This
+bound needs no enumeration of digests or common pool of candidate
+values. It still requires the seed row, routing, attempt, layout,
+difficulty, fuel and combined cost checks. The event is failure to
+construct the honest proof for the computed output.
+
 ### Checking the verifier selected by the transcript
 
 #### Which choices are adaptive?
