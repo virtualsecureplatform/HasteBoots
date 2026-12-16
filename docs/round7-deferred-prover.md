@@ -9469,7 +9469,7 @@ new test. For arbitrary digest-indexed families,
 `WhirHonestStableEstimate.cells` uses the lookup cell bound with
 the gate list for each digest.
 
-The combined score already forces at least nine scalar attempts at
+The 267-batch score already forces at least nine scalar attempts at
 difficulty 17 or 18. The new calibrated theorems therefore omit the
 separate positive fuel hypothesis. They retain the **2^-128** bound
 on honest completion failure. This change concerns the prover's
@@ -11383,10 +11383,11 @@ absorb the overrun probability before rounding and retain 2^-81 for
 accepting an incorrect output and 2^-80 for accepting without the
 specified reports. Neither event requires a runtime cutoff.
 
-Eight trials here are an accounting choice for soundness. The
-separate 2^-128 honest completion certificate still needs at least
-nine trials. The sampler and verifier execute with their original
-configured limits.
+Eight trials here are an accounting choice for soundness. For the
+separate 2^-128 honest completion certificate, the 267-batch score
+requires at least nine trials. The 128-batch score can pass with
+eight if the other costs are small enough. The sampler and verifier
+execute with their original configured limits.
 
 #### One replay read per collector stream
 
