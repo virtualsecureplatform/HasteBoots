@@ -10416,11 +10416,40 @@ Acceptance supplies positive group counts and the original preflight
 check. It also implies positive sampling fuel. As shown by
 `WhirHonestWireFuel.accepted`, with zero fuel the first linear
 challenge suspends and the verifier cannot accept.
-Outside the event, the wire report, stage draws and round
-report follow **if the adaptive alpha and gamma checks hold** for
-the selected readers. Proving these checks remains necessary for the
-stronger table measurement result. The public output bound above is
-independent of this conditional report.
+This intermediate result reserves the cost of the two scalar schedules.
+
+#### Discharging the adaptive scalar checks
+
+`WhirHonestScalarRelease.selected` spends both reserves. Under the
+same layout and size conditions, the probability of acceptance without
+the matching wire report, stage draws and round report is at most
+`2^-80 + commands l u * WhirHonestScalarLoss.loss u.base.fuel`.
+The second term accounts for finite sampling fuel. The reports refer
+to the same parent, wire and output in the joint history at Q. There
+is no premise about the selected readers passing their alpha or gamma
+tests. For standalone rows, `WhirHonestScalarRelease.standalone` proves
+the event bound directly. The first commitment contains only the
+auxiliary row, so the layout supplies `FirstOnly`.
+
+The choice of job can depend on earlier oracle answers. At the first
+read of a fresh challenge key, `WhirHonestScalarCut.recovered` recovers
+that choice by replaying the collector on the preceding observations.
+`WhirHonestScalarFreeze.fixed` then fixes the Merkle cache targets for
+that job and transcript prefix. This lets `WhirHonestScalarReader.charge`
+count fresh opportunities across one history without multiplying by
+the number of possible jobs.
+
+Each table has four groups of alpha tests and three gamma tests.
+`WhirHonestScalarSegment` retains the initial transcript byte and the
+actual reader state as each fold is replayed. The byte distinguishes
+the challenge keys from collector reads. `WhirHonestMainBack` uses
+these receipts to carry correctness backward from the final polynomial
+through the three shifts and all four folds. The proof only needs
+tests for framed keys used in these steps.
+
+This argument concerns the modeled producer and verifier in the
+shared random oracle model. The public output bound above remains
+independent of the table reports and applies to arbitrary layouts.
 
 ### Remaining Rust correspondence
 
