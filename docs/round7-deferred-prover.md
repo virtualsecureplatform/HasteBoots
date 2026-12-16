@@ -11485,6 +11485,41 @@ For output alone, stream replay gives **5 / 2^83**. For a
 report specifically within 2^46 calls, use the shorter-window bounds
 above.
 
+#### Full statement for the transcript-selected verifier
+
+Let C(w) be the compiled assignment returned by
+`WhirHonestQuerySelector.program` on oracle w. The selector and verifier
+read the same oracle. `WhirHonestStreamSemantic.statement` proves
+
+    Pr[w ∈ WhirStatement.violation(C(w))] ≤ 2^-78.
+
+This covers the terminal check, all circuit equations, the gate and GKR
+checks, and both lookup measurements using a single extracted memory.
+The case can depend on the transcript. The public input, recipe family,
+registry placement, auxiliary configuration, layout and header function
+are fixed for the experiment.
+
+`WhirHonestStreamSemantic.joint` bounds acceptance without the joint
+report or without a valid returned result by the same **2^-78**.
+For the parent actually returned, every registered claim satisfies
+both the output equation and `CanonicalPBS.Relation` with its canonical
+trace. A claim may be chosen after seeing the result. The proof uses
+one exceptional event for all these claims. The `checked` theorem
+includes readiness, placement and the public output check.
+
+The transfer is pointwise. `WhirHonestStreamTruth.statement` recovers
+`WhirStatement.holds` directly from the two table proofs and the
+circuit evidence. `WhirHonestStreamReport.original` restores the
+original budget. The collector state is unchanged by extending the
+analysis window and the original accepting result also succeeds in
+that window. Uniqueness of the returned tuple fixes the parent, wire
+and output. This avoids assuming a certificate for each selected case
+or multiplying a fixed-case error by the number of possible transcripts.
+
+The **2^-78** bound retains the long-collection allowance above because
+the joint report includes the original history. The separate installed
+package below has a different collector.
+
 #### Separately installed package with unrestricted collection
 
 `WhirHonestStreamInstalled.registered` bounds the probability that the
