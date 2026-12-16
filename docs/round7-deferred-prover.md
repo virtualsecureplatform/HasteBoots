@@ -9508,6 +9508,45 @@ the unrestricted test implies the corresponding new test. Both
 their respective checks. The savings concern circuit capacity. No
 change to Rust execution time or to the verifier bound is claimed.
 
+#### Checking only reachable decisions
+
+`WhirHonestReachable` indexes the checks by the digest information
+that selects the pair of seed and wiring pattern. A registry may have
+unreachable entries. Even for a reachable seed, a pattern that the
+selector never pairs with it has no effect on this test. Row data
+can still depend on the complete digest.
+
+For a selector that reads a set of b byte positions, `bytes` projects
+the digest to those positions. Every assignment extends to a digest,
+so there are exactly 256^b keys to check. For example, routing on one
+byte gives 256 keys even if it selects just three distinct pairs.
+`WhirHonestDecisionTest.projected` proves that the result agrees with
+checking just the image of the selector. For arbitrary selectors,
+`image` gives a mathematical reference. Constructing the image by
+enumerating all 2^512 digests would be impractical.
+
+The capacity test is equivalent to checking the actual allocation
+for every digest. Once capacity passes, `exactRows` proves the same
+equivalence for the stable seed check using the actual list of PBS
+gate slots. No surjectivity assumption on the registry route is
+needed. These equivalences concern the checks themselves. An equation
+that reads an overwritten slot can still fail the stable check even
+if its value happens to be preserved.
+
+`WhirHonestReachableScore` counts distinct candidates in each
+selected recipe's pool, including the empty candidate, both lookup
+tables and both padding sets. It takes the maximum over reachable
+keys. `exactPool` proves this is the least uniform bound on those
+cardinalities. `exactScore` proves that using it gives the same
+answer as applying the score comparison for every digest.
+`previous` preserves every passing finite-pattern test.
+
+`WhirHonestDecisionTest.invariant` equates tests that give the same
+digest-indexed design. `completion` retains the **2^-128** honest
+completion failure bound. The exact candidate count can cost more
+to compute than the earlier size estimate. These Lean results do
+not assume a particular Rust registry implementation.
+
 ### Checking the verifier selected by the transcript
 
 #### Which choices are adaptive?
