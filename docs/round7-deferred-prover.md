@@ -9358,9 +9358,40 @@ The combined limit must be checked separately from base preflight.
 `WhirHonestOuterSelector.selector` transfers the bound to the earlier
 selector. For the standalone layout, the middle term in Q is 262140.
 `threshold` proves the corresponding integer inequality on accepting
-logs at 81 bits. For the separately installed package experiment,
-`installed_bound` also charges the existing retry and scalar sampling
-losses under its `FirstOnly`, pool coverage and positive fuel hypotheses.
+logs at 81 bits.
+
+#### Soundness of the separately installed package
+
+`WhirHonestInstalledRisk.risk` bounds the probability of accepting an
+incorrect PBS output in `WhirHonestQueryRisk.violation` by **2^-81**.
+It applies to all layouts when the following two inequalities hold.
+
+    Q_inst ≤ 2^46
+    Q_inst × u.base.n ≤ 2^140
+
+Here Q_inst equals Q above when the first group excludes the gate row.
+Otherwise it equals Q plus the command cost of hashing the first group
+once more. This costs 65,535 tree hashes and at most one bound-root hash.
+`WhirHonestInstalledRisk.early` gives the original Q bound even when the
+first group includes multiplicity rows, provided it excludes the gate row.
+
+The installed package uses the selected job and the live oracle. The
+original `WhirHonestOuterSelector.installed_bound` charged for producer
+retries and scalar sampling failures. The direct proof works for every
+producer outcome. `WhirHonestInstalledJob.digest` recovers the job key
+from the first commitment even on a failed producer attempt.
+`WhirHonestInstalledTape.replay` shows that both the live and recorded
+samplers select the same payloads, including defaults on failure.
+Consequently no candidate pool, positive fuel or successful sampling
+premise is needed for this soundness bound.
+
+The gate data depend on a preliminary digest computed with a zero gate
+row. When the gate belongs to the first group, that group's final digest
+can change. `WhirHonestInstalledRoots.exactRun` accounts for both
+computations in the proof. `WhirHonestInstalledState.exactState` proves
+that decoding the collected observations gives exactly the installed
+package. The additional commands are part of the analysis of this
+experiment and do not change the Rust verifier.
 
 #### Applying adaptive Fiat–Shamir results
 
