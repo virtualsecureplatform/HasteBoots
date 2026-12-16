@@ -11435,12 +11435,13 @@ execute with their original configured limits.
 
 For the original outer verifier, `WhirHonestStreamClaims.registered`
 bounds the probability of acceptance without a certificate for every
-PBS claim registered at the returned parent by **5 / 2^83**. The public
+PBS claim registered at the returned parent by **2^-81**. The public
 output is one of those claims (`included` and `output`). The probability
 is over the shared random oracle for fixed input, recipes, registry
 placement, auxiliary configuration, layout and header function.
 The verifier's own checks suffice for the size bounds. This improves
-the earlier 3 / 2^81 bound for the public output by a factor of 2.4.
+the earlier 5 / 2^83 bound for the public output by 20%. Neither a
+smaller dimension product nor a shorter observed log is required.
 
 The collector may choose its next input using earlier replies.
 `WhirHonestStreamCache.exactReplay` proves that a guarded preparation
@@ -11462,23 +11463,35 @@ the existing checks give
     7rL ≤ P,     7rR ≤ P,     P ≤ B ≤ 2^46,     B × n ≤ 2^140,
 
 where P counts primary observations and B is the primary budget.
-Consequently 2R + 14 + 2N + B ≤ 101 × 2^40. The single configuration
+Consequently 2R + 14 + 2N + B ≤ 110,580,000,000,000. The single configuration
 selected from the replayed state covers every primary completion
 (`WhirHonestStreamReplay.empty`). The omitted completion event is empty
 even for a long rejection-sampling run. The remaining error comes from
 the primary soundness bound.
 
-The following refinements give **2^-81**.
+Three estimates give the 2^-81 bound.
 
-* `WhirHonestStreamClaims.smaller` suffices if B × n ≤ 2^135.
-* `WhirHonestStreamMeasured.configured` suffices if B ≤ 53,176,380,189,155.
-  With only the observed P below or equal to that threshold, `short`
-  bounds the joint probability of failure and a short run. Conditioning
-  on a short run would require accounting for its probability.
-* `WhirHonestStreamGate.joint` and `output` lift the full 5 / 2^83
-  guarantee through readiness and capacity checks. Its `window` theorem
-  gives 2^-81 for failure together with either the dimension test or the
-  observed length test above.
+1. `WhirHonestTightPairs.size` retains the integer bound from the
+   first auxiliary interpolation certificate. Projecting the finite
+   family of jointly admissible polynomial pairs by a separating
+   scalar bounds its size by 3,295,721,216. The earlier rounding to
+   2^33 is unnecessary for the linear challenge. Its contribution is
+   at most 3,295,721,216 × B × n divided by the extension field size.
+2. `WhirHonestStreamPrice.query` sums the four coset sampling prices
+   before rounding. For either grinding difficulty the sum is at most
+   601 / (1000 × 2^130) per command.
+3. The replay bound above follows directly from the accepted stage
+   lengths. Even including the installed package's extra 2^16 commands,
+   (11/7) × 2^46 + 2^19 + 14 + 2 × 16,144 + 2^16 fits the stated cap.
+   This number limits the proof's replay. It adds no runtime check.
+
+`WhirHonestStreamPrice.full` combines the terms with the other
+soundness costs. `WhirHonestStreamGate.joint` and `output` carry the
+result through the capacity check. The older restricted statements
+`smaller`, `configured`, `short` and `window` remain available.
+The result bounds joint acceptance and failure over the shared random
+oracle. It does not condition on acceptance or establish a bound for
+a concrete hash.
 
 The joint table report retains its own replay accounting. The installed
 package has a separate stream replay proof below.
@@ -11636,7 +11649,7 @@ The proof counts failures as follows.
    The accepted stage bounds and the retry estimate cover this term
    even when collection and verification use the same oracle.
 
-For output alone, stream replay gives **5 / 2^83**. For a
+For output alone, stream replay gives **2^-81**. For a
 report specifically within 2^46 calls, use the shorter-window bounds
 above.
 
@@ -11709,27 +11722,26 @@ are identical. This permits multiplicity rows in that group.
 `WhirHonestStreamEarly.actual` proves equality of the selected and
 installed assignments for every oracle, including failed sampling.
 Then `either` gives **2^-78** for the union of full statement violations
-and `outputs` gives **5 / 2^83** for the union of incorrect acceptances.
+and `outputs` gives **2^-81** for the union of incorrect acceptances.
 
 #### Separately installed package with unrestricted collection
 
 `WhirHonestStreamInstalled.registered` bounds the probability that the
 installed package accepts without certifying every registered PBS claim
-at its returned parent by **5 / 2^83**. The proof reconstructs the
+at its returned parent by **2^-81**. The proof reconstructs the
 installed assignment on the same oracle using `exactState`. It works
 even when that assignment differs from the transcript selector's choice.
 The public output bound follows from registration of the input claim.
 
 The extra parent-root pass costs E ≤ 2^16 commands. The stream bound
-2R + 14 + 2N + E + B still fits 101 × 2^40 on acceptance. This covers
-all sampler retries. Either B × n ≤ 2^135 or rL + rR ≤ 6,597,069,455,593
-suffices for **2^-81** (`smaller` and `tighter`). In the second case
-the full command bound fits 19 × 2^42 even at B = 2^46.
+2R + 14 + 2N + E + B still fits 110,580,000,000,000 on acceptance.
+This covers all sampler retries. The dimension and stage length
+restrictions in `smaller` and `tighter` are unnecessary for this result.
 
 `WhirHonestStreamSelection.installedOutput` and `selectorOutput`
-give **5 / 2^83** each after the capacity check. On a shared oracle,
+give **2^-81** each after the capacity check. On a shared oracle,
 `either` bounds the probability that at least one of these two checks
-accepts a wrong public output by **5 / 2^82**. This union bound requires
+accepts a wrong public output by **2^-80**. This union bound requires
 no independence. For either unguarded audit, `integer` translates a
 bound a / 2^b into the exact test count × 2^b ≤ a × 256^width for
 its flagged logs.
