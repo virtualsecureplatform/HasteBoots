@@ -10212,10 +10212,40 @@ limit on the budget implies both group bounds.
 counts, `FirstOnly` and a passing base preflight to obtain the
 `2^-81` bound including the stage reserve.
 
+### Stage gamma and beta after lookup sampling
+
+The collector itself draws stage challenges. The relevant prefix
+ends just after the lookup producer, before either stage sampler.
+`WhirHonestStagePrefix.projected` recovers that prefix's result and
+bounds its cost using the full collector. `fresh` verifies that the
+prefix leaves the stage gamma, beta, multi-root fold and both DEEP
+challenge keys unread for transcripts starting with byte zero.
+The child header supplies that byte for gamma and beta.
+
+`WhirHonestAdaptiveScalar.readerTrials` runs the selector only up
+to its first request for the protected key. On a fresh execution
+within budget this gives exactly the selected reader. The existing
+GKR trial bound then counts tests against the joint query limit
+without a factor for the number of possible readers.
+
+`WhirHonestStageSelection.pair` applies this argument to both decoded
+stages. Retargeting changes the queries while preserving the degrees
+and the routes checked by preflight. If a stage has no active row,
+it requires no gamma or beta cancellation bound. Otherwise the two
+degrees sum to at most `2^48`. The exceptional probability plus
+`q / 2^183` per side is at most `2q / 2^135` for the two sides together.
+
+`WhirHonestStageBudget.selected` combines this event with PBS
+extraction on the same accepted joint program. It uses the selected
+evaluation configuration because the extraction frame depends on
+its generator, which all branches share. Acceptance bounds the
+collector length and both group counts. The total exceptional
+probability plus `q / 2^134 + 2q / 2^183` is at most `2^-81` under
+the same preflight, positive group and first-group conditions.
+
 The remaining steps for a final PBS output bound include the stage
-soundness and main opening arguments, and transferring acceptance
-through the outer verifier with its query limit. The bound above
-concerns missing extraction evidence on the joint execution.
+fold and DEEP arguments, main opening soundness and transferring
+acceptance through the outer verifier with its query limit.
 
 ### Remaining Rust correspondence
 
