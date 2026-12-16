@@ -9393,6 +9393,43 @@ that decoding the collected observations gives exactly the installed
 package. The additional commands are part of the analysis of this
 experiment and do not change the Rust verifier.
 
+#### Using the verifier's own circuit-size check
+
+The public PBS bounds above can drop the separate assumption on the
+product of the combined command count and the number of equations.
+The stronger results in `WhirHonestWindowOutput` are
+
+| Theorem | Experiment | External numerical condition | Incorrect acceptance |
+| --- | --- | --- | --- |
+| `outer` | Original outer rule | Q ≤ 2^46 | ≤ 2^-81 |
+| `selector` | Earlier selector | Q ≤ 2^46 | ≤ 2^-81 |
+| `installed` | Separately installed package | Q_inst ≤ 2^46 | ≤ 2^-81 |
+
+Let B be the original verifier budget and n the equation count. The
+linear challenge contributes a term proportional to the number of fresh
+attempts times n. Preflight already checks B × n ≤ 2^140. A rejected
+preflight cannot contribute to the incorrect acceptance event.
+
+The collector can adapt its length to earlier oracle answers. Its
+framing rules exclude the linear challenge key. For any accepted run
+the primary verification suffix has at most B commands. At each index
+in this suffix, `WhirHonestWindowExposure.adaptive` replays preparation
+and the joint computation up to that index. The first read of the key
+still samples a fresh value. `WhirHonestWindowTrials.suffix` places the
+first read within the B indices. This changes the linear candidate
+charge to B × 2^33 × n divided by the quartic field size. The cache
+terms and other challenges retain the full combined command count.
+
+`WhirHonestWindowOutput.threshold` gives the finite-log criterion for
+the earlier selector. `WhirHonestWindowCalls.same` identifies the wrong
+output event of the modeled selection program with that of the
+separately installed package. Its `threshold` theorem proves the
+corresponding integer inequality for the installed experiment.
+The full wrapper costs are bounded by Q + B for the original rule
+(`WhirHonestLayoutCost.calls`) and Q_inst + B for the installed program
+(`WhirHonestWindowCalls.total`). The table report theorem below still
+uses the combined product bound.
+
 #### Applying adaptive Fiat–Shamir results
 
 The useful change of proof is to charge the first challenge that can
