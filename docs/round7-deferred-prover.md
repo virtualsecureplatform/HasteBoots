@@ -9473,16 +9473,20 @@ the framed sequence.
 
 `WhirHonestQuerySelector.program` runs the producer and stage readers,
 installs the selected package and recomputes the four commitments.
-For a layout satisfying `FirstOnly`, even a fallback keeps the original
-PBS claim and verifier budget. On a sampled run, `actual` identifies the
+For every layout, `WhirHonestLayoutCost.bounded` shows that even a
+fallback keeps the original PBS claim and verifier budget. On a sampled
+run with `FirstOnly`, `actual` identifies the
 result with the writer's installation. Neither step assumes that the
 claimed output is correct.
 
 `WhirHonestSelectedVerifier.audit` runs a selector and then the statement
 verifier on the same response function. For the query selector,
-`WhirHonestQueryRisk.total` bounds the combined command count by
+`WhirHonestLayoutCost.total` bounds the combined command count by
 `commands l u + budget l + 2 * u.base.budget`. The middle term pays
 for recomputing commitments and is 262140 for the standalone layout.
+`WhirHonestLayoutCost.calls` proves the same upper bound for the
+outer verifier, which can reject immediately on a failed preflight.
+Neither command count requires the two passes to produce the same root.
 
 For any selector, `exact_risk` sums the ideal probabilities of accepting
 logs with an incorrect PBS result. A log observing d distinct byte
@@ -10466,6 +10470,34 @@ tests for framed keys used in these steps.
 This argument concerns the modeled producer and verifier in the
 shared random oracle model. The public output bound above remains
 independent of the table reports and applies to arbitrary layouts.
+
+#### When the first commitment group contains other rows
+
+The two passes use the same auxiliary memory. They both use zero
+for the gate row when computing the first digest. The initial pass
+uses zero for both multiplicity rows, while the second pass has the
+selected multiplicity memories. `WhirHonestAdaptiveRoot.Stable` allows
+row 0 and row 3 in the first group. `consistentStable` proves equality
+of the two digests by inspecting just the inputs to that group. It
+does not require the later three commitments to be equal.
+
+Under this weaker layout condition, `WhirHonestScalarRelease.stableEight`
+proves the same 2^-80 report bound with the same command, size and
+fuel limits. This is a soundness result for accepted runs. It gives
+no guarantee that grouping the gate row with row 0 permits an honest
+proof to pass the later checks.
+
+For any layout, `WhirHonestWireReady.anyLayout` recovers the selected
+stage samples outside the exhaustion event. The registry transfer
+still uses the equality of the two digests. Under the same command,
+size and fuel limits, `WhirHonestScalarRelease.anyLayoutEight` proves
+
+```text
+Pr[digests agree ∧ verifier accepts ∧ matching reports are missing] ≤ 2^-80.
+```
+
+This joint bound leaves runs with different digests unrestricted.
+It gives no conditional probability bound given agreement.
 
 ### Remaining Rust correspondence
 
