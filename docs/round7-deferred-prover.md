@@ -9588,6 +9588,46 @@ checking the actual design for every digest. `invariant` and
 The bound concerns honest proof construction. It leaves verifier
 soundness and Rust execution unchanged.
 
+#### Charging only nonce seeds reached during execution
+
+`WhirHonestReachedSeed.search` bounds the probability that a log of
+at most T commands touches a 32-byte seed for which all of the first
+n nonce trials fail. For difficulty g in {17, 18} and n ≤ 2^64, the
+bound is T × miss(g)^n, where miss(g) is the single-trial failure
+probability. The limit on n prevents nonce wraparound.
+
+The proof stops just before the first exposure of any trial input for
+each seed. Even a partial read counts. The fixed seed length makes the
+seed bytes unique at that command, regardless of which transcript
+produced them. At this point all trial inputs for that seed are fresh.
+The conditional failure probability is therefore miss(g)^n. Taking a
+union over commands covers adaptive seed selection and repeated uses
+of the same seed. The proof never conditions on the final list of seeds.
+
+`WhirHonestReachedMining.valid` shows that a positive search budget
+places the first trial in the log. `WhirHonestReachedReplay.generated`
+uses the same log for all four searches. With n = 128 × 2^g trials
+per search and T ≤ 2^51, `WhirHonestReachedPost.nonce` bounds their
+combined exhaustion probability by 1 / 2^133. Here the command budget is
+
+    T = J + B + 106517 + (2k + 20)(F + 3) + 4 × 128 × 2^g.
+
+The combined completion bound becomes
+
+    (J × E + U) / M + (J + U + T) × L + 1 / 2^133.
+
+`WhirHonestReachedScore.exactTest` checks this bound against 2^-128
+using integers. With g = 17, F = 8, J = 2^18, E = 2^64, U = 2^19
+and T = 2^26 + 2^20, the arithmetic test passes. This example does
+not establish that a particular PBS layout has those costs. Seven
+attempts or fewer cannot pass even at the minimum nonce cost.
+
+`WhirHonestReachedTable.ready` accepts either this bounded test or
+the previous 267-batch test. Thus longer runs retain the earlier
+guarantee. `reliable` proves the 2^-128 honest completion bound for
+either case. These are proof budgets. Rust's search and verifier
+behavior are unchanged.
+
 ### Checking the verifier selected by the transcript
 
 #### Which choices are adaptive?
