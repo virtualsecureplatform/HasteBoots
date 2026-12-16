@@ -9316,10 +9316,51 @@ probability of **both** reaching t and accepting an incorrect result by
 2⁻⁸⁰. This is a joint probability. It gives no such conditional bound
 given t. For a predetermined finite set of states, `shortlist` charges
 the number of states times 2⁻⁸⁰. The live algorithm can reach many
-states. The event equality explains why rewriting this experiment as
-a fixed algorithm alone leaves its overall numerical bound open.
-The experiment includes the modeled producer and sampler. It does
-not yet characterize all proofs accepted by the Rust verifier.
+states. The direct argument below avoids summing over the possible
+states. The experiment includes the modeled producer and sampler.
+Its scope excludes arbitrary proofs submitted to the Rust verifier.
+
+#### Adaptive PBS output bound for the outer rule
+
+Let `Q = commands l u + budget l + u.base.budget`. For any layout with
+`Q ≤ 2^46` and `Q * u.base.n ≤ 2^140`, `WhirHonestOuterRisk.risk`
+proves
+
+```text
+law {w | incorrect u ∧ value (verifier u recipes space aux l fields) w ≠ none} ≤ 2^-81.
+```
+
+Here `verifier` is the original `WhirHonestQueryRule.verifier`.
+The probability is over one shared random oracle. The claim and
+recipe family are fixed before sampling. The chosen state may depend
+on the oracle. Preflight rejection is included, and acceptance itself
+implies positive group counts. The theorem needs no shortlist, pool
+coverage, successful sampling, or premise that the output is correct.
+`WhirHonestOuterCost.collector` bounds both commitment passes for every
+layout. Row contents can depend on the first digest while the cost of
+hashing each row stays fixed.
+
+The public result follows from the compiled circuit equations and gate
+checks. `WhirHonestAdaptiveOutput.installed` proves registration for
+every decoded state. `WhirHonestOuterGate.sound` applies
+`WhirPbsRelation.correct` directly to the recovered circuit witness.
+The two table measurement conclusions are separate, stronger claims.
+
+`WhirHonestOuterRun.reindex` proves equality of the primary programs
+at different analysis budgets. An outer acceptance supplies a completed
+primary run within `u.base.budget`. `WhirHonestOuterTransfer.transfer`
+includes the collector's commands in the joint run. The additional
+digest reads of the outer wrapper remain in the full call count
+`commands l u + budget l + 2 * u.base.budget`. They are unnecessary
+for this implication from acceptance to a completed primary run.
+The combined limit must be checked separately from base preflight.
+
+`WhirHonestOuterSelector.selector` transfers the bound to the earlier
+selector. For the standalone layout, the middle term in Q is 262140.
+`threshold` proves the corresponding integer inequality on accepting
+logs at 81 bits. For the separately installed package experiment,
+`installed_bound` also charges the existing retry and scalar sampling
+losses under its `FirstOnly`, pool coverage and positive fuel hypotheses.
 
 #### Applying adaptive Fiat–Shamir results
 
@@ -10271,9 +10312,16 @@ stage recovery implication. This construction changes no verifier bytes.
 and their DEEP tests with the preceding extraction and cancellation
 events. Under the same conditions, the exceptional probability plus
 `q / 2^135` is at most `2^-81`. This bounds the cost of the listed
-events. A final PBS output bound still requires assembling the stage
-recovery implications with the main opening argument and transferring
-acceptance through the outer verifier with its query limit.
+events. The public output proof above uses the gate part directly.
+
+`WhirHonestFoldRelease.selected` adds scalar uniqueness and cache
+agreement to these events. For a decoded state, `atState` derives both
+address identities with the same extracted memory, given the accepted
+log, extraction and stage guarantees, cache binding and main opening
+soundness. `WhirHonestMainPrice.price` charges the VEIL, point
+uniqueness, collision and timing events uniformly for packages with
+the same tail offsets. The adaptive main query schedule and round
+checks still need bounds for a full table measurement guarantee.
 
 ### Remaining Rust correspondence
 
