@@ -11866,6 +11866,60 @@ accepted output by **2^-80**. More generally, `search` charges one
 **2^-81** term per index. These results concern PBS output. They do
 not extend the full-statement guarantee to the same rates.
 
+#### One witness for the terminal checks, gates and both GKR chains
+
+`WhirHonestStreamFoundation.foundation` is the first four conjuncts
+of `WhirStatement.holds` with a single existentially quantified
+memory assignment. It includes the terminal binding, all equation
+checks, cubic gate correctness and GKR verification for both the blind
+rotation and key switch. The parent and batch are the ones returned by
+the accepted verifier. The two table measurements in the full statement
+are separate obligations.
+
+For each fixed profile, `WhirHonestStreamCircuit.simultaneous` uses
+the same extraction for the gates and both GKR chains. It binds the
+two delta checks to the joint execution before selecting the stage
+registration. Their combined additional probability is at most
+**q × 2^-174**. `WhirHonestStreamPrice.withDelta` verifies that this
+still fits the original **2^-81** budget at the standard stream limit.
+`WhirHonestStreamDesign.capacity` obtains the required space from
+acceptance even if the PBS output happens to be correct.
+
+`WhirHonestStreamJoint.unrestricted` charges the same profile widths
+M(r) as the public preparation proof above. The first two rates stay
+**2^-81** and **3 × 2^-81**. Above 2^47 observation streams the
+profile-specific rate includes the additional delta term, with the
+trivial bound when q exceeds 2^128. The same proof applies to the
+adaptive passes (`passes`, `wide`) and to public feedback between two
+root-dependent alternatives (`binary`, **2^-80**).
+
+#### Remaining lookup measurement probability
+
+`WhirHonestStreamMeasurements.meaning` isolates the remaining event.
+An accepted assignment has a witness for all four checks above, yet
+no single witness satisfies those checks and both table measurements.
+It is insufficient to check the two measurements on unrelated memory
+assignments.
+
+For the original shared-oracle program, use the notation P(q,t)
+and B(q) in the public access section below. Retain only the accepting
+audit logs that exhibit this remaining event. These logs are determined
+by replay, with no additional verifier queries. On each retained log,
+multiply the positive part of **P(q,t) − k × B(q)** by the fresh-oracle
+probability of that log for audit q. Write **L(k)** for the sum.
+
+- `exactGap` proves that **L(0)** equals the remaining event probability.
+- `measurements` bounds that probability by **k × 2^-78 + L(k)**.
+- `statement` adds this term to the adaptive circuit witness bound
+  above to cover the entire statement.
+- `reduced` proves **L(k) ≤ D(k)** for the all-log excess D defined below.
+  The combined bound also pays for the circuit witness, so either
+  bound can be tighter.
+
+This decomposition is for analysis. Computing L can require enumerating
+logs and testing semantic conditions. A small uniform bound on L for
+arbitrary adaptive designs has yet to be proved.
+
 #### Adaptive full-statement soundness across verifier profiles
 
 A preparation program can select any checked design and either audit
