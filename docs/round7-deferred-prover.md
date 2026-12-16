@@ -11871,6 +11871,49 @@ Two Lean variants remove the need to assume a bound on overlap.
 These variants are formal experiments. The Rust verifier and its
 transcript format are unchanged.
 
+#### Short random preparation tags
+
+`WhirHonestStreamSalt.bound` dispenses with the exhaustive search
+for a disjoint input domain. Fix the preparation program and its
+routing function. Sample an independent uniform n-byte tag once
+for this experiment. Prefix every preparation input with the same
+tag, including both hash and stream queries. The selected audit
+uses ordinary untagged inputs on the same oracle. The tag itself
+is unavailable to the programs and the routing function. They can
+use the preparation’s replies.
+
+    Pr[full statement failure] ≤ 2^-78 + 2^48 / 256^n.
+
+| Tag size | Additional probability bound | Lean theorem |
+| --- | --- | --- |
+| 16 bytes | 2^-80 | `WhirHonestStreamSalt.short` |
+| 22 bytes | 2^-128 | `WhirHonestStreamSalt.standard` |
+
+The second term covers possible overlap. The overall bound still
+includes the 2^-78 term. For an independent tag distribution with
+maximum point probability ρ, `distribution` gives the additional
+term ρ × 2^48. The uniform bounds average over the tag and oracle.
+`existsTag` proves that some fixed tag attains the bound for the
+given preparation and route. It supplies no guarantee for a particular
+public constant or for a route chosen after learning the tag.
+
+To see why adaptive routing is covered, fix a preparation log and
+its resulting audit. If the audit can ever violate the full statement,
+one such acceptance bounds its static dimensions. Consequently
+`WhirHonestStreamReach.streams` bounds the number of distinct input
+streams on **every** run of that audit by 2^48, including rejections.
+When an audit log touches no input with the chosen tag, its probability
+is unchanged by conditioning on the preparation log. For the other
+logs, `WhirHonestStreamCollision.localBound` charges the original
+probability of touching that tag. Each stream can match at most one
+n-byte tag. Summing first over tags, then over preparation logs, gives
+the stated bound without a factor for the number of designs.
+
+This Lean experiment changes preparation inputs and preserves the
+number of oracle commands on the relabeled oracle. It requires no
+overlap monitor or enumeration of audit logs at runtime. The proof
+does not verify tag sampling, native hashing cost or Rust integration.
+
 #### Separately installed package with unrestricted collection
 
 `WhirHonestStreamInstalled.registered` bounds the probability that the
