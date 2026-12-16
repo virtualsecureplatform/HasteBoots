@@ -9613,6 +9613,57 @@ states. The direct argument below avoids summing over the possible
 states. The experiment includes the modeled producer and sampler.
 Its scope excludes arbitrary proofs submitted to the Rust verifier.
 
+#### Choosing the PBS claim after the primary run
+
+There are two different choices. The preparation can choose a verifier
+configuration from oracle replies. Once the primary run returns its
+parent, the observer can choose **any PBS claim registered in that
+parent's circuit**, even after seeing the transcript.
+
+`WhirHonestAdaptiveClaims.simultaneous` bounds the probability that a
+completed primary run has even one incorrect registered claim. The
+extracted circuit equations hold before the proof introduces the claim.
+Applying `WhirPbsRelation.correct` to those equations works for every
+registration at once. No factor for the number of claims enters the
+bound. Registration still matters. The theorem says nothing about a
+claim whose chain and switch computations are absent from that circuit.
+
+Fix the lookup setups, dimensions, proof-of-work flag and input digests.
+The selection may change the fuel, attempts, mode and stages. Write
+`b` for the primary history limit and `q` for the combined command
+budget. The failure event requires completion within `b` and actual
+preparation plus primary cost at most `q`. The following results concern
+the modeled primary program on one shared random oracle.
+
+* `WhirHonestClaimBudget.cleanLimit` gives a joint bound of 2⁻⁸¹ on
+  failure **and** a clean preparation trace when `q = 19 * 2^42` and
+  `b * n ≤ 2^140`. Only observed reads and hashes must avoid the
+  reserved input domains. The bound does not condition on cleanliness.
+  `WhirHonestLocalScope.freeze` replaces restricted replies with those
+  from a fixed reference oracle. On a clean run this preserves the
+  result and cannot increase cost. Other paths may read restricted inputs.
+* `coveredChoice` allows unrestricted preparation on runs where one of
+  M fixed guarded programs produces the same selection at no greater
+  cost. The bound is M times `WhirHonestWideOpening.price pow18 q b n`
+  for `q ≤ 2^128`. The matching program may depend on the run. For an
+  unconditional guarantee, also account for any uncovered failures.
+* `finiteMenu` bounds the union over M fixed configurations directly.
+  The chooser may inspect the entire oracle. Only primary cost matters
+  and the price uses `q = b`. For two configurations, `binary` gives
+  2⁻⁸⁰ at `b = 19 * 2^42` and `b * n ≤ 2^140`. This loss pays for
+  choosing a configuration, regardless of how many claims it registers.
+
+For the original outer verifier, `WhirHonestOuterClaims.acceptedClaims`
+bounds the probability of acceptance without a certified parent by
+2⁻⁸¹. The hypotheses are `commands l u + budget l + u.base.budget ≤
+19 * 2^42` and `u.base.budget * u.base.n ≤ 2^140`. The fixed package
+and recipes determine the collector. On acceptance the selected primary
+run completes, and outside the exception every PBS claim registered at
+its returned parent is correct. Acceptance supplies positive group
+counts and the collector already satisfies the domain restrictions.
+This argument uses the shared-oracle machine proof and adds no generic
+Fiat–Shamir axiom. The earlier fixed-claim result follows below.
+
 #### Adaptive PBS output bound for the outer rule
 
 Let `Q = commands l u + budget l + u.base.budget`. For any layout with
