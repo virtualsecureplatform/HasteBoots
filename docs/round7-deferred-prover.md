@@ -10610,6 +10610,56 @@ run. The same reports then follow from the existing scalar tests.
 The result concerns soundness of accepted runs in the shared random
 oracle model. It gives no lower bound on the probability of acceptance.
 
+#### Charging the observed verifier transcript
+
+The fixed outer verifier can finish well below its configured worst
+case. Let C(w) be the length of its full oracle transcript on world w.
+This includes collection, the primary verifier and the extra observations
+used to finish digest checks. Each start, read or hash counts as one
+command. A read may return many bytes.
+
+`WhirHonestMeasuredRun.included` proves that on acceptance the primary
+log fits in the inner verifier transcript. Screening and monitoring
+preserve the log, and finishing the digests appends observations.
+Adding the actual collection length therefore suffices to replay the
+joint history. The original verifier budget B still bounds the
+circuit-size term. The four initial roots cost at most 4 × 2^16
+commands for every layout.
+
+The following joint probabilities hold without a bound on the
+configured sum Q. They use the original outer verifier and arbitrary
+sampler fuel.
+
+| Event | Upper bound | Lean theorem |
+| --- | --- | --- |
+| Accept, C(w) ≤ 2^46 and incorrect PBS output | 2^-81 | `WhirHonestMeasuredOutput.output` |
+| Accept, C(w) ≤ 2^46 and missing table reports | 2^-80 | `WhirHonestMeasuredRelease.anyLayout` |
+
+The report uses the same `WhirHonestScalarRelease.Report` at a fixed
+history index of 2^46. These bounds do not condition on acceptance or
+on finishing within the cap. For the original verifier,
+`WhirHonestMeasuredOutput.residual` adds the probability of accepting
+with C(w) > 2^46 to the incorrect-output bound. The earlier static
+theorem remains useful when Q ≤ 2^46 because it only needs room for
+collection and the primary run.
+
+`WhirHonestStoppedVerifier.run` gives a separate Lean program that
+rejects before issuing command 2^46 + 1. It preserves the exact first
+min(C(w), 2^46) observations and accepts precisely the original
+successes with C(w) ≤ 2^46, including equality. Its `output` and
+`reports` theorems give the bounds above for all its accepted runs.
+`threshold` gives the corresponding integer inequality for the
+incorrect-output logs. The cap can reject an otherwise valid long run.
+
+`WhirHonestStoppedSelection.installed` and `selector` give the same
+2^-81 incorrect-output bound for the separately installed package
+and the earlier selection program under the cutoff. Each counts its
+own collector and audit transcript, including any extra root hash.
+The `same` theorem identifies each stopped error event with the
+original error event intersected with the observed command bound.
+The missing-report result above concerns the outer rule only.
+These are Lean programs. No cutoff was added to Rust.
+
 ### Remaining Rust correspondence
 
 The script checks the enclosing call sites and closure bodies textually.
