@@ -9445,25 +9445,40 @@ construct the honest proof for the computed output.
 
 #### Seed equations that read gates
 
-`WhirHonestStableRows.test` allows a seed equation to read a gate
-when the equation evaluates to zero on the seed's auxiliary and gate
-memory and every gate it reads survives installation. Coordinate j
-reads gate slot ⌊j/4⌋. The slot must be at or above the end of the
-GKR allocation and absent from the PBS compiler's multiplication
-list. Computing the honest output preserves that list. Changing the
-terminal queries preserves the relevant allocation and seed.
+`WhirHonestStableRows.test` checks that a seed equation evaluates to
+zero on the seed's auxiliary and gate memory. Coordinate j reads gate
+slot ⌊j/4⌋. Below the end of the GKR allocation the coefficients of
+all terms at each coordinate must sum to zero. A gate has four
+coordinates, so opposite coefficients on two different coordinates
+do not suffice. Every slot read must still be absent from the PBS
+compiler's multiplication list. Computing the honest output preserves
+that list. Changing the terminal queries preserves the allocation and
+seed.
+
+`WhirHonestGateSupport.exactTest` characterizes independence from
+arbitrary changes in the GKR prefix. If a coefficient sum is nonzero,
+adding one to just that memory coordinate changes the expression.
+Conversely, zero sums eliminate every changed coordinate from the
+evaluation. `WhirHonestStableRows.exactCheck` combines this result
+with the PBS exclusion and the equation's zero value. The prefix
+test allows arbitrary replacements, which can include changes that
+the actual GKR installation never makes.
 
 For example, the Lean check in `WhirHonestStableTable` uses coordinate
 8, which reads slot 2. With the first free slot at 1, patching slot 1
 passes. Patching slot 2 fails even if its replacement happens to
 give the same value. The check is sufficient and conservative.
-The seed equations themselves still need checking because a template
-can contain an arbitrary inconsistent equation.
+`WhirHonestStableTable.gain` gives a second example. Two terms at
+coordinate zero with coefficients 1 and −1 pass when GKR replaces
+slot zero, whereas the earlier check rejected them. A PBS reservation
+of slot zero still fails. The seed equations themselves still need
+checking because a template can contain an inconsistent equation.
 
 For a finite registry, `WhirHonestStableTable.perEntry` checks each
 entry once using the actual number of gates for its wiring.
 `perDigest` reserves the worst-case gate count for every entry.
-Both require each read to lie beyond the reserved interval.
+Both check the PBS interval by its endpoints. `preserves` proves
+that every template passing the old interval check still passes.
 `previous` proves that the earlier maximum-based test implies the
 new test. For arbitrary digest-indexed families,
 `WhirHonestStableEstimate.cells` uses the lookup cell bound with
