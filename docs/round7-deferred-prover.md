@@ -10388,11 +10388,39 @@ the existing reserve. Including stage exhaustion gives a bound of
 `2^-80 + commands l u * WhirHonestScalarLoss.loss u.base.fuel`
 with both round allowances still reserved.
 
-The stronger table measurement result still needs the adaptive alpha
-and gamma checks for the selected readers and the connection to an
-accepted outer run at the combined query budget. Completion at that
-larger budget alone does not give completion at the base budget.
-The public output bound above is independent of these steps.
+#### Accounting for the collector in an accepted run
+
+Let `q` be the original verifier budget and let
+`Q = commands l u + budget l + q`. The primary history can finish
+within q commands even when a history that starts with collection
+needs more. `WhirHonestWireIndex.accepted` extends a finished replay
+to Q. The reader indices are capped at q, and `sameWire` proves the
+wire program stays identical. The completed log determines the
+cache, so extending the replay preserves the binding checks.
+
+`WhirHonestWirePrefix.samePrefix` proves equality of the collector
+programs, including the adaptive recipe choice, sampling and both
+commitment passes. `WhirHonestWireLift.decodedAt` shows that compiling
+the recorded state gives exactly the original compiled case with
+the enlarged history index. `WhirHonestWireRun.transfer` then uses
+the original q-command completion and the collector cost bound.
+For every accepting outer verifier run it obtains the same parent,
+wire and output in the extended raw check and the joint history at Q.
+The verifier and proof format are unchanged.
+
+Under `FirstOnly`, `Q ≤ 2^46` and `Q * n ≤ 2^140`,
+`WhirHonestWireRisk.selected` bounds the exceptional event plus
+twice `WhirProbeRound.total Q` by
+`2^-80 + commands l u * WhirHonestScalarLoss.loss u.base.fuel`.
+Acceptance supplies positive group counts and the original preflight
+check. It also implies positive sampling fuel. As shown by
+`WhirHonestWireFuel.accepted`, with zero fuel the first linear
+challenge suspends and the verifier cannot accept.
+Outside the event, the wire report, stage draws and round
+report follow **if the adaptive alpha and gamma checks hold** for
+the selected readers. Proving these checks remains necessary for the
+stronger table measurement result. The public output bound above is
+independent of this conditional report.
 
 ### Remaining Rust correspondence
 
