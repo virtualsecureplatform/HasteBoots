@@ -10049,10 +10049,44 @@ polynomial whenever it exists and agrees at that point.
 `WhirHonestJointOod.together` includes this event and all four
 sampling checks in the same `WhirCausalQueries.cost` budget.
 
-Chain recovery and PBS extraction still require further checks
-across selected setups, including the fold and sumcheck arguments.
-A fixed-machine probability bound alone does not justify applying
-it after adaptive selection.
+`WhirHonestJointFold.machine` bounds failure of the four fold
+recovery checks by `2^-140` for fixed evaluation geometry. The
+checks use the actual logged challenges and the combined cache.
+`WhirHonestJointChecks.machine` includes them alongside sampling
+and the out-of-domain checks within `WhirCausalQueries.cost`, with
+no restriction on the number of selected circuits.
+
+### Adaptive chain recovery at the accepted parent
+
+`WhirHonestParentBudget.state` also recovers the full four-round
+chain for accepted runs covered by a fixed family of references.
+Each reference pairs public data with a verifier fuel value. The
+public data include functions assigning a circuit and two vectors
+to each parent. Choose the family before sampling the oracle.
+
+An accepted run is covered when some reference has the selected
+fuel and context and produces the same stage data at the accepted
+parent and proof wire for every batch and pair of scalar challenges.
+It suffices for the circuit and both vectors to coincide at that
+parent, by `WhirHonestParentAgreement.local_data`. No agreement at
+other parents is required. Each reference uses the same adaptive
+initialization program, so the proof wire can depend on collection.
+
+The probability that a run is accepted, is covered and lacks a
+consistent chain is bounded by
+
+    WhirCausalQueries.cost(q, g) + number of references × 2^-163.
+
+Only the sumcheck term is repeated. The reference proof reproduces
+the accepted execution and transfers its sumcheck conclusions using
+`WhirHonestParentSafety.transfer`. For at most `2^76` references and
+at most `2^46` total commands, the bound is `2^-84` for 17 grinding
+bits and `2^-85` for 18.
+
+This is a joint probability. Applying it to every accepted run of
+the live PBS selector still requires proving coverage or bounding
+uncovered runs. The result concerns the WHIR chain. Adaptive PBS
+extraction also needs the other verifier checks.
 
 ### Remaining Rust correspondence
 
