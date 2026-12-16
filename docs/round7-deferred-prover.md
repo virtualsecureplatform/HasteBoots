@@ -10807,6 +10807,33 @@ original error event intersected with the observed command bound.
 The missing-report result above concerns the outer rule only.
 These are Lean programs. No cutoff was added to Rust.
 
+#### Counting only the history needed for replay
+
+For an accepted outer verifier run, let A be the observed collector
+length, P the length of the selected primary replay log, and B the
+configured verifier budget. The final digest checks remain part of
+acceptance. Their extra commands can be omitted from the history used
+to prove the adaptive bound.
+
+For any cap at least B, `WhirHonestPrimaryRun.exactReplay` proves
+that A + P fits the cap exactly when the joint replay finishes with
+the matching result. All reads use the same oracle. The proof keeps
+the original B for the linear challenge window even when the joint
+history has more room.
+
+At the cap 2^46, `WhirHonestPrimaryRelease.output` bounds the joint
+event of acceptance, A + P ≤ 2^46 and an incorrect output by 2^-81.
+The corresponding missing-report bound is 2^-80 by `anyLayout`.
+Neither result conditions the oracle distribution on the log length.
+
+For the original unrestricted verifier, `residual` adds the probability
+of accepting with A + P above the cap. By `smaller`, this residual
+event requires **both** C(w) and A + B to exceed the cap. Thus the
+proof covers the earlier measured and static cases with one exceptional
+event. No extra probability is charged for choosing between the two
+length bounds after seeing the run. This accounting does not limit
+the physical cost of finishing the verifier.
+
 ### Remaining Rust correspondence
 
 The script checks the enclosing call sites and closure bodies textually.
