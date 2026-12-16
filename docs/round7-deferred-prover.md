@@ -11040,14 +11040,21 @@ The proof uses three facts about an accepting run.
    cannot increase the number of repetitions. The mask and slot
    allocations then bound the lookup contribution to N by 8,065
    per setup. In all, N ≤ rL + rR + 16,144.
-3. Each successful stage coefficient needs a start and at least four
-   candidate reads. Each stage replay is a sublist of the accepted
-   primary log. Hence 5rL ≤ B and 5rR ≤ B. The two sublists can overlap,
-   so the proof bounds their lengths separately.
+3. Each successful stage coefficient needs a field start, at least
+   four candidate reads and a receipt. The receipt query in
+   `NativeTranscript.finishField` emits two observations, a start
+   and an output. A suspended request omits this receipt but cannot
+   supply an accepted coefficient. Each stage replay is a sublist
+   of the accepted primary log. Hence 7rL ≤ B and 7rR ≤ B. The two
+   sublists can overlap, so the proof bounds them separately.
 
-Together these give M(min(F, 8)) + B ≤ 11 × 2^45 for every layout.
+Together these give M(min(F, 8)) + B ≤ 17 × 2^44 for every layout.
 The overrun term at this cap is at most 2^-105. The proof includes it
 before rounding the combined error. This cap is used for analysis only.
+`WhirHonestWideOutput.precise` retains **3 × 2^-81** before rounding
+to 2^-79. This is 25% below the rounded bound. The observation count
+belongs to the Lean replay model and counts the two receipt events
+separately even though they arise from one hash query.
 
 For a tighter result, `WhirHonestWideDimensions.output` retains the
 **2^-81** bound when M(min(F, 8)) + B ≤ 19 × 2^42 on passing preflight.
@@ -11071,13 +11078,23 @@ This says nothing about how often the capacity test passes.
 
 For the separate event of accepting without a report at 2^46 calls,
 `WhirHonestWideReports.reports` and `WhirHonestWideGate.reports`
-give **2^-80** whenever **B ≤ 13,031,248,791,810**. To see why one
+give **2^-80** whenever **B ≤ 16,985,558,770,015**. To see why one
 budget check suffices, substitute the accepted stage inequalities
 above and the layout bound R ≤ 2^18 into the collection cost. This gives
 
-    M(min(F, 8)) + B ≤ 2^19 + 14 + 11 × 16,144 + 27B/5.
+    M(min(F, 8)) + B ≤ 2^19 + 14 + 11 × 16,144 + 29B/7.
 
-The stated budget makes this at most 2^46. For larger budgets the
+The stated budget makes this at most 2^46.
+`WhirHonestReceiptWindow.joint` and `checkedJoint` give **2^-80**
+for acceptance with either an incorrect output or a missing report
+in that window. The claim is fixed before drawing the oracle. For
+an incorrect claim, every acceptance already falls under the output
+bound. For a correct claim, only the missing report matters.
+`WhirHonestReceiptWindow.output` gives **2^-81** for incorrect
+acceptance whenever B ≤ 20,170,351,071,159 by using the 19 × 2^42
+window. Neither budget test needs an additional stage size premise.
+
+For larger budgets the
 original layout-specific test in `WhirHonestShortRelease` can still
 succeed. The larger analysis window for incorrect outputs alone
 does not imply completion of a report within 2^46 calls.
@@ -11087,7 +11104,7 @@ does not imply completion of a report within 2^46 calls.
 `WhirHonestWideJoint.joint` proves the following bound for the original
 outer verifier over the shared random oracle.
 
-    Pr[accept ∧ (incorrect PBS output ∨ no report at 11 × 2^45)] ≤ 2^-77.
+    Pr[accept ∧ (incorrect PBS output ∨ no report at 17 × 2^44)] ≤ 2^-78.
 
 `WhirHonestWideJoint.checkedJoint` proves the same bound for the
 capacity-checked program above. Neither theorem requires an extra
@@ -11113,7 +11130,7 @@ The proof counts failures as follows.
    The accepted stage bounds and the retry estimate cover this term
    even when collection and verification use the same oracle.
 
-For output alone, the stronger **2^-79** result still applies. For a
+For output alone, the stronger **3 × 2^-81** result still applies. For a
 report specifically within 2^46 calls, use the shorter-window bounds
 above.
 
@@ -11131,7 +11148,8 @@ calls. Otherwise E = 0. With positive retry cutoff k, the collector has
 allowance M(k) + E. The probability of exceeding this allowance is
 at most (M(k) + E) × loss(k). The proof charges every overrun, including
 one followed by acceptance. With k = 8 the accepted stage inequalities
-give M(8) + E + B ≤ 11 × 2^45, enough to retain the **2^-79** bound.
+give M(8) + E + B ≤ 17 × 2^44. `WhirHonestWideInstalled.precise`
+retains **3 × 2^-81** before rounding to 2^-79.
 For rL + rR ≤ 1,199,467,160,535, `WhirHonestWideInstalled.tighter`
 gives **2^-81** using the smaller analysis window of 19 × 2^42.
 
