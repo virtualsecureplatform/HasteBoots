@@ -9212,6 +9212,34 @@ installation. It does not establish that a preselected immutable query
 book has the sampled prefixes or that changing the verifier preserves
 soundness against a malicious prover.
 
+### Building the honest inputs before sampling
+
+`WhirHonestQueryInputs` builds both registry templates and prover
+plans from the same digest-indexed encoded designs. Each source bank
+uses the header chosen by the plan. Template space and source agreement
+then follow by construction. The designs still need room for PBS rows
+and distinct available multiplication gates.
+
+`WhirHonestQueryOutput.preserved` proves that replacing the output with
+the canonical PBS evaluation preserves the multiplication gate list
+and the number of linear rows. This lets the honest producer reuse the
+placement proofs. `WhirHonestQueryBounds.completion` and `single` bound
+failure for this computed output. They require positive fuel and
+attempts, difficulty 17 or 18, checked routing and checked seed rows.
+The general layout also requires the two isolation conditions above.
+For false acceptance, `WhirHonestQueryBounds.compare` keeps the original
+claim, including its supplied output.
+
+`WhirHonestQueryCover.least` characterizes the union of the candidate
+sets over all digests. This is a mathematical bound and requires no
+extra work by the prover. With valid padding on both sides of every
+recipe, the union reduces to the two table sets and the empty row.
+Let E be one plus the sum of the BR and KS table lengths, counting
+each representative once per side. If the joint sampling command
+budget times E is at most 2^127, `padded_completion` bounds the
+denominator failure term by 2⁻¹²⁸. Scalar sampling and continuation
+losses remain separate.
+
 ### Checking the verifier selected by the transcript
 
 `WhirHonestQuerySelector.program` runs the producer and stage readers,
