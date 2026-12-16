@@ -11099,6 +11099,51 @@ original layout-specific test in `WhirHonestShortRelease` can still
 succeed. The larger analysis window for incorrect outputs alone
 does not imply completion of a report within 2^46 calls.
 
+#### Short windows from the observed primary log
+
+Let A count the actual collection observations and P count the
+selected primary log on the same oracle. The configured budget B can
+be much larger than P. `WhirHonestPrimarySize` proves that changing
+the replay index preserves P. On acceptance the joint length is
+exactly A + P, and the receipt bounds apply to the primary log itself.
+
+    7rL ≤ P,    7rR ≤ P,    P ≤ B
+
+The two stages can overlap. Both inequalities hold separately.
+The final digest checks remain part of acceptance.
+
+Write M for M(min(F, 8)). `WhirHonestPrimaryAllowance` charges
+
+    D = min(A, M) + P.
+
+For any window q the probability of accepting with D ≤ q but
+A + P > q is at most q × loss(8). If M > q, the two inequalities
+are incompatible. Otherwise the event requires A > M and the
+collection tail bound applies. This argument covers choosing the
+smaller collection count after seeing the run. No independence
+between collection and verification is required.
+
+`WhirHonestPrimaryWindow` includes that tail in both bounds below.
+The right column gives a sufficient test using P alone from
+`WhirHonestPrimaryObserved`.
+
+| Joint event on the original verifier | Upper bound | Sufficient primary length for the window test |
+| --- | --- | --- |
+| Accept, D ≤ 19 × 2^42 and incorrect output | 2^-81 | P ≤ 20,170,351,071,163 |
+| Accept, D ≤ 2^46 and either incorrect output or no report at 2^46 | 2^-80 | P ≤ 16,985,558,770,018 |
+
+These integer cutoffs use rL + rR ≤ 2⌊P/7⌋ and the layout and lookup
+bounds above. The second primary-length result also holds for the
+capacity-checked verifier. The probabilities include the window
+test in the event. They do not condition on acceptance or observed
+length. For example, an accepted run with B = 2^46 and P = 2^43
+meets both primary-length tests regardless of A.
+
+For unrestricted acceptance, `WhirHonestPrimaryObserved.residual`
+adds only the probability of accepted runs on which P exceeds
+16,985,558,770,018 and both A + P and M + P exceed 2^46. The next
+result uses a longer window to cover all sizes without that term.
+
 #### Joint report and output guarantee for every supported size
 
 `WhirHonestWideJoint.joint` proves the following bound for the original
