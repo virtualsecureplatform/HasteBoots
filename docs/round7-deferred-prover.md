@@ -9475,6 +9475,39 @@ separate positive fuel hypothesis. They retain the **2^-128** bound
 on honest completion failure. This change concerns the prover's
 ability to finish and leaves the verifier's soundness bound unchanged.
 
+#### Smaller reservations for digest-dependent wiring
+
+Two additional checks cover designs between the fixed and unrestricted
+cases. Both use the same registry and the same honest completion event.
+
+* **Finite wiring patterns.** Each seed has its own finite set of
+  patterns. A pattern specifies which digits are hidden and whether
+  to skip zero rotations. The digest selects a pattern and supplies
+  the digit values, multiplication rows and pads. `WhirHonestWireShape.size`
+  proves that varying these data preserves both counts.
+  `WhirHonestWireMenu.capacity` checks each permitted pattern once.
+  `WhirHonestMenuCompletion.ready` checks the seed equations at the
+  largest gate count for that entry. For nonempty sets, `exactRows`
+  proves equivalence with checking the equations for each pattern.
+  A singleton set per entry gives exactly the earlier fixed test.
+* **Always skip zero rotations.** `WhirHonestSkipCapacity.checked`
+  sets `skipZero` to true and leaves all other wiring choices to the
+  digest. It preserves an already skipping wiring. The schedule uses
+  the public controls of the claim. If s of the d rotations are
+  skipped, the all-hidden case needs H = 2n(d − s) + n hidden words.
+  The `savings` theorem gives the exact decrease from the unrestricted
+  reservation, 130ns gates and 136ns rows. Each omitted rotation
+  saves 2n hidden words and 4n further rows. The counts include the
+  final key switch. When s = 0 the reservation is unchanged.
+
+Each `exactCapacity` theorem proves necessity as well as sufficiency
+for all permitted choices when routing reaches every entry. Unreachable
+entries still undergo the checks. Both `previous` theorems show that
+the unrestricted test implies the corresponding new test. Both
+`reliable` theorems retain **2^-128** honest completion failure under
+their respective checks. The savings concern circuit capacity. No
+change to Rust execution time or to the verifier bound is claimed.
+
 ### Checking the verifier selected by the transcript
 
 #### Which choices are adaptive?
