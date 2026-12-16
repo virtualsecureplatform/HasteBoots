@@ -10908,8 +10908,33 @@ For a tighter result, `WhirHonestWideDimensions.output` retains the
 This gives collection room even at B = 2^46.
 `WhirHonestWideLookup.output` proves the same result whenever
 rL + rR ≤ 1,199,467,166,493, for all permitted lookup setups and
-layouts. The earlier 2^-80 missing-report result continues to use
-the size check in `WhirHonestShortRelease`.
+layouts. The exact event equality in `WhirHonestRuleRisk.same` gives
+the **2^-79** guarantee for the transcript-selected assignment as well
+(`WhirHonestWideReports.selector`).
+
+#### Checked placement and the report window
+
+`WhirHonestWideGate.outer` checks table capacity before the first
+oracle read. Either `fixedWires` or `dynamicWires` constructs the
+checked input. A failed check returns `none`. On success the registry
+and recipes use the same seeds, so their placement inequalities follow
+by reflexivity. The program then equals the original query verifier,
+including its full collection phase. `WhirHonestWideGate.output`
+bounds incorrect acceptance by **2^-79** for both kinds of wiring.
+This says nothing about how often the capacity test passes.
+
+For the separate event of accepting without a report at 2^46 calls,
+`WhirHonestWideReports.reports` and `WhirHonestWideGate.reports`
+give **2^-80** whenever **B ≤ 13,031,248,791,810**. To see why one
+budget check suffices, substitute the accepted stage inequalities
+above and the layout bound R ≤ 2^18 into the collection cost. This gives
+
+    M(min(F, 8)) + B ≤ 2^19 + 14 + 11 × 16,144 + 27B/5.
+
+The stated budget makes this at most 2^46. For larger budgets the
+original layout-specific test in `WhirHonestShortRelease` can still
+succeed. The larger analysis window for incorrect outputs alone
+does not imply completion of a report within 2^46 calls.
 
 `WhirHonestWideRelease.output` also gives a size-dependent bound.
 For each positive k, it uses the joint command count M(min(F, k)) + B,
