@@ -11817,6 +11817,55 @@ with no extra passes required by the existing verifier.
 The result covers PBS outputs. The joint table measurements and full
 statement still use the separate bounds above.
 
+#### Unrestricted public preparation with adaptive request sets
+
+`WhirHonestStreamSearch.unrestricted` bounds incorrect accepted
+PBS output for the original unencoded routing program. The caller
+can use any finite preparation program, including queries to the
+nonce, coset and scalar inputs. The proof does not require a fixed
+profile, a stream limit on that program, or a runtime filter.
+
+The proof uses an auxiliary observation of the same oracle. The
+observation uses only streams permitted by the separation rules.
+For each possible observation result, form the set of distinct
+requests still possible. For each profile r, take the maximum number
+of those requests having profile r over all observation results.
+Call this number **M(r)**. The bound is the sum over profiles of
+**M(r) × rate(r,n)**, where n is the maximum number of distinct
+stream keys in an observation log.
+
+| Auxiliary stream keys n | Rate per request |
+| --- | --- |
+| n ≤ 2^29 | 2^-81 |
+| 2^29 < n ≤ 2^47 | 3 × 2^-81 |
+| Larger n with q ≤ 2^128 | Profile-specific `WhirHonestWideOpening.price` at q |
+| q > 2^128 | 1 |
+
+Here q = n + 110,580,000,000,000 − 2^29. The last two rows use
+the remaining allowance for collection and the verifier.
+`WhirHonestStreamRouting.budgeted` proves the underlying inequality
+for any total allowance from q through 2^128.
+
+The automatic observation in `unrestricted` determines the possible
+preparation outputs with permitted streams fixed and all other
+streams free. Mapping these outputs through the route deduplicates
+requests. `observed` also permits a different guarded observation.
+For instance, `WhirHonestStreamFeedback.standard` uses up to 2,048
+adaptive four-root passes. `extended` permits up to 2^29 passes at
+the second rate. Both use the requests compatible with the returned
+observation on some shared oracle. The observation is a proof device.
+Neither its execution nor enumeration of alternatives is required
+by the verifier. A large width or observation cost can still make
+the bound vacuous.
+
+For a concrete case, let up to 2,048 adaptive root passes determine
+two requests, each with its own fixed profile. Other fields can vary
+with the root replies. A further arbitrary finite oracle program can
+inspect both alternatives and choose either. `binary` bounds incorrect
+accepted output by **2^-80**. More generally, `search` charges one
+**2^-81** term per index. These results concern PBS output. They do
+not extend the full-statement guarantee to the same rates.
+
 #### Adaptive full-statement soundness across verifier profiles
 
 A preparation program can select any checked design and either audit
