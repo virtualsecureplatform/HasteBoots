@@ -10243,8 +10243,36 @@ collector length and both group counts. The total exceptional
 probability plus `q / 2^134 + 2q / 2^183` is at most `2^-81` under
 the same preflight, positive group and first-group conditions.
 
-The remaining steps for a final PBS output bound include the stage
-fold and DEEP arguments, main opening soundness and transferring
+#### Selecting the row fold and DEEP tests
+
+The two stage scalars are available by the start of the row fold.
+`WhirHonestFoldStage.prior` locates their requests from the two
+frame lengths and recovers both answers from the sampling receipts.
+`WhirHonestFoldReader.known` shows that extending the prefix preserves
+the selected job and those two answers. The reader stops before
+exposing the challenge under test.
+
+`WhirHonestFoldRows.bound` applies row propagation on extensions of
+that prefix. `WhirHonestFoldDeep.two` first rules out cancellation
+by the second DEEP challenge, then by the first. Together these give
+`WhirHonestFoldJoint.main_sound` with the existing adaptive memory
+cost, independent of the number of possible jobs.
+
+The stage interface asks for safety at every prefix. For the proof,
+`WhirHonestFoldGuard` supplies zero rows where the selected inputs
+or extracted memory are unavailable. The zero polynomial satisfies
+every measurement there. At the sampled prefix,
+`WhirHonestFoldStage.bound` proves agreement with the decoded reader
+given the scalar receipts and available extraction.
+`WhirHonestFoldRecovery.recover` uses this agreement to obtain the
+stage recovery implication. This construction changes no verifier bytes.
+
+`WhirHonestFoldBudget.selected` combines the events for both folds
+and their DEEP tests with the preceding extraction and cancellation
+events. Under the same conditions, the exceptional probability plus
+`q / 2^135` is at most `2^-81`. This bounds the cost of the listed
+events. A final PBS output bound still requires assembling the stage
+recovery implications with the main opening argument and transferring
 acceptance through the outer verifier with its query limit.
 
 ### Remaining Rust correspondence
