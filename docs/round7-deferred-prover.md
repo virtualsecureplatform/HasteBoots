@@ -10010,11 +10010,49 @@ The proof separates two sources of loss.
   `WhirHonestAdaptiveBudget.range_bound`.
 
 The result does not establish that the live selector fits this set.
-For unrestricted selectors the reconstruction event still needs a
-direct adaptive bound. The other checks required for chain recovery
-and PBS extraction also need to hold across the selected plans.
-The fixed-machine chain guarantee above cannot be applied separately
-to each adaptive choice without accounting for selection.
+It uses the verifier's own cache and gives the verifier its full
+budget after collection.
+
+### Sampling with a shared command budget
+
+`WhirHonestJointState.state` removes the limit on the number of
+setups for an experiment with a **single history and cache**.
+Fix the profile, context, dimensions, grinding parameter and total
+command budget before sampling. The full state returned by
+`collectState` can choose the public circuit and vectors, geometry,
+fuel and proof initialization program. The chance of acceptance
+within the budget without the four sampling conclusions is at most
+`2^-84` for 17 grinding bits or `2^-85` for 18, with a total budget
+of at most `2^46` commands.
+
+`WhirHonestJointPlan.execution` shows that the reference execution
+used for each selected setup reproduces the single program's result
+and ordered log. `WhirHonestLogRecovery` transfers seed prediction,
+digest collisions and frozen-cache agreement across equal logs.
+The offsets used to read commitments are independent of the selected
+circuit and vectors. This lets the proof charge reconstruction once
+for the whole execution.
+
+`WhirHonestJointState.split` counts collection once and adds the
+actual cost of the selected verifier. For first-only layouts,
+`suffix` also gives a sufficient budget using the existing upper
+bound on collector calls. The sampled words use the combined cache,
+which may contain entries from collection alone. The theorem does
+not identify these words with words reconstructed using only the
+verifier's reads.
+
+With the evaluation geometry also fixed,
+`WhirHonestJointOod.machine` bounds failure of the three
+out-of-domain checks by `2^-132` on the combined history.
+The evaluation point and the claimed value identify the nearby
+polynomial whenever it exists and agrees at that point.
+`WhirHonestJointOod.together` includes this event and all four
+sampling checks in the same `WhirCausalQueries.cost` budget.
+
+Chain recovery and PBS extraction still require further checks
+across selected setups, including the fold and sumcheck arguments.
+A fixed-machine probability bound alone does not justify applying
+it after adaptive selection.
 
 ### Remaining Rust correspondence
 
