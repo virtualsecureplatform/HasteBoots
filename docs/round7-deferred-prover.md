@@ -9063,12 +9063,15 @@ profile digests among the four rounds the bound is
 
 ```text
 Q = 40971 + 15*(F + 3) + 4*N
-failure ≤ D * Q * WhirHonestScalarLoss.loss F + 2^(-128)
+failure ≤ D * Q * WhirHonestScalarLoss.loss F + 15 / 2^133
 ```
 
 The 40971 entries cover the three trees and seed and query requests.
-The all-seeds estimate from `WhirRoundTail.shorter` covers the four
-searches together, including adaptively selected transcripts.
+The experiment fixes one difficulty before sampling. For that difficulty
+`WhirHonestPostRisk.nonce` charges all 2^256 seeds together at most
+2^256 × (1000/2718)^267 ≤ 15 / 2^133. This covers all four searches,
+including adaptively selected transcripts. `WhirRoundTail.shorter`
+remains the simultaneous estimate for both difficulties.
 `WhirHonestPostRisk.bound` adds the setup selector's observation cap
 to `Q` and bounds the joint event that the selector succeeds within
 that cap, returns the specified fuel and has no successful tuple.
@@ -9088,7 +9091,7 @@ post-eta budget for a fixed setup. With `L = WhirHonestScalarLoss.loss F`
 and `D` distinct continuation profiles, the combined bound is
 
 ```text
-P * L + P / (2^64 - 2^32 + 1)^4 + D * (P + 4 + Q) * L + 2^(-128)
+P * L + P / (2^64 - 2^32 + 1)^4 + D * (P + 4 + Q) * L + 15 / 2^133
 ```
 
 `WhirHonestEtaCompletion.single` bounds the probability that circuit
@@ -9128,7 +9131,7 @@ failure bound after sampling is
 
 ```text
 (P + J) * L + (P + J) / (2^64 - 2^32 + 1)^4
-  + D * (J + P + 4 + Q) * L + 2^(-128)
+  + D * (J + P + 4 + Q) * L + 15 / 2^133
 ```
 
 `WhirHonestAdaptiveCompletion.bound` adds the joint sampling failure
@@ -9317,6 +9320,48 @@ the two layout conditions used by the completion proof. Passing these
 checks yields the same 2⁻¹²⁸ denominator term without a valid-padding
 hypothesis. This result concerns completion with the computed output.
 It does not bound the probability that the stopped verifier accepts.
+
+#### A combined honest-completion bound
+
+`WhirHonestCompletionTable.perEntry` and `perDigest` bound
+`WhirHonestQueryBounds.failure` by **2^-128**. The event includes
+failure to sample the package or to obtain a completed proof with four
+bounded nonces for the computed PBS output. This is a completeness
+estimate in the shared random oracle model. It makes no claim of
+128-bit soundness or acceptance by the capped or Rust verifier.
+
+Use the corresponding capacity check (`staticTest` or `dynamicTest`)
+and `WhirHonestCompletionTable.test`. The latter checks the same
+conditions as `eligible` with at least nine scalar trials and a bound
+of 2^47 on the honest history through the final nonce search.
+`exactTest` shows that this check is independent of the digest routing
+function and wiring. The probability statement applies to each fixed
+choice before sampling the world.
+
+Write J for the joint sampling command budget, B for the four-root
+budget, k for the gate dimension, F for scalar fuel and g for the fixed
+difficulty. `WhirHonestCompletionLimit.formula` gives the total
+history bound T. The 2^46 cutoff used for verifier soundness counts
+a different execution.
+
+```text
+T = J + B + 106517 + (2k + 20)(F + 3) + 4 × 267 × 2^g
+```
+
+Let C be the number of distinct reciprocal candidates, U the command
+bound through eta including the producer, D the number of distinct
+continuation profiles, and M = (2^64 - 2^32 + 1)^4. The proof bounds
+J × C by 2^127, both J and U by T, and D by four. At F ≥ 9, the scalar
+exhaustion probability L is at most 2^-183. Keeping M exact until the
+last inequality gives
+
+```text
+J × C / M + (J + U + D × T) × L + U / M + 15 / 2^133 ≤ 2^-128.
+```
+
+Rounding the reciprocal term alone to 2^-128 would leave no room for
+the other failure events. The proof combines all four terms before
+rounding and does not require independence.
 
 ### Checking the verifier selected by the transcript
 
