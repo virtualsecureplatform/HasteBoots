@@ -10054,6 +10054,37 @@ transition. Replaying an earlier read supplies no fresh randomness.
 Neither the paper's formula nor the external Lean theorem is assumed
 in the current bound.
 
+#### Which choices require an adaptive argument?
+
+Adaptive statement soundness lets the prover choose the statement after
+oracle queries. Fixing the PBS statement removes that choice. It still
+leaves the prover free to explore several continuations of a transcript.
+For example, with grinding enabled, [the WHIR prover](../pcs/src/whir.rs)
+appends a successful nonce in `grind_pow` before sampling coset indices.
+`verify_pow` checks the submitted nonce against the seed and difficulty.
+It does not require the first valid nonce. Two valid nonces therefore
+give two candidate prefixes even for the same statement. The honest
+prover need not explore both. A soundness proof must allow that choice.
+
+The distinction matters when choosing a proof technique. Repeating an
+identical oracle input returns the same answer. A state restoration game
+can give fresh verifier randomness at the same prefix.
+[Holmgren, Theorem 1.2](https://opencryptology.org/2019/1261) separates
+these guarantees for public-coin interactive proofs. This explains how
+a generic reduction can impose extra obligations. It does not establish
+a separation for HasteBoots.
+
+One alternative way to supply a round bound is
+[Block et al., Theorem 1.1](https://opencryptology.org/2023/1256).
+For a special-sound IOP it gives error at most
+`(k_i - 1) / |C_i|` in round i. Using this route would require proving
+that a tree of accepting continuations with the prescribed numbers of
+distinct challenges implies a true statement. A bound on a single
+completed transcript does not prove that property. Even with this
+tree argument, the shared-oracle implementation obligations above
+remain. The direct proof below instead counts fresh inputs. Honest
+nonce exhaustion is a separate completion event.
+
 #### Nonce search after adaptive state selection
 
 `WhirHonestNonceState.fresh` proves that the entire `collectState` program
