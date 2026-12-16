@@ -9664,6 +9664,72 @@ counts and the collector already satisfies the domain restrictions.
 This argument uses the shared-oracle machine proof and adds no generic
 Fiat–Shamir axiom. The earlier fixed-claim result follows below.
 
+#### Adaptive preparation that reads reserved inputs
+
+`WhirHonestBranchRisk` derives a family of guarded programs directly
+from a terminating `OracleProgram`. First append the configuration
+selection to the preparation. A branch now ends with the selected
+configuration, so differences in discarded output fields need not
+distinguish branches. At a reserved read or hash, consider the remaining
+program for each possible reply of the specified length. The width is
+the number of **distinct remaining programs**. Equality here is equality
+of Lean programs. Two different programs that happen to output the same
+configuration on one run can still count separately.
+
+Multiply the widths at reserved requests along the actual path to get
+`count`. Allowed requests have factor one. `WhirHonestBranchCode.factor`
+bounds the width by the size of any finite type through which the
+continuation factors. For example, using a digest solely to decide
+between two programs costs at most one bit. Keeping all 64 bytes can
+make the bound vacuous. Repeated requests can be charged more than once.
+
+`WhirHonestBranchReplay.exactReplay` constructs an index strictly below
+that product. A guarded program using the index recovers the selection
+on the same oracle. Its cost is exactly the number of allowed reads and
+hashes. The index supplies reserved replies and starts supply no data.
+This is a proof construction. The actual prover does not enumerate
+replies or skip any commands.
+
+Write F for completion within the primary history limit b with an
+incorrect registered claim, where the allowed preparation reads and
+hashes plus primary cost fit q. `includes` proves that F contains the
+previous failure event at the same budget. For q ≤ 2^128, `bounded` and
+`residual` give
+
+```text
+law (F ∩ {count ≤ M}) ≤ M * price pow18 q b n
+law F ≤ M * price pow18 q b n + law {count > M}.
+```
+
+For q = 19 * 2^42 and b * n ≤ 2^140, `bits` bounds the first expression
+by 2^-(81-d) when M = 2^d and d ≤ 81. No independence of the choices
+is assumed. The first bound is joint, so using it for all failures
+requires accounting for the tail.
+
+There is also a bound with **no tail event or preparation guard**.
+`WhirHonestTreeRisk.bound` gives
+
+```text
+law F ≤ size pre choose * price pow18 q b n.
+```
+
+`WhirHonestBranchTree.tree` computes the family size recursively on the
+projected program. A return has size one and a start preserves size.
+At an allowed request, take the maximum child size over all replies.
+The guarded program observes the reply and can reuse the same indices
+in different children. At a reserved request, sum child sizes over
+distinct remaining programs. The index selects both the child and its
+local index. For example, a chain of r reserved stop-or-continue tests
+with a single immediate return on each stop and one terminal return
+has size at most r + 1. Multiplying two choices at every visited test
+could instead charge 2^r on the longest path.
+
+The tree may include infeasible combinations of replies, so this size
+is an upper bound. The result does not promise a useful security level
+for every program. It still fixes the setup, dimensions, flag and
+digests and requires the primary and combined budgets. It does not
+extend the model to arbitrary Rust proof submissions.
+
 #### Adaptive PBS output bound for the outer rule
 
 Let `Q = commands l u + budget l + u.base.budget`. For any layout with
