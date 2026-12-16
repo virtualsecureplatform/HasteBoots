@@ -9234,6 +9234,52 @@ respectively. Passing both inequalities per design supplies the two
 placement proofs. This construction changes gate indices and does not
 certify an arbitrary pre-existing numbering.
 
+#### Checking a finite registry before collection
+
+`WhirHonestGateTable.Table` stores the encoded seeds in a finite table.
+A function of the initial digest selects an entry. The registry and
+producer use that same entry, so `WhirHonestQueryInputs.space` supplies
+the placement relation. Two checks replace the caller's proof for
+every possible digest.
+
+* `fixedWires` associates one wiring with each table entry. It checks
+  the actual schedule and hidden digit count of each entry. If every
+  entry is reachable, `exactTest` proves equivalence with checking
+  every digest. Unreachable entries are still checked.
+* `dynamicWires` permits the wiring to depend on the full digest,
+  even when two digests select the same seed. For PBS dimension n and
+  mask length d, there are at most d rotations. Each rotation has two
+  vectors of n digits, and the final key switch uses n more digits.
+  With H = 2nd + n, reserve 65H gates after the GKR gates and
+  4nd + n + d + 1 + 66H rows after the right mask slot. The check
+  depends only on these dimensions and the position of each seed.
+  A particular wiring with literals or skipped rotations may fit in
+  less space.
+
+`WhirHonestGateMaximum.attained` constructs a wiring that hides all
+digits and keeps all rotations. It attains both maxima simultaneously.
+For a route reaching every entry, `exactDynamic` proves the dimension
+test passes exactly when every possible digest-dependent wiring passes
+the original capacity check. This is a statement about the compiler's
+resource counts. It does not require the maximizing wiring to yield an
+accepting witness.
+
+`WhirHonestGateVerifier.perEntry` and `perDigest` cover both
+constructions. Failure returns rejection before the first oracle
+command. On success the outer rule uses the stopped verifier described
+below. The incorrect-output bound is 2^-81 for the outer rule and each
+of the two selectors. The missing-report bound is 2^-80 for the outer
+rule. These soundness bounds do not guarantee acceptance. The capacity
+check is local computation outside the oracle command count.
+
+The identity routing in `WhirHonestGateTable.reference` represents
+an arbitrary digest-indexed design. `referenceTest` proves the original
+condition is exact in this case, and `WhirHonestGateVerifier.original`
+proves equality of the outer programs when it holds. Enumerating all
+2^512 digests is impractical. The reference case establishes equivalence
+in Lean. Small tables require a design that routes to a small set of
+seeds. No Rust registry representation is assumed.
+
 `WhirHonestQueryOutput.preserved` proves that replacing the output with
 the canonical PBS evaluation preserves the multiplication gate list
 and the number of linear rows. This lets the honest producer reuse the
@@ -9253,6 +9299,24 @@ each representative once per side. If the joint sampling command
 budget times E is at most 2^127, `padded_completion` bounds the
 denominator failure term by 2⁻¹²⁸. Scalar sampling and continuation
 losses remain separate.
+
+For a finite seed table, `WhirHonestGateCover.tableCompletion` allows
+arbitrary padding. Let P be the sum of the numbers of padding positions
+on the BR and KS sides over all entries. The shared tables and empty
+row cost at most E candidates once. Padding adds at most P, even
+when the same row occurs repeatedly. The exact union of candidates
+over entries equals the digest union when every entry is reachable
+(`tight`). The upper bound E + P works for any route.
+
+After capacity validation, `eligible` checks the seed rows once per
+entry, the route check on the base case, positive attempts and fuel,
+difficulty 17 or 18, and the joint sampling command budget times
+(E + P) ≤ 2^127. It also checks that rows zero and three each have
+group width one. `isolation` proves these two widths are equivalent to
+the two layout conditions used by the completion proof. Passing these
+checks yields the same 2⁻¹²⁸ denominator term without a valid-padding
+hypothesis. This result concerns completion with the computed output.
+It does not bound the probability that the stopped verifier accepts.
 
 ### Checking the verifier selected by the transcript
 
