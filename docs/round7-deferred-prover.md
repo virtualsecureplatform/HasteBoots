@@ -12004,6 +12004,45 @@ other request fields also depend on preparation. For unrestricted
 selection among many designs the factor can make the bound vacuous.
 These are random-oracle results. They make no change to Rust.
 
+#### Charging only the excess probability on accepting logs
+
+For each reachable audit **q**, let **B(q)** be the probability that
+preparation selects it. This is **P(q,[])** by
+`WhirHonestStreamDensity.prior`. Choose a nonnegative threshold **k**.
+For each accepting log **t** of **q**, multiply the following two terms.
+
+- The positive part of **P(q,t) − k × B(q)**.
+- The probability of **t** when running **q** on a fresh oracle.
+
+Let **D(k)** be the sum over all such pairs.
+`WhirHonestStreamFilter.original` proves the following for the
+unchanged program with arbitrary finite public oracle preparation.
+
+| Event | Probability bound |
+| --- | --- |
+| Incorrect accepted PBS output | k × 2^-81 + D(k) |
+| Full statement violation | k × 2^-78 + D(k) |
+
+This can help when a few rare logs have large selection bias.
+The earlier F bound can be tighter when many accepting logs have
+small positive bias. Both bounds apply to the same experiment.
+
+A separate Lean variant, `checked`, keeps the result only when
+**P(q,t) ≤ k × B(q)** on its observed audit log. It makes the same
+oracle queries with identical replies (`sameLog`, `decision`).
+At **k = 1**, `unit` proves **2^-81** and **2^-78** for arbitrary
+preparation and routing. `selected` also bounds the joint probability
+of selecting a particular audit and failing by its selection
+probability times the corresponding rate. Thus for a positive-mass
+audit the rates hold conditional on selecting it, before conditioning
+on acceptance. The proof groups requests that run the same audit.
+
+The test uses the preparation program and routing rule. The finite
+sum in `WhirHonestStreamInfluence.formula` may require enumerating
+all preparation logs and comparing audit programs for equality.
+This is a mathematical test with no efficiency guarantee. It can
+reject honest runs, and it is absent from the Rust verifier.
+
 #### Separately installed package with unrestricted collection
 
 `WhirHonestStreamInstalled.registered` bounds the probability that the
