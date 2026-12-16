@@ -9321,6 +9321,35 @@ a fixed algorithm alone leaves its overall numerical bound open.
 The experiment includes the modeled producer and sampler. It does
 not yet characterize all proofs accepted by the Rust verifier.
 
+#### Applying adaptive Fiat–Shamir results
+
+The useful change of proof is to charge the first challenge that can
+rescue a false claim. For example, once a prover has committed to a
+sumcheck polynomial whose implied claim is false, count the challenge
+points where the discrepancy vanishes. The next polynomial may depend
+on that point. There is no need to enumerate all later polynomials.
+
+[WHIR §§5.1 and 5.2.1](https://eprint.iacr.org/2024/1586) give state
+functions for the proximity protocol. [Block et al., Theorem 3.15](https://eprint.iacr.org/2023/1071)
+give a classical adaptive bound of Q ε_rbr + 3(Q² + 1)/2^κ for their
+BCS transform. Here Q counts oracle queries, κ is the oracle output
+length in that transform and ε_rbr bounds escape at a round.
+The joint probability in `fixed_state` cannot supply ε_rbr. See also
+[Block and Tiwari, Appendix A.2](https://eprint.iacr.org/2024/1161).
+
+The [CslibFrontier Lean theorem](https://www.cslib.io/cslib-frontier/CslibFrontier/Crypto/Protocols/BCS/ROM/Soundness.html)
+formalizes a two-channel BCS game with its own concrete loss. Using it
+would require proving that the shared SHAKE stream, partial reads,
+Merkle queries and nonce retries implement that game with an explicit
+query budget. The existing `WhirMachinePrefixes.Checks` and
+`WhirCandidateLedger.Local` already express local obligations for the
+shared oracle. The next protocol-specific step is to give an invariant
+for the combined PBS, lookup and WHIR checks, prove that false acceptance
+requires leaving it, and count the fresh assignments that permit each
+transition. Replaying an earlier read supplies no fresh randomness.
+Neither the paper's formula nor the external Lean theorem is assumed
+in the current bound.
+
 #### Bounds for the Lean selector
 
 `WhirHonestQuerySelector.program` runs the producer and stage readers,
