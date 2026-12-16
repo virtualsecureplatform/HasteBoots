@@ -11780,6 +11780,43 @@ charges 73 + 42 = 115 single-path bounds, without an independence
 assumption. The fixed-layout bounds above still apply when the
 protocol fixes the grouping and order before queries.
 
+#### Selecting a checked design through earlier oracle queries
+
+`WhirHonestStreamRouting.routed` bounds incorrect output by **2^-81**
+when a preparation program queries the shared oracle and chooses one
+checked audit. The response may determine the public PBS claim, wiring,
+registry, recipe family, header function, layout, generator and verifier
+path. The capacity check still runs for the chosen design. The choice
+rule is fixed before querying. It cannot inspect both final audit
+outcomes and then choose which one to report under this bound.
+
+The common profile consists of the two lookup setups, transcript index,
+dimensions n, m and k, grinding mode, profile digest and context digest.
+The verifier budget can vary. For each accepted case the preflight
+check implies that its budget fits floor(2^140 / max(1,n)). The proof
+uses this common analysis window for the linear challenge and retains
+the actual case budget for counting commands.
+
+The extra preparation may touch at most 2^29 distinct input streams
+and must respect the existing nonce, coset and scalar query separation
+rules. `WhirHonestStreamDesign.fits` derives the remaining cost from
+the selected verifier’s acceptance, including the extra installed
+root pass where applicable. The total stays within 110,580,000,000,000.
+`WhirHonestStreamRouting.registered` bounds the event that an eligible
+run accepts with any incorrect registered PBS claim at its returned
+parent. Eligibility only examines the actual preparation path.
+The probability is unconditional over the original oracle.
+
+`WhirHonestStreamPrelude.output` discharges both preparation conditions
+for up to 2,048 four-root passes. Each pass can use all earlier replies
+to choose its grouping, context and rows, and the first root can select
+the remaining row data. Early stopping is allowed. Each pass costs
+at most 2^18 commands. This is a proof allowance for adaptive selection,
+with no extra passes required by the existing verifier.
+
+The result covers PBS outputs. The joint table measurements and full
+statement still use the separate bounds above.
+
 #### Separately installed package with unrestricted collection
 
 `WhirHonestStreamInstalled.registered` bounds the probability that the
