@@ -8882,7 +8882,9 @@ chains, with the same weights and observation log.
 For positive lift depth, `WhirHonestRecipeRisk.bound` covers failure
 on the event that the producer's first-attempt output preserves the
 registered prefix of each terminal matrix query. At depth zero these
-prefixes are empty. For other depths this check remains open.
+prefixes are empty. For other depths the fixed-query result needs
+this check. The construction below rebuilds the registered queries
+after production.
 
 The matched recipe can depend on the sampled world. The proof does
 not identify it with a preselected immutable recipe or establish that
@@ -9166,6 +9168,49 @@ fuel, retry, routing, seed row, source, candidate cover, claimed
 output and difficulty hypotheses above. The installed verifier can
 vary with the transcript. The estimate does not guarantee acceptance
 by a single immutable reader configuration across all worlds.
+
+### Rebuilding terminal queries at arbitrary lift depth
+
+At positive lift depth the registered coefficients depend on the
+sampled GKR point. `WhirHonestRequery.registered` writes the new
+prefix into each slot used by the terminal registration. Multiple
+representatives can share a slot because they need the same prefix.
+`preserved` leaves every other slot alone. Query lengths are unchanged,
+so the old width bound still holds. `same` proves that every source
+cell retains its row and lane address.
+
+`WhirHonestRetarget.program` preserves the checked lookup producer
+when both queries are updated. `WhirHonestQueryFixed.fixed` specializes
+the registry and PBS wiring to the selected auxiliary digest. It uses
+that digest's template space and wiring for all entries in the new
+instance. The original routing, encoded sources and seed row checks
+transfer. Gate isolation preserves the three commitments consumed
+by the producer. The new gate commitment is used for verification.
+
+The order of operations matters. `WhirHonestQuerySchedule.scheduled`
+first selects the original commitments and runs the producer with one
+attempt. It then samples the stage messages using the rebuilt queries.
+Both logs occur in the same bounded history of at most `J` observations.
+`WhirHonestQueryTape.exact_family` recovers the package and its reader
+configuration from this second log.
+
+`WhirHonestQuerySampling.bound` charges the same joint sampling
+failure bound as before. `WhirHonestQueryCompletion.bound` adds the
+scalar and continuation estimate above and bounds failure directly,
+without either reader agreement or terminal prefix compatibility.
+It applies at any registered lift depth with the auxiliary and gate
+isolation conditions. `single` supplies both conditions for standalone
+layouts. Both theorems use positive fuel and attempts, difficulty 17
+or 18, a common padding candidate cover, checked routing and seed
+rows, encoded sources, sufficient template space at each digest and
+the claimed output equation.
+
+Success includes a checked producer run for every positive retry
+limit, the sampled package and bounded nonces completing the installed
+proof. The result is about honest completion for a transcript-dependent
+installation. It does not establish that a preselected immutable query
+book has the sampled prefixes or that changing the verifier preserves
+soundness against a malicious prover.
 
 ### Isolating the response distribution for the whole run
 
