@@ -10083,10 +10083,9 @@ the accepted execution and transfers its sumcheck conclusions using
 at most `2^46` total commands, the bound is `2^-84` for 17 grinding
 bits and `2^-85` for 18.
 
-This is a joint probability. Applying it to every accepted run of
-the live PBS selector still requires proving coverage or bounding
-uncovered runs. The result concerns the WHIR chain. Adaptive PBS
-extraction also needs the other verifier checks.
+This reference-family result bounds a joint probability and leaves
+uncovered runs open. The collector-specific proof below removes
+that condition.
 
 ### Adaptive scalar checks without a reference family
 
@@ -10112,11 +10111,50 @@ q covers the joint history. `WhirHonestAdaptiveScalar.decoded`
 transfers this bound to a selected program with the same realized
 log, assuming decoded cache stability and ready prior scalar reads.
 
-This lemma does not yet change `WhirHonestParentBudget.state`.
-Using it there requires proving that collection leaves the relevant
-WHIR alpha and gamma keys unread and applying the lemma to the
-sumcheck checks. The existing coset separation condition alone does
-not establish scalar freshness.
+`WhirHonestNonceState.scalarFresh` proves that the full collector
+leaves the relevant WHIR alpha and gamma keys unread. The proof
+uses the leading protocol byte, the encoded count and a byte in the
+label. In particular, the deferred batch gamma label and the WHIR
+shift gamma label share the suffix `gamma v1`. Checking the byte
+at reverse index 43 distinguishes them. Lean checks the encoding
+against each scalar label used in the collector.
+
+`WhirHonestAdaptiveSumcheck.phase` carries the leading byte and
+the reconstructed state into the next round. The alpha bound uses
+at most two bad values per slot and the gamma bound uses at most
+107. `WhirHonestAdaptiveSafety.machine` combines four alpha phases
+and three gamma phases on the selected branch.
+
+### Adaptive WHIR chain and extraction evidence
+
+`WhirHonestAdaptiveChain.state` recovers the chain for every accepted
+execution outside one exceptional event. The selector may choose the
+public circuit and vectors, fuel and initialization program from the
+collected state. The profile, context, dimensions and evaluation
+geometry stay fixed. The total budget includes collection and the
+selected verifier. There is no bound on the number of selector outputs.
+
+`WhirHonestAdaptiveExtraction.state` also supplies
+`WhirForkPath.Evidence` on the joint program. It uses the cache
+frozen before the first read of the eta key for the source word
+and the final joint cache for the grouped opening. The existing
+cache recovery event supplies both guarantees at the same cost.
+
+`WhirHonestAdaptiveVerifier.state` specializes this proof to
+`collectState` followed by `WhirCausalVerifier.program`. The selection
+can vary the prelude, stage function, fuel and retry count. For each
+accepted result the theorem provides both `WhirForkPath.Evidence` and
+`WhirCausalVerifier.RoundReport` on that combined program. This
+specialization fixes the two lookup setups, index, dimensions,
+profile, context and choice of grinding schedule.
+
+The bound is `WhirRoundChain.price q g`, at most `2^-84` for
+17 grinding bits and `2^-85` for 18 when `q ≤ 2^46`. This bounds
+the joint event of acceptance and missing evidence or chain. It
+does not bound failure conditioned on acceptance. A full
+`WhirCausalVerifier.Report` still requires the other checks in
+`WhirLiftFreeze.machine`, including the gate, GKR and lift checks,
+on the selected branch.
 
 ### Remaining Rust correspondence
 
