@@ -9256,6 +9256,43 @@ losses remain separate.
 
 ### Checking the verifier selected by the transcript
 
+#### Which choices are adaptive?
+
+The [original paper](https://eprint.iacr.org/2025/261) describes
+interactive PIOPs, PCS compilation and Fiat–Shamir in Section 2.4 and
+Appendix B. Protocol C.1 gives an example of the ordering. The prover
+sends a sumcheck polynomial, the verifier draws a challenge, and the
+next polynomial depends on preceding challenges. In the original Rust
+batch blind rotation verifier,
+`snarks/src/fhe_batch_op/batch_blind_rotation.rs` appends the proof
+commitment and Hadamard statement before drawing the evaluation point.
+Later checks use the sumcheck subclaim and further challenges.
+The verifier algorithm is fixed while its inputs and query points vary.
+
+The experimental Protocol 13 verifier also follows a fixed algorithm.
+`verify_gkr_with_hash` in `snarks/src/packed_pbs/canonical/classical.rs`
+checks profile and hash-suite identifiers. `verify_deferred_gkr_inner`
+in `canonical.rs` derives stage claims from earlier verification steps.
+In the shared multi-root WHIR path, `pcs/src/whir.rs` absorbs the round
+root, draws an out-of-domain point, absorbs the evaluation, checks the
+nonce and draws query indices from the resulting transcript.
+
+The Lean honest construction additionally packages transcript-dependent
+data into a new `Fixed` value. `WhirHonestRequery.spec` rewrites selected
+terminal queries, `WhirHonestQueryFixed.fixed` specializes the registry
+and wiring, and `WhirHonestReaderFixed.fixed` configures readers from the
+recorded observations. A fixed Rust algorithm does not imply that one
+Lean `Case` describes all these executions. Conversely, arbitrary case
+selection grants choices beyond the documented Rust interface.
+
+The relevant proof obligation is to account for the paths allowed by
+the fixed verification rules, including a prover that tries different
+messages using the same oracle. The general selector bound below is
+one way to study that issue. Its unresolved numerical estimate alone
+does not establish a weakness in the original protocol.
+
+#### Bounds for the Lean selector
+
 `WhirHonestQuerySelector.program` runs the producer and stage readers,
 installs the selected package and recomputes the four commitments.
 For a layout satisfying `FirstOnly`, even a fallback keeps the original
