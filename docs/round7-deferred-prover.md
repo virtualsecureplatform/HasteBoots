@@ -9329,6 +9329,13 @@ sumcheck polynomial whose implied claim is false, count the challenge
 points where the discrepancy vanishes. The next polynomial may depend
 on that point. There is no need to enumerate all later polynomials.
 
+[Chiesa, Manohar and Spooner, Definitions 8.3–8.4](https://eprint.iacr.org/2019/834)
+make the distinction precise. For a false instance, the empty prefix has
+bit zero, every prover message preserves zero, and a completed zero
+transcript rejects. At each zero prefix before a verifier move, the
+chance of a transition to one must be bounded. This bit classifies a
+prefix for the analysis. It need not encode the verifier's full state.
+
 [WHIR §§5.1 and 5.2.1](https://eprint.iacr.org/2024/1586) give state
 functions for the proximity protocol. [Block et al., Theorem 3.15](https://eprint.iacr.org/2023/1071)
 give a classical adaptive bound of Q ε_rbr + 3(Q² + 1)/2^κ for their
@@ -9349,6 +9356,14 @@ requires leaving it, and count the fresh assignments that permit each
 transition. Replaying an earlier read supplies no fresh randomness.
 Neither the paper's formula nor the external Lean theorem is assumed
 in the current bound.
+
+One local separation result is `WhirHonestNonceScope.untouched`.
+For a program satisfying `Safe`, no recorded read or hash exposes a
+nonce trial input for any 32-byte seed. The proof compares the 51-byte
+trial format with longer requests and the distinct field receipt prefix.
+`draw` and `child` establish this for the scalar sampler and lookup
+child initialization. Applying the result to the whole state collector
+still requires checking the other calls, including commitment hashes.
 
 #### Bounds for the Lean selector
 
