@@ -11724,6 +11724,33 @@ installed assignments for every oracle, including failed sampling.
 Then `either` gives **2^-78** for the union of full statement violations
 and `outputs` gives **2^-81** for the union of incorrect acceptances.
 
+#### Choosing the auxiliary configuration after oracle queries
+
+`WhirHonestStreamAdvice` lets the verifier path and any valid
+`WhirOodBinding.Auxiliary` configuration be chosen after seeing the
+shared oracle. Each event asks whether **any** such choice fails on
+that oracle. The public input, recipes, registry placement, layout and
+header function stay fixed. For the capacity-checked output experiment,
+the checked design fixes the inputs and placement.
+
+| Choice of first generator | Incorrect checked output on either path | Full statement violation on either path |
+| --- | --- | --- |
+| Fixed before queries | 2^-80 (`outputAt`) | 2^-77 (`statementAt`) |
+| Chosen after queries | 2^-64 (`output`) | 2^-61 (`statement`) |
+
+The `programs` theorem proves that two configurations with equal
+`first.w` produce identical selection programs on each path. This
+holds even across different machine types, query budgets and grinding
+parameters. Thus a fixed generator preserves the previous two-path
+bounds without fixing the rest of the configuration.
+
+Every eligible generator x satisfies x^(2^16) = −1 by `first.half`.
+The polynomial X^(2^16) + 1 has at most 2^16 distinct roots in the
+field. Taking a union over these roots costs at most 16 bits in the
+bound. This accounts for choosing the generator after queries even
+when the choices are correlated with the oracle. The original
+fixed-generator guarantees remain available.
+
 #### Separately installed package with unrestricted collection
 
 `WhirHonestStreamInstalled.registered` bounds the probability that the
