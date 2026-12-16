@@ -10089,10 +10089,10 @@ the framed sequence.
 `WhirHonestQuerySelector.program` runs the producer and stage readers,
 installs the selected package and recomputes the four commitments.
 For every layout, `WhirHonestLayoutCost.bounded` shows that even a
-fallback keeps the original PBS claim and verifier budget. On a sampled
-run with `FirstOnly`, `actual` identifies the
-result with the writer's installation. Neither step assumes that the
-claimed output is correct.
+fallback keeps the original PBS claim and verifier budget. When the first
+group excludes the gate row, `WhirHonestStreamEarly.actual` identifies
+the result with the writer's installation for every sampling outcome.
+Neither step assumes that the claimed output is correct.
 
 `WhirHonestSelectedVerifier.audit` runs a selector and then the statement
 verifier on the same response function. For the query selector,
@@ -11519,6 +11519,42 @@ or multiplying a fixed-case error by the number of possible transcripts.
 The **2^-78** bound retains the long-collection allowance above because
 the joint report includes the original history. The separate installed
 package below has a different collector.
+
+#### Full statement for the separately installed package
+
+For the same fixed inputs and shared random oracle, let I(w) be the
+compiled assignment installed from the selected job. The installed
+collector recomputes the first group when it includes the gate row.
+`WhirHonestStreamInstalledLaw.installed` proves
+
+    Pr[w ∈ WhirStatement.violation(I(w))] ≤ 2^-78.
+
+This bound includes both table measurements. The `joint` theorem covers
+acceptance without the correct public output, the complete report or
+a valid result certifying every registered PBS claim at the returned
+parent. Each claim satisfies its output equation and the canonical
+trace relation. `WhirHonestStreamInstalledGate.checked` gives the same
+bound for the assignment returned by the capacity-checked audit.
+
+The proof works for every layout without assuming that I(w) equals
+C(w). Both collectors record the same job and stage tape before their
+last commitment passes. The extra root pass only increases the length,
+so the stage and fold checks for the shared job fit whenever the
+installed history fits. The proof accounts for the installed fallback,
+both measurements and cache checks on that history. As in the selector
+proof, a 2^-105 allowance covers long collections in the report window
+of 17 × 2^44 commands. The original verifier keeps its own budget.
+
+`WhirHonestStreamInstalledLaw.either` bounds the probability of at least
+one full statement violation across the two experiments by **2^-77**.
+They can use the same oracle. No independence assumption is needed.
+
+If the first group excludes the gate row (`Early`), the two collectors
+are identical. This permits multiplicity rows in that group.
+`WhirHonestStreamEarly.actual` proves equality of the selected and
+installed assignments for every oracle, including failed sampling.
+Then `either` gives **2^-78** for the union of full statement violations
+and `outputs` gives **5 / 2^83** for the union of incorrect acceptances.
 
 #### Separately installed package with unrestricted collection
 
