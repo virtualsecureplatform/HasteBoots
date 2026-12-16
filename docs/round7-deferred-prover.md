@@ -9291,6 +9291,36 @@ messages using the same oracle. The general selector bound below is
 one way to study that issue. Its unresolved numerical estimate alone
 does not establish a weakness in the original protocol.
 
+#### A fixed algorithm for the Lean experiment
+
+`WhirHonestQueryPhases.exact_schedule` reconstructs the producer's
+choice of job and the stage reader tape from four initial digests,
+the producer log and the stage log. Replay uses the responses already
+recorded. `WhirHonestQueryState.exact_state` adds four pairs of tree
+descriptors and commitment digests. The state contains no verifier
+function, registry, wiring or response function supplied by a caller.
+The fixed inputs still include the recipes and the rule for generating
+proof fields.
+
+`WhirHonestQueryRule.verifier` checks the original degree, routing and
+size guard before making any request. It retains the original machines,
+table inputs, context and limits. On a passing guard, `checked` proves
+that the entire ordered observation list and acceptance decision agree
+with the earlier selector and verifier. On a failing guard the new
+algorithm rejects immediately. `WhirHonestRuleRisk.same` identifies the
+two false-acceptance events on every response function, even on failed
+producer and sampler paths.
+
+For any state t fixed before oracle sampling, `fixed_state` bounds the
+probability of **both** reaching t and accepting an incorrect result by
+2⁻⁸⁰. This is a joint probability. It gives no such conditional bound
+given t. For a predetermined finite set of states, `shortlist` charges
+the number of states times 2⁻⁸⁰. The live algorithm can reach many
+states. The event equality explains why rewriting this experiment as
+a fixed algorithm alone leaves its overall numerical bound open.
+The experiment includes the modeled producer and sampler. It does
+not yet characterize all proofs accepted by the Rust verifier.
+
 #### Bounds for the Lean selector
 
 `WhirHonestQuerySelector.program` runs the producer and stage readers,
