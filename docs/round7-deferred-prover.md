@@ -11325,8 +11325,8 @@ The following refinements give **2^-81**.
   gives 2^-81 for failure together with either the dimension test or the
   observed length test above.
 
-The separate joint table report and installed-package results below
-retain their own replay accounting.
+The joint table report retains its own replay accounting. The installed
+package has a separate stream replay proof below.
 
 #### Incorrect outputs without a caller-supplied size bound
 
@@ -11486,6 +11486,29 @@ report specifically within 2^46 calls, use the shorter-window bounds
 above.
 
 #### Separately installed package with unrestricted collection
+
+`WhirHonestStreamInstalled.registered` bounds the probability that the
+installed package accepts without certifying every registered PBS claim
+at its returned parent by **5 / 2^83**. The proof reconstructs the
+installed assignment on the same oracle using `exactState`. It works
+even when that assignment differs from the transcript selector's choice.
+The public output bound follows from registration of the input claim.
+
+The extra parent-root pass costs E ≤ 2^16 commands. The stream bound
+2R + 14 + 2N + E + B still fits 101 × 2^40 on acceptance. This covers
+all sampler retries. Either B × n ≤ 2^135 or rL + rR ≤ 6,597,069,455,593
+suffices for **2^-81** (`smaller` and `tighter`). In the second case
+the full command bound fits 19 × 2^42 even at B = 2^46.
+
+`WhirHonestStreamSelection.installedOutput` and `selectorOutput`
+give **5 / 2^83** each after the capacity check. On a shared oracle,
+`either` bounds the probability that at least one of these two checks
+accepts a wrong public output by **5 / 2^82**. This union bound requires
+no independence. For either unguarded audit, `integer` translates a
+bound a / 2^b into the exact test count × 2^b ≤ a × 256^width for
+its flagged logs.
+
+The earlier retry-cutoff estimates remain available for comparison.
 
 `WhirHonestWideInstalled.output` bounds the probability of incorrect
 acceptance for the separately installed package by **2^-79**. It
