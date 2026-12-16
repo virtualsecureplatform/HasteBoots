@@ -10088,6 +10088,36 @@ the live PBS selector still requires proving coverage or bounding
 uncovered runs. The result concerns the WHIR chain. Adaptive PBS
 extraction also needs the other verifier checks.
 
+### Adaptive scalar checks without a reference family
+
+Theorem 3.15 of [Block et al.](https://eprint.iacr.org/2023/1071)
+gives adaptive security for the BCS transformation. Theorems 31.2.1
+and 25.2.1 of [Chiesa and Yogev](https://snargsbook.org/) separate
+the round-by-round argument from the compiler analysis. The useful
+idea here is to count opportunities to sample a fresh challenge.
+Applying the full compiler theorem would require matching its
+statement encoding, oracle queries and commitment scheme.
+
+`WhirHonestAdaptiveScalar.charge` proves a local version directly in
+the shared-oracle model. Preparation can select the number of prior
+scalars, their requests and the predicate on the next scalar. The
+proof stops preparation before its first read of the target key. On
+paths where preparation finishes within the budget and leaves that
+key unread, the stopped result equals the actual selection. The
+fallback on other paths only makes the observation total.
+
+For one tag and at most E bad values per observation, the bound is
+`WhirPriorScalars.rate q E` across all selections. The command budget
+q covers the joint history. `WhirHonestAdaptiveScalar.decoded`
+transfers this bound to a selected program with the same realized
+log, assuming decoded cache stability and ready prior scalar reads.
+
+This lemma does not yet change `WhirHonestParentBudget.state`.
+Using it there requires proving that collection leaves the relevant
+WHIR alpha and gamma keys unread and applying the lemma to the
+sumcheck checks. The existing coset separation condition alone does
+not establish scalar freshness.
+
 ### Remaining Rust correspondence
 
 The script checks the enclosing call sites and closure bodies textually.
