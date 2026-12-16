@@ -9635,6 +9635,26 @@ attempts or fewer cannot pass even at the minimum nonce cost.
 either case. These are proof budgets. Rust's search and verifier
 behavior are unchanged.
 
+#### Choosing one budget across digest-dependent recipes
+
+`WhirHonestMeteredDecision.completion` accepts an arbitrary design.
+It needs the capacity, routing, seed-row, attempt, difficulty and
+layout checks. For each possible digest, at least one of the 128-
+or 267-batch scores must pass for that digest's candidate count.
+The caller need not supply a finite route table, an upper bound on
+the candidate count or one budget known to work for every digest.
+
+The digest space is finite. Choose a digest with the largest
+candidate count. Whichever score passes there also passes at
+every smaller count (`smaller`). That fixes the budget for the
+whole proof before the oracle is sampled. No probability is
+conditioned on the returned digest.
+
+For a finite representation, `exactTest` proves equivalence with
+`WhirHonestReachedTable.ready`. `invariant` preserves the result when
+two representations describe the same design. `projected` does the
+same for a byte projection and the image of its routing function.
+
 ### Checking the verifier selected by the transcript
 
 #### Which choices are adaptive?
