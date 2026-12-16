@@ -10431,6 +10431,22 @@ tests. For standalone rows, `WhirHonestScalarRelease.standalone` proves
 the event bound directly. The first commitment contains only the
 auxiliary row, so the layout supplies `FirstOnly`.
 
+With at least eight candidate words per quartic challenge,
+`WhirHonestScalarRelease.eight` bounds the same event by **2^-80**
+including sampling exhaustion. `standaloneEight` specializes the result
+to standalone rows. Both use the same limits on Q and Q times n.
+
+The sampler needs four accepted coefficients from a shared budget.
+Each candidate is rejected with probability at most 2^-32. Failure
+with eight words requires at least five rejections. The recursion in
+`WhirHonestScalarTail.tail` bounds the loss by
+`2^8 * (2^-32)^5 = 2^-152`. Monotonicity extends this to larger
+budgets. The collector uses at most Q commands, so its contribution
+is at most 2^-106. `WhirHonestScalarAllowance.price` adds this term
+before rounding the other costs to the final bound. Eight words
+are sufficient for this analysis. The proof does not impose a retry
+limit on the native sampler.
+
 The choice of job can depend on earlier oracle answers. At the first
 read of a fresh challenge key, `WhirHonestScalarCut.recovered` recovers
 that choice by replaying the collector on the preceding observations.
