@@ -9547,6 +9547,47 @@ completion failure bound. The exact candidate count can cost more
 to compute than the earlier size estimate. These Lean results do
 not assume a particular Rust registry implementation.
 
+#### Charging scalar exhaustion across all profiles
+
+`WhirHonestProfileTable.ready` keeps the reachable capacity, routing,
+seed, attempt, difficulty and layout checks. It needs no list or count
+of continuation profiles. For the computed PBS output, `reliable` gives
+an honest completion failure probability of at most **2^-128** for
+each fixed auxiliary configuration of the checked difficulty.
+
+At a first read, the history fixes the requested oracle input. Even if
+two different triples of profile, tag and transcript encode that same
+input, the scalar sampler reads the same words starting at the same
+offset. It exhausts its fuel in exactly the same worlds
+(`WhirHonestProfileSearch.sameStream`). Thus one representative of
+the input suffices to bound the conditional failure probability by L.
+`search` charges the first observation of each stream across all
+profiles, including profiles chosen using earlier replies. It needs
+neither injectivity of the encoding nor independence between rounds.
+
+With the notation of the combined bound above, the estimate is now
+
+    J × E / M + (J + U + T) × L + U / M + 15 / 2^133.
+
+The continuation term decreases from D × T × L to T × L. For four
+distinct profiles this saves three quarters of that term. The nonce
+and reciprocal estimates are unchanged. `WhirHonestProfileEstimate.cells`
+also supports the lookup cell bound for arbitrary digest-indexed
+families. The integer comparison uses the existing `fits` function
+with its final argument set to one, even when all profiles differ.
+
+`WhirHonestProfileTable.previous` proves that every passing reachable
+test still passes. As an arithmetic example, `strictGain` checks
+F = 9, J = 2^55, E = 1, U = J + 2^20 and T = J + 2^30. The new score
+passes and the four-profile score fails. This example concerns only
+the integer comparison.
+
+`WhirHonestProfileDecision.exactTest` equates the finite test with
+checking the actual design for every digest. `invariant` and
+`projected` preserve the result across equivalent representations.
+The bound concerns honest proof construction. It leaves verifier
+soundness and Rust execution unchanged.
+
 ### Checking the verifier selected by the transcript
 
 #### Which choices are adaptive?
