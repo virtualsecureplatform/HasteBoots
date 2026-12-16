@@ -9443,6 +9443,38 @@ values. It still requires the seed row, routing, attempt, layout,
 difficulty, fuel and combined cost checks. The event is failure to
 construct the honest proof for the computed output.
 
+#### Seed equations that read gates
+
+`WhirHonestStableRows.test` allows a seed equation to read a gate
+when the equation evaluates to zero on the seed's auxiliary and gate
+memory and every gate it reads survives installation. Coordinate j
+reads gate slot ⌊j/4⌋. The slot must be at or above the end of the
+GKR allocation and absent from the PBS compiler's multiplication
+list. Computing the honest output preserves that list. Changing the
+terminal queries preserves the relevant allocation and seed.
+
+For example, the Lean check in `WhirHonestStableTable` uses coordinate
+8, which reads slot 2. With the first free slot at 1, patching slot 1
+passes. Patching slot 2 fails even if its replacement happens to
+give the same value. The check is sufficient and conservative.
+The seed equations themselves still need checking because a template
+can contain an arbitrary inconsistent equation.
+
+For a finite registry, `WhirHonestStableTable.perEntry` checks each
+entry once using the actual number of gates for its wiring.
+`perDigest` reserves the worst-case gate count for every entry.
+Both require each read to lie beyond the reserved interval.
+`previous` proves that the earlier maximum-based test implies the
+new test. For arbitrary digest-indexed families,
+`WhirHonestStableEstimate.cells` uses the lookup cell bound with
+the gate list for each digest.
+
+The combined score already forces at least nine scalar attempts at
+difficulty 17 or 18. The new calibrated theorems therefore omit the
+separate positive fuel hypothesis. They retain the **2^-128** bound
+on honest completion failure. This change concerns the prover's
+ability to finish and leaves the verifier's soundness bound unchanged.
+
 ### Checking the verifier selected by the transcript
 
 #### Which choices are adaptive?
