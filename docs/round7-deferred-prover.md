@@ -11914,6 +11914,54 @@ number of oracle commands on the relabeled oracle. It requires no
 overlap monitor or enumeration of audit logs at runtime. The proof
 does not verify tag sampling, native hashing cost or Rust integration.
 
+#### Deterministic separation with one extra byte
+
+`WhirHonestStreamSeparated` removes the sampled tag and collision
+allowance in a variant with two fixed encodings on the same oracle.
+The preparation is an arbitrary finite oracle program. Its result
+selects one checked audit, including the profile, public claim,
+recipes, header function, layout, auxiliary data and verifier path.
+
+| Query input | External oracle input |
+| --- | --- |
+| Any preparation input x | FF followed by x |
+| Audit input x starting with FE or FF | FE followed by x |
+| Any other audit input, including the empty input | x |
+
+FE and FF are hexadecimal bytes. Apply the encoding to the input
+of every hash and stream operation, including stream starts. Leave
+offsets and lengths alone. The logical transcript still uses the
+original names. Both encodings are injective and their images are
+disjoint. The `execution` and `commands` theorems preserve the result,
+log up to relabeling and command count on the corresponding oracle.
+Each input grows by at most one byte. This says nothing about the
+wall-clock cost of hashing at a block boundary.
+
+`WhirHonestStreamSplit.independent` factors the joint probability
+of a preparation log and an audit log into their individual masses.
+The `adaptive` theorem sums over possible preparation logs and applies
+the bound for the audit selected by each log. There is no factor for
+the number of designs and no common profile or preparation query cap.
+
+- `WhirHonestStreamSeparated.output` bounds incorrect accepted PBS
+  output by **2^-81**.
+- `WhirHonestStreamSeparated.statement` bounds returning an assignment
+  without a full certificate by **2^-78**. The certificate uses the
+  encoded statement verifier and its actual returned parent, wire
+  and output. It includes both lookup measurements, the circuit
+  equations and canonical traces for all registered claims.
+
+The routing function is fixed before preparation. Its only input is
+the preparation result. The proof does not cover extra access to the
+audit domain by the caller before selection. Domain labels alone
+cannot enforce this restriction on a public hash function.
+
+`compatible` compares two executions with the **same encoded
+preparation**. If the ordinary selected audit never uses either
+reserved leading byte, adding the audit encoding preserves the
+entire result and log on that oracle. Preparation replies may change
+relative to an untagged run. No Rust protocol change is included.
+
 #### Separately installed package with unrestricted collection
 
 `WhirHonestStreamInstalled.registered` bounds the probability that the
