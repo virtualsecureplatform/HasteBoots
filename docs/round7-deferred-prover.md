@@ -10361,10 +10361,38 @@ Under `FirstOnly`, positive group counts and base preflight,
 `WhirHonestMainRelease.selected` bounds the joint exceptional event
 plus twice `WhirProbeRound.total q` by `2^-80`, where q is the base
 budget. This reserves space for the adaptive alpha and gamma checks.
-Proving those checks for the selected readers and establishing wire
-cache binding on the accepted run remain necessary for the stronger
-table measurement result. The public output bound above is independent
-of these steps.
+
+#### Transferring the table checks across the collector
+
+The raw verifier checks words and masks in the primary log. The joint
+log also contains the collector's earlier queries. Those queries can
+add internal Merkle nodes, even though their inputs are disjoint from
+the LiftWHIR column and binding inputs. A path that used to stop at
+a missing child might therefore continue in the larger cache.
+
+`WhirHonestWireForest` proves that such a path still returns the
+fallback value. Both children of each added node belong to the
+collector forest or are zero. With distinct digest outputs and no
+output equal to zero, the path cannot leave this set and reach a
+column value. `WhirHonestWireCollector.clean` checks the collector
+trace, including failed attempts, given the two initial header bytes.
+`WhirHonestWireReady.framed` recovers these bytes from the installed
+packets when stage sampling succeeds and the selected root matches.
+
+`WhirHonestWireRelease.atState` derives wire binding from raw acceptance
+and a completed joint history with the same result and the collector
+prefix followed by the primary log. `WhirHonestWireBudget.selected`
+adds positive sampling fuel to the layout, group and preflight
+conditions above. The collision and zero-output loss fits inside
+the existing reserve. Including stage exhaustion gives a bound of
+`2^-80 + commands l u * WhirHonestScalarLoss.loss u.base.fuel`
+with both round allowances still reserved.
+
+The stronger table measurement result still needs the adaptive alpha
+and gamma checks for the selected readers and the connection to an
+accepted outer run at the combined query budget. Completion at that
+larger budget alone does not give completion at the base budget.
+The public output bound above is independent of these steps.
 
 ### Remaining Rust correspondence
 
