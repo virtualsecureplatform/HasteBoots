@@ -10320,8 +10320,31 @@ address identities with the same extracted memory, given the accepted
 log, extraction and stage guarantees, cache binding and main opening
 soundness. `WhirHonestMainPrice.price` charges the VEIL, point
 uniqueness, collision and timing events uniformly for packages with
-the same tail offsets. The adaptive main query schedule and round
-checks still need bounds for a full table measurement guarantee.
+the same tail offsets.
+
+#### Main opening queries after state selection
+
+`WhirHonestMainTrial.uniform` replays the collector and the observed
+machine prefix on one oracle. It counts a trial at the first access
+to its challenge. A seed must come from a transcript whose input
+starts with byte zero. This distinguishes the coset request from
+field receipts in the collector. Cache dependence must be determined
+by roots recoverable before the probe.
+
+`WhirHonestMainSelection.left` and `right` prove that changing the job
+preserves the tail offsets. Thus the four rounds in
+`WhirHonestMainSchedule.all` can use the same root locations for every
+job. `WhirHonestMainSelection.both` instantiates the separation proof
+for `collectState` and bounds both framed schedules together by
+`WhirProbeSchedule.price q + WhirProbeSchedule.price q`. The reader
+pair and machine are fixed in this theorem. The selected queries can
+depend on the collector output. The bound has no factor for the
+number of possible jobs.
+
+The stronger table measurement claim still needs to carry seed
+framing through the accepted opening traces, bound the adaptive
+alpha and gamma checks, and combine these results with wire recovery.
+These obligations do not enter the public output bound above.
 
 ### Remaining Rust correspondence
 
