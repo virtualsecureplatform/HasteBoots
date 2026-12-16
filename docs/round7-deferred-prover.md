@@ -10876,6 +10876,50 @@ separate 2^-128 honest completion certificate still needs at least
 nine trials. The sampler and verifier execute with their original
 configured limits.
 
+#### Incorrect outputs without a caller-supplied size bound
+
+`WhirHonestWideOutput.output` bounds the probability that the original
+outer verifier accepts an incorrect PBS output by **2^-79**. This
+theorem applies to every fixed input, recipe family with the required
+registry placement, auxiliary configuration, layout and header function
+in the Lean model. It requires no additional hypothesis on dimensions,
+sampler fuel or observed log length. The probability is over the shared
+random oracle. It includes acceptance in the event.
+
+The proof uses three facts about an accepting run.
+
+1. Preflight checks B ≤ 2^46 and B × n ≤ 2^140, where n is the circuit
+   dimension used by the linear challenge test.
+2. Each lookup setup has 32,264 usable memory cells. Deduplication
+   cannot increase the number of repetitions. The mask and slot
+   allocations then bound the lookup contribution to N by 8,065
+   per setup. In all, N ≤ rL + rR + 16,144.
+3. Each successful stage coefficient needs a start and at least four
+   candidate reads. Each stage replay is a sublist of the accepted
+   primary log. Hence 5rL ≤ B and 5rR ≤ B. The two sublists can overlap,
+   so the proof bounds their lengths separately.
+
+Together these give M(min(F, 8)) + B ≤ 11 × 2^45 for every layout.
+The overrun term at this cap is at most 2^-105. The proof includes it
+before rounding the combined error. This cap is used for analysis only.
+
+For a tighter result, `WhirHonestWideDimensions.output` retains the
+**2^-81** bound when M(min(F, 8)) + B ≤ 19 × 2^42 on passing preflight.
+This gives collection room even at B = 2^46.
+`WhirHonestWideLookup.output` proves the same result whenever
+rL + rR ≤ 1,199,467,166,493, for all permitted lookup setups and
+layouts. The earlier 2^-80 missing-report result continues to use
+the size check in `WhirHonestShortRelease`.
+
+`WhirHonestWideRelease.output` also gives a size-dependent bound.
+For each positive k, it uses the joint command count M(min(F, k)) + B,
+keeps B for the linear challenge window and adds the collection tail
+only if F > k. Since every k bounds the same event, the infimum of
+these bounds is valid. The proof charges cache stability and digest
+collisions once for reconstruction and all four fold checks. It keeps
+the adaptive query, out-of-domain and sumcheck terms separate until
+the final calculation.
+
 ### Remaining Rust correspondence
 
 The script checks the enclosing call sites and closure bodies textually.
