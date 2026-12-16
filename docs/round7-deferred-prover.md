@@ -11895,6 +11895,11 @@ root-dependent alternatives (`binary`, **2^-80**).
 
 #### Remaining lookup measurement probability
 
+For adaptive four-root passes with fixed table, advice and layout,
+[the shared-history proof](#adaptive-headers-and-collector-choice-after-four-root-passes)
+covers both measurements directly. The discussion below also applies
+to broader preparation programs.
+
 `WhirHonestStreamMeasurements.meaning` isolates the remaining event.
 An accepted assignment has a witness for all four checks above, yet
 no single witness satisfies those checks and both table measurements.
@@ -12305,6 +12310,32 @@ requests differ at unused digests. It can still be vacuous if many
 groups or many alternatives at one digest are possible. In particular,
 it does not give a uniform small constant for arbitrary public
 preparation.
+
+#### Adaptive headers and collector choice after four-root passes
+
+Fix the checked table, advice and layout before preparation.
+`WhirHonestStreamFrontPrelude.statement` bounds the full statement
+loss of the routed verifier by **2⁻⁷⁸**. Preparation may run up to
+2²⁴ four-root passes on the same oracle. Each pass can depend on the
+earlier roots. The result can select both the header function and
+whether to use the installed collector. The header function itself
+receives the final four roots. There is no factor for the number of
+possible headers or for choosing between the two collectors.
+
+`WhirHonestStreamFrontPrelude.certificate` gives one exceptional set
+of that mass or less. Outside it, each accepted assignment has a
+certificate covering the terminal, gate, GKR and both lookup checks
+on a single memory witness. The proof records the preparation result
+alongside the collector state and transfers the certificate back to
+the original routed program.
+
+For other preparation programs, `WhirHonestStreamFrontRouting.bounded`
+requires the early query restrictions, clean tree histories and at
+most 2⁴² preparation commands per run. Each four-root pass costs at
+most 2¹⁸ commands and satisfies both history conditions by construction.
+The long collector tail is included in the bound. If preparation
+also chooses the table, advice or layout, the earlier counting bound
+still applies and can be vacuous.
 
 #### Separately installed package with unrestricted collection
 
