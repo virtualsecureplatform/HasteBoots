@@ -9865,6 +9865,47 @@ not satisfy the sampling theorem's selection condition. The 51-draw
 terminal variant and the four-round candidate budget above do not
 change the schedule covered by `WhirRoundLinked.current`.
 
+#### Counting distinct coset requests in the machine log
+
+`WhirRoundLinked.ranked` refines this same exception for the four
+auxiliary openings. The received words come from the Merkle cache.
+They can be arbitrary. The proof uses the authenticated folded values
+in `WhirRoundBinding.checked`, then recovers the source from sufficiently
+many passing blocks. It does not assume that one passing fold implies
+equality of every lane in the block.
+
+For each t in 106, 78, 47 and 34, count the distinct exposed inputs
+ending in the complete framed coset request for 8t bytes. Any nonempty
+read or hash counts, including a probe outside the requested interval.
+Starts and repeated accesses cost no additional entry. The suffix test
+can count unrelated inputs, which is conservative.
+
+`WhirHonestQueryRank.locate` orders those inputs by first exposure.
+Immediately before each such exposure the machine has a replayable
+history. `WhirHonestStoppedQuery.charge` adds the probabilities of
+disjoint histories at that rank. `WhirHonestStoppedRecovery.sampled`
+also pays for cache collisions and changes that could affect the
+committed word. The four-round proof therefore charges the sampling
+and cache term once per distinct matching input. The scalar and
+source reconstruction terms retain the full command budget.
+
+With the checked final generator and at most 2⁴⁶ commands,
+`WhirHonestRankedBudget` proves the following joint probabilities.
+
+| Maximum distinct inputs per request count | Probability of meeting the maximum and failing linked recovery |
+| --- | --- |
+| 1 | ≤ 2⁻¹¹³ |
+| 2³³ | ≤ 2⁻⁸⁰ |
+
+These bounds include prequeries and arbitrary ordering. Conditioning on
+the count event would require accounting for its probability. For at
+most 2³³ commands, `limited` derives the second bound outright because
+each distinct input costs at least one command. No restriction on
+distinct inputs is imposed by the implementation. For larger machines
+the earlier unrestricted bound still applies. The three intermediate
+target rules and the agreement conditions above remain part of this
+generic theorem.
+
 ### Cross-round consistency on the accepting machine
 
 `WhirRoundChain.accepted` derives target selection and agreement
