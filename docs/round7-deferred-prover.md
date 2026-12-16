@@ -11276,6 +11276,58 @@ separate 2^-128 honest completion certificate still needs at least
 nine trials. The sampler and verifier execute with their original
 configured limits.
 
+#### One replay read per collector stream
+
+For the original outer verifier, `WhirHonestStreamClaims.registered`
+bounds the probability of acceptance without a certificate for every
+PBS claim registered at the returned parent by **5 / 2^83**. The public
+output is one of those claims (`included` and `output`). The probability
+is over the shared random oracle for fixed input, recipes, registry
+placement, auxiliary configuration, layout and header function.
+The verifier's own checks suffice for the size bounds. This improves
+the earlier 3 / 2^81 bound for the public output by a factor of 2.4.
+
+The collector may choose its next input using earlier replies.
+`WhirHonestStreamCache.exactReplay` proves that a guarded preparation
+returns the same answer in every oracle world when replay reads one
+prefix per distinct stream on demand. The prefix length covers the
+largest endpoint in any realizable log, including 64 bytes for a digest.
+Later reads use slices of the cached bytes. The replay respects the
+reserved inputs. Its own query log can differ from the original log.
+The prefix may be very large, so the saving concerns oracle commands
+in the proof and implies no reduction in bytes or Rust running time.
+
+A scalar uses at most two stream keys, one for all candidate reads and
+one for the receipt. This holds for every fuel setting. With R the
+four-root budget and N the scalar request bound, the collector costs
+at most 2R + 14 + 2N commands (`WhirHonestStreamHistory`). On acceptance
+the existing checks give
+
+    R ≤ 2^18,    N ≤ rL + rR + 16,144,
+    7rL ≤ P,     7rR ≤ P,     P ≤ B ≤ 2^46,     B × n ≤ 2^140,
+
+where P counts primary observations and B is the primary budget.
+Consequently 2R + 14 + 2N + B ≤ 101 × 2^40. The single configuration
+selected from the replayed state covers every primary completion
+(`WhirHonestStreamReplay.empty`). The omitted completion event is empty
+even for a long rejection-sampling run. The remaining error comes from
+the primary soundness bound.
+
+The following refinements give **2^-81**.
+
+* `WhirHonestStreamClaims.smaller` suffices if B × n ≤ 2^135.
+* `WhirHonestStreamMeasured.configured` suffices if B ≤ 53,176,380,189,155.
+  With only the observed P below or equal to that threshold, `short`
+  bounds the joint probability of failure and a short run. Conditioning
+  on a short run would require accounting for its probability.
+* `WhirHonestStreamGate.joint` and `output` lift the full 5 / 2^83
+  guarantee through readiness and capacity checks. Its `window` theorem
+  gives 2^-81 for failure together with either the dimension test or the
+  observed length test above.
+
+The separate joint table report and installed-package results below
+retain their own replay accounting.
+
 #### Incorrect outputs without a caller-supplied size bound
 
 `WhirHonestWideOutput.output` bounds the probability that the original
@@ -11429,7 +11481,7 @@ The proof counts failures as follows.
    The accepted stage bounds and the retry estimate cover this term
    even when collection and verification use the same oracle.
 
-For output alone, the stronger **3 × 2^-81** result still applies. For a
+For output alone, stream replay gives **5 / 2^83**. For a
 report specifically within 2^46 calls, use the shorter-window bounds
 above.
 
