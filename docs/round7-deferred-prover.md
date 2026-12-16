@@ -9383,10 +9383,50 @@ between 17 and 18 bits. The failure probability is the sum of the two
 miss probabilities weighted by the actual selection probabilities,
 with a separate fixed cap for each difficulty.
 
-This experiment starts the seed request immediately after collection.
-Any intervening verifier calls need their own separation proof. The
-result does not establish freshness of later coset queries or bound
-false acceptance by an arbitrary prover that prequeries nonce inputs.
+The exhaustion identity above starts the seed request immediately after
+collection. The following coset result also allows intermediate calls.
+
+#### Coset queries after adaptive preparation
+
+`WhirHonestCosetFrame` checks two bytes of the actual encoded inputs.
+The initial protocol frame starts with zero, unlike the Merkle inputs
+and field receipts. The final byte of the label “WHIR coset queries v1”
+is 17 bytes from the end of the request, before two eight-byte integers.
+At that offset the scalar, child seed and checkpoint inputs all differ.
+`WhirHonestNonceState.domains` checks the complete state collector.
+
+`WhirHonestCosetSteps` then allows the collected state to select a
+protocol, a profile and a sequence of framed appends, byte challenges
+and checkpoints starting from `NativeTranscript.new`. The sequence can
+branch on the responses. Its reads are shorter than the later coset
+request. The state, resulting transcript and seed can select both the
+difficulty and the search limit. `WhirHonestCosetSearch.history`
+includes the seed request and every nonce trial up to the first winner
+or exhaustion. None exposes the coset input.
+
+`WhirHonestCosetLaw.uniform` gives the exact uniform distribution with
+replacement for t draws of at most 64 bits each, jointly with any
+selection on the returned state, transcript, seed and optional nonce.
+To analyze successful mining, require a present nonce in that selection.
+`agreement` allows the set of agreeing positions to depend on the
+entire log before sampling. If its density is at most a on retained
+paths, the probability of retaining the path and hitting the set on
+every draw is at most the retention probability times aᵗ.
+
+`WhirHonestCosetCollision.collision` discharges the density bound for
+two distinct polynomials of degree below k on distinct evaluation
+points. The pair and the points can depend on the entire preceding log.
+For L positive lanes per coset and a bijective layout, at most
+⌊(k − 1)/L⌋ complete cosets agree. With M cosets, the probability of
+retention and agreement at every sorted, deduplicated query is at most
+
+    Pr[retention] × (⌊(k − 1)/L⌋ / M)ᵗ.
+
+This covers one coset vector. Applying it to false acceptance still
+requires showing which comparisons are fixed before the queries.
+An arbitrary received word need not be a low-degree polynomial.
+The intervening steps exclude arbitrary hash probes and reads outside
+the framed sequence.
 
 #### Bounds for the Lean selector
 
