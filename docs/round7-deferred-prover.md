@@ -12203,6 +12203,61 @@ selected request. Large numbers of possible tables or header values
 can still make the general bound vacuous. No Rust changes or extra
 oracle calls are required.
 
+#### Adaptive choice of the seed and wiring
+
+Fix the case, claim, auxiliary memory and two encoded reader banks.
+A ready table supplies a seed and wiring at each digest, together
+with the existing capacity check. `WhirHonestStreamEntries.recover`
+reconstructs any ready table from these components.
+
+Only one entry is used. Row zero gives digest d before the table
+determines the other rows. Two tables agreeing at d produce the
+same four initial roots and producer task on that oracle world.
+`WhirHonestStreamSnapshot.same` covers a successful draw, a failed
+draw and a draw with invalid positions. The latter two use the
+original query plan. `WhirHonestStreamEntryReplay.localize` proves
+that both collectors return the same audit result. This equality
+concerns the assignment returned on that world. It makes no claim
+that two programs have identical query traces.
+
+For each d, offer E possible entries. For each entry index, first
+generator, layout code, effective collector and root tuple, offer H
+possible headers. An arbitrary finite public oracle program can
+choose different entry indices at different digests. Its output can
+also select the layout, advice, collector and header index.
+`WhirHonestStreamEntryMenu.replay` proves that at least one of E
+fixed tables reproduces each run. Table j uses entry j at every d.
+The header still uses the realized four roots. The verifier runs
+once on the original shared oracle.
+
+| First generator | Full statement bound |
+| --- | --- |
+| Fixed | 115 E H × 2^-78 |
+| Unrestricted | 115 E H × 2^-62 |
+
+For fixed advice, layout and collector, `WhirHonestStreamEntryWidth`
+allows arbitrary entry and header functions selected by preparation.
+It derives the following count from accepting runs alone.
+
+1. At each first digest d, keep the distinct entries selected on
+   accepting runs with that digest.
+2. For each such entry, count distinct selected headers at each
+   realized root tuple starting with d. Take the maximum over tuples.
+3. Sum these maxima over the entries at d. Let W be the maximum
+   of these sums over d.
+
+The resulting bounds are **W × 2^-78** for full statement failure
+and **W × 2^-81** for an incorrect accepted PBS output. The proof
+assigns ranks separately at each digest to pairs of an entry and
+a header rank. Each rank defines one fixed request across all
+digests. The header function can recover d from the four roots.
+For example, if each digest determines a single accepting entry
+and each tuple determines a single accepting header, W is at
+most one regardless of the number of distinct selected tables.
+These bounds can still be loose if many alternatives survive at
+the same digest and tuple. Computing W is a proof device and adds
+no verifier work.
+
 #### Separately installed package with unrestricted collection
 
 `WhirHonestStreamInstalled.registered` bounds the probability that the
