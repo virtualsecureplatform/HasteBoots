@@ -9607,24 +9607,31 @@ of the same seed. The proof never conditions on the final list of seeds.
 `WhirHonestReachedMining.valid` shows that a positive search budget
 places the first trial in the log. `WhirHonestReachedReplay.generated`
 uses the same log for all four searches. With n = 128 × 2^g trials
-per search and T ≤ 2^51, `WhirHonestReachedPost.nonce` bounds their
-combined exhaustion probability by 1 / 2^133. Here the command budget is
+per search, `WhirHonestReachedPost.perSeed` bounds the exhaustion
+probability at a fresh seed by 2^-184. The four searches together
+therefore cost at most T / 2^184 in probability. The command budget is
 
     T = J + B + 106517 + (2k + 20)(F + 3) + 4 × 128 × 2^g.
 
 The combined completion bound becomes
 
-    (J × E + U) / M + (J + U + T) × L + 1 / 2^133.
+    (J × E + U) / M + (J + U + T) × L + T / 2^184.
 
-`WhirHonestReachedScore.exactTest` checks this bound against 2^-128
-using integers. With g = 17, F = 8, J = 2^18, E = 2^64, U = 2^19
-and T = 2^26 + 2^20, the arithmetic test passes. This example does
-not establish that a particular PBS layout has those costs. Seven
+`WhirHonestMeteredScore.exactTest` checks this bound against 2^-128
+using integers. There is no separate command ceiling. For T ≤ 2^51,
+the new charge is at most the earlier reserve of 1 / 2^133.
+`WhirHonestReachedTable.preserves` proves that every configuration
+accepted by the earlier test still passes.
+
+With F = 8, J = 2^21, E = 1, U = 2^21 + 2^20 and T = 2^26 + 2^22,
+the new score passes and the fixed reserve fails. With F = 9, J = 2^52,
+E = 1, U = 2^52 + 2^20 and T = 2^52 + 2^30, the new score passes
+above the previous ceiling. These are integer examples in `gain`.
+They do not establish the costs of a particular PBS layout. Seven
 attempts or fewer cannot pass even at the minimum nonce cost.
 
-`WhirHonestReachedTable.ready` accepts either this bounded test or
-the previous 267-batch test. Thus longer runs retain the earlier
-guarantee. `reliable` proves the 2^-128 honest completion bound for
+`WhirHonestReachedTable.ready` accepts either this test or the
+267-batch test. `reliable` proves the 2^-128 honest completion bound for
 either case. These are proof budgets. Rust's search and verifier
 behavior are unchanged.
 
