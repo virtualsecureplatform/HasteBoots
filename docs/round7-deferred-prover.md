@@ -9357,13 +9357,36 @@ transition. Replaying an earlier read supplies no fresh randomness.
 Neither the paper's formula nor the external Lean theorem is assumed
 in the current bound.
 
-One local separation result is `WhirHonestNonceScope.untouched`.
-For a program satisfying `Safe`, no recorded read or hash exposes a
-nonce trial input for any 32-byte seed. The proof compares the 51-byte
-trial format with longer requests and the distinct field receipt prefix.
-`draw` and `child` establish this for the scalar sampler and lookup
-child initialization. Applying the result to the whole state collector
-still requires checking the other calls, including commitment hashes.
+#### Nonce search after adaptive state selection
+
+`WhirHonestNonceState.fresh` proves that the entire `collectState` program
+leaves every nonce trial input untouched for every 32-byte seed.
+`WhirHonestNonceScope` distinguishes the 51-byte trial format from longer
+requests and from the field receipt prefix. `WhirHonestNonceSampler`
+covers both production branches, lookup retries, GKR and stage sampling.
+`WhirHonestNonceRoots` covers leaf hashes, internal nodes and bound roots
+in both commitment passes, including rows selected by an earlier digest.
+
+Choose any transcript as a function of the resulting state and draw
+the seed on the same oracle. Let K be any predicate of the state and
+seed, b be 17 or 18 and q be at most 2⁶⁴. `WhirHonestNonceLaw.state`
+proves the exact identity
+
+    Pr[K and all q trials miss] = Pr[K] × (1 − 2⁻ᵇ)^q.
+
+This includes zero-probability selections and the entire nonce cycle.
+The proof fixes the bytes seen by the collector and seed request, then
+shows that replacing them leaves the miss event unchanged. It does
+not require a fresh seed or a bound on the number of possible states.
+`WhirHonestNonceMode.mixture` allows the state and seed to choose
+between 17 and 18 bits. The failure probability is the sum of the two
+miss probabilities weighted by the actual selection probabilities,
+with a separate fixed cap for each difficulty.
+
+This experiment starts the seed request immediately after collection.
+Any intervening verifier calls need their own separation proof. The
+result does not establish freshness of later coset queries or bound
+false acceptance by an arbitrary prover that prequeries nonce inputs.
 
 #### Bounds for the Lean selector
 
