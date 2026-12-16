@@ -9976,6 +9976,46 @@ grinding can involve many distinct PoW inputs. Taking the command
 budget itself as the cap recovers the unrestricted chain result
 above via `WhirCausalQueries.within_all`.
 
+### Four-round sampling after adaptive state selection
+
+`WhirHonestAdaptiveBudget.state` runs `collectState` on the same
+oracle as the subsequent verifier. Any function of the returned state
+may choose a plan. A plan specifies the profile, public data, geometry,
+command budget, fuel and initialization program. The dimensions and
+grinding parameter are fixed across plans. Distinct states can select
+the same plan.
+
+Fix a set of at most `2^76` plans before sampling, each with a budget
+of at most `2^46` commands after collection. The joint event that the
+selected plan belongs to this set and some reached trace fails the
+sampling conclusions has probability at most `2^-84` for 17 grinding
+bits or `2^-85` for 18. The first three conclusions say that a valid
+trial has enough passing blocks. The final trial must be valid and
+have enough passing blocks. This bound covers every selected plan
+when the set contains the selector's range. No bound on the number
+of collector states is needed.
+
+The proof separates two sources of loss.
+
+* `WhirHonestAdaptivePrefix` replays the collector and the selected
+  machine up to the first probe. `WhirHonestTrialFrame.machine`
+  traces all four seed requests back to the initial child frame.
+  The collector therefore left both challenge streams untouched.
+  `WhirHonestAdaptiveTrial.threshold` charges a single joint trial
+  bound per distinct probe rank across all states.
+* `WhirHonestAdaptiveRounds.risk` leaves a separate event for cache
+  instability, collisions and failed seed reconstruction. Each fixed
+  plan pays at most `2^-369 + 2^-163` for this event. Only this term
+  is multiplied by the number of plans in
+  `WhirHonestAdaptiveBudget.range_bound`.
+
+The result does not establish that the live selector fits this set.
+For unrestricted selectors the reconstruction event still needs a
+direct adaptive bound. The other checks required for chain recovery
+and PBS extraction also need to hold across the selected plans.
+The fixed-machine chain guarantee above cannot be applied separately
+to each adaptive choice without accounting for selection.
+
 ### Remaining Rust correspondence
 
 The script checks the enclosing call sites and closure bodies textually.
