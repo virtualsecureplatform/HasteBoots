@@ -10499,6 +10499,38 @@ Pr[digests agree ∧ verifier accepts ∧ matching reports are missing] ≤ 2^-8
 This joint bound leaves runs with different digests unrestricted.
 It gives no conditional probability bound given agreement.
 
+#### Charging accepted fallback packets
+
+`WhirHonestFallbackRelease.anyLayout` removes the digest agreement
+condition and the minimum fuel requirement from the report bound.
+For any layout and any sampler fuel, let Q be the sum of the producer
+command bound, the commitment pass budget and the verifier budget.
+Under Q ≤ 2^46 and Q × n ≤ 2^140, it proves
+
+```text
+Pr[verifier accepts ∧ matching reports are missing] ≤ 2^-80.
+```
+
+The initial digest selects a recipe. A registry lookup at a different
+digest returns a default packet. Sampling failure also keeps the default
+payload. In both cases the left table's second DEEP scalar is already
+fixed by the selected recipe. Acceptance requires a completed draw that
+equals this scalar.
+
+The choice of recipe can depend on previous oracle answers. All inputs
+used to select it have at most 220 bytes. The first DEEP receipt makes
+the next draw's input longer than 220 bytes. At the first read of that
+input the proof can therefore recover the prediction without reading
+the value being predicted. `WhirHonestFallbackGuess.charge` bounds the
+probability of a match anywhere in the history by Q divided by the
+quartic field size. Both fallback cases share this charge.
+
+Outside that event, acceptance implies registry alignment and successful
+sampling. Replaying the recorded observations recovers the live sampler
+run. The same reports then follow from the existing scalar tests.
+The result concerns soundness of accepted runs in the shared random
+oracle model. It gives no lower bound on the probability of acceptance.
+
 ### Remaining Rust correspondence
 
 The script checks the enclosing call sites and closure bodies textually.
