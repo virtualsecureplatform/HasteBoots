@@ -10936,6 +10936,32 @@ original layout-specific test in `WhirHonestShortRelease` can still
 succeed. The larger analysis window for incorrect outputs alone
 does not imply completion of a report within 2^46 calls.
 
+#### Separately installed package with unrestricted collection
+
+`WhirHonestWideInstalled.output` bounds the probability of incorrect
+acceptance for the separately installed package by **2^-79**. It
+removes the Q_inst ≤ 2^46 premise of the earlier window argument.
+The proof uses the installed package's own transcript. It does not
+require that the selector and installed package agree.
+
+If the first group includes the gate row, the collector computes a
+preliminary root before the final root. This costs E ≤ 2^16 extra
+calls. Otherwise E = 0. With positive retry cutoff k, the collector has
+allowance M(k) + E. The probability of exceeding this allowance is
+at most (M(k) + E) × loss(k). The proof charges every overrun, including
+one followed by acceptance. With k = 8 the accepted stage inequalities
+give M(8) + E + B ≤ 11 × 2^45, enough to retain the **2^-79** bound.
+For rL + rR ≤ 1,199,467,160,535, `WhirHonestWideInstalled.tighter`
+gives **2^-81** using the smaller analysis window of 19 × 2^42.
+
+`WhirHonestWideInstalled.threshold` gives the equivalent integer
+inequality for the flagged logs of the installed audit. For checked
+tables, `WhirHonestWideSelection.installedOutput` and
+`WhirHonestWideSelection.selectorOutput` each give **2^-79** after
+the capacity check, without a caller-supplied placement proof or a
+stop at 2^46 calls. Each bound concerns one experiment and includes
+acceptance in the event.
+
 `WhirHonestWideRelease.output` also gives a size-dependent bound.
 For each positive k, it uses the joint command count M(min(F, k)) + B,
 keeps B for the linear challenge window and adds the collection tail
