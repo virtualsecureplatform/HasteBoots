@@ -9427,8 +9427,8 @@ separately installed package. Its `threshold` theorem proves the
 corresponding integer inequality for the installed experiment.
 The full wrapper costs are bounded by Q + B for the original rule
 (`WhirHonestLayoutCost.calls`) and Q_inst + B for the installed program
-(`WhirHonestWindowCalls.total`). The table report theorem below still
-uses the combined product bound.
+(`WhirHonestWindowCalls.total`). The table report theorem below also
+uses the verifier's own circuit-size check.
 
 #### Applying adaptive Fiat–Shamir results
 
@@ -10569,15 +10569,26 @@ It gives no conditional probability bound given agreement.
 
 #### Charging accepted fallback packets
 
-`WhirHonestFallbackRelease.anyLayout` removes the digest agreement
-condition and the minimum fuel requirement from the report bound.
+`WhirHonestWindowRelease.anyLayout` strengthens
+`WhirHonestFallbackRelease.anyLayout` by dropping the external
+Q × n ≤ 2^140 hypothesis. Both allow digest disagreement and impose
+no minimum fuel requirement.
 For any layout and any sampler fuel, let Q be the sum of the producer
 command bound, the commitment pass budget and the verifier budget.
-Under Q ≤ 2^46 and Q × n ≤ 2^140, it proves
+Under Q ≤ 2^46 alone, the stronger theorem proves
 
 ```text
 Pr[verifier accepts ∧ matching reports are missing] ≤ 2^-80.
 ```
+
+Let B be the original verifier budget. On acceptance, preflight gives
+B × n ≤ 2^140 and validates both stage routes. Replaying the accepted
+run inside the longer history preserves the bound of B commands after
+collection (`WhirHonestWindowMatched.transfer`). Only these commands
+can contribute fresh trials to the circuit-size term. The registry,
+stage, fold and fallback arguments still account for the full history
+of length at most Q. The failure event uses the same
+`WhirHonestScalarRelease.Accepted` predicate as before.
 
 The initial digest selects a recipe. A registry lookup at a different
 digest returns a default packet. Sampling failure also keeps the default
