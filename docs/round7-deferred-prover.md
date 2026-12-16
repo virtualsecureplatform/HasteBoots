@@ -12146,6 +12146,63 @@ all preparation logs and comparing audit programs for equality.
 This is a mathematical test with no efficiency guarantee. It can
 reject honest runs, and it is absent from the Rust verifier.
 
+#### Full statement after adaptive header selection
+
+`WhirHonestStreamHeaderRisk.statement` covers the original routing
+program after arbitrary finite preparation on the same public oracle.
+It covers both lookup measurements on the same memory assignment,
+including when the selected header depends on replies outside the
+permitted observation streams. The bound depends on how many header
+values remain possible at each tuple of initial roots.
+
+Group requests by their checked table, first auxiliary generator,
+layout predecessor map and effective collector choice. Where the
+gate row is outside the first group, both collectors return the same
+assignment. The effective choice then counts once.
+`WhirHonestStreamKeys.normalize` proves that each group can use one
+representative with its header function replaced.
+
+For a group j, fix a tuple R of the four initial roots of its
+representative. Across all oracle worlds producing R, retain only
+runs where preparation selects this group and the audit accepts.
+Count the distinct values of the selected header function at R,
+including all fields used to write the proof. Let **m(j)** be the
+maximum count over R and **M** the sum of m(j) over groups.
+
+| Event | Bound |
+| --- | --- |
+| Incorrect accepted PBS output | M × 2^-81 |
+| Full statement violation | M × 2^-78 |
+
+`WhirHonestStreamHeaders.localize` proves that two header functions
+agreeing at R return the same assignment on this run. The proof ranks
+the possible values separately at each R. Rank i defines a single
+header function across all R, using a default where rank i is absent.
+`WhirHonestStreamAlternatives.cover` shows that the resulting fixed
+requests reproduce every accepted assignment. The theorem `total`
+bounds M by the number of distinct reachable requests. The gap can
+be large. For example, if the selected header is unique at each R
+in one group, that group costs at most one term even when preparation
+chooses among many different functions.
+
+`WhirHonestStreamHeaderMenu` gives explicit rates without enumerating
+accepting logs. Fix a checked table and a menu of N header values for
+each generator, predecessor map, effective collector and root tuple.
+The preparation result and R can select any index. Preparation may
+also choose the layout, collector and auxiliary data.
+
+| First generator | Full statement bound |
+| --- | --- |
+| Fixed | 115 N × 2^-78 |
+| Selected from a pool of G generators | 115 G N × 2^-78 |
+| Unrestricted | 115 N × 2^-62 |
+
+The factor 115 counts 73 layout codes and 42 additional collector
+choices. These are analysis bounds. The verifier executes only the
+selected request. Large numbers of possible tables or header values
+can still make the general bound vacuous. No Rust changes or extra
+oracle calls are required.
+
 #### Separately installed package with unrestricted collection
 
 `WhirHonestStreamInstalled.registered` bounds the probability that the
