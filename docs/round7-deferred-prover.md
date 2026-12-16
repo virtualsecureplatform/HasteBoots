@@ -11751,6 +11751,35 @@ bound. This accounts for choosing the generator after queries even
 when the choices are correlated with the oracle. The original
 fixed-generator guarantees remain available.
 
+#### Choosing the layout after oracle queries
+
+`WhirHonestLayoutRisk` also permits the row grouping and order to
+depend on the shared oracle. Each bound covers both verifier paths,
+every valid layout and all auxiliary choices in the indicated class
+simultaneously. The public input, recipe family, registry placement
+and header function remain fixed as above.
+
+| First generator | Incorrect checked output | Full statement violation |
+| --- | --- | --- |
+| Fixed before queries | 115 / 2^81 (`outputAt`) | 115 / 2^78 (`statementAt`) |
+| Chosen after queries | 115 / 2^65 (`output`) | 115 / 2^62 (`statement`) |
+
+The layout contains an ordering function defined even outside each
+group. Counting all such functions would charge for choices that
+never affect a commitment. `WhirHonestLayoutCodes` instead records
+each row’s predecessor, with the first row pointing to itself.
+Following three links reaches the head of any group of four rows.
+Equal predecessor maps determine equal slots, widths and all in-range
+order entries. `WhirHonestLayoutPrograms` proves that these determine
+both selection programs, including the decision to recompute roots.
+
+Lean checks a list of 73 predecessor maps covering every layout.
+Only 42 have a common head for row zero and the gate row. On the
+other maps the two paths agree for every oracle. The union therefore
+charges 73 + 42 = 115 single-path bounds, without an independence
+assumption. The fixed-layout bounds above still apply when the
+protocol fixes the grouping and order before queries.
+
 #### Separately installed package with unrestricted collection
 
 `WhirHonestStreamInstalled.registered` bounds the probability that the
