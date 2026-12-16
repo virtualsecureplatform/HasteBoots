@@ -10936,6 +10936,41 @@ original layout-specific test in `WhirHonestShortRelease` can still
 succeed. The larger analysis window for incorrect outputs alone
 does not imply completion of a report within 2^46 calls.
 
+#### Joint report and output guarantee for every supported size
+
+`WhirHonestWideJoint.joint` proves the following bound for the original
+outer verifier over the shared random oracle.
+
+    Pr[accept ∧ (incorrect PBS output ∨ no report at 11 × 2^45)] ≤ 2^-77.
+
+`WhirHonestWideJoint.checkedJoint` proves the same bound for the
+capacity-checked program above. Neither theorem requires an extra
+size check, a bound on retry fuel or a measurement of the run.
+These are joint probabilities. Conditioning on acceptance would
+require information about how often the verifier accepts.
+
+The window is for replay in the proof. The verifier still checks its
+original budget B. The report has the same `WhirHonestScalarRelease.Report`
+fields as the shorter replay. It requires the selected raw result and
+the completed joint replay to agree on the parent, wire and output,
+with the table, stage and round evidence for that result.
+
+The proof counts failures as follows.
+
+1. `WhirHonestWideRegistry.aligned` recovers the registered tables
+   using the longer history. It charges the linear challenge only for
+   the original B primary calls.
+2. `WhirHonestWideStages.protectedRun` combines the two stage checks,
+   both folds and the cache checks. `WhirHonestWideEvidence.certified`
+   derives the output equation and the report from the same extraction.
+3. `WhirHonestWideJoint.evidence` reserves 2^-105 for long collections.
+   The accepted stage bounds and the retry estimate cover this term
+   even when collection and verification use the same oracle.
+
+For output alone, the stronger **2^-79** result still applies. For a
+report specifically within 2^46 calls, use the shorter-window bounds
+above.
+
 #### Separately installed package with unrestricted collection
 
 `WhirHonestWideInstalled.output` bounds the probability of incorrect
