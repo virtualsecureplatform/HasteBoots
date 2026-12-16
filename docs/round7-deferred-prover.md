@@ -10112,11 +10112,12 @@ transfers this bound to a selected program with the same realized
 log, assuming decoded cache stability and ready prior scalar reads.
 
 `WhirHonestNonceState.scalarFresh` proves that the full collector
-leaves the relevant WHIR alpha and gamma keys unread. The proof
-uses the leading protocol byte, the encoded count and a byte in the
+leaves the WHIR alpha and gamma keys unread. The same argument covers
+linear, fold, beta, eta and the two gate challenges R and Z. It
+uses the leading protocol byte, the encoded count and two bytes in the
 label. In particular, the deferred batch gamma label and the WHIR
-shift gamma label share the suffix `gamma v1`. Checking the byte
-at reverse index 43 distinguishes them. Lean checks the encoding
+shift gamma label share the suffix `gamma v1`. The test now reads
+reverse indices 47 and 32 of the encoded input. Lean checks the encoding
 against each scalar label used in the collector.
 
 `WhirHonestAdaptiveSumcheck.phase` carries the leading byte and
@@ -10151,10 +10152,44 @@ profile, context and choice of grinding schedule.
 The bound is `WhirRoundChain.price q g`, at most `2^-84` for
 17 grinding bits and `2^-85` for 18 when `q ≤ 2^46`. This bounds
 the joint event of acceptance and missing evidence or chain. It
-does not bound failure conditioned on acceptance. A full
-`WhirCausalVerifier.Report` still requires the other checks in
-`WhirLiftFreeze.machine`, including the gate, GKR and lift checks,
-on the selected branch.
+does not bound failure conditioned on acceptance.
+
+### Adaptive PBS report
+
+`WhirHonestAdaptiveOpening.machine` recovers the gate and round
+evidence on the same execution. The gate proof reuses the source
+word and grouped opening from the WHIR chain.
+`WhirHonestAdaptiveReport.simultaneous` covers all stage selections
+with a logged prelude. Its GKR and lift bounds use fixed lookup
+setups and two fixed lift sources. A reference circuit supplies
+dimensions for the readers. The selected circuit may differ.
+
+`WhirHonestAdaptivePBS.joint` combines these results into both
+`WhirCausalVerifier.Report` and `RoundReport`. For a general prelude
+the original program pays the joint probability of accepting while
+failing `WhirPreludeTrace.Good`. The local version checks the existing
+prelude log and can reject additional runs without issuing new queries.
+
+`WhirHonestAdaptiveState.state` applies the local result to
+`collectState` at lift parameters 19 and 1. For `q ≤ 2^46`,
+`q * n ≤ 2^140` and each group count at most `2^64`, the exception
+probability plus a reserve of `q / 2^133` for stage checks is at most
+`2^-81`. The limit q applies to the entire joint execution.
+
+`WhirHonestAdaptiveWire.state` selects the compiled case from the
+collector's decoded state. For positive table group counts,
+`exact_program` identifies the inner program with `WhirWireAudit.prog`.
+Its existing `WhirLocalMachine.enforce` check supplies the logged
+prelude guarantee, eliminating the alignment term without adding
+another check. The bound uses the base case budget for collection
+and verification together.
+
+The report is relative to two lift sources fixed before collection.
+Applying it to the final PBS output still requires connecting those
+sources to the selected registry, proving the stage checks within
+the reserve and transferring acceptance through the outer verifier
+with its query limit. The bound alone does not quantify the chance
+that the final PBS output is wrong.
 
 ### Remaining Rust correspondence
 
