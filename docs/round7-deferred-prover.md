@@ -9212,6 +9212,38 @@ installation. It does not establish that a preselected immutable query
 book has the sampled prefixes or that changing the verifier preserves
 soundness against a malicious prover.
 
+### Checking the verifier selected by the transcript
+
+`WhirHonestQuerySelector.program` runs the producer and stage readers,
+installs the selected package and recomputes the four commitments.
+For a layout satisfying `FirstOnly`, even a fallback keeps the original
+PBS claim and verifier budget. On a sampled run, `actual` identifies the
+result with the writer's installation. Neither step assumes that the
+claimed output is correct.
+
+`WhirHonestSelectedVerifier.audit` runs a selector and then the statement
+verifier on the same response function. For the query selector,
+`WhirHonestQueryRisk.total` bounds the combined command count by
+`commands l u + budget l + 2 * u.base.budget`. The middle term pays
+for recomputing commitments and is 262140 for the standalone layout.
+
+For any selector, `exact_risk` sums the ideal probabilities of accepting
+logs with an incorrect PBS result. A log observing d distinct byte
+coordinates contributes 256⁻ᵈ, including any coordinates shared between
+selection and verification only once. Let M be the largest such d, or
+zero for an empty set of logs. `WhirHonestQueryRisk.exact_test` proves
+that the ideal risk is at most 2⁻ᵇ exactly when
+
+    2^b * sum over incorrect accepting logs of 256^(M - d) <= 256^M
+
+This finite test may be expensive to enumerate. No 80-bit result for
+the adaptive installation follows without a bound on the sum or an
+independent estimate of selection bias. `transfer` retains the excess
+from selection, and `bytes` isolates the additional response-law loss.
+For the writer's installation on all worlds, `WhirHonestQueryRisk.compare`
+adds the sampling failure estimate to the selector's false-acceptance
+probability. This covers any discrepancy on failed draws.
+
 ### Isolating the response distribution for the whole run
 
 `WhirStatementMiner.machine` allows any probability measure μ on shared
