@@ -9796,6 +9796,77 @@ different paths can consult different allowed inputs. In that case
 the path bound may be tighter. Large M can still make the result
 vacuous.
 
+#### Counting only configurations that reach primary completion
+
+A rejected primary run cannot witness an incorrect registered claim
+at a returned parent. Let L be the worlds in which the selected primary
+program returns a parent within b commands. `WhirHonestLiveCheck.check`
+returns the configuration on L and `none` elsewhere. `exactCheck` proves
+this using the observed primary length and result. It never tests claim
+correctness. The definition of L uses primary completion, which can
+precede further rejection by the outer verifier.
+
+For any guarded observation program g with result y, form the set of
+configurations selected on worlds in L where g returns y. Let K be its
+maximum cardinality over reachable y. For the fixed observation g,
+`WhirHonestLiveMenu.exactSize` proves K is the minimum family size needed
+to recover every completing selection. Every result in this section
+bounds the joint probability of primary completion with an incorrect
+registered claim. No probability is conditioned on completion.
+
+There are two useful choices for g.
+
+* Reuse the earlier scan of the preparation p. The read cost stays
+  unchanged and K cannot exceed the earlier M.
+* Scan the possible outputs of `check` and discard `none`.
+  `compatible` identifies the remaining configurations exactly with
+  those on completing worlds that agree on all allowed streams.
+  `optimal` proves that no family of guarded selectors covering L can
+  use fewer members. The scan may need more reads because the
+  completion decision can depend on additional streams.
+
+`WhirHonestLiveCheck.comparison` proves the ordering of both family
+sizes and M. The optimality statement concerns complete coverage,
+without a query cap. For the second scan, `WhirHonestLiveRisk.unique`
+gives 2⁻⁸¹ if completing worlds with the same allowed streams always
+select the same configuration, the scan's essential input count plus b
+is at most 19 * 2^42 and b * n ≤ 2^140. Rejected worlds can select
+arbitrary configurations.
+
+#### Trading coverage for exact residual probability
+
+For fixed g, a policy retains up to r configurations for each result y.
+Choose a replay limit q ≤ 2^128. The residual consists of worlds in L
+where either the selected configuration was omitted or the cost of g
+plus the actual primary cost exceeds q. In the shared-oracle model,
+`WhirHonestLiveTrace.mass` computes the residual probability from
+feasible joint logs of g, preparation and primary verification. Each
+log contributes 256^(-c), where c counts distinct shared byte
+coordinates. The log includes preparation to determine the event,
+while only g and primary verification are charged to the replay limit.
+
+```text
+score = r * price pow18 q b n + law residual
+```
+
+`WhirHonestLiveOptimum.risk` bounds failure by the minimum score for
+any fixed guarded g. `attained` proves the minimum exists. There are
+finitely many distinct residual log sets, and retaining more than K
+configurations cannot improve the bound. This is a noncomputable proof
+construction. It does not enumerate transcripts during verification.
+
+Using the original scan, `automatic` needs no upper bound on its cost.
+Over-budget completions are accounted for in the residual. `previous`
+proves the minimum is no larger than the earlier bound whenever its
+budget applies. A large residual can still make the bound uninformative.
+
+For example, set q = 19 * 2^42 and assume b * n ≤ 2^140. If keeping
+one configuration per observed result leaves residual mass at most
+2⁻⁸¹, `rare` bounds the score by 2⁻⁸⁰, regardless of the number of
+omitted configurations. This example requires a bound on their total
+omitted completion mass. It does not assert that any particular
+implementation achieves that mass.
+
 #### Adaptive PBS output bound for the outer rule
 
 Let `Q = commands l u + budget l + u.base.budget`. For any layout with
