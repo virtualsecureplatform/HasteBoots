@@ -9363,6 +9363,44 @@ Rounding the reciprocal term alone to 2^-128 would leave no room for
 the other failure events. The proof combines all four terms before
 rounding and does not require independence.
 
+#### Trading command count against candidate count
+
+`WhirHonestCompletionTradeoff.test` replaces the separate limits on
+J × C, T and F with one integer comparison. It uses the table's upper
+bound E on C and counts distinct continuation profiles D. The route,
+seed row, width, attempt and difficulty checks still apply. The
+`previous` theorem proves that every table passing the earlier test
+passes this one. Both wiring strategies retain the 2^-128 bound on
+honest failure to compute the output in the shared random oracle model.
+
+Let R = 2^64 and P = R − 2^32 + 1. Count length-f sequences of words
+yielding fewer than n accepted coefficients by splitting on the first
+word. For nonnegative f and n the recurrence is
+
+```text
+W(f, 0)         = 0
+W(0, n+1)       = 1
+W(f+1, n+1)     = (R − P) W(f, n+1) + P W(f, n).
+```
+
+`WhirHonestScalarCount.exactLoss` proves L = W(F, 4) / R^F.
+Substituting this value and reserving 15 / 2^133 for nonce exhaustion
+leaves 17 / 2^133 for the other terms. The comparison in
+`WhirHonestCompletionScore.exactTest` is equivalent to checking the
+analytic upper bound with E substituted for C.
+
+```text
+2^133 × ((J × E + U) R^F + (J + U + D × T) W(F, 4) M) ≤ 17 M R^F
+```
+
+For example, Lean checks that F = 9, J = 2^48, E = 2^79 + 1,
+U = 2^48 + 2^20, T = 2^48 + 2^30 and D = 4 pass despite exceeding
+both previous size limits. This example tests the arithmetic only.
+For either supported difficulty, T ≥ 4 × 267 × 2^17 and D ≥ 1.
+Even at these minima, setting J, E and U to zero cannot make F ≤ 8
+pass. This establishes a limit of the bound. It gives no lower bound
+on the actual failure probability.
+
 ### Checking the verifier selected by the transcript
 
 #### Which choices are adaptive?
