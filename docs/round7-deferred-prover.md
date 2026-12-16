@@ -10184,12 +10184,38 @@ prelude guarantee, eliminating the alignment term without adding
 another check. The bound uses the base case budget for collection
 and verification together.
 
-The report is relative to two lift sources fixed before collection.
-Applying it to the final PBS output still requires connecting those
-sources to the selected registry, proving the stage checks within
-the reserve and transferring acceptance through the outer verifier
-with its query limit. The bound alone does not quantify the chance
-that the final PBS output is wrong.
+### Lift sources from the decoded registry
+
+`WhirHonestAdaptiveEntry.decoded` shows that the public schemas and
+row layouts of both decoded entries agree with the initial recipe.
+Changing query positions, rebuilding readers and writing the sampled
+package preserve these data. The proof also covers fallback selection.
+
+When the first group contains only the auxiliary row (`FirstOnly`),
+`WhirHonestAdaptiveRoot.selected` identifies the accepted parent's
+first commitment with the root that selected the recipe. The
+standalone layout satisfies this condition. The two registries can
+differ at other roots. `WhirHonestAdaptiveSource.transfer` uses
+the root equality inside each lift witness to transfer both results.
+
+`WhirHonestAdaptiveRegistry.state` therefore uses the decoded registry's
+own lift sources with the original table groups, at the same probability
+bound. The recipe family is fixed before collection. Its selected
+member can depend on the first root.
+
+`WhirHonestAdaptiveReceipts.state` recovers the two stage draws, the
+mu anchors and both main opening checks from the accepted joint log.
+That log has at least `21 * (gl + gr) + 40` commands. If the count
+exceeds the budget, acceptance is impossible. Otherwise the preflight
+limit on the budget implies both group bounds.
+`WhirHonestAdaptiveReceipts.bounded` thus needs only positive group
+counts, `FirstOnly` and a passing base preflight to obtain the
+`2^-81` bound including the stage reserve.
+
+The remaining steps for a final PBS output bound include the stage
+soundness and main opening arguments, and transferring acceptance
+through the outer verifier with its query limit. The bound above
+concerns missing extraction evidence on the joint execution.
 
 ### Remaining Rust correspondence
 
