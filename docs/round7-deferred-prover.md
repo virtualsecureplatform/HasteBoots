@@ -10834,6 +10834,48 @@ event. No extra probability is charged for choosing between the two
 length bounds after seeing the run. This accounting does not limit
 the physical cost of finishing the verifier.
 
+#### Bounding overruns without changing sampler fuel
+
+`WhirHonestShortRelease` gives a sufficient size check for the original
+outer verifier. Let R be the command budget for one pass over the four
+roots, B the configured verifier budget, F the configured scalar fuel
+and N the maximum number of scalar requests in collection. For each
+lookup setup, count twice the number of key groups and add j + 3 for
+each layer j starting at zero. Sum both setups, add the left and right
+stage dimensions and add 14 to get N.
+
+```text
+M(k) = 2R + 14 + N × (k + 3)
+M(min(F, 8)) + B ≤ 2^46
+```
+
+The two root passes cost 2R and the two child transcripts cost 14.
+The remaining term allows k candidate words plus three commands per
+scalar request. The test uses only public sizes. For any F, checking
+M(8) + B ≤ 2^46 suffices. The earlier worst-case formula used M(F).
+
+For any positive k, `WhirHonestShortHistory.overrun` bounds the
+probability of collection exceeding M(k) by M(k) times the probability
+of failing to obtain four coefficients in k trials. The proof tracks
+the first scalar request that exceeds its allowance. Its stream is
+already exposed within the first M(k) commands. The shared-oracle
+search bound charges that stream at its first observation, including
+when the same input was used earlier. No independence between requests
+or upper bound on the length of the remaining run is needed.
+
+The exact sampler count gives an exhaustion probability at most
+2^-154 for k = 8. Under the size check, the accepted replay overrun
+probability is at most 2^-108. If F ≤ 8 the deterministic bound
+already rules out overruns. The `output` and `reports` theorems
+absorb the overrun probability before rounding and retain 2^-81 for
+accepting an incorrect output and 2^-80 for accepting without the
+specified reports. Neither event requires a runtime cutoff.
+
+Eight trials here are an accounting choice for soundness. The
+separate 2^-128 honest completion certificate still needs at least
+nine trials. The sampler and verifier execute with their original
+configured limits.
+
 ### Remaining Rust correspondence
 
 The script checks the enclosing call sites and closure bodies textually.
