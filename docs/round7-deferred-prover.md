@@ -11962,6 +11962,48 @@ reserved leading byte, adding the audit encoding preserves the
 entire result and log on that oracle. Preparation replies may change
 relative to an untagged run. No Rust protocol change is included.
 
+#### Public access before choosing an unencoded audit
+
+`WhirHonestStreamPublic` applies to the original
+`WhirHonestStreamRouting.program`. Preparation can read the same
+random oracle as the audit, including the exact bytes that the
+selected audit will use. The routing function maps the preparation
+result to a checked request. No new encoding, fresh tag, query
+disjointness test or independence premise is required.
+
+The bounds depend on how strongly seeing the oracle can affect
+selection. For each distinct reachable audit program **q** and
+accepting transcript **t** of **q**, fix the bytes observed in **t**
+and sample all other oracle bytes as usual. Let **P(q,t)** be the
+probability that preparation then selects **q**.
+`WhirHonestStreamInfluence.joint` proves the conditioning identity.
+`formula` computes P by summing over compatible preparation logs,
+charging a factor of 1/256 for each distinct byte still unspecified.
+
+Let **F** be the sum over **q** of the maximum **P(q,t)** over
+accepting logs, taking zero for an empty set. The two bounds are
+
+- **F × 2^-81** for incorrect accepted PBS output (`output`).
+- **F × 2^-78** for full statement violation (`statement`).
+
+`WhirHonestStreamOptions.expectation` bounds F by an average count.
+Start with one sampled oracle. Count each audit once if fixing some
+accepting transcript of that audit makes preparation select it.
+Average this count over the starting oracle. In particular, if all
+such selections belong to a set of at most **m** audits for each
+starting oracle, `menu` gives **F ≤ m**. The set may vary with the
+starting oracle. If fixing a transcript can only select the audit
+already chosen, the singleton set suffices.
+
+For a concrete example, preparation may probe both collectors and
+return a Boolean choosing between two fixed requests. The theorem
+`binary` gives **2^-80** and **2^-77** respectively, regardless of
+the number of shared reads in the finite preparation program.
+A Boolean collector flag alone does not establish this bound if
+other request fields also depend on preparation. For unrestricted
+selection among many designs the factor can make the bound vacuous.
+These are random-oracle results. They make no change to Rust.
+
 #### Separately installed package with unrestricted collection
 
 `WhirHonestStreamInstalled.registered` bounds the probability that the
