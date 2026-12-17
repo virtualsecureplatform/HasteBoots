@@ -12375,6 +12375,14 @@ complete observation log and answer on counted paths. The probability
 is over the original oracle and independent tape, with no conditioning
 on whether a path qualifies.
 
+`WhirHonestStreamEightyPublic.binding` proves that the chosen assignment
+has exactly the public claim in the table, for both collector paths.
+With the per-batch row check in place, `falseAcceptance` gives a direct
+bound of 2⁻⁸⁰ on acceptance of a false public claim for the four-root
+plans. The `randomized` theorem in the same module bounds acceptance of
+a false public claim at any eligible stopping time in the machine
+experiment described above.
+
 These results fix the checked table, advice and layout before oracle
 access. The public row check is enforceable. The private query history
 conditions are proof restrictions. An unrestricted prover can query
