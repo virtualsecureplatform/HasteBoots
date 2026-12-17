@@ -13138,12 +13138,30 @@ cursor and body, `WhirHonestNativeMaskOnline.linked` obtains this result
 on the same online event in `WhirHonestNativePairedSetup.fixed`.
 The decoder is the one used in the 80-bit fixed-budget forgery bound.
 
-**Remaining completeness work.** `WhirHonestNativeMaskAccept.accept`
-proves acceptance given a successful bounded response on the wire
-returned by the prelude. It remains to produce the header and body
-with this response and bound the probability that honest generation
-fails. The online failure bound above covers the steps through
-decoder agreement only.
+**Generating and submitting the response.**
+`WhirHonestNativeMaskMint.proof` runs the auxiliary nonce search and
+proof generator on the selected assignment. Its `mult` theorem shows
+that the generated wire already contains the registered multiplicities.
+`WhirHonestNativeMaskIssue.issued` transports the bounded response to
+the job with that body installed. `WhirHonestNativeMaskSubmit.submit`
+then proves checked acceptance for every wire the generator returns.
+The arithmetic readiness premise follows from the same online event
+by `WhirHonestNativeMaskAvailable.prepared`.
+
+`WhirHonestNativeMaskProtocol.send` returns an optional request for
+the fixed verifier. For each registered setup, `fixed` bounds the
+probability of returning a request that this verifier rejects by
+2⁻¹²⁸, even when the root bindings, cursor and mask are chosen after
+the online observations. This is a joint probability of returning
+and being rejected. The same theorem gives the 2⁻⁸⁰ fixed-budget
+forgery bound for this profile and decoder.
+
+**Remaining completeness work.** For fixed root bindings, cursor and
+mask, the bound on failure to obtain an accepted request is 2⁻¹²⁸
+plus the probability of `unfinished`. This event means that the online
+checks succeeded and the sender returned no request. A numerical
+completeness bound still requires a probability estimate for the
+final generation step on the adaptively selected job and header.
 
 This suffix is a Lean protocol extension. The public decoder uses a
 fixed initial recipe including memory inputs. No privacy guarantee or
