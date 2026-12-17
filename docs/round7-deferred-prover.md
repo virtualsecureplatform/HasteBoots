@@ -14,6 +14,10 @@ has full size. This storage calculation applies only to the unmixed weights.
 
 ## Security scope
 
+[Soundness with public data derived from the parent](#soundness-with-public-data-derived-from-the-parent)
+gives the 80-bit classical random-oracle theorem for the modified Lean
+verifier, including adaptive scalar prequeries, and its deployment limits.
+
 The default stays at 106 initial queries and 18 grinding bits. The benchmark
 accepts `--pow17` for classical Protocol 13. Halving expected nonce attempts
 per grinding step does not imply a comparable change in total proving time.
@@ -12526,6 +12530,88 @@ would suffice. **The uniform numerical bound on this sum remains
 open.** This experiment counts one selected submission and measures
 preparation commands separately from the verifier work. These
 calculations add no checks or oracle calls to the Rust protocol.
+
+#### Soundness with public data derived from the parent
+
+**`WhirHonestParentChecked.sound` proves a false-acceptance probability
+of at most 2⁻⁸⁰** for one adaptive submission to the modified Lean PBS
+verifier in the classical random-oracle model. The failure event is
+acceptance with a wrong public output or a failure of the canonical
+PBS trace relation. The prover may read and reuse any oracle reply,
+including scalar, nonce and coset replies, before selecting the entire
+checked request. The prover and verifier share the oracle.
+
+The verifier fixes the profile, scalar sampling fuel and a deterministic
+public decoder before the prover starts. The decoder takes the exact
+parent seed input bytes, including the prior transcript frames and
+the auxiliary finish frame. It returns a public PBS request or rejects.
+The verifier checks its profile and compares its public claim to the
+submitted claim. It compiles the circuit and both lookup vectors from
+the decoded request. These values may depend on the parent. Two
+submissions with the same parent cannot change them by supplying
+different advice outside that transcript.
+
+| Quantity | Bound in the checked game |
+| --- | ---: |
+| Prover oracle commands before the submission | 2⁴² |
+| Verifier oracle commands including the selected collector | 110,580,000,000,000 |
+| Combined allowance used in the proof | 115,000,000,000,000 |
+| Physical rows per lookup batch | 2³⁹ |
+| Circuit equation count n | 2⁹⁴ |
+
+The verifier rejects on budget exhaustion. The profile fixes both
+lookup setups, index, dimensions, grinding mode, profile digest and
+context. Both 17- and 18-bit grinding are covered. The bit count
+describes a probability at these command limits. It does not establish
+an expected attack cost, a 128-bit bound, zero knowledge or quantum
+security.
+
+**Why scalar reuse is covered.** Each fixed decoder defines one function
+from parents to public circuit data. The proof places the entire prover
+and lookup prelude in the wire-producing program. The gate and WHIR
+arguments can therefore charge a scalar challenge to its first exposure
+in that program or in the verifier. There is no restriction on how the
+producer chooses its parent or proof. The one function used in the proof
+only needs to agree at the returned parent. A malformed input cannot
+reach acceptance. `WhirPbsCase.registered` supplies registration for the
+compiled claim, and `WhirPbsRelation.correct` yields the PBS output.
+
+The Lean files in `FormalProof4FHE/HasteBoots` divide the argument as follows.
+
+* `WhirHonestParentKernel.machine` covers any producer of a parent
+  and wire. `WhirHonestParentPrice.full` verifies the numerical bound.
+* `WhirHonestParentSubmission.sound` takes a direct submission of
+  a public claim, parent and wire. Its separate limits are 2⁴⁵ prover
+  commands and 2⁴⁶ verifier commands.
+* `WhirHonestParentChecked.verify` keeps the existing row check, either
+  collector and the lookup prelude. Its `finish` uses the decoded public
+  rows for the scalar and opening checks. Its `sound` theorem uses the
+  limits in the table.
+* `WhirHonestParentPublic.sound` applies to the earlier checked verifier
+  on runs satisfying `admissible`. These require the profile and fuel
+  checks and agreement with the public rule at the accepted parent.
+  The earlier unrestricted request model allows the circuit to vary
+  independently of the parent. Its scalar-selection issue remains open.
+* `WhirHonestParentReuse.replay` compares a successful collection and
+  lookup prelude with the same collection followed by the original
+  compiled verifier core. When the returned parent gives the same
+  circuit and lookup vectors and the claim and fuel match, the verifier
+  result and ordered oracle log are identical. This permits caching the
+  public rows. The equality does not measure local CPU or memory costs.
+
+**Deployment boundary.** The theorem is uniform in the public decoder.
+It does not supply a Rust decoder or prove that honest inputs decode
+successfully. In particular, soundness alone would also hold for a
+decoder that always rejects. In the Rust implementation,
+`classical::verify_gkr_with_hash` checks the profile and hash suite.
+`bind_virtual_ntt_inner` in `snarks/src/packed_pbs/canonical.rs` appends
+the normalized statement, setup, contexts, commitments and final
+accumulator. The auxiliary finish frame and child fork appear in
+`snarks/src/zk_aux.rs`. These are starting points for showing that the
+deployed verifier's public rows are determined by exactly the parent
+bytes. The Rust correspondence, honest acceptance, resource translation
+and concrete hash guarantees are separate obligations. No Rust code or
+wire format changed for this proof.
 
 #### Which earlier oracle replies still matter for the public PBS claim?
 
