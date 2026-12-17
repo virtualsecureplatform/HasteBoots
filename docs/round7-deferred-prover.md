@@ -13070,6 +13070,12 @@ the public claim and the profile. The combined check reads the sides
 from this request and uses the initialized registration derived from
 the original selected job.
 
+`WhirHonestNativeMaskProducer.roots` proves that installing the
+readers and payloads preserves the four initial commitments.
+`WhirHonestNativeMaskProducer.submitted` proves that the checked
+branch producer is unchanged for every final header, proof body
+and oracle world. This covers the producer before stage sampling.
+
 **Remaining completeness work.** Prove that running the collector
 again on the populated request reconstructs that registration and
 preserves decoder recovery. The final proof must generate the auxiliary
