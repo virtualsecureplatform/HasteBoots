@@ -13031,14 +13031,39 @@ that tape. For a stage whose left source equals the native 186 rows
 and whose left row tails are zero, `WhirHonestNativeMinePrelude.bound`
 bounds failure of either prelude sampling or the grouped BR opening
 by 2⁻¹²⁸ + 2⁻¹²⁹. This uses the same profile, grinding difficulty,
-first reader and left context. The stage still has to be instantiated
-with those source rows, and the opening must be installed in the
-request that goes through the full verifier.
+first reader and left context.
 
-**Remaining completeness work.** The checked submission must still
-install the initialized readers and both main payloads. The proof must
-connect the key-switch openings to their commitments and account for
-the adaptive mining logs in the complete run.
+**Concrete comparison stages.** `WhirHonestNativeStagePair` registers
+the 186 physical blind-rotation rows and the 25 padded key-switch
+rows with their lookup membership proofs. The key-switch rows agree
+pointwise with the first 13 coefficient rows and all 12 borrow rows.
+The native depth-11 commitments and the depth-19 lifted opening
+commitments have different encodings. The lifted verifier checks
+25 singleton tables from those same rows.
+
+**Joint online bound.** `WhirHonestNativeSwitchSelect.paired` shows
+that both selected packets come from one prelude job and observation
+tape. `WhirHonestNativePairedRun.bound` charges the shared nonce event
+once, along with two adaptive mining histories, the prelude and the
+blind-rotation table check. The total failure bound is 2⁻¹²⁸.
+
+`WhirHonestNativePairedWire` installs the two mask readers in a
+registration built from the selected package. It preserves the
+registered arithmetic and both stage replays.
+`WhirHonestNativePairedJob.checked` runs both compact payloads
+through `WhirWireAudit.checks` for that registration and every
+parent. The combined check uses at most 150,780 observations.
+
+`WhirHonestNativePairedSetup.setup` bounds setup failure by 2⁻⁴⁶⁰.
+For each successful setup, the online bound covers the two compact
+opening checks and decoder recovery. The fixed decoder also has the
+2⁻⁸⁰ checked forgery bound for at most 2⁴² adversary queries. Setup
+and online runs use separately quantified oracle worlds.
+
+**Remaining completeness work.** The checked submission must install
+the initialized readers and both generated payloads. The final proof
+must cover the auxiliary response and acceptance of the full request
+under the same decoder.
 
 This suffix is a Lean protocol extension. The public decoder uses a
 fixed initial recipe including memory inputs. No privacy guarantee or
