@@ -13084,6 +13084,12 @@ conditions for nonce search. `WhirHonestNativeMaskInputs.Prepared`
 includes both properties in the online guarantee for every header
 and body. This step adds no failure event.
 
+`WhirHonestNativeMaskTape.same` gives equality of the full observation
+lists and identifies both messages after the mask reader update.
+`WhirHonestNativeMaskView.replay` connects the messages to the recorded
+oracle tape. `WhirHonestNativeMaskCheck.actual` factors the wire check
+through these two reader specifications and messages.
+
 **Remaining completeness work.** Prove that running the collector
 again on the populated request reconstructs that registration and
 preserves decoder recovery. The final proof must generate the auxiliary
