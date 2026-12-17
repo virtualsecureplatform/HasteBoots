@@ -13105,6 +13105,12 @@ case to pass both opening checks at the honest parent within 150,780
 observations. `WhirHonestNativeMaskDelivery.sent` includes this result
 for the generated sides in the same online event.
 
+`WhirHonestNativeMaskWritten.registered` proves equality of the full
+package after replacing both mask inputs in a successful stage recipe.
+`compiled` preserves the resulting stage after PBS placement.
+`response` transfers the public response rule when the decoder and
+verifier stages at the parent are those two compiled stages.
+
 **Remaining completeness work.** Connect the fixed decoder's public
 arithmetic to the populated case, generate the auxiliary response and
 establish acceptance of the full request under that decoder. The online
