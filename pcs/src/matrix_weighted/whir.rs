@@ -1,6 +1,9 @@
 //! Ordered matrix-weighted canonical PCS adapter backed by WHIR
 //! (`refs/2024-1586.pdf`, Construction 5.1 + Construction 5.5 batching).
 
+mod batchfold;
+pub use batchfold::BatchFoldProof;
+
 use crate::{
     matrix_weighted::{
         Commitment,
@@ -121,6 +124,8 @@ pub enum MultiRootProof<F, E, O> {
     DeferredPlainBlinded(DeferredPlainBlindedMultiMatrixProof<F, E, O>),
     /// Large-table OTP-blinded HVZK (`z_IP = 0`) deferred multi-stage LiftWHIR proof.
     DeferredLiftedBlinded(DeferredLiftBlindedMultiMatrixProof<F, E, O>),
+    /// Experimental non-hiding common-point reduction (ePrint 2026/2878 §7).
+    BatchFold(BatchFoldProof<F, E, O>),
 }
 
 /// Serialized WHIR or LiftWHIR opening proof (used for both single and batched openings).
@@ -151,6 +156,9 @@ pub struct Parameters<F, E> {
     /// independent uniformly random half-space of equal length for Shamir-degree ZK blinding.
     zk_blinding: bool,
     inner: InnerParams<F, E>,
+    // Omit the marker entirely for byte compatibility with existing parameters.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    batchfold: Option<()>,
 }
 
 enum InnerState<F, E, H: Hash + Send + Sync> {
@@ -257,7 +265,16 @@ where
             basis_products,
             zk_blinding: false,
             inner,
+            batchfold: None,
         })
+    }
+
+    pub(crate) fn enable_batchfold(&mut self) -> Result<(), Error> {
+        if self.zk_blinding || !matches!(self.inner, InnerParams::Lifted(_)) {
+            return Err(Error("BatchFold requires non-hiding LiftWHIR"));
+        }
+        self.batchfold = Some(());
+        Ok(())
     }
 
     /// Enable zero-knowledge blinding:
@@ -266,6 +283,9 @@ where
     ///   1-row VEIL mask at opening time (**0% NTT/Merkle doubling!**).
     /// - For small `Plain` tables (`logical_vars < 12`): Shamir-degree half-space blinding.
     pub fn with_zk_blinding(mut self, enabled: bool) -> Result<Self, Error> {
+        if enabled && self.batchfold.is_some() {
+            return Err(Error("BatchFold has no hiding profile"));
+        }
         if self.zk_blinding == enabled {
             return Ok(self);
         }
@@ -2301,6 +2321,21 @@ where
                     })
                     .collect::<Result<Vec<_>, _>>()?;
 
+                if self.batchfold.is_some() {
+                    if self.zk_blinding {
+                        return Err(Error("BatchFold does not support blinding"));
+                    }
+                    let proof = batchfold::prove::<F, E, H>(
+                        lp, &mut child, &lift_states, stages, &eff_layouts, row_evals,
+                        stage_weights, w, gamma,
+                    )?;
+                    if parent.is_classical() {
+                        parent.finish_classical_child(&mut child)
+                            .map_err(|_| Error("classical BatchFold child finish"))?;
+                    }
+                    return Ok(MultiRootProof::BatchFold(proof));
+                }
+
                 // Known stage physical row claims for queried `(u, s)`.
                 let mut known_claims: Vec<Vec<Option<Vec<E>>>> =
                     vec![vec![None; num_stages]; num_tables];
@@ -2568,7 +2603,12 @@ where
                 }
                 Ok(())
             }
-            (InnerParams::Lifted(lp), MultiRootProof::DeferredLifted(dl)) => {
+            (InnerParams::Lifted(lp), _) => {
+                let rows = match (self.batchfold, proof) {
+                    (None, MultiRootProof::DeferredLifted(dl)) => &dl.row_evals,
+                    (Some(()), MultiRootProof::BatchFold(b)) if !self.zk_blinding => &b.row_evals,
+                    _ => return Err(Error("deferred LiftWHIR profile mismatch")),
+                };
                 let lift_vars = lp.lift_vars;
                 let num_rows = lp.num_rows;
                 let row_logical_vars = self.logical_vars - lift_vars;
@@ -2580,26 +2620,26 @@ where
                     w,
                 )?;
 
-                if dl.row_evals.len() != num_stages {
+                if rows.len() != num_stages {
                     return Err(Error("deferred lift row_evals stage count mismatch"));
                 }
                 let mut canon_row_evals: Vec<Vec<Vec<Vec<F>>>> = Vec::with_capacity(num_stages);
                 for s in 0..num_stages {
                     let s_tables = stages[s].table_indices.len();
                     let q_count = canon_stage_queries[s].len();
-                    if dl.row_evals[s].len() != s_tables {
+                    if rows[s].len() != s_tables {
                         return Err(Error("deferred lift row_evals table count mismatch"));
                     }
                     let mut stage_rows = Vec::with_capacity(s_tables);
                     for pos in 0..s_tables {
                         let u = stages[s].table_indices[pos];
                         let pr_count = eff_layouts[u].phys_rows;
-                        if dl.row_evals[s][pos].len() != q_count {
+                        if rows[s][pos].len() != q_count {
                             return Err(Error("deferred lift row_evals query count mismatch"));
                         }
                         let mut per_q = Vec::with_capacity(q_count);
                         for q_idx in 0..q_count {
-                            let raw_flat = &dl.row_evals[s][pos][q_idx];
+                            let raw_flat = &rows[s][pos][q_idx];
                             if raw_flat.len() != pr_count * w {
                                 return Err(Error("deferred lift row_evals shape mismatch"));
                             }
@@ -2648,6 +2688,20 @@ where
                 child.append_message(b"LiftWHIR deferred row evals v1", &canon_row_evals);
                 let gamma: E = child.get_challenge(b"WHIR deferred batch gamma v1");
 
+                if let MultiRootProof::BatchFold(b) = proof {
+                    batchfold::verify::<F, E, H>(
+                        self, lp, &mut child, &whir_comms, stages, &eff_layouts,
+                        &canon_row_evals, &canon_stage_queries, gamma, b,
+                    )?;
+                    if parent.is_classical() {
+                        parent.finish_classical_child(&mut child)
+                            .map_err(|_| Error("classical BatchFold child finish"))?;
+                    }
+                    return Ok(());
+                }
+                let MultiRootProof::DeferredLifted(dl) = proof else {
+                    return Err(Error("expected deferred LiftWHIR proof"));
+                };
                 let mut expected_cross_lens = Vec::new();
                 for u in 0..num_tables {
                     for s in 0..num_stages {

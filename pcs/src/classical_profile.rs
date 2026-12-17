@@ -103,6 +103,27 @@ impl<P> ProfileParameters<P> {
     }
 }
 
+const BATCHFOLD_SUITE: &str = "framed-shake256-atomic-columns-v5-experimental-batchfold-1";
+
+impl<F, E> ProfileParameters<crate::matrix_weighted::whir::Parameters<F, E>>
+where
+    F: NTTField + Serialize,
+    E: AbstractExtensionField<F> + Serialize,
+{
+    /// Opt into an experimental, non-ZK main-role opening. Changes both
+    /// the profile digest and the main commitment context. No security rating.
+    pub fn experimental_batchfold(mut self) -> Result<Self, &'static str> {
+        if self.profile.version != 5 || self.profile.zk_blinding {
+            return Err("BatchFold requires the non-hiding atomic column profile");
+        }
+        self.roles[0]
+            .enable_batchfold()
+            .map_err(|_| "BatchFold requires LiftWHIR")?;
+        self.profile.transcript_suite = BATCHFOLD_SUITE;
+        Ok(self)
+    }
+}
+
 fn basis<F: PrimeField, E: AbstractExtensionField<F>>() -> Result<Vec<u128>, &'static str> {
     if E::D == 0 {
         return Err("zero extension degree");
@@ -335,6 +356,9 @@ impl ClassicalProfile {
         if self.specification.backend != Backend::Whir {
             return Err("profile backend mismatch");
         }
+        if self.transcript_suite == BATCHFOLD_SUITE {
+            return self.whir_parameters_with_pow_bits(self.pow_bits);
+        }
         let roles = self
             .specification
             .roles
@@ -385,10 +409,15 @@ impl ClassicalProfile {
             .collect::<Result<Vec<_>, _>>()?;
         let mut profile = self.clone();
         profile.pow_bits = pow_bits;
-        Ok(ProfileParameters {
+        let bundle = ProfileParameters {
             profile,
             roles: roles.try_into().map_err(|_| "role count")?,
-        })
+        };
+        if self.transcript_suite == BATCHFOLD_SUITE {
+            bundle.experimental_batchfold()
+        } else {
+            Ok(bundle)
+        }
     }
     /// Construct all four WHIR canonical PCS parameter sets with BOTH per-round SHA-512 PoW grinding
     /// and per-row Shamir-degree half-space zero-knowledge blinding (`row || rand_row`).
@@ -403,6 +432,9 @@ impl ClassicalProfile {
         self.validate_field::<F, E>()?;
         if self.specification.backend != Backend::Whir {
             return Err("profile backend mismatch");
+        }
+        if self.transcript_suite == BATCHFOLD_SUITE {
+            return Err("BatchFold has no hiding profile");
         }
         let roles = self
             .specification
@@ -641,6 +673,33 @@ impl ClassicalProfile {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn batchfold_is_bound_to_the_expected_profile_and_role() {
+        use algebra::{Goldilocks as F, GoldilocksExtension4 as E};
+        let mut spec = specification(Backend::Whir);
+        for (role, n) in spec.roles.iter_mut().zip([19, 21, 9, 11]) {
+            role.width = 4;
+            role.num_vars = n;
+            role.queries = 106;
+        }
+        spec.blowup = 4;
+        let profile = ClassicalProfile::new_atomic_columns::<F, E>(spec).unwrap();
+        let ordinary = profile.whir_parameters_with_pow_bits::<F, E>(18).unwrap();
+        let batch = profile.whir_parameters_with_pow_bits::<F, E>(18).unwrap().experimental_batchfold().unwrap();
+        assert_ne!(batch.profile().id(), ordinary.profile().id());
+        let rebuilt = batch.profile().whir_parameters::<F, E>().unwrap();
+        assert_eq!(batch.profile().id(), rebuilt.profile().id());
+        for i in 0..4 {
+            let digest = |b: &ProfileParameters<crate::matrix_weighted::whir::Parameters<F, E>>| {
+                b.roles()[i].context_digest::<Shake256Hash>()
+            };
+            assert_eq!(digest(&batch), digest(&rebuilt));
+            assert_eq!(digest(&batch) != digest(&ordinary), i == 0);
+        }
+        assert!(batch.profile().whir_parameters_zk::<F, E>(18).is_err());
+        assert!(profile.whir_parameters_zk::<F, E>(18).unwrap().experimental_batchfold().is_err());
+    }
+
     #[test]
     fn atomic_column_profile_binds_new_suite_and_keeps_version_four() {
         let spec = specification(Backend::Brakedown);

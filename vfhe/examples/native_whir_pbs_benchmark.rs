@@ -58,8 +58,13 @@ fn run_benchmark_with_hash<Ext, H>(
 {
     let cfg = pbs::Config::new::<F>(1024, 728, 8, 5, 1, 1).unwrap();
     let dims = cfg.variables(width).unwrap();
+    let qualification = if std::env::args().any(|arg| arg == "--batchfold") {
+        "experimental BatchFold, unrated"
+    } else {
+        "128-bit"
+    };
     println!(
-        "=== Native 128-bit Goldilocks TFHE PBS ({}, hash={}, N=1024, lwe=728, width={}, dims={:?}, B={}, t0={}, pow_bits={}, zk={}) ===",
+        "=== Native {qualification} Goldilocks TFHE PBS ({}, hash={}, N=1024, lwe=728, width={}, dims={:?}, B={}, t0={}, pow_bits={}, zk={}) ===",
         ext_label, hash_label, width, dims, blowup, queries, pow_bits, use_zk
     );
 
@@ -87,6 +92,15 @@ fn run_benchmark_with_hash<Ext, H>(
             .unwrap()
     } else {
         profile.whir_parameters::<F, Ext>().unwrap()
+    };
+
+    let batchfold = std::env::args().any(|arg| arg == "--batchfold");
+    let bundle = if batchfold {
+        assert!(!use_zk && !use_v12 && width == 4 && queries == 106 && pow_bits == 18,
+            "--batchfold requires the default unmasked v13 schedule");
+        bundle.experimental_batchfold().unwrap()
+    } else {
+        bundle
     };
 
     let native_params = *GOLDILOCKS_BINARY_128_BITS_PARAMETERS;
@@ -248,7 +262,11 @@ fn run_benchmark_with_hash<Ext, H>(
             prove_s,
             bytes,
             t_verify.elapsed().as_secs_f64(),
-            "v13 LiftWHIR+VirtualNTT+LogUp-GKR",
+            if batchfold {
+                "experimental BatchFold+LiftWHIR+VirtualNTT+LogUp-GKR"
+            } else {
+                "v13 LiftWHIR+VirtualNTT+LogUp-GKR"
+            },
         )
     };
     println!(
