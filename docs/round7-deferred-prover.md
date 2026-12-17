@@ -13202,26 +13202,40 @@ concrete hash, extraction and RNG guarantees remain outside these bounds.
 #### How far does the v13 proof establish 128-bit work security?
 
 For one submission in the shared random-oracle model,
-`WhirHonestWorkNative.fixed` bounds the probability of accepting an
-incorrect PBS result within Q adversary commands by **Q / 2¹²⁸ for
-every Q ≥ 2¹⁵**. At the original Q = 2⁴² it proves **2⁻⁸⁸**,
-which meets the work target of 2⁻⁸⁶. The theorem retains the same
-registered decoder and the 2⁻¹²⁸ honest failure bound.
-`WhirHonestWorkNative.setup` keeps the separate 2⁻⁴⁶⁰ setup bound.
+`WhirHonestWorkNative.fixed` gives two work bounds for the registered
+v13 decoder. Both concern acceptance of an incorrect PBS result.
+
+* **Oracle commands alone.** For every Q ≥ 72 the probability of a
+  forgery within Q adversary commands is at most **Q / 2¹²⁸**.
+  At the original Q = 2⁴² the proof gives **2⁻⁸⁸**, which meets the
+  work target of 2⁻⁸⁶. For 0 ≤ Q < 72 the proved upper bound is
+  72 / 2¹²⁸. The pure query claim for 1 through 71 remains open.
+* **Explicit proof transmission.** For every W ≥ 0 the probability
+  of a forgery within W work units is at most **W / 2¹²⁸** when each
+  oracle command costs one unit and the sender also pays one unit
+  per 64-bit word of the final auxiliary polynomial. Its 64 quartic
+  coefficients contain 256 such words. No other communication, local
+  arithmetic or verifier work is charged. This model presumes the
+  sender transmits the explicit polynomial. It does not establish
+  that a program supplying a succinct recipe incurs this cost.
+  `WhirHonestWorkOutput.same` proves exact equality of the events
+  at W = Q + 256, including submissions with zero oracle commands.
 
 The proof uses the direct OOD binding argument once and bounds the
 chance of a first seed failure on histories that survived earlier
-queries. `WhirHonestWorkLimit.nine` proves that each auxiliary round
-can see at most **17,470 distinct matching verifier keys**. The two
-main checks contribute at most 3,300 each and the response contributes
-at most 10,870. Preparation, lookup layers, stage receipts and main
-column hashes are excluded by the input framing proofs.
-
-`WhirHonestWorkLow.bound` uses Q + 17,470 trial keys up to Q = 2⁴⁵.
+queries. `WhirHonestWorkLimit.limited` proves that each auxiliary
+round sees at most **71 distinct matching verifier keys**. The two
+main checks contribute at most 20 each and the response contributes
+at most 31. Preparation, lookup layers, stage receipts and opening
+authentication are excluded by the input framing proofs.
+`WhirHonestWorkLow.bound` uses Q + 71 trial keys up to Q = 2⁴⁵.
 Other terms still use Q + 110,580,000,000,000 total commands.
-`WhirHonestWorkRange.work` covers larger Q. Neither bound establishes
-the target throughout 1 ≤ Q < 2¹⁵. The earlier conditional
-`pow17_machine_rom_128` leaves reduction hypotheses open.
+`WhirHonestWorkRange.work` covers larger Q.
+
+The same registered decoder retains the 2⁻¹²⁸ honest failure bound.
+`WhirHonestWorkNative.setup` keeps the separate 2⁻⁴⁶⁰ setup bound.
+These statements do not certify the Rust implementation or a concrete
+hash, prove privacy, or bound arbitrary repeated submissions.
 
 For a **fixed-budget error of 2⁻¹²⁸**, the following estimates apply.
 At the same command allowance
