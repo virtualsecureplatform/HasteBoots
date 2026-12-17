@@ -3029,6 +3029,12 @@ product of the table and row counts. Custom layouts go through
 `LiftRowLayout::new` to check row dimensions, indices and coverage.
 No bytes are added to the transcript.
 
+Before scanning the stages, `check_lift_layouts` rejects physical totals
+above 2³⁹ for each deferred LiftWHIR batch. The check reuses the total
+already computed for the stage budget. It adds one comparison per
+batch and no oracle calls. See the
+[80-bit bound](#full-80-bit-bound-with-checked-physical-row-counts).
+
 For each stage the adapter calls `lift_stage_fits` with that physical
 total, the canonical query count, the matrix width and the number of
 stages. All four dimensions must be positive. The check is equivalent to
@@ -12336,6 +12342,44 @@ most 2¹⁸ commands and satisfies both history conditions by construction.
 The long collector tail is included in the bound. If preparation
 also chooses the table, advice or layout, the earlier counting bound
 still applies and can be vacuous.
+
+#### Full 80-bit bound with checked physical row counts
+
+`WhirHonestStreamEighty.statement` sharpens the preceding full-statement
+bound to **2⁻⁸⁰** when rL + rR ≤ 1,199,467,160,535. Each of rL and rR
+counts the coefficients in a deferred batch, one per physical row.
+The new Rust layout check caps each batch at 2³⁹, so two admitted
+batches fit this limit. `LiftCall.soundness_size` proves this implication
+from two extracted admissions when the modeled dimensions agree with
+their respective row sums.
+
+The joint history fits 20 × 2⁴² commands outside the collector tail.
+It reserves 2⁴² for preparation, up to 2⁴⁶ for the primary verifier
+and the balance for collection, including the optional preliminary
+root. `WhirHonestStreamEightyPrice` bounds the opening charge by
+27 / 2⁸⁶ and the combined registration, opening, stage, fold and cache
+charge by 28 / 2⁸⁶. Keeping the two probe costs separate until the
+final addition leaves room for the 2⁻¹⁰⁵ collector tail.
+
+`WhirHonestStreamEighty.certificate` covers all four-root preparation
+plans up to 2²⁴ passes with the same fixed settings as above. Outside
+one exceptional set, every returned assignment satisfies the full
+statement and its public PBS output equals the canonical computation.
+
+`WhirHonestStreamEightyMachine.randomized` permits a finite private tape
+to select a causal preparation machine, its initial state and both
+decision rules. The machine may stop adaptively. The event counts
+submissions within 2⁴² commands on paths that respect the early query
+domains and clean tree conditions. Pruning other paths preserves the
+complete observation log and answer on counted paths. The probability
+is over the original oracle and independent tape, with no conditioning
+on whether a path qualifies.
+
+These results fix the checked table, advice and layout before oracle
+access. The public row check is enforceable. The private query history
+conditions are proof restrictions. An unrestricted prover can query
+reserved inputs, select other proof components or try multiple
+continuations. Extending the bound to those choices remains open.
 
 #### Separately installed package with unrestricted collection
 
