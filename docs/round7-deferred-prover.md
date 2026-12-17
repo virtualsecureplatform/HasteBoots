@@ -12750,8 +12750,82 @@ conditions for the chosen prover and connecting the Rust execution
 to the Lean model. The random oracle abstraction and concrete hash
 and randomness assumptions remain separate.
 
+#### Concrete direct PBS instance in Lean
+
+`WhirHonestNativeTheorem.guarantees` gives three bounds for **one fixed
+public plan per input pair** in the classical random oracle model.
+The public key, public digests, two ciphertexts, bounded source rows
+and mask memories are inputs. The construction computes the final
+blind rotation and the canonical key switch. It builds the arithmetic
+data and the direct proof without assuming that a proof passes.
+
+| Experiment | Resource restriction | Probability upper bound |
+| --- | --- | --- |
+| Direct prover fails to return an accepted proof | Nine scalar trials, one lookup attempt, 17 or 18 grinding bits | 2⁻¹²⁸ |
+| Direct submission accepts a false PBS claim | Prover oracle log cost at most 2⁴⁵ | 2⁻⁸⁰ |
+| Checked submission accepts an incorrect table claim | Prover oracle log cost at most 2⁴² and verifier cap 110,580,000,000,000 | 2⁻⁸⁰ |
+
+These are single-submission bounds. In particular, the last row
+provides no guarantee that an honest checked submission succeeds.
+The two soundness events include the cost restriction. The theorem
+does not condition the probability on meeting the restriction.
+
+**Setup and submission use separate experiments.**
+`WhirHonestNativeTheorem.preprocessing` bounds failure to sample a
+usable arithmetic package by 2⁻¹²⁸. Given a successful sample,
+`WhirHonestNativeRun.generate` fixes the registry and wiring before
+submission. `WhirHonestNativeResult` applies to every such fixed
+output. The combined theorem uses `prepare`, which picks one good
+sample by classical choice. It is an existence construction. The
+submission bound uses a fresh oracle and excludes setup failure.
+Do not apply it to a setup chosen from the submission oracle's
+history. The checked completeness theorem above handles shared
+histories under its separate construction obligations.
+
+**Parameters and scope.** The ring size is 1,024 and the LWE dimension
+is 728. Blind rotation uses 8-bit digits at 8 levels and key switching
+uses 5-bit digits at 13 levels. The circuit has 2²² equation slots,
+1,745 auxiliary gates and gate dimension 11. Public digit values
+account for 2,983,641 linear rows. The two width-four banks have
+18 and 13 lookup requests with domains of size 2²¹ and 2¹¹.
+`WhirHonestNativeInstance` fills each table with consecutive integers
+at its measured height. Every source cell may take any value from 0
+through 30, inclusive, since the shortest table has 31 entries.
+These auxiliary range checks are independent of the PBS digits.
+The direct instance uses one registered stage per bank with 186
+and 25 physical rows. The initial checked reader and payload fields
+are templates only.
+
+Run `scripts/check-whir-native-geometry --source ../HasteBoots`
+from FormalProof4FHE to check the measurements against a temporary
+instrumented archive of the Rust HEAD. At HasteBoots revision
+`3ee5d90`, the default, 17-bit and ZK benchmark runs agree on lookup
+heights, source counts and the 41-table, 186-row, six-stage lift.
+The 1,745-gate measurement comes from v14. The direct Lean instance
+uses a public accumulator and combines choices from different runs.
+The measurements establish neither transcript equivalence nor zero
+knowledge for either Rust version.
+
+For a concrete shared-oracle checked prover, connect the actual digit
+and key tables to the installed stages, derive the public commitments
+from the intended key and rows, and prove `Submitted` for the emitted
+request and its history. `WhirHonestNativeSide.generated` supplies the
+compact main openings from polynomial data given the row and pad
+equations and log coverage. A Rust claim also requires correspondence
+for the selected implementation. Concrete hash, extraction and RNG
+guarantees remain outside these bounds.
+
 #### What would 128-bit soundness require?
 
+Specify the metric first. The conditional `pow17_machine_rom_128`
+theorem in `FormalProof4FHETest/HasteBootsNoPow.lean` gives a work
+bound of the form Pr[forge] ≤ Q / 2¹²⁸. It assumes coverage of
+forgeries by collision and round events and an upper bound on each
+round event. Applying that metric to the concrete prover requires
+discharging the reduction hypotheses across the claimed range of Q.
+The fixed-budget 2⁻⁸⁰ theorem alone cannot establish that scaling.
+
+For a **fixed-budget error of 2⁻¹²⁸**, the following estimates apply.
 At the same command allowance
 q = 115,000,000,000,000, the current proof charges about 46.71 bits for
 a term linear in q. A single such term needs roughly 175 bits per
