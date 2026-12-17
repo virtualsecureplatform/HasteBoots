@@ -41,3 +41,7 @@ sha3 = "0.10"
 default = ["extension_field"]
 extension_field = []
 transcript-audit = ["helper/transcript-audit", "pcs/hash-audit", "pcs/transcript-audit"]
+
+[[example]]
+name = "whir_parent_bytes"
+required-features = ["transcript-audit"]
