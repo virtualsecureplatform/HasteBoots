@@ -12,6 +12,92 @@ tables of sizes 2^ceil(n/2) and 2^floor(n/2) per lane. For 20 bits this is
 takes one multiplication. The mixed table after the first challenge still
 has full size. This storage calculation applies only to the unmixed weights.
 
+## LiftWHIR opening costs
+
+The v13 and v14 provers share two optimizations. Both leave the verifier,
+query schedule, transcript format, masking draws and grinding difficulty
+unchanged.
+
+* For a single width-four query with at least 12 low variables, precompute
+  the first eight matrix folds as four dot products per 256-cell block.
+  The 32 KiB of Goldilocks weights are reused across all blocks and physical
+  rows of the stage. When a virtual NTT fits in a block, transpose it onto
+  the weights once. Larger NTTs and multi-query stages keep their original
+  paths. In particular, the 16-query stage already shares prefix work.
+* The optional `pcs/lift-codeword-cache` feature retains the codewords that
+  supplied the grouped Merkle tree. Opening copies the selected columns
+  from those rows, saving a second pass through encoding and FFTs. The
+  default streams large groups to limit memory. Single-table commitments
+  still recompute on demand. The extra live storage per cached group is
+  the physical row count times the encoded row length times the field
+  element size, plus vector metadata. It lasts as long as the prover state.
+  Budget separately for each concurrent proof and retained setup.
+
+To benchmark the high-memory configuration, run
+
+```sh
+cargo run --release --locked -p vfhe --features pcs/lift-codeword-cache --example native_whir_pbs_benchmark
+cargo run --release --locked -p vfhe --features pcs/lift-codeword-cache --example native_whir_pbs_benchmark -- --zk
+```
+
+Omit the feature flag for the lower-memory configuration.
+
+### Native measurements
+
+Medians from [36 full-size runs](opening-comparison.csv), six per cell,
+on an Intel Core i9-9900X with 20 Rayon workers. Each round used a
+different permutation of the three modes. Both protocols used SHAKE256-512,
+N = 1,024, LWE dimension 728, width four, blowup four, 106 initial
+queries and 18 grinding bits. Every proof verified.
+
+| Version | Mode | Prove (s) | Main opening (s) | Peak RSS (MiB) |
+| --- | --- | ---: | ---: | ---: |
+| 13 | Baseline | 2.615 | 0.970 | 2,853 |
+| 13 | Blocked, default | 2.570 | 0.925 | 2,837 |
+| 13 | Blocked with cache | 2.100 | 0.465 | 4,290 |
+| 14 | Baseline | 3.180 | 1.090 | 3,173 |
+| 14 | Blocked, default | 3.125 | 1.040 | 3,161 |
+| 14 | Blocked with cache | 2.635 | 0.560 | 4,589 |
+
+The baseline used the paths at `4c2e6d0`. The comparison used one
+temporary instrumented binary with runtime selection of those paths,
+blocked evaluation and codeword retention. The shipped code selects
+retention at compile time. The experiment used Rust 1.98.0, native CPU
+instructions, `CARGO_PROFILE_RELEASE_LTO=false` and
+`CARGO_PROFILE_RELEASE_CODEGEN_UNITS=16`. No builds ran during this
+comparison. The normal release profile enables LTO and uses one codegen
+unit. Treat the percentages as local estimates.
+
+The five single-query stages together fell from 97 to 56 ms in v13 and
+96 to 58 ms in v14. The end-to-end improvement from blocking alone is
+small relative to run variation. Caching cuts the total median proving
+time by 19.7% and 17.1% relative to baseline, respectively, for about
+1.4 GiB of additional peak RSS. Proving time excludes key preprocessing,
+NAND trace generation and verification. Timings in seconds were printed
+to two decimal places before taking medians. Proof sizes vary across runs.
+
+In FormalProof4FHE, `MatrixQuerySplit.foldAll_eq_block_dots` proves the
+ordered matrix identity. `WhirCodewordCache.openings` proves that
+distributing the flat list of encoded rows by table height preserves
+every read of those rows. The latter uses the same encoder input,
+including the original masking tail. Rust tests independently compare
+blocked and direct evaluation, explicit and transposed NTTs, and cached
+and recomputed column values. The source guard checks the cache routing.
+These checks leave the full Lean-to-Rust correspondence obligation open.
+
+### Protocol choice before correspondence
+
+Keep the current protocol for the correspondence work. A switch to
+[BatchFold](https://opencryptology.org/2026/2878) would require a new
+commitment argument and a mapping from CKKS ring arithmetic to this
+PBS relation. [Boolean GKR](https://opencryptology.org/2025/717) needs
+a costed Boolean representation for the current field operations.
+The query-aware masks of [GoZK](https://opencryptology.org/2026/2019)
+would require a fresh analysis of all joint, adaptive observations
+in v14. None of these papers gives an immediate reduction in the
+measured opening cost under the present proof. The new optimizations
+reuse existing matrix and codeword computations.
+
 ## Security scope
 
 [Soundness with public data derived from the parent](#soundness-with-public-data-derived-from-the-parent)
