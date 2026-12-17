@@ -4385,6 +4385,11 @@ fn check_lift_layouts<Q>(
     let Some(rows) = total else {
         return Err(LiftLayoutError::Overflow);
     };
+    // Each of the two deferred batches gets 2^39 physical rows in the
+    // shared 80-bit soundness budget. Count after deduplication.
+    if rows as u64 > 549_755_813_888 {
+        return Err(LiftLayoutError::Budget);
+    }
     if !lift_stages_fit(rows, queries, width) {
         return Err(LiftLayoutError::Budget);
     }
@@ -5890,6 +5895,23 @@ mod tests {
         assert!(deferred_lift_layouts(Some(&custom), 1, 3, &stages, 4).is_err());
         custom[1].row_map.pop();
         assert!(deferred_lift_layouts(Some(&custom), 2, 3, &stages, 4).is_err());
+    }
+
+    #[test]
+    #[cfg(target_pointer_width = "64")]
+    fn deferred_physical_row_limit() {
+        let stages = [vec![()]];
+        let limit = 1usize << 39;
+        // Exercise admission without materializing enormous dense layouts.
+        assert!(check_lift_layouts(None, 2, limit / 2, &stages, 4).is_ok());
+        assert!(matches!(
+            check_lift_layouts(None, 1, limit + 1, &stages, 4),
+            Err(LiftLayoutError::Budget)
+        ));
+        assert!(matches!(
+            check_lift_layouts(None, 2, limit, &stages, 4),
+            Err(LiftLayoutError::Budget)
+        ));
     }
 
     #[test]
