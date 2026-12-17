@@ -13156,12 +13156,25 @@ the online observations. This is a joint probability of returning
 and being rejected. The same theorem gives the 2⁻⁸⁰ fixed-budget
 forgery bound for this profile and decoder.
 
-**Remaining completeness work.** For fixed root bindings, cursor and
+**Bounding the last generation step.** For fixed root bindings, cursor and
 mask, the bound on failure to obtain an accepted request is 2⁻¹²⁸
 plus the probability of `unfinished`. This event means that the online
-checks succeeded and the sender returned no request. A numerical
-completeness bound still requires a probability estimate for the
-final generation step on the adaptively selected job and header.
+checks succeeded and the sender returned no request.
+
+`WhirHonestNativeMaskMined.returns` proves that sufficient scalar
+draws and coverage of the nonce search make the generator return a
+wire. `WhirHonestNativeMaskTrace` identifies the two oracle programs
+for these histories and bounds each cost by 2²⁹ observations.
+`WhirHonestNativeMaskBudget.bound` allows 2⁴⁸ observations for each
+history including selection. It charges the shared nonce failure once.
+
+`WhirHonestNativeMaskSelection.completeness` bounds total failure by
+2⁻¹²⁸ conditional on `Selects`. The remaining construction is an
+oracle program that, on the specified ready event, spends at most
+2⁴⁷ observations and returns exactly the sender's pair of programs
+for every valid slot proof. This condition concerns the selector's
+output and cost. The probability estimate already covers failures
+of the selected draws and nonce search.
 
 This suffix is a Lean protocol extension. The public decoder uses a
 fixed initial recipe including memory inputs. No privacy guarantee or
