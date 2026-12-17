@@ -12389,6 +12389,73 @@ conditions are proof restrictions. An unrestricted prover can query
 reserved inputs, select other proof components or try multiple
 continuations. Extending the bound to those choices remains open.
 
+#### Shared prequeries and selection of a false claim
+
+The following results use the same per-batch row check. They leave the
+wire format and verifier unchanged. All probabilities refer to the
+original shared classical oracle. A separate random tape appears only
+in the proof.
+
+**Fixed table, advice and layout.** Split preparation queries by input.
+Keep the replies for one class of inputs shared with the verifier.
+For the comparison experiment, answer all other preparation queries
+from an independent tape. The retained log must have at most 2⁴²
+reads and hashes, respect the early domains and satisfy the clean
+tree condition for every world. Stream starts reveal no bytes.
+The choice `WhirHonestStreamSplitProgram.ordinary` excludes reserved
+domains and tree nodes, so only the length check remains.
+
+Let k count distinct byte positions that preparation read in the other
+class and the selected audit read again. A hash and a stream read at
+the same input share positions 0 through 63. Repeated reads of one
+position count once. `WhirHonestStreamSplitAudit.falseAcceptance`
+bounds the probability that the retained log qualifies, the count is
+at most k and the verifier accepts a false public claim by
+**256ᵏ × 2⁻⁸⁰**. This is a joint probability. It gives no conditional
+guarantee after filtering the runs. For k = 0 the bound is 2⁻⁸⁰,
+even if preparation made many other queries to reserved inputs.
+For k = 1 the bound weakens to 2⁻⁷².
+
+`WhirHonestStreamSplitMachine.randomized` gives the k = 0 result for
+ordinary inputs and a finite independent private tape. It counts the
+machine's submission at any finite stopping time. Once the machine
+returns, additional fuel preserves its result and trace. Taking the
+increasing union over fuel limits adds no factor for stopping time.
+
+**Adaptive choice of the entire request.** A finite oracle program
+can select the checked table including the claim, advice, layout,
+header function and collector. `WhirHonestStreamSplitRequest.fresh`
+bounds false acceptance together with zero shared byte positions by
+2⁻⁸⁰. Here all preparation inputs are on the independent side of the
+comparison. There is no restriction on preparation length.
+
+For overlapping histories, `WhirHonestStreamSplitRequest.exactRisk`
+computes the probability of false acceptance for that program.
+For each possible failing audit log r, let P(r) be the probability
+that a fresh oracle agrees with its recorded bytes. Let A(r) be the
+probability that preparation selects any request that can accept a
+false claim along r when the bytes of r are imposed on preparation.
+Let B(r) be the selection probability without imposing those bytes.
+Pool the requests before comparing the two probabilities.
+
+* The exact probability is Σᵣ P(r) A(r).
+* `residual` bounds it by **2⁻⁸⁰ + Σᵣ P(r) max(0, A(r) − B(r))**.
+* `unbiased` proves the 2⁻⁸⁰ bound if imposing r can never cause
+  preparation to start selecting a request that fails along r.
+  The selected request itself may change.
+
+For the fixed settings above, `WhirHonestStreamSplitSelection`
+compares imposing all of r with imposing just its retained bytes.
+It counts eligible paths and uses the full statement loss to cover
+false acceptance.
+
+The remaining term concerns selection using oracle replies. A prover
+that tests several candidates and submits one after seeing its audit
+can change A(r). Neither the row cap nor the query count alone proves
+the required bound on this change. The verifier cannot inspect the
+prover's private queries. The 2⁻⁸⁰ result for fresh or unbiased
+selection therefore leaves general malicious selection open.
+
 #### Separately installed package with unrestricted collection
 
 `WhirHonestStreamInstalled.registered` bounds the probability that the
