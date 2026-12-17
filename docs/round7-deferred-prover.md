@@ -13199,23 +13199,32 @@ Rust wire compatibility has been established.
 the row and pad equations and log coverage. The Rust implementation,
 concrete hash, extraction and RNG guarantees remain outside these bounds.
 
-#### What would 128-bit soundness require?
+#### How far does the v13 proof establish 128-bit work security?
 
-Specify the metric first. The conditional `pow17_machine_rom_128`
-theorem in `FormalProof4FHETest/HasteBootsNoPow.lean` gives a work
-bound of the form Pr[forge] ≤ Q / 2¹²⁸. It assumes coverage of
-forgeries by collision and round events and an upper bound on each
-round event. Applying that metric to the concrete prover requires
-discharging the reduction hypotheses across the claimed range of Q.
-The fixed-budget 2⁻⁸⁰ theorem alone cannot establish that scaling.
+For one submission in the shared random-oracle model,
+`WhirHonestWorkNative.fixed` bounds the probability of accepting an
+incorrect PBS result within Q adversary commands by **Q / 2¹²⁸ for
+every Q ≥ 2⁴⁵**. At the original Q = 2⁴² it proves **2⁻⁸⁴**.
+The work target there is 2⁻⁸⁶. The theorem retains the same registered
+decoder and the 2⁻¹²⁸ honest failure bound. `WhirHonestWorkNative.setup`
+keeps the separate 2⁻⁴⁶⁰ setup bound.
+
+The proof uses the direct OOD binding argument once and bounds the
+chance of a first seed failure on histories that survived earlier
+queries. `WhirHonestWorkRange.ranked` separately prices distinct WHIR
+trial keys. The uniform estimate currently allows all 110,580,000,000,000
+verifier commands to initiate trials. That allowance enters the proof
+even when Q is small. Proving a tighter count on accepted executions
+would help close the range 1 ≤ Q < 2⁴⁵. The earlier conditional
+`pow17_machine_rom_128` does not discharge this obligation.
 
 For a **fixed-budget error of 2⁻¹²⁸**, the following estimates apply.
 At the same command allowance
-q = 115,000,000,000,000, the current proof charges about 46.71 bits for
+q = 115,000,000,000,000, the earlier 80-bit proof charges about 46.71 bits for
 a term linear in q. A single such term needs roughly 175 bits per
 attempt to fit within 2⁻¹²⁸. Several terms share the total allowance.
 
-| Contribution to the current upper bound | Approximate negative log₂ at the allowance |
+| Contribution to the earlier 80-bit bound | Approximate negative log₂ at the allowance |
 | --- | ---: |
 | Authenticated chain, (q + 1) / 2¹²⁸ in `WhirBatchBridge.budget` | 81.29 |
 | Ledger, q · 2³³ · n / p⁴ at n = 2⁹⁴ in `WhirLedgerCandidates.cost` | 82.29 |
