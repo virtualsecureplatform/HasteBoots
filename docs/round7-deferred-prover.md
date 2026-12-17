@@ -13111,6 +13111,16 @@ package after replacing both mask inputs in a successful stage recipe.
 `response` transfers the public response rule when the decoder and
 verifier stages at the parent are those two compiled stages.
 
+**Running the checked prelude.** `WhirHonestNativeMaskStart.run`
+proves that `initial` returns the honest parent and the submitted
+wire with its multiplicity claims set from the compiled registry.
+The cost of this run plus the full response budget fits within
+the verifier cap. `WhirHonestNativeMaskComplete.certify` also proves
+that the parent's prior transcript matches the supplied header.
+The delivery theorem gives these results for every header and body
+on the same successful online event. The response still has to be
+generated and checked for the chosen header and body.
+
 **Remaining completeness work.** Connect the fixed decoder's public
 arithmetic to the populated case, generate the auxiliary response and
 establish acceptance of the full request under that decoder. The online
