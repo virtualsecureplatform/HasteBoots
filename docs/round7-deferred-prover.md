@@ -12993,13 +12993,25 @@ failure of the 41-table slot check by 2⁻⁴⁶⁸. The three groups contain
 first leaves encode 84, 96 and six rows respectively. Equal roots at
 depth 19 would force a collision along the leftmost paths. The proof
 charges all three trees to one log of at most 2²² oracle queries.
-This covers the registry with its current zero tails. It does not
-yet cover opening paths for the blinded rows.
+
+**Blind rotation openings.** `WhirHonestNativeGroupAddress.positions`
+recovers the three group sizes and the offsets of every slot.
+`WhirHonestNativeGroupSlice.bytes` proves that the verifier concatenates
+the tables into the exact column bytes at every block, even for
+arbitrary row tails. The current registry commits to zero row tails.
+`WhirHonestNativeGroupBinding.commitments` proves descriptor equality
+for that choice. The mask and its own tail remain arbitrary.
+
+`WhirHonestNativeGroupPacket.checked` verifies the compact payload
+with the initialized mask reader. It uses the selected packet's
+assignment, registry validity, a positive fuel bound of at most 64,
+successful scalar sampling and successful nonce search. The prover
+shares authentication paths between slots of the same tree.
 
 **Remaining completeness work.** The checked submission must still
-use these initialized readers and supply the main authentication data.
-The proof must account for adaptive nonce search and bound failure of
-the complete run.
+install the initialized readers and both main payloads. The proof must
+connect the key-switch openings to their commitments and account for
+the adaptive mining logs in the complete run.
 
 This suffix is a Lean protocol extension. The public decoder uses a
 fixed initial recipe including memory inputs. No privacy guarantee or
