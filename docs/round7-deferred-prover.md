@@ -12971,12 +12971,35 @@ installed assignment. It bounds the probability of losing either the
 prelude frame certificate or decoder recovery at that parent by 2⁻¹²⁸.
 This result uses the same sampling event and adds no failure term.
 
-**Remaining completeness work.** Recovery alone does not imply that
-the verifier accepts. The current `WhirHonestNativeBook.input` emits
-an empty stage suffix. The main opening needs the folded VEIL tail
-and the pad computed from the same row claims. The constructor must
-also supply the main authentication data, account for adaptive nonce
-search and bound failure of the complete run.
+**VEIL openings.** `WhirHonestNativeBlinding.install` replaces the
+empty suffix of the initial stage template. It takes the mask and
+row tails before header selection, then writes the folded tail and
+the masked right hand side after the row draws. The pad for each
+row comes from its decoded claim terms and the auxiliary memory.
+`WhirHonestNativeUnmask.unmasked` proves equality of the domain word,
+weighted evaluation and both DEEP evaluations with the source row.
+
+`WhirHonestNativeVeilRun.bound` gives a joint 2⁻¹²⁸ failure bound for
+the frame certificate, decoder recovery and the two configured opening
+inputs. The mask reader uses the selected packet's weights and points.
+`WhirHonestNativeVeilReader.wire` proves that this reader preserves
+stage replay. The result holds for fixed blinding inputs and makes no
+claim about their distribution or hiding properties.
+
+**Grouped blind rotation commitments.** For fixed trusted inputs,
+ciphertexts and context, `WhirHonestNativeGroupLayout.numeric` bounds
+failure of the 41-table slot check by 2⁻⁴⁶⁸. The three groups contain
+23 witness tables, 16 evaluation-key tables and two flag tables. Their
+first leaves encode 84, 96 and six rows respectively. Equal roots at
+depth 19 would force a collision along the leftmost paths. The proof
+charges all three trees to one log of at most 2²² oracle queries.
+This covers the registry with its current zero tails. It does not
+yet cover opening paths for the blinded rows.
+
+**Remaining completeness work.** The checked submission must still
+use these initialized readers and supply the main authentication data.
+The proof must account for adaptive nonce search and bound failure of
+the complete run.
 
 This suffix is a Lean protocol extension. The public decoder uses a
 fixed initial recipe including memory inputs. No privacy guarantee or
