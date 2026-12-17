@@ -87,7 +87,7 @@ These checks leave the full Lean-to-Rust correspondence obligation open.
 
 ### Protocol choice before correspondence
 
-Keep the current protocol for the correspondence work. A switch to
+Keep the current protocol for the correspondence work. A full switch to
 [BatchFold](https://opencryptology.org/2026/2878) would require a new
 commitment argument and a mapping from CKKS ring arithmetic to this
 PBS relation. [Boolean GKR](https://opencryptology.org/2025/717) needs
@@ -97,6 +97,10 @@ would require a fresh analysis of all joint, adaptive observations
 in v14. None of these papers gives an immediate reduction in the
 measured opening cost under the present proof. The new optimizations
 reuse existing matrix and codeword computations.
+
+The [sparse BatchFold experiment](batchfold-liftwhir.md) keeps LiftWHIR
+and changes the main deferred opening in a separate non-hiding profile.
+The security budget below excludes this experimental verifier.
 
 ## Security scope
 
