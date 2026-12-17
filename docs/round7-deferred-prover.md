@@ -12456,6 +12456,77 @@ the required bound on this change. The verifier cannot inspect the
 prover's private queries. The 2⁻⁸⁰ result for fresh or unbiased
 selection therefore leaves general malicious selection open.
 
+#### How much can a prover gain by switching requests?
+
+For **public PBS false acceptance**, the fixed-request bound sharpens
+to 2⁻⁸¹. `WhirHonestStreamContactBase.canonical` proves that equality
+with the computed output implies the canonical trace relation.
+`fixedRisk` then transfers the existing wrong-output bound through the
+claim binding and row guard. This leaves 2⁻⁸¹ for adaptive selection
+under an overall target of 2⁻⁸⁰. The improvement applies to the public
+claim. The full internal witness statement has its own bound.
+
+There are three ways to account for that remaining budget.
+
+1. **First changed reply.** For each preparation tape, impose each
+   possible failing audit log in turn. Keep logs that become failing
+   choices on replay and were absent from the original choice's
+   failure set. `WhirHonestStreamContactCharge.partition` assigns each
+   such log to the first preparation command whose observed bytes
+   change. The log contributes its original oracle probability once.
+   An expected total contribution of at most 2⁻⁸¹ suffices. This
+   calculation can overestimate the advantage because some formerly
+   failing choices disappear.
+2. **One more reply.** `WhirHonestStreamChoiceTree.compress` works
+   backwards through a finite preparation tree. At each prefix it
+   compares choosing a request after the next reply with choosing
+   one of the same requests before that reply. Both choices use the
+   same oracle for the audit. For 2⁴² preparation commands, a uniform
+   bound of 2⁻¹²³ on this conditional advantage suffices.
+   `WhirHonestStreamChoiceBudget.witness` proves that a violation of
+   the target would require a prefix and a response-dependent choice
+   that exceeds this margin against every fixed alternative in that
+   choice. The existence of such a prefix alone would say nothing
+   about how likely the prover is to reach it.
+3. **Average over actual prefixes.** Fix a preparation program and
+   the function mapping its outputs to requests. At a prefix of
+   length i, choose the request with the largest conditional
+   false-acceptance probability among all requests reachable by that
+   program. Include completed runs unchanged. Write V(i) for the
+   resulting probability averaged over prefixes. The maximizer is a
+   mathematical choice over a finite menu and may be expensive to
+   compute. `WhirHonestStreamChoiceBest` proves that this selection
+   is causal in the oracle model, uses at most i commands and covers
+   every submission made by that program within i commands.
+
+`WhirHonestStreamChoiceMass.exactRisk` computes the conditional
+probabilities in these comparisons. For a compatible failing log
+requiring d distinct bytes still unknown at the prefix, add 256⁻ᵈ.
+An incompatible log contributes zero. Hash and stream reads share
+positions. Repeated answers cost nothing, and a partially overlapping
+read can increase a log's score only through newly learned bytes.
+
+`WhirHonestStreamChoiceChange.ledger` gives the exact increment
+V(i+1) − V(i). At each new prefix, compare the new maximizing choice
+and the previous maximizing choice **on that same new prefix**.
+Multiply the difference by the prefix probability and sum over all
+new prefixes. A change of request between tied choices costs zero.
+
+`WhirHonestStreamChoiceValue.criterion` proves that for all finite
+preparation programs and request mappings, the q-command public
+false-acceptance bound b is equivalent to the following inequality
+for every such program and mapping.
+
+```text
+V(0) + Σ_{0 ≤ i < q} (V(i+1) − V(i)) ≤ b
+```
+
+Here V(0) ≤ 2⁻⁸¹. A bound on the sum of at most 2⁻⁸¹ for q = 2⁴²
+would suffice. **The uniform numerical bound on this sum remains
+open.** This experiment counts one selected submission and measures
+preparation commands separately from the verifier work. These
+calculations add no checks or oracle calls to the Rust protocol.
+
 #### Separately installed package with unrestricted collection
 
 `WhirHonestStreamInstalled.registered` bounds the probability that the
