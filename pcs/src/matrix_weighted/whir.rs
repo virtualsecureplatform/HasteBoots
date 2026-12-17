@@ -2085,7 +2085,12 @@ where
                     }
                     let padded_lanes = 1usize << self.lane_vars;
                     let row_eval_len = 1usize << lp.inner.num_vars;
-                    let all_per_task: Vec<Vec<Vec<F>>> = if let Some(poly_size) = stage_ntt_poly {
+                    let all_per_task: Vec<Vec<Vec<F>>> = if use_block_dots(
+                        w, q_count, row_logical_vars, stage_ntt_poly,
+                    ) {
+                        block_stage_rows(&lift_states, &stage_phys_tasks, row_eval_len,
+                            low_q_refs[0], stage_ntt_poly)?
+                    } else if let Some(poly_size) = stage_ntt_poly {
                         if padded_lanes == w {
                             // Adjoint Virtual-NTT: compute `NTT^T(W_{q, l})` ONCE per query lane
                             // (~4–8 inverse NTT passes) instead of running `~16,896` forward NTTs
@@ -3075,7 +3080,12 @@ where
                     }
                     let padded_lanes = 1usize << self.lane_vars;
                     let row_eval_len = 1usize << lp.inner.num_vars;
-                    let all_per_task: Vec<Vec<Vec<F>>> = if let Some(poly_size) = stage_ntt_poly {
+                    let all_per_task: Vec<Vec<Vec<F>>> = if use_block_dots(
+                        w, q_count, row_logical_vars, stage_ntt_poly,
+                    ) {
+                        block_stage_rows(&lift_states, &stage_phys_tasks, row_eval_len,
+                            low_q_refs[0], stage_ntt_poly)?
+                    } else if let Some(poly_size) = stage_ntt_poly {
                         if padded_lanes == w {
                             // Adjoint Virtual-NTT: compute `NTT^T(W_{q, l})` ONCE per query lane
                             // (~4–8 inverse NTT passes) instead of running `~16,896` forward NTTs
@@ -4435,6 +4445,77 @@ fn deferred_lift_layouts<'a, Q>(
             num_tables
         ])),
     }
+}
+
+/// A low query acts identically on each contiguous block of 256 four-lane cells.
+/// Its four transposed rows occupy 32 KiB over Goldilocks. Keep the high
+/// matrices in query order (MatrixQuerySplit.foldAll_eq_block_dots in Lean).
+const BLOCK_VARS: usize = 8;
+const BLOCK_WIDTH: usize = 4;
+const BLOCK_WORDS: usize = BLOCK_WIDTH << BLOCK_VARS;
+
+fn fold_block_dots<F: Field>(row: &[F], weights: &[Vec<F>]) -> Vec<F> {
+    debug_assert_eq!(row.len() % BLOCK_WORDS, 0);
+    debug_assert_eq!(weights.len(), BLOCK_WIDTH);
+    let mut folded = Vec::with_capacity(row.len() >> BLOCK_VARS);
+    for block in row.chunks_exact(BLOCK_WORDS) {
+        for lane in weights {
+            debug_assert_eq!(lane.len(), BLOCK_WORDS);
+            folded.push(F::wide_dot_slice(block, lane));
+        }
+    }
+    folded
+}
+
+fn block_query<F: NTTField>(
+    query: &[MatrixPair<F>],
+    poly_size: Option<usize>,
+) -> Result<Vec<Vec<F>>, Error> {
+    let mut weights =
+        build_base_query_lane_weights(BLOCK_VARS, BLOCK_WIDTH, &query[..BLOCK_VARS]);
+    if let Some(n) = poly_size {
+        for lane in &mut weights {
+            apply_ntt_transpose_to_base_weights(n, lane)?;
+        }
+    }
+    Ok(weights)
+}
+
+fn use_block_dots(w: usize, queries: usize, vars: usize, poly_size: Option<usize>) -> bool {
+    w == BLOCK_WIDTH && queries == 1 && vars >= 12 && poly_size.is_none_or(|n| n <= BLOCK_WORDS)
+}
+
+/// Inputs are canonicalized and the optional polynomial size has already
+/// been checked to be a power of two. Each transform fits within a block.
+fn block_stage_rows<F, E, H>(
+    states: &[&whir::LiftState<F, E, H>],
+    tasks: &[(usize, usize, usize)],
+    row_len: usize,
+    query: &[MatrixPair<F>],
+    poly_size: Option<usize>,
+) -> Result<Vec<Vec<Vec<F>>>, Error>
+where
+    F: NTTField,
+    E: AbstractExtensionField<F>,
+    H: Hash + Send + Sync,
+{
+    use rayon::prelude::*;
+    let weights = block_query(query, poly_size)?;
+    tasks
+        .par_iter()
+        .map(|&(_, u, pr)| {
+            let row = &states[u].evals[pr * row_len..(pr + 1) * row_len];
+            let folded = fold_block_dots(row, &weights);
+            PackedTable::evaluate_slice(
+                query.len() - BLOCK_VARS,
+                BLOCK_WIDTH,
+                &folded,
+                &query[BLOCK_VARS..],
+            )
+            .map(|value| vec![value])
+            .map_err(|_| Error("deferred lift row evaluation"))
+        })
+        .collect()
 }
 
 /// Missing claims in transcript order (table, stage, physical row). Calculate
@@ -6296,6 +6377,38 @@ mod tests {
         assert!(params
             .verify_deferred_multi_root::<Sha512>(&mut vt_bad, &root_refs, &stages, &bad_tail_e)
             .is_err());
+    }
+
+    #[test]
+    fn block_dots_match_direct_folds_and_virtual_ntt() {
+        use algebra::transformation::AbstractNTT;
+        assert!(use_block_dots(4, 1, 12, Some(1024)));
+        assert!(!use_block_dots(4, 1, 12, Some(2048)));
+        assert!(!use_block_dots(4, 2, 16, None));
+        assert!(!use_block_dots(3, 1, 16, None));
+        assert!(!use_block_dots(4, 1, 11, None));
+        let vars = 12;
+        let q: Vec<_> = (0..vars).map(|j| random_pair(4, j as u64 + 23)).collect();
+        let row: Vec<_> = (0..(4usize << vars))
+            .map(|j| F::new((j as u64).wrapping_mul(0x9e3779b97f4a7c15)))
+            .collect();
+        for size in [None, Some(256usize), Some(1024)] {
+            let mut direct = row.clone();
+            if let Some(n) = size {
+                F::init_ntt_table(n.ilog2()).unwrap();
+                let plan = F::get_ntt_table(n.ilog2()).unwrap();
+                for poly in direct.chunks_exact_mut(n) {
+                    plan.transform_slice(poly);
+                }
+            }
+            let weights = block_query(&q, size).unwrap();
+            let reduced = fold_block_dots(&row, &weights);
+            let got = PackedTable::evaluate_slice(
+                vars - BLOCK_VARS, 4, &reduced, &q[BLOCK_VARS..],
+            ).unwrap();
+            let expected = PackedTable::evaluate_slice(vars, 4, &direct, &q).unwrap();
+            assert_eq!(got, expected, "poly size {size:?}");
+        }
     }
 
     #[test]
