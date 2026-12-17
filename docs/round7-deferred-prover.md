@@ -13060,10 +13060,21 @@ opening checks and decoder recovery. The fixed decoder also has the
 2⁻⁸⁰ checked forgery bound for at most 2⁴² adversary queries. Setup
 and online runs use separately quantified oracle worlds.
 
-**Remaining completeness work.** The checked submission must install
-the initialized readers and both generated payloads. The final proof
-must cover the auxiliary response and acceptance of the full request
-under the same decoder.
+**Populating the checked request.** `WhirHonestNativeMaskStage.put`
+sets the mask reader before header attachment. The update commutes
+with the encoded bank, challenge sampling and query retargeting.
+`WhirHonestNativeMaskInputs.request` places the readers and both
+payloads in the request for any final header and proof body.
+`WhirHonestNativeMaskInputs.deliver` checks admission, static limits,
+the public claim and the profile. The combined check reads the sides
+from this request and uses the initialized registration derived from
+the original selected job.
+
+**Remaining completeness work.** Prove that running the collector
+again on the populated request reconstructs that registration and
+preserves decoder recovery. The final proof must generate the auxiliary
+response and establish acceptance of the full request under the same
+decoder.
 
 This suffix is a Lean protocol extension. The public decoder uses a
 fixed initial recipe including memory inputs. No privacy guarantee or
