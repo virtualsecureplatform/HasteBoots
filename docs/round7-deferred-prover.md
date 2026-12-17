@@ -12599,19 +12599,71 @@ The Lean files in `FormalProof4FHE/HasteBoots` divide the argument as follows.
   result and ordered oracle log are identical. This permits caching the
   public rows. The equality does not measure local CPU or memory costs.
 
-**Deployment boundary.** The theorem is uniform in the public decoder.
-It does not supply a Rust decoder or prove that honest inputs decode
-successfully. In particular, soundness alone would also hold for a
-decoder that always rejects. In the Rust implementation,
-`classical::verify_gkr_with_hash` checks the profile and hash suite.
-`bind_virtual_ntt_inner` in `snarks/src/packed_pbs/canonical.rs` appends
-the normalized statement, setup, contexts, commitments and final
-accumulator. The auxiliary finish frame and child fork appear in
-`snarks/src/zk_aux.rs`. These are starting points for showing that the
-deployed verifier's public rows are determined by exactly the parent
-bytes. The Rust correspondence, honest acceptance, resource translation
-and concrete hash guarantees are separate obligations. No Rust code or
-wire format changed for this proof.
+**Concrete Lean decoder.** `WhirHonestDecoderSound.sound` specializes
+the checked theorem to `WhirHonestDecoderPublic.parse`. Its `direct`
+counterpart uses the separate direct-submission limits above. The
+`binding` theorem traces every accepted checked claim to the actual
+parent returned by the prelude. This includes both input ciphertexts
+and the output, with the public key and NAND parameters taken from the
+fixed plan.
+
+* `WhirHonestDecoderParent.exact` recovers the prior frames and finish
+  tuple from the full child seed query. Re-encoding checks the fork
+  label, context, request size and the absence of extra bytes.
+* `WhirHonestDecoderPrefix` frames the profile digest, typed prime,
+  schedule, trusted descriptor and hash suite. `WhirHonestDecoderWire`
+  checks the Virtual-NTT marker and the version 13 binding at a fixed
+  position. It checks the setup, 17 contexts and four source lengths.
+  Later frames remain part of the parent. The decoder leaves their
+  protocol checks to the verifier.
+* `WhirHonestDecoderClaim.exact` enforces the mask lengths and canonical
+  Goldilocks representatives. Field words occupy eight little-endian
+  bytes. Vector lengths use standard bincode integers.
+* The decoder selects the package and layout at the auxiliary root
+  and checks row capacity and gate availability. It returns a request
+  specialized to the actual parent. `WhirHonestDecoderPublic.origin`
+  characterizes successful decoding. Its `admission` theorem proves that
+  a parent carrying the specified binding for a well-allocated request
+  passes the decoder and profile check. `WhirHonestDecoderRows.matchRows`
+  supplies the public-row agreement needed for replay when the original
+  request and both nonempty lookup groups are used.
+
+**Deployment boundary.** The verifier fixes a public plan before the
+prover starts. It supplies the serialized descriptor, trusted setup,
+contexts, digit count, level counts, typed evaluation key, registry
+and layout rules. The registry includes the parent-dependent lookup
+messages. The proof does not derive these rules from Rust or establish
+that the typed key matches the serialized setup commitments. Proving
+that an honest Rust run produces the prescribed binding, allocation and
+public rows remains separate from the decoder round trip. In particular,
+admission alone does not imply that an honest proof passes every check.
+
+Run `scripts/check-whir-parent-bytes` in FormalProof4FHE to compare the
+byte parser with a Rust auxiliary fork query. The example uses Rust
+Goldilocks serialization, commitments and the transcript audit hook,
+with synthetic setup and statement tuples. It checks framing and field
+order for one fixture. The deployed verifier, resource translation and
+concrete hash security remain separate obligations.
+
+**What would 128-bit soundness require?** At the same command allowance
+q = 115,000,000,000,000, the current proof charges about 46.71 bits for
+a term linear in q. A single such term needs roughly 175 bits per
+attempt to fit within 2⁻¹²⁸. Several terms share the total allowance.
+
+| Contribution to the current upper bound | Approximate negative log₂ at the allowance |
+| --- | ---: |
+| Authenticated chain, (q + 1) / 2¹²⁸ in `WhirBatchBridge.budget` | 81.29 |
+| Ledger, q · 2³³ · n / p⁴ at n = 2⁹⁴ in `WhirLedgerCandidates.cost` | 82.29 |
+| WHIR, q · `WhirCausalQueries.sumPrice 17` | 84.03 |
+| WHIR with 18-bit grinding in place of 17 | 85.03 |
+
+These are evaluations of individual proof terms using the Goldilocks
+prime p. They give no lower bound on an adversary's success. The ledger
+term can shrink when the actual circuit size is certified. A 128-bit
+claim at this allowance also needs tighter authenticated-chain and WHIR
+bounds or new parameters, followed by a fresh summation of all terms,
+including the remaining q / 2¹⁶⁸ and q / 2¹⁷⁰ contributions. Increasing
+the grinding setting by one bit only halves the WHIR term.
 
 #### Which earlier oracle replies still matter for the public PBS claim?
 
