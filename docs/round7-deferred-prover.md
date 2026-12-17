@@ -12929,11 +12929,34 @@ placement at the decoded parent. `WhirHonestNativeReady.sampledReady`
 proves the arithmetic prerequisites for nonce search on the same
 oracle given a successful sample and the static request checks.
 
-This suffix is a Lean protocol extension. Its decoder takes a fixed
-recipe, including its memory inputs. No privacy guarantee or Rust
-wire compatibility has been established. A complete checked theorem
-still needs the generated main authentication data, stage header
-coverage, and a joint probability bound for the whole schedule.
+**Stage selection.** A successful guarded producer supplies both GKR
+challenge prefixes. `WhirHonestNativeAnchor.both` derives them from
+the combined branch log. `WhirHonestNativeHeaders.prepare` writes the
+prefixes into the two stage plans with the original oracle history.
+The decoder reads the branch replies first to reconstruct the plans,
+then strictly replays the complete record. The two prefixes do not
+require separate copies in the proof.
+
+`WhirHonestNativeRoute.checked` bounds the probability of a checked
+submission accepting an incorrect table claim with adversary cost
+at most 2⁴² by 2⁻⁸⁰. The same public decoder is fixed for every header
+choice. `WhirHonestNativeRoute.decoded` proves that this decoder reads
+the sampled circuit when the producer emits the selected recipe, the
+collector succeeds and the parent has the emitted prior transcript.
+
+**Remaining completeness work.** For a fixed recipe,
+`WhirHonestNativeJoint.bound` bounds the probability of losing lookup
+sampling or arithmetic readiness for any subsequent choice of parent
+header and body by 2⁻¹²⁸. The two stage headers are part of the recipe.
+Applying this bound directly to a recipe selected by the same oracle
+would leave an adaptivity gap. The construction still needs to connect
+the initial roots to the selected recipe, charge adaptive stage draws,
+transport both prefixes through the installed stage packets, supply
+the main authentication data and bound failure of the complete run.
+
+This suffix is a Lean protocol extension. The public decoder uses a
+fixed initial recipe including memory inputs. No privacy guarantee or
+Rust wire compatibility has been established.
 `WhirHonestNativeSide.generated` supplies compact main openings given
 the row and pad equations and log coverage. The Rust implementation,
 concrete hash, extraction and RNG guarantees remain outside these bounds.
