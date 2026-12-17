@@ -13205,11 +13205,13 @@ For one submission in the shared random-oracle model,
 `WhirHonestWorkNative.fixed` gives two work bounds for the registered
 v13 decoder. Both concern acceptance of an incorrect PBS result.
 
-* **Oracle commands alone.** For every Q ≥ 72 the probability of a
+* **Oracle commands alone.** For every Q ≥ 1 the probability of a
   forgery within Q adversary commands is at most **Q / 2¹²⁸**.
   At the original Q = 2⁴² the proof gives **2⁻⁸⁸**, which meets the
-  work target of 2⁻⁸⁶. For 0 ≤ Q < 72 the proved upper bound is
-  72 / 2¹²⁸. The pure query claim for 1 through 71 remains open.
+  work target of 2⁻⁸⁶. No verifier or transmission cost enters this
+  bound. For a submission with zero adversary commands,
+  `WhirHonestWorkOutput.commands` gives an upper bound of 2⁻¹²⁸
+  by inclusion in the one-command event.
 * **Explicit proof transmission.** For every W ≥ 0 the probability
   of a forgery within W work units is at most **W / 2¹²⁸** when each
   oracle command costs one unit and the sender also pays one unit
@@ -13228,9 +13230,24 @@ round sees at most **71 distinct matching verifier keys**. The two
 main checks contribute at most 20 each and the response contributes
 at most 31. Preparation, lookup layers, stage receipts and opening
 authentication are excluded by the input framing proofs.
-`WhirHonestWorkLow.bound` uses Q + 71 trial keys up to Q = 2⁴⁵.
-Other terms still use Q + 110,580,000,000,000 total commands.
-`WhirHonestWorkRange.work` covers larger Q.
+
+For 1 ≤ Q ≤ 71, `WhirHonestWorkEarly.counted` proves that every
+accepted run has a successful proof-of-work block among its first
+Q + 5 matching keys. Each of the next 66 trial positions can matter
+only if its preceding history already contains such a block. Even
+counting a partial read as exposure of the entire block, the chance
+of that event is at most 142 / 2¹⁷ per position. The proof conditions
+on the observed history before bounding the fresh trial. The total
+charge is at most (Q + 5) · 81 / 80 times the single-trial bound.
+`WhirHonestWorkLow.tiny` applies this estimate to the forgery event.
+
+For 72 ≤ Q ≤ 2⁴⁵, `WhirHonestWorkLow.bound` uses Q + 71 trial keys.
+`WhirHonestWorkRange.work` covers larger Q. Other terms still use
+q = Q + 110,580,000,000,000 total commands. The mixed polynomial
+section argument in `WhirHonestWorkEta` bounds the exceptional eta
+challenges by 2⁷¹. This lets `WhirHonestWorkPrice.residual` bound
+the remaining costs outside the seed and trial terms by 3q / 2¹⁸⁰
+throughout the nontrivial range Q ≤ 2¹²⁸.
 
 The same registered decoder retains the 2⁻¹²⁸ honest failure bound.
 `WhirHonestWorkNative.setup` keeps the separate 2⁻⁴⁶⁰ setup bound.
