@@ -13121,10 +13121,29 @@ The delivery theorem gives these results for every header and body
 on the same successful online event. The response still has to be
 generated and checked for the chosen header and body.
 
-**Remaining completeness work.** Connect the fixed decoder's public
-arithmetic to the populated case, generate the auxiliary response and
-establish acceptance of the full request under that decoder. The online
-failure bound above covers the proved preliminary steps only.
+**Matching the public decoder.** `WhirHonestNativeMaskArithmetic.atRoot`
+computes the PBS stage at the selected root.
+`WhirHonestNativeMaskReplay.same` preserves this stage through the
+recorded reader update, and `WhirHonestNativeMaskStages.rerun` covers
+both the sampled chains and fallback selection.
+`WhirHonestNativeMaskAligned.aligned` proves that the original
+assignment and the populated verifier have equal arithmetic stages at
+the honest parent. The two registries may differ elsewhere.
+
+`WhirHonestNativeMaskBound.Linked` groups the nonce search readiness,
+the checked prelude and a successful read from the fixed decoder.
+The decoded entry has the submitted claim and its response rule agrees
+with the populated stage at that parent. For every recorded header,
+cursor and body, `WhirHonestNativeMaskOnline.linked` obtains this result
+on the same online event in `WhirHonestNativePairedSetup.fixed`.
+The decoder is the one used in the 80-bit fixed-budget forgery bound.
+
+**Remaining completeness work.** `WhirHonestNativeMaskAccept.accept`
+proves acceptance given a successful bounded response on the wire
+returned by the prelude. It remains to produce the header and body
+with this response and bound the probability that honest generation
+fails. The online failure bound above covers the steps through
+decoder agreement only.
 
 This suffix is a Lean protocol extension. The public decoder uses a
 fixed initial recipe including memory inputs. No privacy guarantee or
