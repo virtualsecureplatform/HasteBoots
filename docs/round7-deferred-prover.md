@@ -13168,13 +13168,29 @@ for these histories and bounds each cost by 2²⁹ observations.
 `WhirHonestNativeMaskBudget.bound` allows 2⁴⁸ observations for each
 history including selection. It charges the shared nonce failure once.
 
-`WhirHonestNativeMaskSelection.completeness` bounds total failure by
-2⁻¹²⁸ conditional on `Selects`. The remaining construction is an
-oracle program that, on the specified ready event, spends at most
-2⁴⁷ observations and returns exactly the sender's pair of programs
-for every valid slot proof. This condition concerns the selector's
-output and cost. The probability estimate already covers failures
-of the selected draws and nonce search.
+`WhirHonestNativeMaskSelector.selects` discharges the `Selects`
+condition of `WhirHonestNativeMaskSelection.completeness`. The
+selector takes at most 455,786 observations to choose the heads,
+then at most 2⁴⁵ each to replay the original job, read the header
+record and replay the job with the mask readers installed. The total
+is below 2⁴⁷. The recorded tape reconstructs the exact pair of
+programs for every valid slot proof. Replacing the main openings
+with the original sides leaves both programs unchanged, including
+on the fallback branch.
+
+**End-to-end v13 theorem.** `WhirHonestNativeMaskTheorem.fixed` gives
+both bounds at one registered setup, decoder, profile and fuel 9.
+For each fixed choice of root bindings, cursor and mask, the probability
+that the sender fails to return an accepted request is at most 2⁻¹²⁸.
+This includes returning no request. For every oracle program and
+request construction, the probability that the program uses at most
+2⁴² observations and the verifier accepts an incorrect table claim
+is at most 2⁻⁸⁰. The selector budget belongs to the completeness
+proof and does not increase the adversary budget.
+
+`WhirHonestNativeMaskTheorem.setup` bounds the probability of failing
+to obtain a registered setup with both guarantees by 2⁻⁴⁶⁰.
+Setup and online probabilities use separately quantified oracle worlds.
 
 This suffix is a Lean protocol extension. The public decoder uses a
 fixed initial recipe including memory inputs. No privacy guarantee or
