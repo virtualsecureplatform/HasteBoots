@@ -13090,11 +13090,25 @@ lists and identifies both messages after the mask reader update.
 oracle tape. `WhirHonestNativeMaskCheck.actual` factors the wire check
 through these two reader specifications and messages.
 
-**Remaining completeness work.** Prove that running the collector
-again on the populated request reconstructs that registration and
-preserves decoder recovery. The final proof must generate the auxiliary
-response and establish acceptance of the full request under the same
-decoder.
+**Running the populated collector.** `WhirHonestNativeMaskCase.collected`
+identifies the compiled registry's messages at the honest parent.
+`WhirHonestNativeMaskCompare.rerun` and
+`WhirHonestNativeMaskMatch.registered` relate both messages and their
+reader specifications to the original sample after installing the
+mask inputs and filling the header and body. The equality concerns the
+parts of the registry read by the wire audit at the selected root.
+Other roots can still use the original template.
+
+`WhirHonestNativeMaskWire.Collected` requires the actual collector to
+return the chosen assignment within its price bound and the compiled
+case to pass both opening checks at the honest parent within 150,780
+observations. `WhirHonestNativeMaskDelivery.sent` includes this result
+for the generated sides in the same online event.
+
+**Remaining completeness work.** Connect the fixed decoder's public
+arithmetic to the populated case, generate the auxiliary response and
+establish acceptance of the full request under that decoder. The online
+failure bound above covers the proved preliminary steps only.
 
 This suffix is a Lean protocol extension. The public decoder uses a
 fixed initial recipe including memory inputs. No privacy guarantee or
