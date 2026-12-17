@@ -12527,6 +12527,55 @@ open.** This experiment counts one selected submission and measures
 preparation commands separately from the verifier work. These
 calculations add no checks or oracle calls to the Rust protocol.
 
+#### Which earlier oracle replies still matter for the public PBS claim?
+
+Fix one public profile before preparation. It specifies the two lookup
+setups, index, dimensions, grinding mode, profile digest and context.
+The prover may choose the checked request, including its table, claim,
+advice, layout, fields and installation flag, after seeing oracle
+answers. The experiment checks one submission on that same oracle.
+
+**WhirHonestJointSelection.sound** bounds the probability of a false
+public PBS acceptance **and zero shared scalar bytes** by **7 / 2⁸³**.
+This is a joint probability. Conditioning on zero overlap would require
+accounting for the probability of that condition. The theorem counts
+up to 2⁴⁶ retained preparation commands, which includes every run with
+at most 2⁴² total commands. It counts reads and hashes outside the scalar
+domain. It drops start markers and permits arbitrary finite preparation
+inside that domain.
+
+A shared scalar byte is an oracle position in the scalar domain read by
+both preparation and the selected audit. The domain conservatively
+includes every stream key for this profile with a zero-headed transcript
+prefix and a label matching the later scalar frame test. A digest shares
+positions with the first 64 bytes of its stream. Reads of disjoint
+positions in the same stream create no overlap.
+
+* `WhirHonestJointFrames` excludes all nonce and coset requests from
+  this domain. The coset request encodes 8 times its count, so the low
+  byte cannot equal the scalar field count 4.
+* `WhirHonestJointTrials.machine` accounts for the four WHIR trials at
+  first exposure on the combined history. Nonce and coset replies may
+  influence the choice of request and be reused during verification.
+* `WhirHonestJointRouting.priced` runs the prover unchanged and packs
+  the selected collector into one read per distinct stream. The total
+  allowance for preparation, collection and verification is
+  181,000,000,000,000 commands. `WhirHonestJointPrice.full` verifies
+  the numerical bound.
+* `WhirHonestJointSelection.independent` replaces only the preparation
+  scalar replies by an independent tape. The audit still sees the real
+  oracle. Averaging over replacement tapes gives the baseline above.
+
+For arbitrary overlap, `WhirHonestJointSelection.soundWithReuse`
+suffices if the gain from sharing scalar replies is at most **2⁻⁸³**.
+For each failing audit log, compare the probability of selecting it
+when all its bytes are imposed with the probability when only its
+non-scalar bytes are imposed. Weight each positive increase by the
+log's original probability and sum. The uniform bound on this sum
+**remains open**. The row guard cannot enforce this condition. A prover
+can compute Fiat–Shamir challenges itself before choosing what to submit.
+No Rust or wire-format changes are required for these results.
+
 #### Separately installed package with unrestricted collection
 
 `WhirHonestStreamInstalled.registered` bounds the probability that the
