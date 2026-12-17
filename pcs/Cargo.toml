@@ -31,6 +31,8 @@ sha2 = { version = "0.10", features = ["asm"] }
 sha2 = { version = "0.10" }
 
 [features]
+# Keep grouped LiftWHIR codewords for openings at the cost of additional RAM.
+lift-codeword-cache = []
 hash-audit = []
 transcript-audit = ["helper/transcript-audit"]
 

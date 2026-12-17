@@ -6876,9 +6876,13 @@ where
     } else {
         Vec::new()
     };
+    // In cache mode the full batch is hashed once, then moved into the
+    // corresponding states in the same table-major order as row_map.
+    let cache = cfg!(feature = "lift-codeword-cache");
+    let mut cached = Vec::new();
     let streamed_leaves: Option<Vec<H::Output>> =
         if let Some(wire_bytes) = F::FIXED_LE_BYTES.filter(|_| {
-            total_rows > LIFT_ROW_BATCH && num_blocks >= 8 && num_blocks % 8 == 0
+            !cache && total_rows > LIFT_ROW_BATCH && num_blocks >= 8 && num_blocks % 8 == 0
         }) {
             let cfg = bincode::config::standard().with_fixed_int_encoding();
             let elem_bytes = std::mem::size_of::<F>();
@@ -6958,7 +6962,9 @@ where
             encoded.into_iter().map(|(cw, _)| cw).collect()
         };
         let l = hash_lift_column_leaves_8x::<F, H>(&context, &flat_codewords, block_size, num_blocks);
-        drop(flat_codewords);
+        if cache {
+            cached = flat_codewords;
+        }
         l
     };
 
@@ -6968,21 +6974,35 @@ where
     let tree_root = tree.root;
     let shared_tree = Arc::new(tree);
 
-    assemble_lift_group(evals_list, &table_phys_rows, flat_tails, q, |input, pr, g, size, tails| {
-        finish_lift_slot::<F, E, H, _, _>(
-            input,
-            (pr, row_len),
-            (g, size),
-            Arc::clone(&shared_tree),
-            context,
-            tails,
-            |index, size| compute_lift_bound_root_for::<H>(&context, &tree_root, index, size),
-        )
-    })
+    let (comms, mut states) = assemble_lift_group(
+        evals_list,
+        &table_phys_rows,
+        flat_tails,
+        q,
+        |input, pr, g, size, tails| {
+            finish_lift_slot::<F, E, H, _, _>(
+                input,
+                (pr, row_len),
+                (g, size),
+                Arc::clone(&shared_tree),
+                context,
+                tails,
+                |index, size| compute_lift_bound_root_for::<H>(&context, &tree_root, index, size),
+            )
+        })
     .map_err(|e| match e {
         LiftAssemblyError::Masks => Error("invalid LiftWHIR group masking tails"),
         LiftAssemblyError::Slot => Error("invalid LiftWHIR group slot"),
-    })
+    })?;
+    if cache {
+        let mut words = cached.into_iter();
+        for (_, state) in &mut states {
+            state.row_codewords = words.by_ref().take(state.phys_rows).collect();
+            debug_assert_eq!(state.row_codewords.len(), state.phys_rows);
+        }
+        debug_assert_eq!(words.len(), 0);
+    }
+    Ok((comms, states))
 }
 
 /// Extract coset blocks at `indices` across all physical rows of a single `LiftState`,
@@ -9687,7 +9707,9 @@ mod tests {
                     assert_eq!(actual.root, expected.root);
                 }
                 assert_eq!(states.len(), heights.len());
+                let expect_cache = cfg!(feature = "lift-codeword-cache") && heights.len() > 1;
                 for (state, &height) in states.iter().zip(heights) {
+                    assert_eq!(state.row_codewords.len(), if expect_cache { height } else { 0 });
                     assert_eq!(state.phys_rows, height);
                     assert_eq!(state.zk_tails.len(), if masked { height } else { 0 });
                     for tail in &state.zk_tails {
@@ -9697,6 +9719,20 @@ mod tests {
                         let expected: Vec<F> = (0..128).map(|_| F::random(&mut row_rng)).collect();
                         assert_eq!(tail, &expected);
                     }
+                }
+                if expect_cache {
+                    let mut states = states;
+                    let indices = [0, 5, 17, 34, 41, 64, 78, 92, 98];
+                    let block = 1 << params.inner.folding_factors[0];
+                    let extract = |rows: &[LiftState<F, E4, Shake256Hash>]| {
+                        let refs: Vec<_> = rows.iter().collect();
+                        extract_multi_lift_columns(&params, &refs, &indices, block)
+                    };
+                    let cached = extract(&states);
+                    for state in &mut states {
+                        state.row_codewords.clear();
+                    }
+                    assert_eq!(cached, extract(&states));
                 }
                 assert_eq!(rng.next_u64(), reference_rng.next_u64());
             }
