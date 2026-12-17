@@ -12944,15 +12944,39 @@ choice. `WhirHonestNativeRoute.decoded` proves that this decoder reads
 the sampled circuit when the producer emits the selected recipe, the
 collector succeeds and the parent has the emitted prior transcript.
 
-**Remaining completeness work.** For a fixed recipe,
-`WhirHonestNativeJoint.bound` bounds the probability of losing lookup
-sampling or arithmetic readiness for any subsequent choice of parent
-header and body by 2⁻¹²⁸. The two stage headers are part of the recipe.
-Applying this bound directly to a recipe selected by the same oracle
-would leave an adaptivity gap. The construction still needs to connect
-the initial roots to the selected recipe, charge adaptive stage draws,
-transport both prefixes through the installed stage packets, supply
-the main authentication data and bound failure of the complete run.
+**Adaptive stage sampling.** `WhirHonestNativeInitial.roots` and
+`WhirHonestNativeInitial.same` prove that installing the two stage
+headers preserves the initial root program and checked branch producer.
+The selector charges at most 262,140 queries for the roots and 193,646
+for the two branches. The selected replay costs at most 2⁴⁵ queries.
+`WhirHonestNativeExposure.included` places the stage observations in
+the shared 2⁴⁶-query history, including the cost of selection.
+
+`WhirHonestNativeShared.raw` charges sampling failure for the fixed
+initial recipe and a single failure event for this shared history.
+`WhirHonestNativeRecovery.fixed` bounds failure of request recovery and
+arithmetic readiness by 2⁻¹²⁸ for all subsequent root bindings, cursors
+and bodies. Recovery requires a parent with the emitted prior transcript.
+The same theorem gives the 2⁻⁸⁰ checked soundness bound for the same
+fixed decoder at the 2⁴² adversary budget.
+
+**Installed headers.** `WhirHonestNativeParents.roots` preserves the
+first three commitments through retargeting, reader installation and
+registry placement. The fourth commitment may change. Both branch
+parents depend only on the first three. On the same success event,
+`WhirHonestNativePrefixes.written` proves the header conditions for
+both installed stage packets, for every later header and proof body.
+`WhirHonestNativeReceipts.bound` constructs the parent from the
+installed assignment. It bounds the probability of losing either the
+prelude frame certificate or decoder recovery at that parent by 2⁻¹²⁸.
+This result uses the same sampling event and adds no failure term.
+
+**Remaining completeness work.** Recovery alone does not imply that
+the verifier accepts. The current `WhirHonestNativeBook.input` emits
+an empty stage suffix. The main opening needs the folded VEIL tail
+and the pad computed from the same row claims. The constructor must
+also supply the main authentication data, account for adaptive nonce
+search and bound failure of the complete run.
 
 This suffix is a Lean protocol extension. The public decoder uses a
 fixed initial recipe including memory inputs. No privacy guarantee or
