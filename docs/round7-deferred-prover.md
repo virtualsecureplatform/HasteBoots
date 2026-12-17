@@ -12896,14 +12896,47 @@ uses a public accumulator and combines choices from different runs.
 The measurements establish neither transcript equivalence nor zero
 knowledge for either Rust version.
 
-For a concrete shared-oracle checked prover, connect the actual digit
-and key tables to the installed stages, derive the public commitments
-from the intended key and rows, and prove `Submitted` for the emitted
-request and its history. `WhirHonestNativeSide.generated` supplies the
-compact main openings from polynomial data given the row and pad
-equations and log coverage. A Rust claim also requires correspondence
-for the selected implementation. Concrete hash, extraction and RNG
-guarantees remain outside these bounds.
+#### Concrete lookup and registry reconstruction in Lean
+
+`WhirHonestNativePreparation.fixed` instantiates the lookup rows from
+the PBS trace. The 18 blind-rotation requests use the packed digits and
+flags, and the 13 key-switch requests use radix-32 digits with borrow
+comparisons. The construction also computes grouped source and key
+roots. For fixed inputs, the probability that the source-root
+consistency certificate fails is at most 2⁻⁴⁶⁰. This bound covers the
+43 source descriptors. It does not certify every opening in a complete
+proof. The fixed-plan bounds inside the certificate still use separate
+oracle experiments for preprocessing and submission.
+
+The checked construction has an additional issue. The initial circuit
+template contains zero multiplicity claims. The prover writes the claims
+from the sampled chains and auxiliary memory. Decoding a proof against
+the initial template would therefore require an unjustified equality.
+
+The Lean construction adds a canonical suffix to the parent after the
+public PBS frame. `WhirHonestNativeRecord.issue` emits the four initial
+roots followed by the replies consumed by the branch producer and
+stage sampler. The program determines each reply length. The decoder
+rejects truncated and trailing data. The suffix uses frames of at most
+65,536 message bytes with the label `HasteBoots v13 lookup replay`.
+The initial Merkle tree hash histories are omitted. The replay theorem
+preserves the oracle-call count. It gives no CPU or proof-size estimate.
+
+`WhirHonestNativeDecoder.origin` recovers the public statement from the
+ciphertext frame independently of registry reconstruction. The decoder
+uses the reconstructed wiring to compile that statement and checks
+placement at the decoded parent. `WhirHonestNativeReady.sampledReady`
+proves the arithmetic prerequisites for nonce search on the same
+oracle given a successful sample and the static request checks.
+
+This suffix is a Lean protocol extension. Its decoder takes a fixed
+recipe, including its memory inputs. No privacy guarantee or Rust
+wire compatibility has been established. A complete checked theorem
+still needs the generated main authentication data, stage header
+coverage, and a joint probability bound for the whole schedule.
+`WhirHonestNativeSide.generated` supplies compact main openings given
+the row and pad equations and log coverage. The Rust implementation,
+concrete hash, extraction and RNG guarantees remain outside these bounds.
 
 #### What would 128-bit soundness require?
 
