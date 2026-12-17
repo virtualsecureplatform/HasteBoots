@@ -13074,7 +13074,15 @@ the original selected job.
 readers and payloads preserves the four initial commitments.
 `WhirHonestNativeMaskProducer.submitted` proves that the checked
 branch producer is unchanged for every final header, proof body
-and oracle world. This covers the producer before stage sampling.
+and oracle world.
+
+`WhirHonestNativeMaskReady.built` preserves stage readiness for every
+branch output, including fallback selection. Given the original
+successful sample, `WhirHonestNativeMaskReuse.submitted` proves that
+the populated request samples successfully and satisfies the arithmetic
+conditions for nonce search. `WhirHonestNativeMaskInputs.Prepared`
+includes both properties in the online guarantee for every header
+and body. This step adds no failure event.
 
 **Remaining completeness work.** Prove that running the collector
 again on the populated request reconstructs that registration and
