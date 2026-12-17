@@ -13008,6 +13008,33 @@ assignment, registry validity, a positive fuel bound of at most 64,
 successful scalar sampling and successful nonce search. The prover
 shares authentication paths between slots of the same tree.
 
+**Adaptive opening cost.** `WhirHonestNativeGroupSchedule.equal`
+shows that mining depends only on the stored polynomial symbols for
+a fixed packet. This allows the mining program to use a fixed layout
+while the final verifier reads the real commitments. A selector with
+at most 2⁴⁶ queries followed by at most 2²⁹ mining queries fits in a
+single 2⁴⁷-query log. This is an honest-prover bound. The adversary
+budget remains 2⁴².
+
+`WhirHonestNativeMineBound.bound` bounds the joint event that the
+selector stays within budget, returns an assigned BR packet and the
+compact check fails by 2⁻¹²⁹. The estimate includes registry failure,
+scalar retries, forbidden evaluation points and the uniform nonce
+search bound at difficulty 17 or 18. Failure to produce an assigned
+packet is outside this event.
+
+**Concrete selection.** `WhirHonestNativeMineSelect.pick` runs the
+header selector, observes the actual prelude replay and reconstructs
+the left packet from its selected job and recorded oracle answers.
+`WhirHonestNativeMineCapture.both` recovers the two assignments on
+that tape. For a stage whose left source equals the native 186 rows
+and whose left row tails are zero, `WhirHonestNativeMinePrelude.bound`
+bounds failure of either prelude sampling or the grouped BR opening
+by 2⁻¹²⁸ + 2⁻¹²⁹. This uses the same profile, grinding difficulty,
+first reader and left context. The stage still has to be instantiated
+with those source rows, and the opening must be installed in the
+request that goes through the full verifier.
+
 **Remaining completeness work.** The checked submission must still
 install the initialized readers and both main payloads. The proof must
 connect the key-switch openings to their commitments and account for
