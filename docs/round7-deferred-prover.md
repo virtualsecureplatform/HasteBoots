@@ -9373,6 +9373,11 @@ Rounding the reciprocal term alone to 2^-128 would leave no room for
 the other failure events. The proof combines all four terms before
 rounding and does not require independence.
 
+For acceptance by the capped Lean verifier, see
+[Completeness of the checked PBS verifier](#completeness-of-the-checked-pbs-verifier).
+That result also charges the main WHIR openings and checks the submitted
+transcript against the fixed decoder.
+
 #### Trading command count against candidate count
 
 `WhirHonestCompletionTradeoff.test` replaces the separate limits on
@@ -12583,17 +12588,17 @@ The Lean files in `FormalProof4FHE/HasteBoots` divide the argument as follows.
 * `WhirHonestParentSubmission.sound` takes a direct submission of
   a public claim, parent and wire. Its separate limits are 2⁴⁵ prover
   commands and 2⁴⁶ verifier commands.
-* `WhirHonestParentChecked.verify` keeps the existing row check, either
-  collector and the lookup prelude. Its `finish` uses the decoded public
-  rows for the scalar and opening checks. Its `sound` theorem uses the
-  limits in the table.
+* `WhirHonestParentChecked.verify` runs the row check, either collector
+  and the lookup prelude with both stage replays. Its `finish` uses the
+  decoded public rows for the scalar and opening checks. Its `sound`
+  theorem uses the limits in the table.
 * `WhirHonestParentPublic.sound` applies to the earlier checked verifier
   on runs satisfying `admissible`. These require the profile and fuel
   checks and agreement with the public rule at the accepted parent.
   The earlier unrestricted request model allows the circuit to vary
   independently of the parent. Its scalar-selection issue remains open.
 * `WhirHonestParentReuse.replay` compares a successful collection and
-  lookup prelude with the same collection followed by the original
+  staged lookup prelude with the same collection followed by the staged
   compiled verifier core. When the returned parent gives the same
   circuit and lookup vectors and the claim and fuel match, the verifier
   result and ordered oracle log are identical. This permits caching the
@@ -12645,7 +12650,109 @@ with synthetic setup and statement tuples. It checks framing and field
 order for one fixture. The deployed verifier, resource translation and
 concrete hash security remain separate obligations.
 
-**What would 128-bit soundness require?** At the same command allowance
+#### Completeness of the checked PBS verifier
+
+`WhirHonestCompleteCanonical.completeness` proves an upper bound of
+**2⁻¹²⁸ on honest rejection** in the shared random oracle model.
+Fix two input ciphertexts, the public plan, the honest arithmetic data,
+the finite seed table, the observation programs and the submission
+function before sampling the oracle. The output is computed by
+`WhirPbsRelation.result`. Success means the bounded prover returns a
+wire and `WhirHonestParentChecked.verify` returns a result within
+110,580,000,000,000 commands using `WhirHonestDecoderPublic.parse`.
+The failure event includes failure to produce the wire. The separate
+false-acceptance bound above remains 2⁻⁸⁰ under its own resource limits.
+
+**What the proof checks.** The producer samples the lookup branches
+and stages, mines four auxiliary nonces and four more for each main
+opening, and builds the proof from the committed rows. The proof
+accounts for scalar exhaustion, reciprocal failures, the VEIL batch
+point hitting the evaluation domain, and nonce exhaustion. The nonce
+estimate covers all seeds together, including seeds chosen after earlier
+draws. The two main histories can overlap each other and the auxiliary
+history. The proof uses no independence assumption between phases.
+
+The Lean verifier now replays both registered stages **inside the
+lookup log**. Previously the collector could record the draws in its
+own log while the lookup audit required them in a different log.
+`WhirHonestParentChecked.receipts` supplies the two replays, with their
+full cost included. This change affects the Lean verifier only.
+
+**Sufficient sizing checks.** For the standalone layout, the following
+conditions suffice for the numerical part of the theorem.
+
+| Parameter | Condition |
+| --- | --- |
+| Scalar trials | 9 through 32 |
+| Grinding difficulty | 17 or 18 bits, up to 267 × 2ᵍ trials per search |
+| Lookup attempts | At least one |
+| Physical rows | At most 2³⁹ per side |
+| Total main groups | At most 2³², with both sides nonempty |
+| Gate dimension k | At most 2³² |
+| Lookup producer budget | At most 2⁴³ |
+| Joint sampling budget × finite candidate capacity | At most 2¹²⁷ |
+
+Let F denote scalar trials, R the combined row count, G the combined
+group count, J the joint sampling budget, and B the lookup producer
+budget at the configured retry limit. The four roots cost 262140
+commands. `WhirHonestCompleteBudget.closed` gives the following verifier
+upper bound, charging repeated physical groups separately.
+
+```text
+J + 262140 + B + (R + 2k + 66)(F + 3) + 2121G + 21028
+```
+
+The first sampling pass uses one lookup attempt. Bounding that pass
+by the configured retry budget gives J ≤ 262140 + B + (R + 8)(F + 3).
+At the maxima in the table the resulting upper bound is
+103,968,273,882,170 commands.
+`WhirHonestCompleteSize` checks the cap and the finite candidate bound.
+The two 2⁴⁶-command histories in the rejection proof cover honest
+sampling and mining. They do not certify a 2⁴²-command Rust prover.
+
+For the rejection calculation, write M = (2⁶⁴ − 2³² + 1)⁴,
+L = 2⁻¹⁸³, Q = 2⁴⁷ and H = 2⁴⁶. Using the maxima for the candidate
+product and the four continuation profiles, the inequality proved in
+`WhirHonestCompletePrice.numeric` reduces to
+
+```text
+2H × (L + 2²⁰/M) + (2¹²⁷ + Q)/M + 6Q × L + 15/2¹³³ ≤ 2⁻¹²⁸.
+```
+
+The first term pays for both main histories. The last term pays once
+for failure of the shared nonce search guarantee.
+
+**Honest input obligations.** The theorem is conditional on the
+following construction properties. It does not assume a successful
+verifier run, successful mining, or independent oracle draws.
+
+* `Space` and `Envelope` require room for the compiled circuit and
+  well-sized public binding frames. `WhirHonestCompleteInputs.Inputs`
+  requires a valid template and the two arithmetic messages, including
+  the nonzero conditions and the encoded claims, on sampled inputs.
+* `WhirHonestCompleteAssembly.Submitted` requires the ordinary collector
+  path, the same branch producer, the fixed profile, fuel and claim,
+  and agreement on multiplicities. The generated parent and body must
+  be the ones written into the request. Both stage headers must contain
+  the corresponding GKR challenge prefix. The route and seed rows must
+  pass the static checks.
+* `WhirHonestCompleteConstruct.Generated` specifies the selected table
+  metadata, commitments, mask and polynomial encoding. The compact
+  payload must come from `WhirHonestCompletePayload.produce`.
+  `WhirHonestCompleteTables` proves that sharing paths preserves every
+  opening. `WhirHonestCompleteHistory.adaptive` supplies log inclusion
+  for a bounded selection, stage and mining schedule.
+
+These are obligations for an instantiation. The theorem does not
+construct every table, mask and request from two ciphertexts alone.
+Applying it to deployed parameters still requires establishing these
+conditions for the chosen prover and connecting the Rust execution
+to the Lean model. The random oracle abstraction and concrete hash
+and randomness assumptions remain separate.
+
+#### What would 128-bit soundness require?
+
+At the same command allowance
 q = 115,000,000,000,000, the current proof charges about 46.71 bits for
 a term linear in q. A single such term needs roughly 175 bits per
 attempt to fit within 2⁻¹²⁸. Several terms share the total allowance.
