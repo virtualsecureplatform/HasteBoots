@@ -13204,19 +13204,24 @@ concrete hash, extraction and RNG guarantees remain outside these bounds.
 For one submission in the shared random-oracle model,
 `WhirHonestWorkNative.fixed` bounds the probability of accepting an
 incorrect PBS result within Q adversary commands by **Q / 2¹²⁸ for
-every Q ≥ 2⁴⁵**. At the original Q = 2⁴² it proves **2⁻⁸⁴**.
-The work target there is 2⁻⁸⁶. The theorem retains the same registered
-decoder and the 2⁻¹²⁸ honest failure bound. `WhirHonestWorkNative.setup`
-keeps the separate 2⁻⁴⁶⁰ setup bound.
+every Q ≥ 2¹⁵**. At the original Q = 2⁴² it proves **2⁻⁸⁸**,
+which meets the work target of 2⁻⁸⁶. The theorem retains the same
+registered decoder and the 2⁻¹²⁸ honest failure bound.
+`WhirHonestWorkNative.setup` keeps the separate 2⁻⁴⁶⁰ setup bound.
 
 The proof uses the direct OOD binding argument once and bounds the
 chance of a first seed failure on histories that survived earlier
-queries. `WhirHonestWorkRange.ranked` separately prices distinct WHIR
-trial keys. The uniform estimate currently allows all 110,580,000,000,000
-verifier commands to initiate trials. That allowance enters the proof
-even when Q is small. Proving a tighter count on accepted executions
-would help close the range 1 ≤ Q < 2⁴⁵. The earlier conditional
-`pow17_machine_rom_128` does not discharge this obligation.
+queries. `WhirHonestWorkLimit.nine` proves that each auxiliary round
+can see at most **17,470 distinct matching verifier keys**. The two
+main checks contribute at most 3,300 each and the response contributes
+at most 10,870. Preparation, lookup layers, stage receipts and main
+column hashes are excluded by the input framing proofs.
+
+`WhirHonestWorkLow.bound` uses Q + 17,470 trial keys up to Q = 2⁴⁵.
+Other terms still use Q + 110,580,000,000,000 total commands.
+`WhirHonestWorkRange.work` covers larger Q. Neither bound establishes
+the target throughout 1 ≤ Q < 2¹⁵. The earlier conditional
+`pow17_machine_rom_128` leaves reduction hypotheses open.
 
 For a **fixed-budget error of 2⁻¹²⁸**, the following estimates apply.
 At the same command allowance
