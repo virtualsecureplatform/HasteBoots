@@ -6,6 +6,7 @@
 //! Expose only the command and read methods to clients. Providing an
 //! arbitrary backend does not give it the security properties of the model.
 
+mod batch;
 mod body_bytes;
 mod kernel;
 pub mod native;
