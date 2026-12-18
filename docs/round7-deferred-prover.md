@@ -13684,11 +13684,27 @@ FormalProof4FHE. It uses closed-form polynomial evaluations for a zero
 key and one nonzero mask rotation.
 
 The extraction covers dispatch, payment, pair handling, domain and group
-framing, arithmetic helpers, and the bounded verifier command loop. Lean
-models the tree reduction using extracted headers and ideal digests.
-The proof uses Lean symbols as leaf values. The Rust implementations of
-row construction, NTTs, buffers, SHAKE, salt sampling and I/O remain
-outside that extraction. Tests check selected cases.
+framing, arithmetic helpers, the 728-control loop and the bounded verifier
+command loop. Lean models the tree reduction using extracted headers and
+ideal digests. The proof uses Lean symbols as leaf values.
+
+`scalarPBSExact` connects the extracted rotation and digit functions,
+the scalar native NTT models, pointwise products and output extraction
+to `CanonicalPBS.evaluate`. The proof constructs the 1024-point table.
+`scalarSound` identifies the claim of an accepted valid submission
+with that evaluator. `runPBSExact` proves the Rust control loop returns
+the canonical result after 728 calls when each callback implements the
+specified scalar operation. Direct Rust evaluation updates one accumulator
+in place. Only registration keeps the 728 witness records.
+
+The cached-key model in `transformBudget` counts 23,322 forward transforms
+for the reusable key. Each PBS uses 11,661 digit transforms, 1,458 inverse
+transforms and 23,881,728 pointwise multiply-adds. These counts refer to
+the 1024-point products and exclude the separate WHIR encodings.
+
+The Rust callback implementations, row construction, optimized transform
+backend, buffers, SHAKE, salt sampling and I/O remain outside extraction.
+In particular the scalar NTT proof does not certify SIMD instructions.
 
 The service proof interprets trusted callbacks on typed Lean values.
 For other state representations, `machineChecked` transfers the decision
