@@ -730,3 +730,63 @@ fn lean_registered_public_frames() {
     acc[2047] = 18446744069414584321;
     assert!(packet.public_frames(&pair, &output, &acc).is_none());
 }
+
+#[test]
+fn adaptive_phase_handoff() {
+    use pcs::v13::body::Fields;
+    use pcs::v13::replay::{Collector, Phases, ReplayStep, Sampler, append};
+
+    struct Phase(usize, Option<Vec<u8>>);
+    impl Collector<usize, Vec<u8>, Vec<u8>> for Phase {
+        fn step(self) -> ReplayStep<Self, usize, Vec<u8>> {
+            match self.1 {
+                Some(log) => ReplayStep::Done(log),
+                None => {
+                    let width = self.0;
+                    ReplayStep::Need(self, width)
+                }
+            }
+        }
+        fn resume(self, bytes: Vec<u8>) -> Self {
+            assert_eq!(bytes.len(), self.0);
+            Self(0, Some(bytes))
+        }
+    }
+
+    struct Build;
+    impl Sampler<Vec<u8>, Phase> for Build {
+        fn start(self, log: &Vec<u8>) -> Phase {
+            match log.first() {
+                Some(&255) => Phase(0, Some(vec![])),
+                Some(&n) => Phase(usize::from(n), None),
+                None => Phase(1, None),
+            }
+        }
+    }
+
+    let run = |input: &[u8], first, budget| {
+        let mut fields = Fields::from_bytes(&[0; 5682]).unwrap();
+        let mut payload = vec![0; 256];
+        payload.extend_from_slice(input);
+        append(&mut fields.prefix, &payload).unwrap();
+        let (out, left) = fields.read_back(&[], budget, |_| {
+            Phases::<_, _, Vec<u8>, Phase>::Producer(first, Build)
+        });
+        (out.map(|(_, logs)| logs), left)
+    };
+    let one = || Phase(1, None);
+    assert_eq!(run(&[2, 8, 9], one(), 2), (Some((vec![2], vec![8, 9])), 0));
+    assert_eq!(run(&[2, 8, 9], one(), 1), (None, 0));
+    assert_eq!(run(&[2, 8], one(), 4), (None, 2));
+    assert_eq!(run(&[1, 8, 9], one(), 4), (None, 2));
+    assert_eq!(run(&[0], one(), 2), (Some((vec![0], vec![])), 0));
+    assert_eq!(run(&[255], one(), 1), (Some((vec![255], vec![])), 0));
+    assert_eq!(
+        run(&[7], Phase(0, Some(vec![])), 1),
+        (Some((vec![], vec![7])), 0)
+    );
+    assert_eq!(
+        run(&[], Phase(0, Some(vec![255])), 0),
+        (Some((vec![255], vec![])), 0)
+    );
+}

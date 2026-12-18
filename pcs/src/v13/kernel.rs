@@ -778,3 +778,52 @@ pub fn replay_payload<T, S: Collector<usize, Vec<u8>, T>, B: AnswerBuffer>(
     };
     replay_record(payload, state, budget)
 }
+
+/// Derive the sampler from the completed producer log. The same log
+/// is returned to the verifier, without cloning it for the handoff.
+pub trait Sampler<X, Q> {
+    /// Initialize sampling from the first phase output.
+    fn start(self, producer: &X) -> Q;
+}
+
+/// Replay the two logs in WhirHonestQueryPhases.capture. The handoff
+/// does not consume a command or request a zero-length response.
+pub enum Phases<P, F, X, Q> {
+    /// The producer is running and the sampler has not started.
+    Producer(P, F),
+    /// The sampler is running with the producer output retained.
+    Sampling(X, Q),
+}
+
+impl<X, Y, P, F, Q> Collector<usize, Vec<u8>, (X, Y)> for Phases<P, F, X, Q>
+where
+    P: Collector<usize, Vec<u8>, X>,
+    Q: Collector<usize, Vec<u8>, Y>,
+    F: Sampler<X, Q>,
+{
+    fn step(self) -> ReplayStep<Self, usize, (X, Y)> {
+        let (first, second) = match self {
+            Self::Producer(producer, factory) => match producer.step() {
+                ReplayStep::Need(pending, n) => {
+                    return ReplayStep::Need(Self::Producer(pending, factory), n);
+                }
+                ReplayStep::Done(first) => {
+                    let second = factory.start(&first);
+                    (first, second)
+                }
+            },
+            Self::Sampling(first, second) => (first, second),
+        };
+        match second.step() {
+            ReplayStep::Need(pending, n) => ReplayStep::Need(Self::Sampling(first, pending), n),
+            ReplayStep::Done(last) => ReplayStep::Done((first, last)),
+        }
+    }
+
+    fn resume(self, answer: Vec<u8>) -> Self {
+        match self {
+            Self::Producer(p, f) => Self::Producer(p.resume(answer), f),
+            Self::Sampling(x, q) => Self::Sampling(x, q.resume(answer)),
+        }
+    }
+}

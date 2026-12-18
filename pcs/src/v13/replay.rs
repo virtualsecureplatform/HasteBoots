@@ -39,7 +39,7 @@ pub fn read(bytes: &[u8]) -> Option<impl Iterator<Item = &[u8]> + Clone> {
 
 use super::body::{Fields, Hash};
 use super::kernel::{AnswerBuffer, replay_payload};
-pub use super::kernel::{Collector, ReplayStep, replay_limit};
+pub use super::kernel::{Collector, Phases, ReplayStep, Sampler, replay_limit};
 
 struct FallibleBuffer;
 
