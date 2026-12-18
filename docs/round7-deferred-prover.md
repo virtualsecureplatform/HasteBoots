@@ -14226,13 +14226,45 @@ The fixed projection needs no row buffer or matrix products.
 `publishedStages` connects both projections and masked replays to
 the published roots and stream zero of `WhirConcreteV13Protocol.job`.
 `fixedStagesExact` also accepts other word representatives of the same
-auxiliary memory. These words are realized field samples. Generating
-them with the required distribution and supplying fresh memory for
-each job remain outside this correspondence proof. The counts exclude
-the cost of computing each source word and preparing the trace.
+auxiliary memory. The counts exclude the cost of computing each
+source word and preparing the trace.
 
-Full producer and sampler correspondence still needs the computations
-between draws, the phase command bounds and sampler job derivation.
+#### Sampling the private auxiliary memory
+
+`StageTrace::sample_stages` draws a fresh stream-zero prefix and
+returns the 32,768 words together with both registered stage plans.
+The caller retains the words for other computations in this job.
+`sample_auxiliary` exposes the same sampler on its own. Sampling uses
+a private RNG separate from public Fiat–Shamir draws. Each address
+accepts the first candidate below 18,446,744,069,414,584,321.
+Six consecutive rejections at one address abort the job. The wrapper
+returns `None` and drops the partially written allocation.
+
+`privateFillTotal` accounts for every word returned by any total
+source, including rejected candidates. The extracted loop consumes
+the corresponding prefix in order and leaves the suffix untouched.
+The hard bound is 196,608 calls to `next_u64` per auxiliary memory,
+including failure. This counts calls, excluding RNG internals, heap
+allocation and initialization. `sampledFixedTotal` uses the resulting
+memory for both registered projections on success. It replaces only
+the sampled prefix of stream zero in the nine-stream Lean job.
+
+For independent uniform words, `privateOutputLaw` gives the probability
+of success with output in any event as the uniform vector probability
+of that event times the completion probability. `privateExhaustion`
+bounds failure for one auxiliary memory by 2⁻¹⁷⁷. A word rejects with
+probability (2³² − 1)/2⁶⁴, so the union bound over 2¹⁵ addresses costs
+at most 2¹⁵ × (2⁻³²)⁶. This is a separate failure term for the bounded
+sampler. The concrete RNG and freshness across jobs remain assumptions.
+The audit matches the Rust RNG adapter, heap wrapper and stage calls
+at source level. The sampler loops themselves are extracted.
+
+The stage plans here replay the base `WhirHonestNativeBook.input`
+with an empty suffix. The online producer still needs the VEIL suffix
+that `WhirHonestNativeBlinding.install` derives from the row-fold
+challenges, masked right-hand side and tail coefficients. Full
+correspondence also requires the other private streams, the remaining
+computations between draws, phase command bounds and sampler job derivation.
 The command bounds exclude allocation, message copies and CPU time.
 
 `replayCopiesBound` and `openedCopyBudget` have no collector state
