@@ -14625,14 +14625,32 @@ work. They do not measure machine cycles.
 `gates.polys` for the registered circuit and completed auxiliary memory.
 The registered gate driver below supplies those challenges.
 
-#### Live gate transcript
+#### Registered parent and child
 
-Call `v13::gate::prove` with the slot and salt of the registration, the
-child transcript immediately before the multiplicity claims, the registered
-circuit with its two ordered claims and the completed auxiliary bank.
-Supply a row for the balanced products and a reusable
-gate table. Retain the balanced row for subsequent openings on success.
-Discard both scratch outputs on failure.
+Call `v13::gate::prove` with the slot and salt of the registration,
+the parent bytes before the finish frame, `ForkFinish`, per-scalar
+fuel, the registered circuit with its two ordered claims and the
+completed auxiliary bank. Supply a row for the balanced products and
+a reusable gate table. Retain the balanced row for subsequent openings
+on success. Discard both scratch outputs on failure.
+
+`forkFinishExact` covers the three variable-length counters and four
+64-byte commitments in the finish frame. The driver reserves room for
+up to 331 bytes of finish data and 247 bytes of seed request, response
+and checkpoint framing. The parent buffer is consumed. The driver
+returns only the child side of the detached fork.
+
+`forkChildExact` matches `WhirForkVerifier.beginChild`. Lean generates
+the six fixed byte sections for the registered profile. The service
+check compares each with the Rust constants. With P bytes in the
+finished parent, the seed input has P + 112 bytes and the checkpoint
+input has P + 247. The typed extension identity starts a 1,595-byte
+input, consumes zero words and hashes the 34-byte empty receipt tag.
+Together these account for 2P + 1,988 absorbed bytes after domain
+selection, seven oracle commands and 192 output bytes. The child
+transcript has 1,716 bytes before the multiplicity claims.
+
+#### Live gate transcript
 
 The driver absorbs both claims in a single 125-byte frame and samples
 the linear batching coefficient. Its request and receipt add 1,342 bytes.
@@ -14650,10 +14668,11 @@ successful segment the two streams per draw return 8T + 24 × 64 bytes
 in total. This excludes the cost of absorbing the growing prefixes.
 
 `gateSegmentLength` proves fixed growth of 33,086 bytes in the Lean
-run after the linear draw. The thirteen gate messages account for 2,186 bytes. The 23 scalar
-requests and receipts account for 30,900. Including the linear draw and
-multiplicity claims, Rust reserves 34,553 bytes once and checks final growth. `gateFrameRun` connects the extracted Rust
-frame writers to the initial, round and terminal messages of a completed
+run after the linear draw. The thirteen gate messages account for 2,186
+bytes. The 23 scalar requests and receipts account for 30,900. Including
+the linear draw and multiplicity claims, Rust reserves 34,553 additional
+bytes once and checks final growth. `gateFrameRun` connects the extracted
+Rust frame writers to the initial, round and terminal messages of a completed
 Lean run with the same observations.
 
 #### Streaming scalar correspondence
@@ -14739,12 +14758,19 @@ at most 24(F + 3) commands and 24(8F + 64) output bytes. The proof
 requires 24F to fit the trial counter and space for the transcript and
 receipt. The driver rejects fuel below four before starting.
 
+`forkGateExecutionExact` joins the fork and all 24 draws. On success
+the prover and gate verifier prefixes have identical shared logs,
+with T + 79 commands and 8T + 1,728 output bytes. The child transcript
+ends at 36,269 bytes. On failure the fork adds seven commands and 192
+output bytes to the bounds above.
+
 The service checker extracts the scheduler and arithmetic separately.
 It checks the Rust forwarding code against the calls modeled in
-`roundEngine`, `gateExecution` and `linearGateExecution`. The proof
-assumes successful allocation, the registered scalar descriptor and
-the streaming oracle contract. It takes the circuit, its ordered claims,
-completed auxiliary memory and child transcript prefix as inputs.
+`roundEngine`, `gateExecution`, `linearGateExecution` and
+`forkGateExecution`. The proof assumes successful allocation, matching
+profile constants and the shared oracle contracts. It takes the circuit,
+its ordered claims, completed auxiliary memory, parent prefix and finish
+fields as inputs.
 Constructing those inputs, the concrete SHAKE adapter and subsequent
 WHIR opening phases remain outside this theorem.
 

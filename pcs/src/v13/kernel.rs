@@ -2018,3 +2018,69 @@ pub fn gate_linear<S, D: LiveXof<S>>(
     ));
     live_scalar(domain, input, descriptor, b"AuxZkBatch gamma_lin v1", fuel)
 }
+
+/// Dynamic fields of the registered parent finish frame.
+pub struct ForkFinish {
+    /// Padded circuit size.
+    pub padded: u64,
+    /// Auxiliary memory cursor.
+    pub cursor: u64,
+    /// Multiplication gate count.
+    pub gates: u64,
+    /// Auxiliary commitment.
+    pub aux: [u8; 64],
+    /// Blind rotation commitment.
+    pub rotation: [u8; 64],
+    /// Key switching commitment.
+    pub switching: [u8; 64],
+    /// Gate C commitment.
+    pub gate_c: [u8; 64],
+}
+
+fn fork_finish(mut prior: Vec<u8>, f: &ForkFinish) -> Vec<u8> {
+    let out = stage_length(Vec::new(), f.padded);
+    let out = stage_length(out, f.cursor);
+    let out = stage_length(out, f.gates);
+    let out = emit_block(out, &f.aux);
+    let out = emit_block(out, &f.rotation);
+    let out = emit_block(out, &f.switching);
+    let out = emit_block(out, &f.gate_c);
+    prior.extend_from_slice(&stage_frame(b"HasteBoots AuxZkBatch finish v1", &out));
+    prior
+}
+
+pub trait ForkOracle {
+    fn read64(&self, input: &[u8]) -> [u8; 64];
+    fn start(&self, input: &[u8]);
+}
+
+pub struct ForkFrames {
+    pub ask: [u8; 112],
+    pub reply: [u8; 37],
+    pub checkpoint: [u8; 34],
+    pub child: [u8; 349],
+    pub identity: [u8; 1182],
+    pub receipt: [u8; 57],
+}
+
+/// Detached child of the registered classical parent. The gate verifier
+/// needs only the child, but the checkpoint and zero-count field start
+/// are observable in the shared oracle history.
+pub fn fork_child<D: ForkOracle>(
+    domain: &D,
+    prior: Vec<u8>,
+    finish: &ForkFinish,
+    frames: &ForkFrames,
+) -> Vec<u8> {
+    let parent = fork_finish(prior, finish);
+    let key = emit_block(parent, &frames.ask);
+    let seed = domain.read64(&key);
+    let answered = emit_block(emit_block(key, &frames.reply), &seed);
+    let checkpoint = emit_block(answered, &frames.checkpoint);
+    let _ = domain.read64(&checkpoint);
+    let child = emit_block(emit_block(Vec::new(), &frames.child), &seed);
+    let pending = emit_block(child, &frames.identity);
+    domain.start(&pending);
+    let digest = domain.read64(b"HasteBoots consumed field bytes v1");
+    emit_block(emit_block(pending, &frames.receipt), &digest)
+}

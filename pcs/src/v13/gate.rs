@@ -1,4 +1,4 @@
-//! Registered gate sumcheck from the transcript before the multiplicity claims.
+//! Registered gate sumcheck from the parent before the finish frame.
 //! The caller supplies the registered circuit and completed auxiliary memory.
 
 use super::{
@@ -11,7 +11,34 @@ use sha3::{
     digest::{ExtendableOutput, Update, XofReader},
 };
 
-/// Exact transcript growth for a completed segment, including receipts.
+pub use kernel::ForkFinish;
+
+static FORK: kernel::ForkFrames = kernel::ForkFrames {
+    ask: *include_bytes!("ask.bin"),
+    reply: *include_bytes!("reply.bin"),
+    checkpoint: *include_bytes!("checkpoint.bin"),
+    child: *include_bytes!("child.bin"),
+    identity: *include_bytes!("identity.bin"),
+    receipt: *include_bytes!("receipt.bin"),
+};
+
+impl kernel::ForkOracle for Shake256 {
+    fn read64(&self, input: &[u8]) -> [u8; 64] {
+        let mut state = self.clone();
+        state.update(input);
+        let mut out = [0; 64];
+        state.finalize_xof().read(&mut out);
+        out
+    }
+
+    fn start(&self, input: &[u8]) {
+        let mut state = self.clone();
+        state.update(input);
+        let _ = state.finalize_xof();
+    }
+}
+
+/// Exact child transcript growth for a completed segment, including receipts.
 pub const SEGMENT_BYTES: usize = 34553;
 
 #[cfg(test)]
@@ -114,7 +141,8 @@ pub struct Circuit<'a> {
 pub fn prove(
     slot: u64,
     salt: super::Salt,
-    mut pre: Vec<u8>,
+    mut prior: Vec<u8>,
+    finish: &ForkFinish,
     fuel: usize,
     circuit: Circuit<'_>,
     row: &mut Auxiliary,
@@ -123,7 +151,10 @@ pub fn prove(
     if fuel < 4 || fuel > (usize::MAX - 34) / 8 {
         return None;
     }
-    let end = pre.len().checked_add(SEGMENT_BYTES)?;
+    prior.try_reserve_exact(578).ok()?;
+    let domain = Domain::Online(slot, salt).shake();
+    let mut pre = kernel::fork_child(&domain, prior, finish, &FORK);
+    let end = 1716 + SEGMENT_BYTES;
     pre.try_reserve_exact(SEGMENT_BYTES).ok()?;
     let Circuit {
         aux,
@@ -132,7 +163,6 @@ pub fn prove(
         gm,
         claims,
     } = circuit;
-    let domain = Domain::Online(slot, salt).shake();
     let (pre, lin, first) = kernel::gate_linear(
         &domain,
         pre,
@@ -279,9 +309,95 @@ mod tests {
             gm: 256,
             claims: [[1, 2, 3, 4], [7, 5, 6, 2]],
         };
-        let mut pre = vec![1, 2, 3];
-        assert!(prove(7, [3; 32], pre.clone(), 3, circuit(), &mut row, &mut table).is_none());
-        let result = prove(7, [3; 32], pre.clone(), 16, circuit(), &mut row, &mut table).unwrap();
+        let prior = vec![1, 2, 3];
+        let finish = ForkFinish {
+            padded: 2048,
+            cursor: 251,
+            gates: 7,
+            aux: [11; 64],
+            rotation: [12; 64],
+            switching: [13; 64],
+            gate_c: [14; 64],
+        };
+        let mut key = prior.clone();
+        let label = b"HasteBoots AuxZkBatch finish v1";
+        key.push(1);
+        key.extend((label.len() as u64).to_le_bytes());
+        key.extend(label);
+        key.extend(263u64.to_le_bytes());
+        key.extend([251, 0, 8, 251, 251, 0, 7]);
+        for i in 11..15 {
+            key.extend([i; 64]);
+        }
+        key.extend(FORK.ask);
+        let read = |input: &[u8]| {
+            let mut shake = Domain::Online(7, [3; 32]).shake();
+            shake.update(input);
+            let mut bytes = [0; 64];
+            shake.finalize_xof().read(&mut bytes);
+            bytes
+        };
+        struct Recorder(std::cell::RefCell<Vec<Vec<u8>>>);
+        impl kernel::ForkOracle for Recorder {
+            fn read64(&self, input: &[u8]) -> [u8; 64] {
+                self.0.borrow_mut().push(input.to_vec());
+                [self.0.borrow().len() as u8; 64]
+            }
+            fn start(&self, input: &[u8]) {
+                self.0.borrow_mut().push(input.to_vec());
+            }
+        }
+        let tape = Recorder(Default::default());
+        let child = kernel::fork_child(&tape, prior.clone(), &finish, &FORK);
+        let mut checkpoint = key.clone();
+        checkpoint.extend(FORK.reply);
+        checkpoint.extend([1; 64]);
+        checkpoint.extend(FORK.checkpoint);
+        let mut pending = FORK.child.to_vec();
+        pending.extend([1; 64]);
+        pending.extend(FORK.identity);
+        assert_eq!(
+            tape.0.into_inner(),
+            [
+                key.clone(),
+                checkpoint,
+                pending.clone(),
+                b"HasteBoots consumed field bytes v1".to_vec()
+            ]
+        );
+        pending.extend(FORK.receipt);
+        pending.extend([4; 64]);
+        assert_eq!(child, pending);
+        let mut pre = FORK.child.to_vec();
+        pre.extend(read(&key));
+        pre.extend(FORK.identity);
+        pre.extend(FORK.receipt);
+        pre.extend(read(b"HasteBoots consumed field bytes v1"));
+        assert_eq!(pre.len(), 1716);
+        assert!(
+            prove(
+                7,
+                [3; 32],
+                prior.clone(),
+                &finish,
+                3,
+                circuit(),
+                &mut row,
+                &mut table
+            )
+            .is_none()
+        );
+        let result = prove(
+            7,
+            [3; 32],
+            prior,
+            &finish,
+            16,
+            circuit(),
+            &mut row,
+            &mut table,
+        )
+        .unwrap();
         let (r, rho, z) = result.challenges;
         let mut trials = 0;
         frame(
@@ -311,7 +427,7 @@ mod tests {
             None,
             &result.proof.sent,
         );
-        assert_eq!(pre.len(), 3 + SEGMENT_BYTES);
+        assert_eq!(pre.len(), 1716 + SEGMENT_BYTES);
         assert_eq!(pre, result.post);
         assert_eq!(trials, result.trials);
         assert!(kernel::gate_poly_frame(11, &result.proof.sent).is_none());
