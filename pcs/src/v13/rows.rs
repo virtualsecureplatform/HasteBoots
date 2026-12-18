@@ -306,6 +306,46 @@ impl fold::StageRead for StageTrace<'_> {
 }
 
 impl StageTrace<'_> {
+    /// Stream all registered comparison requests from the captured trace.
+    /// Both logical halves repeat each coefficient, including the padded rounds.
+    pub fn multiplicities(
+        &self,
+        coins: &super::veil::ProofCoins,
+    ) -> Option<(Box<fold::Auxiliary>, Box<fold::Auxiliary>)> {
+        let mut rotation = coins.rotation_multiplicity();
+        let mut bins = [0u16; 9 * 1024];
+        for step in &self.trace.steps {
+            for half in &step.delta {
+                for (block, word) in bins.chunks_exact_mut(9).zip(half) {
+                    for (level, address) in block.iter_mut().enumerate() {
+                        *address = kernel::rotation_address(word.value(), level)?;
+                    }
+                }
+                rotation = rotation.extend(&bins)?.extend(&bins)?;
+            }
+        }
+        for block in bins.chunks_exact_mut(9) {
+            for (level, address) in block.iter_mut().enumerate() {
+                *address = kernel::rotation_address(0, level)?;
+            }
+        }
+        for _ in 728..1024 {
+            for _ in 0..2 {
+                rotation = rotation.extend(&bins)?.extend(&bins)?;
+            }
+        }
+
+        let mut switching = coins.switching_multiplicity();
+        let mut keys = [0u16; 13 * 1024];
+        for (block, word) in keys.chunks_exact_mut(13).zip(&self.trace.nonce) {
+            for (level, address) in block.iter_mut().enumerate() {
+                *address = kernel::switching_address(word.value(), level)?;
+            }
+        }
+        switching = switching.extend(&keys)?.extend(&keys)?;
+        Some((rotation.finish(), switching.finish()))
+    }
+
     /// Start a fresh job and retain its sampled auxiliary words alongside both plans.
     pub fn sample_stages<R: rand::CryptoRng>(
         &self,
@@ -873,6 +913,56 @@ mod tests {
         assert_eq!(parts(fast_l), parts(full_l));
         assert_eq!(parts(fast_r), parts(full_r));
         let mut rng = <rand::rngs::StdRng as rand::SeedableRng>::seed_from_u64(17);
+        let coins = super::super::veil::ProofCoins::sample(&mut rng).unwrap();
+        let (left, right_row) = stage.multiplicities(&coins).unwrap();
+        // Reference follows request order and decodes the coefficient independently.
+        let mut l = [0u64; 1534];
+        for request in 0..18 {
+            let k = request % 9;
+            for round in 0..1024 {
+                for column in 0..1024 {
+                    let x = if round < 728 {
+                        stage.trace.steps[round].delta[request / 9][column].value()
+                    } else {
+                        0
+                    };
+                    let bytes = x.to_le_bytes();
+                    let flag = usize::from(x == MODULUS - 1);
+                    let bin = match k {
+                        0..=3 => bytes[k] as usize + 256 * flag,
+                        4..=7 => 257 + bytes[k] as usize,
+                        _ => {
+                            513 + 1019 + flag
+                                - bytes[4..].iter().map(|b| *b as usize).sum::<usize>()
+                        }
+                    };
+                    l[bin] += 2;
+                }
+            }
+        }
+        let mut r = [0u64; 255];
+        for (i, base) in [0, 32, 32, 32, 32, 32, 96, 160, 160, 160, 160, 160, 224]
+            .into_iter()
+            .enumerate()
+        {
+            for word in &stage.trace.nonce {
+                let x = word.value();
+                let radix = 32u64.pow(i as u32);
+                let digit = (x / radix % 32) as usize;
+                let carry = usize::from(x % radix > (MODULUS - 1) % radix);
+                r[base + if i == 0 { digit } else { 2 * digit + carry }] += 2;
+            }
+        }
+        for (row, counts, offset, tail) in [
+            (&left, l.as_slice(), 0, &coins.first),
+            (&right_row, r.as_slice(), 21504, &coins.second),
+        ] {
+            for (j, &count) in counts.iter().enumerate() {
+                let pad = coins.stages.veil.auxiliary[offset + j];
+                assert_eq!(row[j], (F::new(pad) + F::new(count)).value());
+            }
+            assert_eq!(&row[counts.len()..], &tail[counts.len()..]);
+        }
         let (aux, sampled_l, sampled_r) = stage.sample_stages(&mut rng).unwrap();
         let (direct_l, direct_r) = stage.registered_stages(&aux);
         assert_eq!(parts(sampled_l), parts(direct_l));

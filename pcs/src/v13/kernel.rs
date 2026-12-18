@@ -1706,3 +1706,39 @@ pub fn switching_bin(request: usize, position: u16) -> Option<u16> {
         None
     }
 }
+
+/// One canonical rotation coefficient supplies nine comparison requests.
+/// Each half uses the same nine tables in the same order.
+#[inline]
+pub fn rotation_address(x: u64, level: usize) -> Option<u16> {
+    if level >= 9 {
+        return None;
+    }
+    let position = if level < 4 {
+        gadget_digit(x, 8, level) + if top_flag(x) { 256 } else { 0 }
+    } else if level < 8 {
+        gadget_digit(x, 8, level)
+    } else {
+        let high = gadget_digit(x, 8, 4)
+            + gadget_digit(x, 8, 5)
+            + gadget_digit(x, 8, 6)
+            + gadget_digit(x, 8, 7);
+        (if top_flag(x) { 1020u64 } else { 1019u64 }) - high
+    };
+    rotation_bin(level, position as u16)
+}
+
+/// The incoming borrow selects the low bit of every noninitial row.
+#[inline]
+pub fn switching_address(x: u64, level: usize) -> Option<u16> {
+    if level >= 13 {
+        return None;
+    }
+    let d = gadget_digit(x, 5, level);
+    let position = if level == 0 {
+        d
+    } else {
+        2 * d + if borrow(x, 1u64 << (5 * level)) { 1 } else { 0 }
+    };
+    switching_bin(level, position as u16)
+}
