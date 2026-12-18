@@ -13829,6 +13829,33 @@ public frames. For n bytes, `replaySize` gives n plus 45 bytes per
 reduces the 64-bit length check to the public encoding length and n.
 Neither check establishes that the recorded answers are correct.
 
+`Fields::read_back` checks a verifier-supplied public prefix and reads
+four 64-byte starting roots from the replay suffix. A collector selects
+each answer length using the preceding answers. Starts consume zero
+bytes, reads consume their declared length and hashes consume 64 bytes.
+The reader checks the remaining payload length before reserving memory
+and copies a single answer across chunk boundaries as needed. Extra
+bytes at completion, missing bytes and exhaustion of the local command
+allowance reject the record. Local replay makes no additional oracle
+queries.
+
+The service audit extracts the Rust `replay_record` loop and instantiates
+its traits with Lean's adaptive oracle program and a list of reply bytes.
+`replaySound` and `replayReceiptSound` prove that success agrees with the
+Lean decoders, including on arbitrary supplied answers. This is a parsing
+property. The verifier must separately establish the public binding and
+validate the answers. `profileReplay` shows that `replay_limit()` (2^45
+commands) suffices for every registered recipe and world in the model.
+For honest records the exact local charge is the original collector cost
+minus the initial tree construction cost. For arbitrary record contents,
+`replayTotal` proves termination with the supplied allowance minus
+`replayWork`, using subtraction that stops at zero. The first command
+whose answer is missing costs one unit when budget remains. Checking
+for trailing bytes costs no command. The count excludes framing, allocation,
+byte copies and the collector's internal arithmetic. The Rust payload
+cursor, public prefix and concrete collector still require correspondence
+proofs. The online oracle allowance remains separate.
+
 `bodyRoundtrip`, `bodyRepack`, `fieldsRoundtrip` and `fieldsUnique`
 relate the extracted Rust types to the Lean values under the stated
 representation bounds. `profileSender` recovers fixed header parameters

@@ -516,3 +516,41 @@ fn adaptive_lookup_record() {
     data.push(0);
     assert_eq!(run(&data, &public, 8), (None, 4));
 }
+
+#[test]
+fn replay_work_on_rejection() {
+    use pcs::v13::body::Fields;
+    use pcs::v13::replay::{Collector, ReplayStep, append, replay_limit};
+    struct One(Option<usize>);
+    impl Collector<usize, Vec<u8>, ()> for One {
+        fn step(self) -> ReplayStep<Self, usize, ()> {
+            match self.0 {
+                Some(n) => ReplayStep::Need(self, n),
+                None => ReplayStep::Done(()),
+            }
+        }
+
+        fn resume(self, bytes: Vec<u8>) -> Self {
+            assert_eq!(self.0, Some(bytes.len()));
+            assert!(bytes.iter().enumerate().all(|(i, b)| *b == (i % 251) as u8));
+            One(None)
+        }
+    }
+    let mut fields = Fields::from_bytes(&[0; 5682]).unwrap();
+    let mut payload = vec![0; 256];
+    let n = 3 * 65536 + 19;
+    payload.extend((0..n).map(|i| (i % 251) as u8));
+    append(&mut fields.prefix, &payload).unwrap();
+    let cap = replay_limit();
+    assert_eq!(cap, 1 << 45);
+    let run = |budget, width| fields.read_back(&[], budget, |_| One(Some(width)));
+    assert_eq!(run(cap, n), (Some(([[0; 64]; 4], ())), cap - 1));
+    assert_eq!(run(0, n), (None, 0));
+    assert_eq!(run(cap, usize::MAX), (None, cap - 1));
+    assert_eq!(run(cap, n - 1), (None, cap - 1));
+    fields.prefix[0] = 0;
+    assert_eq!(
+        fields.read_back::<(), One>(&[], cap, |_| panic!("invalid framing reached collector")),
+        (None, cap)
+    );
+}
