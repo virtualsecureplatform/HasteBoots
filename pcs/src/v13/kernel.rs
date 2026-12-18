@@ -724,3 +724,57 @@ pub fn public_bytes(
     out = emit_block(out, &[251, 0, 8]);
     emit_words(out, accumulator, 0, 2048)
 }
+
+/// The only fallible allocation in a local replay step. A successful
+/// reservation must return an empty buffer with room for the whole answer.
+pub trait AnswerBuffer {
+    fn reserve(&self, n: usize) -> Option<Vec<u8>>;
+}
+
+struct Payload<'a, B> {
+    bytes: &'a [u8],
+    pos: usize,
+    avail: usize,
+    left: usize,
+    buffers: B,
+}
+
+impl<B: AnswerBuffer> Record<usize, Vec<u8>> for Payload<'_, B> {
+    fn empty(&self) -> bool {
+        self.left == 0
+    }
+
+    fn take(mut self, n: usize) -> Option<(Self, Vec<u8>)> {
+        if self.left < n {
+            return None;
+        }
+        self.left -= n;
+        let Some(answer) = self.buffers.reserve(n) else {
+            return None;
+        };
+        let (pos, avail, bytes) = chunks_take(self.bytes, self.pos, self.avail, n, answer);
+        self.pos = pos;
+        self.avail = avail;
+        Some((self, bytes))
+    }
+}
+
+/// Start after the four roots of a suffix validated by open_replay.
+/// Compute the frame count without rounding the byte length up in usize.
+pub fn replay_payload<T, S: Collector<usize, Vec<u8>, T>, B: AnswerBuffer>(
+    suffix: &[u8],
+    buffers: B,
+    state: S,
+    budget: u64,
+) -> (Option<T>, u64) {
+    let frames = 1 + (suffix.len() - 1) / 65581;
+    let first = suffix.len() - 45;
+    let payload = Payload {
+        bytes: suffix,
+        pos: 301,
+        avail: (if first > 65536 { 65536 } else { first }) - 256,
+        left: suffix.len() - 45 * frames - 256,
+        buffers,
+    };
+    replay_record(payload, state, budget)
+}

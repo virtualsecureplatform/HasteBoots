@@ -38,28 +38,16 @@ pub fn read(bytes: &[u8]) -> Option<impl Iterator<Item = &[u8]> + Clone> {
 }
 
 use super::body::{Fields, Hash};
+use super::kernel::{AnswerBuffer, replay_payload};
 pub use super::kernel::{Collector, ReplayStep, replay_limit};
-use super::kernel::{Record, replay_record};
 
-struct Payload<'a> {
-    bytes: &'a [u8],
-    pos: usize,
-    avail: usize,
-    left: usize,
-}
+struct FallibleBuffer;
 
-impl Record<usize, Vec<u8>> for Payload<'_> {
-    fn empty(&self) -> bool {
-        self.left == 0
-    }
-
-    fn take(mut self, n: usize) -> Option<(Self, Vec<u8>)> {
-        self.left = self.left.checked_sub(n)?;
+impl AnswerBuffer for FallibleBuffer {
+    fn reserve(&self, n: usize) -> Option<Vec<u8>> {
         let mut answer = Vec::new();
         answer.try_reserve_exact(n).ok()?;
-        (self.pos, self.avail, answer) =
-            super::kernel::chunks_take(self.bytes, self.pos, self.avail, n, answer);
-        Some((self, answer))
+        Some(answer)
     }
 }
 
@@ -77,14 +65,46 @@ impl Fields {
         let Some((suffix, roots)) = super::kernel::open_replay(&self.prefix, public) else {
             return (None, budget);
         };
-        let left = suffix.len() - HEADER * suffix.len().div_ceil(CHUNK + HEADER) - 256;
-        let payload = Payload {
-            bytes: suffix,
-            pos: HEADER + 256,
-            avail: (suffix.len() - HEADER).min(CHUNK) - 256,
-            left,
-        };
-        let (answer, remaining) = replay_record(payload, build(&roots), budget);
+        let (answer, remaining) = replay_payload(suffix, FallibleBuffer, build(&roots), budget);
         (answer.map(|x| (roots, x)), remaining)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::cell::Cell;
+
+    struct Reject<'a>(&'a Cell<usize>);
+    impl AnswerBuffer for Reject<'_> {
+        fn reserve(&self, n: usize) -> Option<Vec<u8>> {
+            assert_eq!(n, 1);
+            self.0.set(self.0.get() + 1);
+            None
+        }
+    }
+
+    struct Read(usize);
+    impl Collector<usize, Vec<u8>, ()> for Read {
+        fn step(self) -> ReplayStep<Self, usize, ()> {
+            let n = self.0;
+            ReplayStep::Need(self, n)
+        }
+        fn resume(self, _: Vec<u8>) -> Self {
+            panic!("failed reads must not resume the collector")
+        }
+    }
+
+    #[test]
+    fn reservation_failure_is_charged_once() {
+        let mut bytes = Vec::new();
+        append(&mut bytes, &[0; 257]).unwrap();
+        let calls = Cell::new(0);
+        let run = |n, b| replay_payload(&bytes, Reject(&calls), Read(n), b);
+        assert_eq!(run(1, 0), (None, 0));
+        assert_eq!(run(usize::MAX, 9), (None, 8));
+        assert_eq!(calls.get(), 0);
+        assert_eq!(run(1, 9), (None, 8));
+        assert_eq!(calls.get(), 1);
     }
 }
