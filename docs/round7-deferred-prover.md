@@ -13785,8 +13785,24 @@ the honest output passes the pair check and the interpreted Rust loop,
 with the exact remaining command budget. The adaptive soundness proof
 continues to quantify over the larger request type.
 
-The static representation is still a Lean type. Its components include
-functions such as auxiliary memory. Their finite encodings, the wire
+`RegisteredRequest` replaces the full PBS claim with the 728 mask words
+and one body word of the output. Lean reconstructs the parameters,
+key and inputs from the profile and registered state. The Rust service
+still checks the supplied input pair against the registry.
+The extracted canonical word check covers both the 1,458 input words
+and the 729 output words. `outputRoundtrip` and `outputRepack` prove both
+directions for the output, with canonicality required for repacking.
+`matchedRequest` recovers every matching static request and
+`registeredChecked` preserves honest acceptance and the command budget.
+`registeredOutputSound` uses the lifetime validity condition, which
+requires accepted tables to be correct. `wrongOutputFault` drops that
+condition. Accepting a canonical output that differs from
+the modeled PBS result triggers `WhirDynamicCharge.fault`. This connects
+the output representation to the existing game failure event.
+
+Rust exposes `RegisteredRequest<P>` with a checked `ClaimedOutput`.
+The proof payload `P` remains generic. Its Lean components include
+functions such as auxiliary memory. Their finite encodings, the byte
 decoder, online verifier and honest sender for this format still need
 Rust implementations and refinement proofs.
 The ROM bound applies to the interpreted kernel under the model
