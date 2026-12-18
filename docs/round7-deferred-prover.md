@@ -14388,13 +14388,30 @@ allocation, zero initialization and the internal work of the RNG.
 
 #### Masked lookup multiplicities
 
-Call `ProofCoins::rotation_multiplicity` or
-`ProofCoins::switching_multiplicity` with the sum of distinct table
-heights in first-occurrence order. Feed chunks of 16-bit addresses to
-`Multiplicity::extend` and call `finish` after the last chunk. A bin is
-the base of the distinct table plus the first matching entry index.
-Repeated requests for a table reuse those bins. Every active occurrence
-contributes one increment. Skip inactive cells.
+Call `ProofCoins::rotation_multiplicity()` or
+`ProofCoins::switching_multiplicity()`. Both constructors now select
+the registered width internally and return a `Multiplicity` directly.
+For each active cell, pass the zero-based request and first matching
+row index to `v13::multiplicity::rotation_bin` or `switching_bin`.
+An invalid request or position returns `None`. Feed chunks of the
+resulting 16-bit addresses to `Multiplicity::extend` and call `finish`
+after the last chunk. Each active occurrence contributes one increment.
+
+`WhirNativeTableLayout` proves the following layout by deduplicating
+complete tables in first-occurrence order. Rotation requests 0–17 use
+the residue modulo nine. The three 64-row switching tables differ in
+their comparison bits and require separate bins.
+
+| Stage | Request or residue | Height | Base |
+| --- | --- | ---: | ---: |
+| Rotation | 0–3 | 257 | 0 |
+| Rotation | 4–7 | 256 | 257 |
+| Rotation | 8 | 1,021 | 513 |
+| Switching | 0 | 32 | 0 |
+| Switching | 1–5 | 64 | 32 |
+| Switching | 6 | 64 | 96 |
+| Switching | 7–11 | 64 | 160 |
+| Switching | 12 | 31 | 224 |
 
 The constructor copies the 32,768-word tail and replaces the histogram
 prefix with stream-zero pads at offset 0 or 21,504. The counter adds
@@ -14412,24 +14429,24 @@ chunks are a permutation of the active addresses and the width and
 offset match the registration. The address order and chunk boundaries
 are unrestricted.
 
-`nativeMultiplicityWork` specializes the result to the two registered
-stage sources. Every logical column spans the entire cube in this
-profile. The cost includes one iteration per prefix write and per
-successful increment.
+`fixedMultiplicityWork` combines the extracted width and routing
+functions with `nativeMultiplicityWork`. Every logical column spans
+the entire cube in this profile. The exact iteration count includes
+one prefix write per distinct bin and one increment per active cell.
 
-| Stage | Successful increments | Prefix writes at most | Total iterations at most |
+| Stage | Successful increments | Prefix writes | Total iterations |
 | --- | ---: | ---: | ---: |
-| Rotation | 37,748,736 | 6,146 | 37,754,882 |
-| Switching | 26,624 | 767 | 27,391 |
-| Combined | 37,775,360 | 6,913 | 37,782,273 |
+| Rotation | 37,748,736 | 1,534 | 37,750,270 |
+| Switching | 26,624 | 255 | 26,879 |
+| Combined | 37,775,360 | 1,789 | 37,777,149 |
 
-The count excludes allocation, copying the two sampled tails, loop
-termination checks and producing the addresses. The checker pins the
-Rust wrapper that selects the buffers and offsets. `nativeLookupChunks`
-proves that both address lists have finite Rust representations.
-The caller still has to compute the correct widths and generate the
-addresses from the physical trace. A valid range alone cannot establish
-that every required address was supplied.
+This tightens the earlier bound. The count excludes allocation,
+copying the two sampled tails, branch and loop checks, and address
+generation. The checker pins the wrapper selecting buffers and offsets.
+`nativeLookupChunks` proves that both address lists have finite Rust
+representations. The producer must still enumerate every active cell
+exactly once and supply its first matching local row. The histogram
+API checks ranges only and cannot enforce this multiset condition.
 
 The registered sender still needs the address generation, opening
 computations, phase command bounds and integration with the verifier.
