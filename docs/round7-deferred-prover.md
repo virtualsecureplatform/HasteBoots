@@ -14388,7 +14388,19 @@ allocation, zero initialization and the internal work of the RNG.
 
 #### Masked lookup multiplicities
 
-Call `ProofCoins::rotation_multiplicity()` or
+Use `StageTrace::multiplicities(&coins)` to obtain both masked rows
+from the same saved PBS trace. The producer generates nine addresses
+per delta coefficient for each half of each of 728 controls. It reuses
+one zero block for the remaining 296 controls and generates thirteen
+addresses per switching nonce. Each block is counted twice, once per
+logical copy. The two scratch arrays occupy 18 KiB and 26 KiB.
+The current loops call the address functions 13,441,024 times on
+success. Rotation uses 13,418,496 calls for the saved controls and
+9,216 for the shared padding block. Switching uses 13,312 calls.
+These counts follow from the Rust loop bounds and are separate from
+the formally counted histogram iterations below.
+
+For lower-level streaming, call `ProofCoins::rotation_multiplicity()` or
 `ProofCoins::switching_multiplicity()`. Both constructors now select
 the registered width internally and return a `Multiplicity` directly.
 For each active cell, pass the zero-based request and first matching
@@ -14444,12 +14456,29 @@ This tightens the earlier bound. The count excludes allocation,
 copying the two sampled tails, branch and loop checks, and address
 generation. The checker pins the wrapper selecting buffers and offsets.
 `nativeLookupChunks` proves that both address lists have finite Rust
-representations. The producer must still enumerate every active cell
-exactly once and supply its first matching local row. The histogram
-API checks ranges only and cannot enforce this multiset condition.
+representations.
 
-The registered sender still needs the address generation, opening
-computations, phase command bounds and integration with the verifier.
+`rotationTraceAddress` and `switchingTraceAddress` prove that for each
+registered lookup cell the extracted Rust address function returns
+exactly its Lean bin. They require a word equal to the coefficient
+at the registered source location and the corresponding level.
+`WhirNativeComparisonIndex` proves that the digit, flag and incoming
+borrow formulas recover the first matching table row without a scan.
+
+`WhirNativeAddressCoverage.rotationCells` and `switchingCells` give
+bijections from the producer coordinates to the registered requests
+and logical cube points. `rotationInput` and `switchingInput` identify
+the level and coefficient at each such point, including the repeated
+copy and zero-padded rounds. This accounts for the permutation induced
+by the packed source layout.
+
+The release test `streamed_trace_stages` independently counts the
+requests in table order and checks both masked prefixes and tails.
+A proof of the outer Rust traversal is still needed to establish the
+word and level inputs for every call and complete enumeration of the
+active cells. Range checks alone cannot enforce this multiset condition.
+The registered sender also needs opening computations, phase command
+bounds and integration with the verifier.
 
 #### Replay accounting and wire checks
 
