@@ -13556,6 +13556,101 @@ does not establish concrete RNG or hash security, Rust correspondence,
 FHE privacy, decryption accuracy, or zero knowledge. The work unit is a
 protocol charge, with no translation to CPU time.
 
+#### Classical adversaries and the concrete game
+
+`WhirConcreteV13ClassicalRandom.security` bounds the probability of a
+failure on **any** prefix with paid work at most W by W / 2¹²⁸.
+`lifetime` gives at most 2⁻⁸⁰ for W = 2⁴⁸. This covers one shared
+random oracle, independent uniform server salts and up to 2⁶⁴ slots.
+An adversary can choose when to stop, switch slots and use past replies.
+Failure means either that a fresh registration lacks an honest proof
+accepted on the same tapes, or that a registered submission is accepted
+with a claim different from the canonical PBS statement for that pair.
+
+**Simulation.** `WhirConcreteV13ClassicalMachine.run` executes any
+classical state transition function. It can take private steps, request
+the reusable key, read arbitrary byte ranges of any oracle input, register
+ciphertext pairs and submit typed requests. It sees the public replies.
+The analysis records verifier effort privately. The interface excludes
+timing leakage and an oracle returning honest proofs.
+
+`WhirConcreteV13ClassicalDomain.route` recognizes inputs of the form
+
+    1 || slot_LE8 || salt_LE32 || setup_or_online_tag || message
+
+`WhirConcreteV13ClassicalPartition.split` proves that the exterior and
+session tapes have the required independent ideal laws. Repeated and
+overlapping reads share the same bytes. All other inputs, including
+malformed frames and the key domain, stay on the exterior tape.
+`WhirConcreteV13ClassicalCompiler.exactTrace` proves equality of the
+projected command and reply transcript. The simulator handles local
+steps, exterior reads and key requests itself.
+`WhirConcreteV13ClassicalIdeal.reduction` transfers a failure at any
+paid prefix to the pooled proof's exceptional event.
+
+**Preprocessing and advice.** A countably supported draw may select
+code, private coins, initial state, key coins and masks jointly. This
+includes arbitrary finite random tapes and nonuniform advice independent
+of the ideal oracle and salts. `WhirConcreteV13ClassicalAdvice.phases`
+proves that splitting execution preserves memory, registry, tapes,
+failures and the sum of both phases' costs. The adversary can query the
+oracle before requesting the key. `preprocessing` gives (P + Q) / 2¹²⁸
+for work budgets P and Q, even with a data-dependent split.
+For additional uncharged advice correlated with the oracle or salts,
+`leakage` gives K · W / 2¹²⁸ when that advice selects among K strategies.
+For b bits of such advice take K = 2ᵇ.
+
+**Accounting.** `WhirConcreteV13ClassicalResources.decomposition` gives
+
+    W = 2 · raw reads + 2 · registration attempts
+        + submissions + verifier commands actually reached.
+
+This includes unsuccessful attempts. The alternative `time` bound counts
+one per executed non-halt instruction, one extra per read or registration,
+the input and output bytes of raw reads and the verifier commands. The
+general proof permits unrestricted private computation per transition.
+Honest setup and proof generation are outside the adversarial budget.
+
+`WhirConcreteV13ClassicalProgram.metered` specializes this result to
+every finite program in a bit machine with NAND, branches, two bit
+banks, advice and random tapes, and fixed typed I/O ports. Each local
+instruction or port call uses one tick. The program has k instructions,
+two b-bit banks, `a` advice bits and `r` random bits. A separate submission
+counter stops further submissions once exhausted. `quota` proves the
+limit for arbitrary branches and replies. For P preprocessing ticks,
+Q subsequent ticks and A allowed submissions a sufficient work budget is
+
+    W = 2 · (P + Q) + 110580000000000 · A.
+
+This is a worst-case allowance. Use the actual command count for a tighter
+bound. Typed codecs and service calls are abstract operations. The model
+does not price the implementation of a codec or convert ticks to CPU cycles.
+
+**Concrete instantiation.** `WhirConcreteV13ClassicalHybrid.endToEnd`
+gives the following bound for a fixed hash byte function H, a sampler law
+ν and a clocked machine whose work is bounded by W on every seed.
+`WhirConcreteV13ClassicalProgram.concrete` supplies the work proof for
+the bit machine automatically.
+
+    Prν[violation with H] ≤ W / 2¹²⁸ + δH + δR.
+
+* `HashBound` bounds the increase in the pooled transcript alarm
+  probability when H replaces the ideal oracle with ideal sampling.
+  The alarm examines the exceptional set under every completion of unused
+  exterior coordinates. This is a protocol-specific assumption on a
+  semantic event that may be expensive to decide. A public deterministic
+  hash can also be computed locally. No generic hash indistinguishability
+  or numerical bound for SHAKE follows from the theorem.
+* `SamplerBound` bounds the increase for the fixed-H execution test when
+  ν replaces the ideal seed distribution. `coupling` proves a sufficient
+  condition using any joint sampling with mismatch probability at most δR.
+
+Both losses must be justified for the intended adversary class, including
+its preprocessing and advice. The ideal result uses neither assumption.
+The formal game covers soundness and honest delivery. Rust correspondence,
+side channels, FHE privacy, decryption accuracy and zero knowledge remain
+outside this claim.
+
 #### Fixed-budget error estimates
 
 For a **fixed-budget error of 2⁻¹²⁸**, the following estimates apply.
