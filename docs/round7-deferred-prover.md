@@ -13755,6 +13755,15 @@ subtractions. The serial stage model counts 226,638,848 field subtractions
 for the key trees and 212,640,768 for each installation. This excludes
 the FFT butterflies and the PBS computations.
 
+`countedFFTExact` proves the row transform and bounds its butterfly
+count together. A sparse split charges one butterfly per overlapping
+pair. The odd transform and dense fallback reserve full radix-2
+schedules. `butterflyBudget` sums these charges for arbitrary row
+inputs and cache choices across the six trees. It allows up to
+1,007,325,184 butterflies for setup and 945,156,096 per installation,
+with the same vacancy and prepaid work limit as `rowBudget`.
+Copies, fills, twiddle generation and PBS products are separate.
+
 The Rust callback implementations, physical buffer access, optimized
 transform backend, SHAKE, salt sampling and I/O remain outside extraction.
 The transform proofs cover mathematical models of the SIMD kernels.
