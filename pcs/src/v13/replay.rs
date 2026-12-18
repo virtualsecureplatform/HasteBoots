@@ -48,3 +48,72 @@ pub fn read(bytes: &[u8]) -> Option<impl Iterator<Item = &[u8]> + Clone> {
     }
     Some(frames.map(|f| &f[HEADER..]))
 }
+
+use super::body::{Fields, Hash};
+pub use super::kernel::{Collector, ReplayStep};
+use super::kernel::{Record, replay_record};
+
+struct Payload<'a, I> {
+    frames: I,
+    current: &'a [u8],
+    left: usize,
+}
+
+impl<'a, I: Iterator<Item = &'a [u8]>> Record<usize, Vec<u8>> for Payload<'a, I> {
+    fn empty(&self) -> bool {
+        self.left == 0
+    }
+
+    fn take(mut self, n: usize) -> Option<(Self, Vec<u8>)> {
+        self.left = self.left.checked_sub(n)?;
+        let mut answer = Vec::new();
+        answer.try_reserve_exact(n).ok()?;
+        while answer.len() < n {
+            if self.current.is_empty() {
+                self.current = self.frames.next()?;
+            }
+            let (part, rest) = self
+                .current
+                .split_at(self.current.len().min(n - answer.len()));
+            answer.extend_from_slice(part);
+            self.current = rest;
+        }
+        Some((self, answer))
+    }
+}
+
+impl Fields {
+    /// Replay WhirHonestNativeRecord.readBack after checking the public
+    /// binding prefix. The verifier supplies that prefix and the continuation.
+    /// Widths are zero for start, the requested count for read and 64 for hash.
+    /// Returned roots and answers are untrusted until checked by the verifier.
+    pub fn read_back<T, S: Collector<usize, Vec<u8>, T>>(
+        &self,
+        public: &[u8],
+        budget: u64,
+        build: impl FnOnce(&[Hash; 4]) -> S,
+    ) -> (Option<([Hash; 4], T)>, u64) {
+        let Some(suffix) = self.prefix.strip_prefix(public) else {
+            return (None, budget);
+        };
+        let Some(mut frames) = read(suffix) else {
+            return (None, budget);
+        };
+        // All four digests lie in the first chunk of a canonical record.
+        let Some((head, current)) = frames.next().and_then(|b| b.split_at_checked(256)) else {
+            return (None, budget);
+        };
+        let mut roots = [[0; 64]; 4];
+        for (root, bytes) in roots.iter_mut().zip(head.chunks_exact(64)) {
+            root.copy_from_slice(bytes);
+        }
+        let left = suffix.len() - HEADER * suffix.len().div_ceil(CHUNK + HEADER) - 256;
+        let payload = Payload {
+            frames,
+            current,
+            left,
+        };
+        let (answer, remaining) = replay_record(payload, build(&roots), budget);
+        (answer.map(|x| (roots, x)), remaining)
+    }
+}

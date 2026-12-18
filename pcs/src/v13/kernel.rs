@@ -466,3 +466,59 @@ pub fn blind_rounds<A, R: RotationRound<A>>(round: &R, mut state: A) -> A {
     }
     state
 }
+
+/// Local replay preserves the result needed to reconstruct the lookup plan.
+pub enum ReplayStep<S, M, T> {
+    /// The record must end here.
+    Done(T),
+    /// The next answer width is determined by the pending program.
+    Need(S, M),
+}
+
+/// Deterministic collector continuation, independent of the byte source.
+pub trait Collector<M, A, T>: Sized {
+    /// Inspect the next command before consuming bytes.
+    fn step(self) -> ReplayStep<Self, M, T>;
+    /// Resume with one complete answer.
+    fn resume(self, answer: A) -> Self;
+}
+
+/// A local record reader. No oracle calls are made during replay.
+pub trait Record<M, A>: Sized {
+    /// Require exact exhaustion.
+    fn empty(&self) -> bool;
+    /// Fail if the complete response is unavailable.
+    fn take(self, command: M) -> Option<(Self, A)>;
+}
+
+/// Charge each pending command, including starts and empty reads.
+/// Keep the local replay allowance separate from the online oracle limit.
+pub fn replay_record<M, A, T, S: Collector<M, A, T>, R: Record<M, A>>(
+    mut record: R,
+    mut state: S,
+    mut budget: u64,
+) -> (Option<T>, u64) {
+    loop {
+        match state.step() {
+            ReplayStep::Done(value) => {
+                if record.empty() {
+                    return (Some(value), budget);
+                }
+                return (None, budget);
+            }
+            ReplayStep::Need(pending, message) => {
+                if budget == 0 {
+                    return (None, 0);
+                }
+                budget -= 1;
+                match record.take(message) {
+                    None => return (None, budget),
+                    Some((rest, answer)) => {
+                        record = rest;
+                        state = pending.resume(answer);
+                    }
+                }
+            }
+        }
+    }
+}

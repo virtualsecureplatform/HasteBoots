@@ -455,3 +455,64 @@ fn canonical_lookup_replay() {
         assert!(replay::read(&prefix[1..]).is_none());
     }
 }
+
+#[test]
+fn adaptive_lookup_record() {
+    use pcs::v13::body::Fields;
+    use pcs::v13::replay::{Collector, ReplayStep, append};
+    struct Trace(usize, usize);
+    impl Collector<usize, Vec<u8>, u8> for Trace {
+        fn step(self) -> ReplayStep<Self, usize, u8> {
+            match self.0 {
+                0 => ReplayStep::Need(self, 0),
+                1 => ReplayStep::Need(self, 1),
+                2 => {
+                    let n = self.1;
+                    ReplayStep::Need(self, n)
+                }
+                3 => ReplayStep::Need(self, 64),
+                _ => ReplayStep::Done(self.1 as u8),
+            }
+        }
+        fn resume(self, bytes: Vec<u8>) -> Self {
+            match self.0 {
+                0 => {
+                    assert!(bytes.is_empty());
+                    Trace(1, 0)
+                }
+                1 => Trace(2, 65_000 + bytes[0] as usize),
+                2 => {
+                    assert_eq!(bytes, vec![7; self.1]);
+                    Trace(3, 0)
+                }
+                _ => {
+                    assert_eq!(bytes, [9; 64]);
+                    Trace(4, bytes[63] as usize)
+                }
+            }
+        }
+    }
+    let public = [0; 17];
+    let roots = [[1u8; 64], [2; 64], [3; 64], [4; 64]];
+    let mut data = roots.concat();
+    data.push(250);
+    data.extend(vec![7; 65_250]);
+    data.extend([9; 64]); // Digest straddles the frame boundary.
+    let run = |bytes: &[u8], header: &[u8], budget| {
+        let mut fields = Fields::from_bytes(&[0; 5682]).unwrap();
+        fields.prefix = public.to_vec();
+        append(&mut fields.prefix, bytes).unwrap();
+        fields.read_back(header, budget, |r| {
+            assert_eq!(r, &roots);
+            Trace(0, 0)
+        })
+    };
+    assert_eq!(run(&data, &public, 4), (Some((roots, 9)), 0));
+    assert_eq!(run(&data, &public, 8), (Some((roots, 9)), 4));
+    assert_eq!(run(&data, &public, 3), (None, 0));
+    assert_eq!(run(&data, &[1; 17], 8), (None, 8));
+    assert_eq!(run(&data[..255], &public, 8), (None, 8));
+    assert_eq!(run(&data[..data.len() - 1], &public, 8), (None, 4));
+    data.push(0);
+    assert_eq!(run(&data, &public, 8), (None, 4));
+}
