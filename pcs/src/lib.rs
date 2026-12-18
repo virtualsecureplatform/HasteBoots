@@ -5,6 +5,7 @@
 
 /// Trusted, versioned parameter descriptors for experimental classical profiles.
 pub mod classical_profile;
+pub mod v13;
 /// Experimental base-field commitments for packed matrix-weighted queries.
 pub mod matrix_weighted;
 /// mulilinear polynomial commitment
