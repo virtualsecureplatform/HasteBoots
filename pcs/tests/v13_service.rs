@@ -1139,7 +1139,7 @@ fn row_folds_share_transcript_and_budget() {
 #[test]
 fn stage_chain_matches_individual_draws_and_suspends_on_short_fuel() {
     use pcs::v13::body::Fields;
-    use pcs::v13::replay::{StagePlan, append, scalar_chain, scalar_replay};
+    use pcs::v13::replay::{append, scalar_chain, scalar_replay, stage_plan};
     fn record(bytes: &[u8]) -> Fields {
         let mut fields = Fields::from_bytes(&[0; 5682]).unwrap();
         let mut payload = vec![0; 256];
@@ -1148,16 +1148,30 @@ fn stage_chain_matches_individual_draws_and_suspends_on_short_fuel() {
         fields
     }
     let run = |bytes: &[u8], count, budget| {
-        let plan = StagePlan::Gamma(vec![2, 3], vec![4], vec![5, 6], vec![7], count);
+        let plan = stage_plan(&[1, 0], &[0], vec![5, 6], vec![7], count);
         record(bytes).read_back(&[], budget, |_| scalar_chain(vec![1], 5, plan))
     };
+    fn frame(label: &[u8], payload: &[u8]) -> Vec<u8> {
+        let mut bytes = vec![1];
+        for part in [label, payload] {
+            bytes.extend((part.len() as u64).to_le_bytes());
+            bytes.extend(part);
+        }
+        bytes
+    }
     for count in [0, 1, 3] {
         let mut input = vec![1];
         let mut expected = Vec::new();
         let mut payload = Vec::new();
         let mut draws = vec![
-            (vec![2, 3], "WHIR deferred batch gamma v1"),
-            (vec![4], "LiftWHIR deferred stage beta v1"),
+            (
+                frame(b"LiftWHIR deferred row evals v1", &[1, 0]),
+                "WHIR deferred batch gamma v1",
+            ),
+            (
+                frame(b"LiftWHIR deferred cross evals v1", &[0]),
+                "LiftWHIR deferred stage beta v1",
+            ),
         ];
         for j in 0..count {
             draws.push((
@@ -1185,7 +1199,7 @@ fn stage_chain_matches_individual_draws_and_suspends_on_short_fuel() {
         let cost = 8 * (count as u64 + 4);
         let (out, left) = run(&payload, count, cost + 1);
         assert_eq!(left, 1);
-        assert_eq!(input.len(), 7 + 5418 + 1356 * count);
+        assert_eq!(input.len(), 7 + 96 + 5418 + 1356 * count);
         assert_eq!(out.unwrap().1.unwrap(), (input, expected));
         assert!(run(&payload, count, cost - 1).0.is_none());
         assert!(run(&payload[..payload.len() - 1], count, cost).0.is_none());

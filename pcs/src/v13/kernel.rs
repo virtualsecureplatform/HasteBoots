@@ -1405,3 +1405,26 @@ impl DrawPlan for StagePlan {
         }
     }
 }
+
+fn stage_frame<const N: usize>(label: &[u8; N], payload: &[u8]) -> Vec<u8> {
+    let out = emit_block(Vec::new(), &[1]);
+    let out = emit_block(out, &(N as u64).to_le_bytes());
+    let out = emit_block(out, label);
+    let mut out = emit_block(out, &(payload.len() as u64).to_le_bytes());
+    out.extend_from_slice(payload);
+    out
+}
+
+/// Frame canonical stage vector payloads in the registered transcript order.
+/// The caller supplies nested vector headers and field encodings in each payload.
+pub fn stage_plan(
+    rows: &[u8],
+    crosses: &[u8],
+    middle: Vec<u8>,
+    suffix: Vec<u8>,
+    folds: usize,
+) -> StagePlan {
+    let row = stage_frame(b"LiftWHIR deferred row evals v1", rows);
+    let cross = stage_frame(b"LiftWHIR deferred cross evals v1", crosses);
+    StagePlan::Gamma(row, cross, middle, suffix, folds)
+}
