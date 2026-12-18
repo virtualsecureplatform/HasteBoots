@@ -1495,3 +1495,55 @@ fn veil_suffix_uses_complete_fold_history_at_first_deep_draw() {
         assert!(VeilWords::new([0; 4], vec![[0; 4]; n]).is_none());
     }
 }
+
+#[test]
+fn veil_sampling_stops_on_the_sixth_rejection_in_each_buffer() {
+    use pcs::v13::veil::VeilJob;
+
+    // Test-only source. Six rejected words start at the selected sample.
+    struct Tape {
+        cursor: u64,
+        reject_at: u64,
+    }
+    impl rand::CryptoRng for Tape {}
+    impl rand::RngCore for Tape {
+        fn next_u32(&mut self) -> u32 {
+            unreachable!()
+        }
+        fn fill_bytes(&mut self, _: &mut [u8]) {
+            unreachable!()
+        }
+        fn next_u64(&mut self) -> u64 {
+            let i = self.cursor;
+            self.cursor += 1;
+            if (self.reject_at..self.reject_at + 6).contains(&i) {
+                u64::MAX
+            } else {
+                i
+            }
+        }
+    }
+
+    for reject_at in [32767, 33679, 34591, 40291] {
+        let mut tape = Tape {
+            cursor: 0,
+            reject_at,
+        };
+        assert!(VeilJob::sample(&mut tape).is_none());
+        assert_eq!(tape.cursor, reject_at + 6);
+    }
+    let mut tape = Tape {
+        cursor: 0,
+        reject_at: 40292,
+    };
+    let job = VeilJob::sample(&mut tape).unwrap();
+    let all = job
+        .auxiliary
+        .iter()
+        .chain(job.rotation.iter())
+        .chain(job.switching.iter())
+        .chain(job.rows.iter())
+        .copied();
+    assert!(all.eq(0..40292));
+    assert_eq!(tape.cursor, 40292);
+}
