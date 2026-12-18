@@ -1628,3 +1628,28 @@ impl<S: VeilSource> DrawPlan for VeilPlan<S> {
         }
     }
 }
+
+/// Replace the histogram prefix with its auxiliary pads, leaving the
+/// sampled multiplicity tail at its absolute positions.
+pub fn histogram_init(row: &mut [u64; 32768], aux: &[u64; 32768], offset: usize, width: usize) {
+    let mut i = 0;
+    while i < width {
+        row[i] = aux[offset + i];
+        i += 1;
+    }
+}
+
+/// Add one chunk of active, deduplicated table addresses. The owner
+/// discards the whole row on the first out-of-range address.
+pub fn histogram_batch(row: &mut [u64; 32768], width: usize, bins: &[u16]) -> bool {
+    let mut i = 0;
+    while i < bins.len() {
+        let j = bins[i] as usize;
+        if j >= width {
+            return false;
+        }
+        row[j] = masked_word(row[j], 1);
+        i += 1;
+    }
+    true
+}

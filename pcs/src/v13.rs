@@ -11,6 +11,7 @@ mod binding;
 mod body_bytes;
 pub mod fold;
 mod kernel;
+pub mod multiplicity;
 pub mod native;
 pub mod replay;
 pub mod rows;
