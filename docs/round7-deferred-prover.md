@@ -14294,24 +14294,37 @@ every encoded coefficient and the evaluation against a separate
 row-by-row implementation using schoolbook multiplication modulo X⁴ − 7.
 
 `publishedInstalledStages` instantiates both callbacks for the published
-registered job. The Lean adapters decode the challenge history, call the
-extracted column loops, evaluate the cubic in the quartic field and pass
-canonical words to the extracted VEIL constructor. `rotationSourceExact`
-and `switchingSourceExact` discharge the callback condition at this level.
+registered job. For a valid challenge history, `bankOutputExact` connects
+the extracted Rust `bank_output` to the Lean payload. The computation
+reads gamma, skips beta, collects 186 or 25 weights, folds the columns,
+reads all four final pad words and evaluates the quartic expression.
+It writes 228 canonical tail entries per bank. `rotationSourceExact`
+and `switchingSourceExact` use this result for registered replay.
 
-Run both FormalProof4FHE checks. `scripts/check-whir-v13-service`
-covers the registered replay, sampling and column loops.
-`scripts/check-hasteboots-whir-check` takes the Horner expression from
-`bank_words`, supplies the four column results and memory quartet as
-inputs and lowers the arithmetic to the extracted field kernels.
-`veil_basis_exact` identifies their four coordinates with the registered
-basis. `veil_horner_exact` proves the expression using the optimized
-quartic multiplier and Goldilocks addition.
+FormalProof4FHE's `scripts/check-whir-v13-service` includes the field
+proofs in the same Lean check as the bank computation. The independent
+`scripts/check-hasteboots-whir-check` also checks the Horner expression.
+Both use the same lowering of Rust quartic operations. `veil_basis_exact`
+identifies the coordinates with the registered basis. `bankHornerExact`
+uses `veil_horner_exact` to prove the lowered computation through the
+conversion back to canonical words. The Rust type layout, operator
+dispatch and conversion to the lowered representation remain reviewed
+source assumptions. The checker pins the outer `Bank::finish` selection
+and constructor wrapper to their modeled source forms.
 
-The two checks meet at the field formula. The type bindings, conversion
-and indexing adapters, operator dispatch, array construction and result
-collection are checked at source level. The complete Rust callback still
-needs a single extraction proof covering these connections.
+`registeredBankWork` counts continuing iterations for one successful
+call per bank on valid histories. It includes the inner column loops
+separately from the writes that invoke them.
+
+| Bank | Weight reads | OTP column steps | Tail column steps | Tail writes | Total steps | Column multiply-adds |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Rotation | 186 | 744 | 0 | 228 | 1,158 | 2,976 |
+| Switching | 25 | 100 | 5,700 | 228 | 6,053 | 23,200 |
+| Combined | 211 | 844 | 5,700 | 456 | 7,211 | 26,176 |
+
+The last column counts four base-field multiply-adds per column step.
+These counts exclude terminating loop tests, straight-line work such
+as Horner evaluation, allocations and machine-level costs.
 
 `veilSampleWork` accounts for the four private buffers in call order.
 They use 32,768, 912, 912 and 5,700 field samples. With six attempts per
