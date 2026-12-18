@@ -14096,6 +14096,40 @@ For D draws, F trials per draw and B opened reply bytes, the sum of
 answer bytes and vector count is at most B + D × (F + 3). A successful
 or suspended replay copies all B bytes and issues one vector per debit.
 
+The `masked_rotation_stage` and `masked_switching_stage` entry points
+take separate folded lanes and mask words. They normalize each input
+modulo the Goldilocks prime and update the owned lane array in place.
+`maskedWordExact` proves canonical addition for any two 64-bit words.
+The comparison with the prime minus the second residue ensures that
+the addition branch fits in a word.
+
+`maskedRotationReplay` and `maskedSwitchingReplay` compose this loop
+with the native constructors and replay. `MaskPath` counts transitions
+of the extracted loop body. There are exactly 744 or 100 successful
+updates, respectively, followed by one terminating guard check.
+These counts are separate from the replay command budget and do not
+measure CPU cycles. `FoldedLanes` still requires the input array to
+represent the flat matrix folds. `StagePads` requires the pad array to
+represent consecutive memory slots beginning at 29,000 or 30,000.
+Neither constructor derives that memory from randomness.
+
+The packed input proofs connect the checked Lean evaluator
+`NativeGoldPackedFold.evaluate` to those entry points. `lanePairsValid`
+and `lanePairsValue` show that the two row-major 4 × 4 matrices at each
+round encode the stage query. `laneTableValid` uses the query's size
+bound to validate the source prefix. `laneEvaluation` proves successful
+evaluation for every row and agreement with the flat fold, including
+the constant-table shortcut and zero-round queries.
+
+`PackedLanes` specifies the raw four-word result of each evaluation
+at the corresponding offset in the fixed-size array. `rotationInputs`
+and `switchingInputs` prove that such arrays exist for every source and
+that the projected sampler agrees with replay using those arrays and
+the canonical memory words. The packed evaluator in these theorems is
+the Lean arithmetic model. Connecting the production Rust fold buffers
+to these arrays, establishing the source and query inputs, and deriving
+the pad memory remain separate implementation obligations.
+
 Full producer and sampler correspondence still needs the computations
 between draws, the phase command bounds and sampler job derivation.
 The command bounds exclude allocation, message copies and CPU time.
