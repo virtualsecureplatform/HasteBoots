@@ -66,6 +66,56 @@ mod tests {
     use rand::{SeedableRng, rngs::StdRng};
 
     #[test]
+    fn terminal_gate_weights_and_openings() {
+        use super::super::fold::{Gate, GateExpr, gate_row, gate_sent, gate_weights};
+        const Q: u128 = 0xffff_ffff_0000_0001;
+        let z = std::array::from_fn(|i| [i as u64 + 2, 0, 0, 0]);
+        let mut table = [[u64::MAX; 4]; 2048];
+        gate_weights(&z, &mut table);
+        for (i, cell) in table.iter().enumerate() {
+            let mut w = 1_u128;
+            for (j, point) in z.iter().enumerate() {
+                let x = point[0] as u128;
+                w = w * (if i & (1 << j) == 0 { Q + 1 - x } else { x }) % Q;
+            }
+            assert_eq!(*cell, [w as u64, 0, 0, 0]);
+        }
+        let mut aux: Box<Auxiliary> = vec![0; 32768].into_boxed_slice().try_into().unwrap();
+        let mut row = aux.clone();
+        let constant = |x| GateExpr {
+            constant: [x, 0, 0, 0],
+            terms: vec![],
+        };
+        let mut gates = Vec::new();
+        let mut expected = [[0; 4]; 4];
+        for i in 0..3 {
+            let a = i as u64 + 7;
+            let b = i as u64 + 11;
+            let mask = 19 + i as u64;
+            aux[4 * i] = mask;
+            gates.push(Gate {
+                a: constant(a),
+                b: constant(b),
+                offset: 4 * i,
+            });
+            for (cell, val) in expected.iter_mut().zip([a, b, a * b + mask, mask]) {
+                cell[0] = ((cell[0] as u128 + table[i][0] as u128 * val as u128) % Q) as u64;
+            }
+        }
+        assert!(gate_row(&aux, &gates, &mut row));
+        assert_eq!(gate_sent(&aux, &gates, &row, &table), Some(expected));
+        // A Boolean point outside the real gates selects the zero extension.
+        gate_weights(&[[1, 0, 0, 0]; 11], &mut table);
+        assert_eq!(gate_sent(&aux, &gates, &row, &table), Some([[0; 4]; 4]));
+        assert_eq!(gate_sent(&aux, &[], &row, &table), None);
+        gates[1].offset = 32261;
+        assert_eq!(gate_sent(&aux, &gates, &row, &table), None);
+        gates[1].offset = 4;
+        gates[2].a.terms.push((usize::MAX, [1; 4]));
+        assert_eq!(gate_sent(&aux, &gates, &row, &table), None);
+    }
+
+    #[test]
     fn gate_claim_uses_last_mask_and_increasing_challenge_powers() {
         use super::super::fold::{Gate, GateExpr, gate_claim};
         const Q: u64 = 0xffff_ffff_0000_0001;

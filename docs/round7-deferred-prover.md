@@ -14580,6 +14580,37 @@ and `capturedCross` uses that same balanced row and matches the wire's
 `usize`. The caller must still supply the registered circuit data and
 derive the linear challenge from the transcript.
 
+#### Terminal gate openings
+
+Once all eleven gate challenges are available, pass them in transcript
+order to `fold::gate_weights` with a reusable 2,048-cell scratch table.
+The first challenge selects the low bit. At round i the first 2ⁱ entries
+already hold the product of the earlier equality factors. For each old
+entry w the upper half receives w times the new challenge and the lower
+half receives w minus that product. `gateWeightsExact` proves the table
+independently of its initial contents. There are 11 rounds and 2,047
+inner updates, each with one quartic multiplication by a challenge
+via `gate_product` with a zero addend and four base field subtractions
+via `lane_mac` with multiplier −1.
+
+Pass this table, the registered gates, the completed auxiliary memory
+and the balanced row from `gate_claim` to `fold::gate_sent`. The four
+canonical cells in wire order are the weighted left factor, right
+factor, masked gate product and auxiliary pad. The caller must retain
+the same inputs and use the actual challenges. The table and row are
+ordinary buffers, so the function cannot check their provenance.
+
+`gateSentExact` counts one iteration per real gate and one nested
+affine update per term across both factors. Each gate uses four
+quartic multiply-adds for the openings. Each affine term uses four
+base field multiply-adds. The proof uses the zero extension of the
+gate products and preservation of the padded cube by the correction.
+This justifies skipping the unused suffix even though Lean sums the
+third opening over all 2,048 positions. `gateBatchSent` and
+`capturedCross` match the resulting cells to the honest batch and
+the registered wire's `gates.sent` field. Generating the intervening
+cubic messages and deriving the challenges remain separate steps.
+
 #### Raw gate products
 
 Call `fold::raw_gates(aux, gates, out)` with the registered circuit in

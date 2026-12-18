@@ -461,6 +461,79 @@ pub fn gate_claim(
     Some(super::veil::gate_product(lin, acc, pad))
 }
 
+fn gate_difference(x: Cell, y: Cell) -> Cell {
+    canonical_cell([
+        lane_mac(x[0], y[0], 0xffff_ffff_0000_0000),
+        lane_mac(x[1], y[1], 0xffff_ffff_0000_0000),
+        lane_mac(x[2], y[2], 0xffff_ffff_0000_0000),
+        lane_mac(x[3], y[3], 0xffff_ffff_0000_0000),
+    ])
+}
+
+fn gate_expand(table: &mut [Cell; 2048], width: usize, z: Cell) {
+    let mut j = 0;
+    while j < width {
+        let old = table[j];
+        let right = super::veil::gate_product(old, z, [0; 4]);
+        table[j] = gate_difference(old, right);
+        table[width + j] = right;
+        j += 1;
+    }
+}
+
+/// Fill the equality table for the eleven registered gate challenges.
+/// The first challenge controls the low bit of the gate index.
+pub fn gate_weights(z: &[Cell; 11], table: &mut [Cell; 2048]) {
+    table[0] = [1, 0, 0, 0];
+    let mut width = 1;
+    let mut i = 0;
+    while i < 11 {
+        gate_expand(table, width, z[i]);
+        width *= 2;
+        i += 1;
+    }
+}
+
+fn gate_pad(row: &Auxiliary, off: usize) -> Cell {
+    [row[off], row[off + 1], row[off + 2], row[off + 3]]
+}
+
+/// Compute the four terminal gate openings from the same circuit and
+/// balanced row as gate_claim. Supply the table filled by gate_weights.
+pub fn gate_sent(
+    aux: &Auxiliary,
+    gates: &[Gate],
+    row: &Auxiliary,
+    table: &[Cell; 2048],
+) -> Option<[Cell; 4]> {
+    if gates.is_empty() || gates.len() > 2048 {
+        return None;
+    }
+    let mut acc = [[0; 4]; 4];
+    let mut i = 0;
+    while i < gates.len() {
+        let gate = &gates[i];
+        if gate.offset > 32260 {
+            return None;
+        }
+        let Some(a) = gate_affine(aux, &gate.a) else {
+            return None;
+        };
+        let Some(b) = gate_affine(aux, &gate.b) else {
+            return None;
+        };
+        let w = table[i];
+        acc = [
+            super::veil::gate_product(w, a, acc[0]),
+            super::veil::gate_product(w, b, acc[1]),
+            super::veil::gate_product(w, gate_pad(row, 4 * i), acc[2]),
+            super::veil::gate_product(w, gate_pad(aux, gate.offset), acc[3]),
+        ];
+        i += 1;
+    }
+    Some(acc)
+}
+
 /// Construct Body::cross in row order, skipping each diagonal. The fourth
 /// base row must already include the correction at the gate blind slot.
 #[allow(clippy::too_many_arguments)]
