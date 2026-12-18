@@ -14259,13 +14259,61 @@ sampler. The concrete RNG and freshness across jobs remain assumptions.
 The audit matches the Rust RNG adapter, heap wrapper and stage calls
 at source level. The sampler loops themselves are extracted.
 
-The stage plans here replay the base `WhirHonestNativeBook.input`
-with an empty suffix. The online producer still needs the VEIL suffix
-that `WhirHonestNativeBlinding.install` derives from the row-fold
-challenges, masked right-hand side and tail coefficients. Full
-correspondence also requires the other private streams, the remaining
-computations between draws, phase command bounds and sampler job derivation.
-The command bounds exclude allocation, message copies and CPU time.
+The base stage plans still use the empty suffix in
+`WhirHonestNativeBook.input`. For the installed blinding, use
+`v13::veil::VeilJob::sample` once per proof and pass the captured trace
+to `VeilJob::stages`. The returned plans append the VEIL frames just before
+the first DEEP draw. Each suffix contains an 88-byte blinded evaluation
+frame and a 7,575-byte frame for 228 quartic coefficients.
+
+The job uses stream zero for both the stage pads and the evaluation.
+Rotation reads its 186 four-word rows starting at 29000 and its final
+quartic at 29744. Switching uses 25 rows starting at 30000 and the
+quartic at 30100. The row weights start after gamma and beta.
+`veilRhsExact` proves the memory formula, including the zero exponent
+of beta in the single stage. `veilRotationTail` justifies copying stream
+four directly. `veilSwitchingTail` adds the weighted rows of stream seven
+to stream six, with 228 base-field words per row.
+
+`veilRotationReplay` and `veilSwitchingReplay` connect the extracted
+schedule and frame writer to Lean's installed stage generator given
+correct folded lanes, pads and callback outputs. The respective transcript
+growth bounds are 271,352 and 47,882 bytes. The command bounds are
+190 × (fuel + 3) and 29 × (fuel + 3). They exclude the cost of field
+arithmetic, allocation, message copies and CPU time. The replay theorems
+also bound the number and total length of copied answers.
+
+`otpHornerExact` exchanges the row and coordinate sums. Rust first
+accumulates the four weighted columns, then uses three quartic products
+in Horner order for each bank. `otpColumnsExact` proves 744 rotation and
+100 switching iterations of the extracted `weighted_column` loop.
+`tailBankExact` proves another 5,700 iterations for the 228 switching
+coefficients. Each iteration performs four base-field multiply-adds.
+Rotation copies its tail without running the loop. Rust tests compare
+every encoded coefficient and the evaluation against a separate
+row-by-row implementation using schoolbook multiplication modulo X⁴ − 7.
+
+`publishedInstalledStages` instantiates both callbacks for the published
+registered job. The Lean adapters decode the challenge history, call the
+extracted column loops, evaluate the cubic in the quartic field and pass
+canonical words to the extracted VEIL constructor. `rotationSourceExact`
+and `switchingSourceExact` discharge the callback condition at this level.
+The Rust adapter wiring, including field conversions, Horner evaluation,
+array construction and collection, is checked at source level. The audit
+does not extract those adapters as a whole. Consequently the theorem
+still relies on their agreement with the modeled operations.
+
+`veilSampleWork` accounts for the four private buffers in call order.
+They use 32,768, 912, 912 and 5,700 field samples. With six attempts per
+sample, the bound is 241,752 RNG calls, including rejected words and any
+early stop. `sampledInstalledStages` connects successful fills to the two
+stage plans, preserving the prior job outside those four stream prefixes.
+For uniform sampling, `veilExhaustion` bounds the sum of the four
+marginal exhaustion probabilities by 2⁻¹⁷⁶. This covers failure in any
+buffer by the union bound. The bound assumes the stated distribution
+for each buffer and does not establish the security of a concrete RNG.
+Full correspondence still requires the other private streams, computations
+between stages, phase command bounds and the complete sampler job.
 
 `replayCopiesBound` and `openedCopyBudget` have no collector state
 correspondence premise. For any returning execution on an opened suffix
