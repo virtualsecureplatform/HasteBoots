@@ -13459,16 +13459,26 @@ and honest delivery, without a claim about FHE confidentiality.
 
 #### Concrete Protocol 13 and a freely pooled work budget
 
-`WhirConcreteV13Pooled.security` covers one reusable generated key, up to
-2⁶⁴ slots and any adaptive client that sees the public key. For **W ≤ 2⁴⁸**,
-the probability of any paid failure is at most **W / 2¹²⁸**.
-`WhirConcreteV13Pooled.sharp` gives the stronger **3W / (4 · 2¹²⁸)**.
-At W = 2⁴⁸ the former gives 2⁻⁸⁰ for the whole interaction. A failure
-means that a newly registered pair lacks an honest proof accepted on
-its tape, or that a paid submission is accepted with a claim different
-from the registered statement and its canonical PBS output. The bound
-covers both events together. It does not give a fixed 2⁻¹²⁸ failure
-probability for an entire 2⁴⁸-unit interaction.
+`WhirConcreteV13Pooled.full` covers one reusable generated key, up to
+2⁶⁴ slots and any adaptive client that sees the public key. For **W ≤ 2¹²⁸**,
+the probability of any paid failure is at most **W / 2¹²⁸**. This is
+strictly below one for W < 2¹²⁸. The corollary `WhirConcreteV13Pooled.work`
+also handles larger budgets using the trivial probability bound.
+Through W = 2⁴⁸, `WhirConcreteV13Pooled.sharp` gives the tighter
+**3W / (4 · 2¹²⁸)**.
+
+| Pooled work W | Combined failure probability, at most |
+| --- | --- |
+| 2⁴⁸ | (3/4) · 2⁻⁸⁰ |
+| 2⁶⁴ | 2⁻⁶⁴ |
+| 2⁸⁰ | 2⁻⁴⁸ |
+| 2⁹⁶ | 2⁻³² |
+
+A failure means that a newly registered pair lacks an honest proof
+accepted on its tape, or that a paid submission is accepted with a claim
+different from the registered statement and its canonical PBS output.
+The bound covers both events together. A fixed failure probability of
+2⁻¹²⁸ for a whole 2⁴⁸-unit interaction would be a stronger guarantee.
 
 **Construction.** `WhirConcreteV13Key.generate` takes the realized binary
 LWE and ternary ring secrets, nonces and noise polynomials. It builds the
@@ -13502,7 +13512,29 @@ for the last unfinished action. The guarantee covers fully paid actions.
 Key preprocessing and honest proof generation remain outside this
 adversarial work measure.
 
-The proof integrates the number of oracle commands actually reached.
+**Full-range proof.** `WhirPooledVolume` sums the probabilities of
+reaching each command. This lets the scalar, fold and gate checks use
+the expected work of the selected decoder. For seed predictions and
+collisions, `WhirPooledSeed.paid` keeps track of histories that are still
+running and have survived every prior check. The polynomial inequalities
+in `WhirPooledPotential` bound the cumulative first-failure probability
+by 0.847 · 2⁻¹²⁸ times the expected number of commands.
+
+The reduction replays a verifier only when it has selected a forgery.
+`WhirPooledReplay.bounded` therefore charges the replay cap times the
+probability of that event. `WhirPooledRange.absorb` moves this term to
+the left of the inequality. After paying for registration, summing over
+n slots and including premature salt guesses, `WhirPooledFull.fits` checks
+
+    n · (W / 2²⁰¹ + W / 2²⁵⁶) + 0.9975 · W / 2¹²⁸ ≤ W / 2¹²⁸.
+
+The eight-byte slot encoding gives n ≤ 2⁶⁴. Only the two small residual
+terms use that limit. The client may spend all W units on any slot or
+switch adaptively. The regression tests in `HasteBootsConcreteV13.lean`
+include W = 2⁹⁶ and the last nontrivial budget W = 2¹²⁸ − 1 at n = 2⁶⁴.
+
+**Sharper estimate through 2⁴⁸.** The earlier proof also integrates
+the number of oracle commands actually reached.
 `WhirPooledAverage.online` uses a replay allowance of twice the charged
 work. In units of 2⁻¹³³ the online bound costs 23 per unit of work plus
 13 per activation. Honest delivery costs at most 32 and setup less
