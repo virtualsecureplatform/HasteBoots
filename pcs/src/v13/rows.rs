@@ -281,8 +281,22 @@ impl fold::StageRead for StageTrace<'_> {
 }
 
 impl StageTrace<'_> {
+    /// Compute the two fixed v13 projections using this job's auxiliary memory.
+    /// For other GKR chains use stages_with_queries instead.
+    pub fn registered_stages(&self, memory: &fold::Auxiliary) -> (StagePlan, StagePlan) {
+        let rotation = kernel::masked_rotation_stage(
+            fold::rotation_projection(self),
+            &fold::rotation_pads(memory),
+        );
+        let switching = kernel::masked_switching_stage(
+            fold::switching_projection(self),
+            &fold::switching_pads(memory),
+        );
+        (rotation, switching)
+    }
+
     /// Use stream zero of this job for both registered stages.
-    pub fn registered_stages(
+    pub fn stages_with_queries(
         &self,
         rotation: &[Weights],
         switching: &[Weights],
@@ -711,12 +725,12 @@ mod tests {
         let memory = [0; 32768];
         assert!(
             stage
-                .registered_stages(&[select_first(); 16], &[], &memory)
+                .stages_with_queries(&[select_first(); 16], &[], &memory)
                 .is_none()
         );
         assert!(
             stage
-                .registered_stages(&[], &[select_first(); 9], &memory)
+                .stages_with_queries(&[], &[select_first(); 9], &memory)
                 .is_none()
         );
         let mut query = [select_first(); 9];
@@ -763,8 +777,17 @@ mod tests {
         let right = std::array::from_fn(|j| MODULUS - 1 - j as u64);
         memory[30000..30100].copy_from_slice(&right);
         let (rotation, switching) = stage
-            .registered_stages(&[select_first(); 16], &[select_first(); 9], &memory)
+            .stages_with_queries(&[select_first(); 16], &[select_first(); 9], &memory)
             .unwrap();
+        // Independently evaluate the full scalar query at the origin.
+        // Only its first step also applies the lane map.
+        let mut lq = [select_first(); 16];
+        lq[0] = [[[0; 4]; 4]; 2];
+        lq[0][0][0][0] = 1;
+        let (full_l, full_r) = stage.stages_with_queries(&lq, &lq[..9], &memory).unwrap();
+        let (fast_l, fast_r) = stage.registered_stages(&memory);
+        assert_eq!(parts(fast_l), parts(full_l));
+        assert_eq!(parts(fast_r), parts(full_r));
         assert_eq!(expected[84 * 4], 97);
         assert_eq!(expected[177 * 4], 31);
         assert_eq!(

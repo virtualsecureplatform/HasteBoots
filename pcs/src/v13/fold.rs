@@ -173,3 +173,23 @@ pub(super) fn rotation_pads(memory: &Auxiliary) -> [u64; 744] {
 pub(super) fn switching_pads(memory: &Auxiliary) -> [u64; 100] {
     stage_pads(memory, 30000)
 }
+
+// Only for the installed v13 chains. The lane map at their zero point
+// retains the first word in the constant coefficient of each quartet.
+fn project<S: StageRead, const N: usize>(source: &S, rotation: bool) -> [u64; N] {
+    let mut out = [0; N];
+    let mut i = 0;
+    while i < N / 4 {
+        out[4 * i] = source_word(source, rotation, i, 0);
+        i += 1;
+    }
+    out
+}
+
+pub(super) fn rotation_projection<S: StageRead>(source: &S) -> [u64; 744] {
+    project(source, true)
+}
+
+pub(super) fn switching_projection<S: StageRead>(source: &S) -> [u64; 100] {
+    project(source, false)
+}
