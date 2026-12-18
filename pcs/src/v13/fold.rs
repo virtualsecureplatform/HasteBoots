@@ -859,3 +859,62 @@ pub(super) fn fold_columns<const N: usize>(
     install_blind(out, if gate { 32276 } else { 32264 });
     true
 }
+
+fn append_scaled(out: &mut SparseColumn, terms: &SparseColumn, weight: Cell) {
+    let mut j = 0;
+    while j < terms.len() {
+        let (word, coeff) = terms[j];
+        let value = super::veil::gate_product(weight, coeff, [0; 4]);
+        out.push((word, value));
+        j += 1;
+    }
+}
+
+fn append_block(out: &mut SparseColumn, offset: usize, weight: Cell) {
+    let mut j = 0;
+    while j < 4 {
+        let mut unit = [0; 4];
+        unit[j] = 1;
+        let value = super::veil::gate_product(weight, unit, [0; 4]);
+        out.push((offset + j, value));
+        j += 1;
+    }
+}
+
+/// Reuse the final equality table for the linear parts of both factors
+/// and the additive mask. Public constants belong to the claims.
+pub(super) fn factor_columns(
+    gates: &[Gate],
+    weights: &[Cell; 2048],
+) -> Option<(SparseColumn, SparseColumn, SparseColumn)> {
+    if gates.len() > 2048 {
+        return None;
+    }
+    let mut a = Vec::new();
+    let mut b = Vec::new();
+    let mut mask = Vec::with_capacity(gates.len() * 4);
+    let mut i = 0;
+    while i < gates.len() {
+        let g = &gates[i];
+        if g.offset > 32260 {
+            return None;
+        }
+        let w = weights[i];
+        append_scaled(&mut a, &g.a.terms, w);
+        append_scaled(&mut b, &g.b.terms, w);
+        append_block(&mut mask, g.offset, w);
+        i += 1;
+    }
+    Some((a, b, mask))
+}
+
+/// The balanced gate row opens the entire padded domain.
+pub(super) fn product_column(weights: &[Cell; 2048]) -> SparseColumn {
+    let mut out = Vec::with_capacity(8192);
+    let mut i = 0;
+    while i < 2048 {
+        append_block(&mut out, 4 * i, weights[i]);
+        i += 1;
+    }
+    out
+}

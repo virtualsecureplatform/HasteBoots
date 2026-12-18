@@ -14774,10 +14774,17 @@ the honest generator and verifier, together with the same gate batch
 and observation log. An exhausted root draw ends the prefix before the
 matrix calculation.
 
-Pass `Segment::open` the six sparse auxiliary columns, the two sparse
-gate columns, the two short lookup columns and the four rows. Each
-sparse column is a vector of word indices and quartic coefficients in
-the order of `WhirStageWeights.auxCols` or `WhirStageWeights.gateCols`.
+The segment retains four sparse columns computed with the same equality
+table used for the terminal frame. For each gate, `factor_columns` scales
+the two lists of linear terms and four mask basis elements by that gate's
+weight. It preserves repeated indices and excludes public constants.
+`product_column` emits all four basis elements for every padded row.
+
+Pass `Segment::open` the auxiliary ledger, mask evaluation and mask sum
+columns in that order, the gate ledger, both short lookup columns and
+the four rows. Each sparse column owns a vector of word indices and
+quartic coefficients. The driver inserts the three factor columns after
+the auxiliary ledger and the padded product after the gate ledger.
 Supply two reusable 32,768-cell scratch buffers. On success these hold
 the folded auxiliary and gate weights. Discard both on failure.
 
@@ -14794,8 +14801,16 @@ inner and blind installation iterations. For S total sparse terms across
 both groups, the two folds perform S indexed updates, eight power updates
 and eight blind writes. The first two categories use S + 8 calls to
 `gate_product` in total. The two initial clears cover 65,536 cells.
-These counts exclude constructing the sparse lists.
+Column construction has a separate cost. For G actual gates with L linear
+terms across both factors, `factorColumnsExact` accounts for G iterations
+and L + 4G inner iterations. `productColumnExact` covers 2,048 iterations
+of four terms each. Each inner iteration performs one `gate_product`
+and one vector push. This adds L + 4G + 8,192 of each operation and no
+oracle calls. The counts exclude allocator and vector growth costs.
 
+`factorStageExact` proves the resulting lists match the registered order
+of `WhirStageWeights.auxCols` and `WhirStageWeights.gateCols` when the
+remaining four columns match and the factor lengths fit `usize`.
 `packedStageExact` passes both computed arrays to the next operation.
 The driver retains the registration domain and fuel from the segment.
 It runs `matrix_cross` and serializes the twelve off-diagonal values in
@@ -14821,7 +14836,7 @@ checks the Rust forwarding calls at the source boundary. The proofs
 assume successful allocation, matching profile constants and the shared
 oracle contracts. The caller supplies the registered circuit and claims,
 completed memory rows, parent prefix, finish fields, short lookup columns
-and sparse terms for each fold.
+and the two ledger and two mask columns described above.
 Their construction, the concrete SHAKE adapter and the remaining WHIR
 opening phases are outside these theorems.
 
