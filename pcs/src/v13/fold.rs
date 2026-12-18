@@ -337,3 +337,15 @@ pub(super) fn bank_output<const N: usize>(
     let otp = bank_otp(gamma, &weights, memory, offset);
     (otp, bank_tail(&weights, tail, rows))
 }
+
+/// Base-field coordinates of a degree-bounded registered mask.
+pub(super) type MaskWords = [u64; 1048576];
+
+#[inline]
+pub(super) fn mask_coefficient(words: &MaskWords, index: usize) -> Option<Cell> {
+    if index >= 262144 {
+        return None;
+    }
+    let p = 4 * index;
+    Some([words[p], words[p + 1], words[p + 2], words[p + 3]])
+}

@@ -47,6 +47,36 @@ impl VeilJob {
     }
 }
 
+/// Private data shared by registered row folds and their masked openings.
+/// Sample once per proof. Discard the entire job if any draw exhausts its budget.
+pub struct MaskedJob {
+    /// The same auxiliary memory and tails used to generate the stage suffixes.
+    pub veil: VeilJob,
+    rotation_mask: Box<fold::MaskWords>,
+    switching_mask: Box<fold::MaskWords>,
+}
+
+impl MaskedJob {
+    /// Fill the VEIL buffers first, then streams three and five in order.
+    pub fn sample<R: rand::CryptoRng>(rng: &mut R) -> Option<Self> {
+        Some(Self {
+            veil: VeilJob::sample(rng)?,
+            rotation_mask: super::rows::sample_private(rng)?,
+            switching_mask: super::rows::sample_private(rng)?,
+        })
+    }
+
+    /// Return the four canonical coordinates for an index below 2^18.
+    pub fn rotation_mask(&self, index: usize) -> Option<fold::Cell> {
+        fold::mask_coefficient(&self.rotation_mask, index)
+    }
+
+    /// Return the four canonical coordinates for an index below 2^18.
+    pub fn switching_mask(&self, index: usize) -> Option<fold::Cell> {
+        fold::mask_coefficient(&self.switching_mask, index)
+    }
+}
+
 /// A source tied to the sampled memory and the installed bank.
 pub struct Bank<'a> {
     job: &'a VeilJob,
@@ -108,6 +138,60 @@ impl VeilSource for Bank<'_> {
 mod tests {
     use super::*;
     use rand::{RngCore, SeedableRng, rngs::StdRng};
+    struct Counter {
+        next: u64,
+        stop: u64,
+    }
+    impl rand::CryptoRng for Counter {}
+    impl RngCore for Counter {
+        fn next_u64(&mut self) -> u64 {
+            let i = self.next;
+            self.next += 1;
+            if i >= self.stop { u64::MAX } else { i }
+        }
+        fn next_u32(&mut self) -> u32 {
+            unreachable!()
+        }
+        fn fill_bytes(&mut self, _: &mut [u8]) {
+            unreachable!()
+        }
+    }
+
+    #[test]
+    fn mask_streams_share_the_job_and_keep_coordinate_order() {
+        let mut rng = Counter {
+            next: 0,
+            stop: u64::MAX,
+        };
+        let job = MaskedJob::sample(&mut rng).unwrap();
+        assert_eq!(rng.next, 40292 + 2 * 1048576);
+        assert_eq!(job.veil.rows[5699], 40291);
+        for i in 0..262144 {
+            let p = 40292 + 4 * i as u64;
+            assert_eq!(
+                job.rotation_mask(i),
+                Some(std::array::from_fn(|j| p + j as u64))
+            );
+            assert_eq!(
+                job.switching_mask(i),
+                Some(std::array::from_fn(|j| p + 1048576 + j as u64))
+            );
+        }
+        for i in [262144, usize::MAX] {
+            assert_eq!(job.rotation_mask(i), None);
+            assert_eq!(job.switching_mask(i), None);
+        }
+    }
+
+    #[test]
+    fn mask_exhaustion_aborts_the_job() {
+        for stop in [40292, 40292 + 1048576, 40292 + 2 * 1048576 - 1] {
+            let mut rng = Counter { next: 0, stop };
+            assert!(MaskedJob::sample(&mut rng).is_none());
+            assert_eq!(rng.next, stop + 6);
+        }
+    }
+
     type Q = [u64; 4];
     const P: u128 = 0xffff_ffff_0000_0001;
     fn add(x: Q, y: Q) -> Q {
