@@ -14386,9 +14386,53 @@ loops and coefficient reads. The service checker pins the allocation
 wrappers, lengths and sampling order at source level. The cost excludes
 allocation, zero initialization and the internal work of the RNG.
 
-The registered sender still needs the computations between stages,
-including the Rust histogram and opening computations, their phase
-command bounds, and integration with the complete verifier.
+#### Masked lookup multiplicities
+
+Call `ProofCoins::rotation_multiplicity` or
+`ProofCoins::switching_multiplicity` with the sum of distinct table
+heights in first-occurrence order. Feed chunks of 16-bit addresses to
+`Multiplicity::extend` and call `finish` after the last chunk. A bin is
+the base of the distinct table plus the first matching entry index.
+Repeated requests for a table reuse those bins. Every active occurrence
+contributes one increment. Skip inactive cells.
+
+The constructor copies the 32,768-word tail and replaces the histogram
+prefix with stream-zero pads at offset 0 or 21,504. The counter adds
+directly to these pads in the Goldilocks field. An out-of-range address
+causes `extend` to discard the partial row. The caller can reuse a small
+chunk buffer throughout. Materializing the entire rotation address list
+would take 72 MiB.
+
+`histogramInitExact` and `histogramBatchExact` prove the extracted loops,
+including the rejection test and a bound on updates before failure.
+`lookupBinCount` connects the flattened addresses to the Lean sum over
+requests and cells. `multiplicityExact` proves equality to
+`WhirHonestEntries.row` at all 32,768 stored positions whenever the input
+chunks are a permutation of the active addresses and the width and
+offset match the registration. The address order and chunk boundaries
+are unrestricted.
+
+`nativeMultiplicityWork` specializes the result to the two registered
+stage sources. Every logical column spans the entire cube in this
+profile. The cost includes one iteration per prefix write and per
+successful increment.
+
+| Stage | Successful increments | Prefix writes at most | Total iterations at most |
+| --- | ---: | ---: | ---: |
+| Rotation | 37,748,736 | 6,146 | 37,754,882 |
+| Switching | 26,624 | 767 | 27,391 |
+| Combined | 37,775,360 | 6,913 | 37,782,273 |
+
+The count excludes allocation, copying the two sampled tails, loop
+termination checks and producing the addresses. The checker pins the
+Rust wrapper that selects the buffers and offsets. `nativeLookupChunks`
+proves that both address lists have finite Rust representations.
+The caller still has to compute the correct widths and generate the
+addresses from the physical trace. A valid range alone cannot establish
+that every required address was supplied.
+
+The registered sender still needs the address generation, opening
+computations, phase command bounds and integration with the verifier.
 
 #### Replay accounting and wire checks
 
