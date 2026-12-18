@@ -107,11 +107,11 @@ impl PublicKey {
         };
         let mut acc = empty();
         let scale = F::new(MODULUS / 8);
-        let shift = 2 * N - rotation(D);
+        let shift = kernel::inverse_rotation(rotation(D));
         for j in 0..N {
-            let target = (j + shift) % (2 * N);
-            let value = if j < 768 { scale } else { -scale };
-            acc[1][target % N] = if target < N { value } else { -value };
+            let (source, negate) = kernel::rotation_source(j, shift);
+            let value = if source < 768 { scale } else { -scale };
+            acc[1][j] = if negate { -value } else { value };
         }
         let mut steps = Vec::with_capacity(D);
         for i in 0..D {
@@ -119,9 +119,9 @@ impl PublicKey {
             let mut delta = empty();
             for h in 0..2 {
                 for j in 0..N {
-                    let source = (2 * N + j - e) % (2 * N);
-                    let value = acc[h][source % N];
-                    delta[h][j] = (if source < N { value } else { -value }) - acc[h][j];
+                    let (source, negate) = kernel::rotation_source(j, e);
+                    let value = acc[h][source];
+                    delta[h][j] = (if negate { -value } else { value }) - acc[h][j];
                 }
             }
             let product = multiply(&self.table, &self.blind[16 * i..16 * i + 16], &delta, 8, 8);
@@ -166,9 +166,9 @@ fn multiply(
     let mut digit = vec![zero(); N];
     for (level, row) in key.iter().enumerate() {
         let poly = &source[level / levels];
-        let shift = (level % levels) * bits;
+        let index = level % levels;
         for (d, x) in digit.iter_mut().zip(poly) {
-            *d = F::new((x.value() >> shift) & ((1 << bits) - 1));
+            *d = F::new(kernel::gadget_digit(x.value(), bits, index));
         }
         table.transform_slice(&mut digit);
         for h in 0..2 {
@@ -213,7 +213,7 @@ impl Trace {
         let j = k % N;
         if row < 48 {
             let x = step.delta[row / 24][j].value();
-            return F::new((x >> (8 * ((row / 3) % 8))) & 255);
+            return F::new(kernel::gadget_digit(x, 8, (row / 3) % 8));
         }
         if row >= 78 {
             return step.delta[(row - 78) / 3][j];
@@ -244,7 +244,7 @@ impl Trace {
         match row {
             13 => self.increment[k / N][k % N],
             14 => x,
-            _ => F::new((x.value() >> (5 * row)) & 31),
+            _ => F::new(kernel::gadget_digit(x.value(), 5, row)),
         }
     }
 
@@ -403,6 +403,28 @@ impl<V: Verifier<Q>, Q> Tables<Q> for Native<V> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rotation_and_gadgets() {
+        for e in 0..2 * N {
+            assert_eq!((kernel::inverse_rotation(e) + e) % (2 * N), 0);
+            for i in 0..N {
+                let target = (i + e) % (2 * N);
+                assert_eq!(kernel::rotation_source(target % N, e), (i, target >= N));
+            }
+        }
+        for x in [0, 1, 31, 32, 255, 256, 0xabcdef1234567890, MODULUS - 1] {
+            for (bits, levels) in [(5, 13), (8, 8)] {
+                let mut rebuilt = 0u128;
+                for level in (0..levels).rev() {
+                    let digit = kernel::gadget_digit(x, bits, level);
+                    assert!(digit < 1 << bits);
+                    rebuilt = (rebuilt << bits) + u128::from(digit);
+                }
+                assert_eq!(rebuilt, u128::from(x));
+            }
+        }
+    }
 
     #[test]
     fn native_product() {

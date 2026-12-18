@@ -338,3 +338,28 @@ pub fn profile_contexts() -> ([u8; 64], [u8; 64]) {
         ],
     )
 }
+
+/// Inverse monomial for the initial NAND rotation.
+#[inline]
+pub fn inverse_rotation(e: usize) -> usize {
+    (2048 - e) % 2048
+}
+
+/// Source coefficient and sign for multiplication by X^e modulo X^1024+1.
+/// The caller supplies j < 1024 and e < 2048.
+#[inline]
+pub fn rotation_source(j: usize, e: usize) -> (usize, bool) {
+    let src = (2048 + j - e) % 2048;
+    (src % 1024, src >= 1024)
+}
+
+/// Select the byte or five-bit digit used by both the PBS and the committed rows.
+#[inline]
+pub fn gadget_digit(x: u64, bits: usize, level: usize) -> u64 {
+    let shifted = x >> (bits * level);
+    if bits == 8 {
+        shifted % 256
+    } else {
+        shifted % 32
+    }
+}
