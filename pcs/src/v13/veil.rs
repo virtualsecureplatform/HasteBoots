@@ -79,7 +79,6 @@ impl VeilSource for Bank<'_> {
         let square = gamma * gamma;
         let powers = [K::one(), gamma, square, square * gamma];
         let mut otp = quartic(&job.auxiliary[off + 4 * count..]);
-        let mut coeff: Vec<_> = tail.chunks_exact(4).map(quartic).collect();
         // The single stage has beta exponent zero. Row weights begin after beta.
         for (i, draw) in draws[2..2 + count].iter().enumerate() {
             let weight = quartic(draw);
@@ -89,15 +88,20 @@ impl VeilSource for Bank<'_> {
                 pad += powers[j] * F::new(job.auxiliary[start + j]);
             }
             otp += weight * pad;
-            // All rotation row tails are zero in the registered job.
-            if !self.rotation {
-                for (k, dst) in coeff.iter_mut().enumerate() {
-                    *dst += weight * F::new(job.rows[i * 228 + k]);
-                }
-            }
         }
-        VeilWords::new(canonical(otp), coeff.into_iter().map(canonical).collect())
-            .expect("228 quartic coefficients")
+        // Rotation has zero row tails. Switching reuses the same 25 weights
+        // for all 228 columns without an intermediate coefficient vector.
+        let weights = (!self.rotation)
+            .then(|| std::array::from_fn(|i| std::array::from_fn(|j| draws[i + 2][j])));
+        let coeff = tail.chunks_exact(4).enumerate().map(|(k, words)| {
+            let acc = [words[0], words[1], words[2], words[3]];
+            let cell = match &weights {
+                None => acc,
+                Some(w) => fold::tail_cell(acc, w, &job.rows, k),
+            };
+            cell.map(|x| F::new(x).value())
+        });
+        VeilWords::new(canonical(otp), coeff.collect()).expect("228 quartic coefficients")
     }
 }
 

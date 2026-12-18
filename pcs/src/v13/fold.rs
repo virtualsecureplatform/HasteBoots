@@ -226,3 +226,26 @@ pub(super) fn fill_private<S: PrivateWords, const N: usize>(
     }
     true
 }
+
+/// Add the 25 weighted base-field row entries to one switching coefficient.
+/// Each lane remains a possibly noncanonical Goldilocks representative until encoding.
+pub(super) fn tail_cell(
+    mut acc: Cell,
+    weights: &[Cell; 25],
+    rows: &[u64; 5700],
+    column: usize,
+) -> Cell {
+    let mut i = 0;
+    while i < 25 {
+        let x = rows[i * 228 + column];
+        let w = &weights[i];
+        acc = [
+            lane_mac(acc[0], w[0], x),
+            lane_mac(acc[1], w[1], x),
+            lane_mac(acc[2], w[2], x),
+            lane_mac(acc[3], w[3], x),
+        ];
+        i += 1;
+    }
+    acc
+}
