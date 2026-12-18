@@ -13900,9 +13900,31 @@ the registered parser result and exact remaining command budget, even
 with fallible reservations. For honest transcripts and successful
 reservations, `profilePhases` proves that the two phases together
 return the registered result with the same remaining budget.
-Concrete implementations must still
-establish each component relation and show that sampler initialization
-derives the correct job for every producer log.
+
+To record a phase, initialize `Monitor::Ready(machine, Vec::<Entry>::new())`.
+The machine issues a `native::Query` and borrows the reply during resume.
+The monitor then moves the query and reply into the vector. Repeated
+reads retain their individual offsets and answers in order. A start
+takes an empty reply and a hash takes 64 bytes. Invalid transitions,
+incorrect reply lengths and failed log reservations put the monitor
+in the failed state. Exhaustive matches on `ReplayStep` now need a
+`Reject` arm. Both phases propagate rejection without charging another
+command. Any debit for the attempted read remains in effect.
+
+`monitorView` relates the extracted monitor to Lean's observation log.
+`mappedCollector` lets the sampler inspect the original Rust vector
+while the proof compares its observations with the Lean log.
+`recordedPhases` applies this to registered replay. A successful replay
+returns the expected observations for both phases and exactly the
+remaining Lean command budget. The theorem allows answer allocation
+to fail early. It assumes log reservation preserves entries and succeeds
+below the phase command cap. The Rust adapter uses `try_reserve(1)`.
+The extracted push and failure transitions are checked separately.
+
+Concrete phase machines still need proofs that they issue the registered
+commands on every well-sized reply path, respect their command bounds,
+and derive the sampler job from the producer log. These replay results
+do not cover online oracle verification or bound CPU time.
 
 `replayCopiesBound` and `openedCopyBudget` have no collector state
 correspondence premise. For any returning execution on an opened suffix
