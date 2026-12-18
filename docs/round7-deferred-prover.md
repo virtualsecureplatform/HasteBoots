@@ -13882,8 +13882,27 @@ debit on rejection, if reservations succeed. With fallible reservations
 the additional outcome is early rejection after at least one debit.
 `payloadSound` connects success to `WhirHonestNativeRecord.readBack`.
 `profilePayload` instantiates the honest calculation for the two logs
-of a registered recipe. The implementation of the collector must still
-establish the state relation.
+of a registered recipe.
+
+The Rust `Phases` collector runs the producer and passes its completed
+log by reference to `Sampler::start`. The sampler can choose requests
+based on that log and every later answer. Switching phases consumes
+no command. A zero-width request still consumes one command, including
+at the boundary between the two phases. Both logs are retained on
+success.
+
+`phaseCollector` proves the extracted composition implements
+`WhirHonestPhaseReplay.collect` on arbitrary replies given the two
+component state relations and the sampler initialization rule.
+`phasesRest` identifies the exact registered producer and sampler
+programs. For any successfully replayed answers, `phasesSound` recovers
+the registered parser result and exact remaining command budget, even
+with fallible reservations. For honest transcripts and successful
+reservations, `profilePhases` proves that the two phases together
+return the registered result with the same remaining budget.
+Concrete implementations must still
+establish each component relation and show that sampler initialization
+derives the correct job for every producer log.
 
 `replayCopiesBound` and `openedCopyBudget` have no collector state
 correspondence premise. For any returning execution on an opened suffix
@@ -13948,9 +13967,9 @@ check cap, `commandsWithPublic` bounds service commands plus emitted bytes
 by 1,052,699 + W + 2,105,388 per successful installation + 39,437 per
 submission. The coarser bound of 1,052,699 + 1,052,695 W still applies.
 This accounting excludes allocator costs, temporary copies and CPU
-instructions. The trace
-condition, adapter control flow, field representation at the call site
-and the concrete collector still require refinement.
+instructions. The trace condition, adapter control flow, field
+representation at the call site and the individual producer and
+sampler implementations still require refinement.
 
 `bodyRoundtrip`, `bodyRepack`, `fieldsRoundtrip` and `fieldsUnique`
 relate the extracted Rust types to the Lean values under the stated
