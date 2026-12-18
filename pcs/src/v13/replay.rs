@@ -74,16 +74,9 @@ impl Fields {
         budget: u64,
         build: impl FnOnce(&[Hash; 4]) -> S,
     ) -> (Option<([Hash; 4], T)>, u64) {
-        let Some(suffix) = self.prefix.strip_prefix(public) else {
+        let Some((suffix, roots)) = super::kernel::open_replay(&self.prefix, public) else {
             return (None, budget);
         };
-        let Some(head) = super::kernel::replay_roots(suffix) else {
-            return (None, budget);
-        };
-        let mut roots = [[0; 64]; 4];
-        for (root, bytes) in roots.iter_mut().zip(head.chunks_exact(64)) {
-            root.copy_from_slice(bytes);
-        }
         let left = suffix.len() - HEADER * suffix.len().div_ceil(CHUNK + HEADER) - 256;
         let payload = Payload {
             bytes: suffix,

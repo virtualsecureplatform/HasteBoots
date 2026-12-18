@@ -618,3 +618,53 @@ fn replay_checks_every_header_byte() {
     append(&mut short, &[2; 8]).unwrap();
     assert!(read(&short).is_none());
 }
+
+#[test]
+fn replay_binds_complete_public_prefix_and_preserves_root_order() {
+    use pcs::v13::body::Fields;
+    use pcs::v13::replay::{Collector, ReplayStep, append};
+
+    struct Done;
+    impl Collector<usize, Vec<u8>, ()> for Done {
+        fn step(self) -> ReplayStep<Self, usize, ()> {
+            ReplayStep::Done(())
+        }
+        fn resume(self, _: Vec<u8>) -> Self {
+            panic!("empty record requested a response")
+        }
+    }
+    let mut public = Vec::new();
+    for kind in [0, 1, 8] {
+        public.push(kind);
+        public.extend_from_slice(&1u64.to_le_bytes());
+        public.push(kind);
+        public.extend_from_slice(&3u64.to_le_bytes());
+        public.extend_from_slice(&[0, 255, kind]);
+    }
+    let roots: [[u8; 64]; 4] = std::array::from_fn(|i| std::array::from_fn(|j| (64 * i + j) as u8));
+    let mut fields = Fields::from_bytes(&[0; 5682]).unwrap();
+    fields.prefix = public.clone();
+    append(&mut fields.prefix, &roots.concat()).unwrap();
+    let fields = Fields::from_bytes(&fields.to_bytes().unwrap()).unwrap();
+    assert_eq!(
+        fields.read_back(&public, 7, |r| {
+            assert_eq!(r, &roots);
+            Done
+        }),
+        (Some((roots, ())), 7)
+    );
+    let reject = |prefix: &[u8]| {
+        assert_eq!(
+            fields.read_back::<(), Done>(prefix, 7, |_| panic!("unexpected match")),
+            (None, 7)
+        );
+    };
+    for i in 0..public.len() {
+        public[i] ^= 1;
+        reject(&public);
+        public[i] ^= 1;
+        reject(&public[..i]);
+    }
+    reject(&fields.prefix);
+    reject(&[0; 1024]);
+}

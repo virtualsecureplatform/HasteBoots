@@ -607,3 +607,49 @@ pub fn replay_roots(bytes: &[u8]) -> Option<&[u8]> {
     let payload = bytes.split_at(45).1;
     Some(payload.split_at(256).0)
 }
+
+fn same_prefix(bytes: &[u8], public: &[u8]) -> bool {
+    if public.len() > bytes.len() {
+        return false;
+    }
+    let mut i = 0;
+    while i < public.len() {
+        if bytes[i] != public[i] {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+fn replay_digest(bytes: &[u8]) -> body::Hash {
+    let mut hash = [0u8; 64];
+    hash.copy_from_slice(bytes);
+    hash
+}
+
+/// Bind the exact verifier-supplied public frames before reading roots.
+/// Preserve the framed suffix for the checked replay cursor.
+pub fn open_replay<'a>(bytes: &'a [u8], public: &[u8]) -> Option<(&'a [u8], [body::Hash; 4])> {
+    if !same_prefix(bytes, public) {
+        return None;
+    }
+    let suffix = bytes.split_at(public.len()).1;
+    match replay_roots(suffix) {
+        None => None,
+        Some(block) => {
+            let (a, rest) = block.split_at(64);
+            let (b, rest) = rest.split_at(64);
+            let (c, d) = rest.split_at(64);
+            Some((
+                suffix,
+                [
+                    replay_digest(a),
+                    replay_digest(b),
+                    replay_digest(c),
+                    replay_digest(d),
+                ],
+            ))
+        }
+    }
+}
