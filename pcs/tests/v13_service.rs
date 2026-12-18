@@ -298,3 +298,99 @@ fn registered_groups_and_canonical_inputs() {
     ));
     assert_eq!(svc.remaining(), 0);
 }
+
+#[test]
+fn registered_multiplicity_body() {
+    use pcs::v13::body::{Body, flag};
+
+    // Independent fixture, including noncanonical transcript representatives.
+    let mut bytes = vec![0; 3514];
+    bytes[..8].copy_from_slice(&u64::MAX.to_le_bytes());
+    bytes[2240..2242].copy_from_slice(&0x8002u16.to_le_bytes());
+    bytes[3513] = 0xab;
+    let mut counts = Vec::new();
+    let mut vector = |bytes: &mut Vec<u8>, len: u64, size: usize, value: u8| {
+        counts.push(bytes.len());
+        bytes.extend_from_slice(&len.to_le_bytes());
+        bytes.resize(bytes.len() + size * len as usize, value);
+    };
+    for row in 0..4 {
+        vector(&mut bytes, 2, 32, row);
+    }
+    vector(&mut bytes, 2, 128, 4);
+    vector(&mut bytes, 2, 0, 0);
+    vector(&mut bytes, 1, 64, 5);
+    vector(&mut bytes, 0, 64, 6);
+    vector(&mut bytes, 3, 64, 7);
+    for stage in 0..2 {
+        vector(&mut bytes, 2, 256, stage + 8);
+        vector(&mut bytes, 1, 64, stage + 10);
+    }
+    bytes.extend_from_slice(&[12; 64 * 32]);
+    bytes.extend_from_slice(&123u64.to_le_bytes());
+    vector(&mut bytes, 2, 64, 13);
+    vector(&mut bytes, 3, 64, 14);
+    let b = Body::from_bytes(&bytes).unwrap();
+    assert_eq!(b.gates.y[0], u64::MAX);
+    assert_eq!(b.proof.terminal[2][3], 0xab << 56);
+    assert!(flag(b.flags, 3, 3) && flag(b.flags, 0, 1));
+    assert!(!flag(b.flags, 1, 0) && !flag(b.flags, usize::MAX, 1));
+    assert_eq!(b.proof.first_path.paths[0][0], [5; 64]);
+    assert!(b.proof.first_path.paths[1].is_empty());
+    assert_eq!(
+        b.proof.third_path.blocks[1][7][3],
+        u64::from_le_bytes([9; 8])
+    );
+    assert_eq!(b.proof.last.nonce, 123);
+    assert_eq!(b.encoded_len(), bytes.len());
+    assert_eq!(b.to_bytes(), bytes);
+    for pos in counts {
+        let mut invalid = bytes.clone();
+        invalid[pos..pos + 8].fill(255);
+        assert!(Body::from_bytes(&invalid).is_none());
+    }
+    assert!(Body::from_bytes(&bytes[..bytes.len() - 1]).is_none());
+    bytes.push(0);
+    assert!(Body::from_bytes(&bytes).is_none());
+    let empty = vec![0; 5674];
+    assert_eq!(Body::from_bytes(&empty).unwrap().to_bytes(), empty);
+    assert!(Body::from_bytes(&empty[..5673]).is_none());
+}
+
+#[test]
+fn registered_commitment_fields() {
+    use pcs::v13::body::Fields;
+    let mut frames = Vec::new();
+    for kind in [0u8, 8] {
+        frames.push(kind);
+        frames.extend_from_slice(&2u64.to_le_bytes());
+        frames.extend_from_slice(b"ab");
+        frames.extend_from_slice(&1u64.to_le_bytes());
+        frames.push(kind);
+    }
+    let encode = |data: &[u8]| {
+        let mut bytes = (data.len() as u64).to_le_bytes().to_vec();
+        bytes.extend_from_slice(data);
+        bytes.resize(bytes.len() + 5674, 0);
+        bytes
+    };
+    let bytes = encode(&frames);
+    let mut fields = Fields::from_bytes(&bytes).unwrap();
+    assert_eq!(fields.encoded_len(), bytes.len());
+    assert_eq!(fields.prefix, frames);
+    assert_eq!(fields.to_bytes().unwrap(), bytes);
+    fields.prefix[20] = 9;
+    assert!(fields.to_bytes().is_none());
+    assert!(Fields::from_bytes(&encode(&fields.prefix)).is_none());
+    for len in 0..frames.len() {
+        assert_eq!(
+            Fields::from_bytes(&encode(&frames[..len])).is_some(),
+            len % 20 == 0
+        );
+    }
+    for pos in [0, 9, 19, 29, 39] {
+        let mut bad = bytes.clone();
+        bad[pos..pos + 8].fill(255);
+        assert!(Fields::from_bytes(&bad).is_none());
+    }
+}

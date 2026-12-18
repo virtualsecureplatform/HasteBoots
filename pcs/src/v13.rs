@@ -6,10 +6,11 @@
 //! Expose only the command and read methods to clients. Providing an
 //! arbitrary backend does not give it the security properties of the model.
 
+mod body_bytes;
 mod kernel;
 pub mod native;
 pub mod rows;
-pub use kernel::{Backend, Command, Domain, Next, Program, Reply, Salt};
+pub use kernel::{Backend, Command, Domain, Next, Program, Reply, Salt, body};
 use rand::CryptoRng;
 use sha3::Shake256;
 use sha3::digest::{ExtendableOutput, Update, XofReader};

@@ -1,6 +1,9 @@
 //! Extraction boundary for the registered Protocol 13 service.
 //! This module is also compiled as a standalone crate by the Lean check.
 
+#[path = "body.rs"]
+pub mod body;
+
 /// Server-selected 256-bit salt in little-endian order.
 pub type Salt = [u8; 32];
 
