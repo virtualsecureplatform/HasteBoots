@@ -14066,6 +14066,36 @@ path materializes the two payloads and copies them into their frames.
 Transcript growth alone does not account for those copies or for buffer
 growth during serialization.
 
+For the two direct `WhirHonestNativeBook` allocations, use
+`rotation_stage` or `switching_stage` with an empty initial transcript.
+The array type fixes the number of four-lane rows. Each plan fixes one
+stage, one table, one query, no missing tables and the corresponding
+fold count. The constructors write the raw words directly into the row
+frame and emit the empty cross vector. They avoid building nested vectors
+and copying intermediate payloads into frames.
+
+| Native stage | Input words | Both frames (bytes) | Draws | Completed transcript (bytes) |
+| --- | ---: | ---: | ---: | ---: |
+| Blind rotation | 744 | 6,055 | 190 | 263,689 |
+| Key switching | 100 | 901 | 29 | 40,219 |
+
+`nativeProgramExact` identifies the projected honest sampler with the
+registered stage replay. This works because the native cross vector is
+empty and the head, middle and suffix are empty for every challenge
+history. The projection retains the final transcript and challenges.
+It discards the sampler's mask evaluation and intermediate messages.
+
+`rotationReplay` and `switchingReplay` require the input words to match
+the masked folded lanes. For physical row i and lane k, `nativeFlatWords`
+reduces this obligation to applying the native flat matrix fold to source
+words at offsets 4 × cell + lane, adding the mask at allocation offset
++ 4 × i + k in Goldilocks, and taking the canonical representative.
+The constructors accept raw words and do not compute or validate that
+relation. The native replay proof also tracks actual answer vectors.
+For D draws, F trials per draw and B opened reply bytes, the sum of
+answer bytes and vector count is at most B + D × (F + 3). A successful
+or suspended replay copies all B bytes and issues one vector per debit.
+
 Full producer and sampler correspondence still needs the computations
 between draws, the phase command bounds and sampler job derivation.
 The command bounds exclude allocation, message copies and CPU time.
