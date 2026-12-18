@@ -1080,3 +1080,58 @@ fn registered_scalar_uses_four_words_and_the_binomial_basis() {
     assert_eq!(left, 1);
     assert!(scalar_replay(vec![], vec![], usize::MAX).is_none());
 }
+
+#[test]
+fn row_folds_share_transcript_and_budget() {
+    use pcs::v13::body::Fields;
+    use pcs::v13::replay::{append, row_folds, scalar_replay};
+    fn record(bytes: &[u8]) -> Fields {
+        let mut fields = Fields::from_bytes(&[0; 5682]).unwrap();
+        let mut payload = vec![0; 256];
+        payload.extend(bytes);
+        append(&mut fields.prefix, &payload).unwrap();
+        fields
+    }
+    let initial = vec![17, 18];
+    let run = |bytes: &[u8], count, fuel, budget| {
+        record(bytes).read_back(&[], budget, |_| {
+            row_folds(initial.clone(), count, fuel).unwrap()
+        })
+    };
+    let (out, left) = run(&[], 0, 0, 9);
+    assert_eq!(left, 9);
+    assert_eq!(out.unwrap().1.unwrap(), (initial.clone(), vec![]));
+    let mut pre = initial.clone();
+    let mut all = Vec::new();
+    let mut expected = Vec::new();
+    for i in 0..3u64 {
+        let mut bytes = Vec::new();
+        if i != 1 {
+            bytes.extend(u64::MAX.to_le_bytes());
+        }
+        let words = [i, 10 + i, 20 + i, 30 + i];
+        for word in words {
+            bytes.extend(word.to_le_bytes());
+        }
+        bytes.extend([i as u8 + 1; 64]);
+        let label = b"LiftWHIR multi-root row fold r".to_vec();
+        let (out, _) = record(&bytes).read_back(&[], 8, |_| scalar_replay(pre, label, 5).unwrap());
+        pre = out.unwrap().1.unwrap().input;
+        expected.push(words.to_vec());
+        all.extend(bytes);
+    }
+    let (out, left) = run(&all, 3, 5, 25);
+    assert_eq!(left, 2);
+    assert_eq!(pre.len(), 2 + 3 * 1356);
+    assert_eq!(out.unwrap().1.unwrap(), (pre, expected));
+    assert!(run(&all, 3, 5, 22).0.is_none());
+    assert!(run(&all, 2, 5, 25).0.is_none());
+    assert!(run(&all[..all.len() - 1], 3, 5, 25).0.is_none());
+    let mut suspended = all[..104].to_vec();
+    suspended.extend([255; 40]);
+    let (out, left) = run(&suspended, 3, 5, 25);
+    assert!(out.unwrap().1.is_none());
+    assert_eq!(left, 11);
+    assert!(row_folds(vec![], usize::MAX, 5).is_none());
+    assert!(row_folds(vec![], 3, usize::MAX).is_none());
+}

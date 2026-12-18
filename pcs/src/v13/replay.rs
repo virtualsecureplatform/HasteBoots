@@ -40,7 +40,9 @@ pub fn read(bytes: &[u8]) -> Option<impl Iterator<Item = &[u8]> + Clone> {
 use super::body::{Fields, Hash};
 use super::kernel::{AnswerBuffer, replay_payload};
 pub use super::kernel::{Collector, Phases, ReplayStep, Sampler, replay_limit};
-pub use super::kernel::{GoldReads, GoldRequest, ScalarReplay, ScalarValue, gold_word};
+pub use super::kernel::{
+    FoldValues, GoldReads, GoldRequest, RowFolds, ScalarReplay, ScalarValue, gold_word,
+};
 
 struct FallibleBuffer;
 
@@ -90,6 +92,12 @@ pub fn scalar_request(input: Vec<u8>, label: &[u8], fuel: usize) -> Option<GoldR
 /// A successful replay returning None means the request exhausted its trial fuel.
 pub fn scalar_replay(input: Vec<u8>, label: Vec<u8>, fuel: usize) -> Option<ScalarReplay> {
     super::kernel::scalar_replay(input, include_bytes!("scalar.bin"), label, fuel)
+}
+
+/// Replay consecutive registered row-fold coefficients using one command budget.
+/// A suspended scalar suspends the entire sequence.
+pub fn row_folds(input: Vec<u8>, count: usize, fuel: usize) -> Option<RowFolds<'static>> {
+    super::kernel::row_folds(include_bytes!("scalar.bin"), input, count, fuel)
 }
 
 #[cfg(test)]

@@ -1186,3 +1186,83 @@ impl Collector<usize, Vec<u8>, Option<ScalarValue>> for ScalarReplay {
         }
     }
 }
+
+/// Reconstructed row-fold transcript and coordinates in draw order.
+pub type FoldValues = (Vec<u8>, Vec<Vec<u64>>);
+
+/// Inputs shared by all scalar draws in a row fold.
+pub struct FoldCursor<'a> {
+    descriptor: &'a [u8; 1158],
+    fuel: usize,
+    remaining: usize,
+    words: Vec<Vec<u64>>,
+}
+
+/// Value replay for WhirStageExecution.coefficients.
+pub enum RowFolds<'a> {
+    /// No draw has started.
+    Start(FoldCursor<'a>, Vec<u8>),
+    /// A draw is in progress.
+    Active(FoldCursor<'a>, ScalarReplay),
+    /// Invalid resume before requesting an answer.
+    Invalid,
+}
+
+pub fn row_folds(
+    descriptor: &[u8; 1158],
+    input: Vec<u8>,
+    count: usize,
+    fuel: usize,
+) -> Option<RowFolds<'_>> {
+    // Each completed scalar appends 1296 fixed bytes and two 30-byte labels.
+    if count > (usize::MAX - input.len()) / 1356 || fuel > (usize::MAX - 34) / 8 {
+        return None;
+    }
+    let cursor = FoldCursor {
+        descriptor,
+        fuel,
+        remaining: count,
+        words: Vec::new(),
+    };
+    Some(RowFolds::Start(cursor, input))
+}
+
+fn begin_fold(
+    mut cursor: FoldCursor<'_>,
+    input: Vec<u8>,
+) -> ReplayStep<RowFolds<'_>, usize, Option<FoldValues>> {
+    if cursor.remaining == 0 {
+        return ReplayStep::Done(Some((input, cursor.words)));
+    }
+    cursor.remaining -= 1;
+    let label = emit_block(Vec::new(), b"LiftWHIR multi-root row fold r");
+    match scalar_replay(input, cursor.descriptor, label, cursor.fuel) {
+        Some(draw) => ReplayStep::Need(RowFolds::Active(cursor, draw), 0),
+        None => ReplayStep::Reject,
+    }
+}
+
+impl Collector<usize, Vec<u8>, Option<FoldValues>> for RowFolds<'_> {
+    fn step(self) -> ReplayStep<Self, usize, Option<FoldValues>> {
+        match self {
+            Self::Start(cursor, input) => begin_fold(cursor, input),
+            Self::Active(mut cursor, draw) => match draw.step() {
+                ReplayStep::Need(pending, n) => ReplayStep::Need(Self::Active(cursor, pending), n),
+                ReplayStep::Done(Some(value)) => {
+                    cursor.words.push(value.words);
+                    begin_fold(cursor, value.input)
+                }
+                ReplayStep::Done(None) => ReplayStep::Done(None),
+                ReplayStep::Reject => ReplayStep::Reject,
+            },
+            Self::Invalid => ReplayStep::Reject,
+        }
+    }
+
+    fn resume(self, answer: Vec<u8>) -> Self {
+        match self {
+            Self::Active(cursor, draw) => Self::Active(cursor, draw.resume(answer)),
+            _ => Self::Invalid,
+        }
+    }
+}
