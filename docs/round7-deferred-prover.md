@@ -14664,20 +14664,21 @@ wire fields, challenges, updated transcript and eight-byte trial count.
 Each draw uses one SHAKE stream for candidates and another for the
 receipt digest. The receipt covers rejected and accepted words in order.
 Fuel bounds trials separately for each scalar. For T trials in a
-successful segment the two streams per draw return 8T + 24 × 64 bytes
-in total. This excludes the cost of absorbing the growing prefixes.
+successful run through the gate terminal frame, the two streams per
+draw return 8T + 24 × 64 bytes in total. This excludes the cost of absorbing the growing prefixes.
 
 `gateSegmentLength` proves fixed growth of 33,086 bytes in the Lean
 run after the linear draw. The thirteen gate messages account for 2,186
 bytes. The 23 scalar requests and receipts account for 30,900. Including
-the linear draw and multiplicity claims, Rust reserves 34,553 additional
-bytes once and checks final growth. `gateFrameRun` connects the extracted
+the linear draw and multiplicity claims, this adds 34,553 bytes.
+Rust reserves 37,690 bytes once to cover this growth, the root draw,
+the cross frame and the beta draw. `gateFrameRun` connects the extracted
 Rust frame writers to the initial, round and terminal messages of a completed
 Lean run with the same observations.
 
 #### Streaming scalar correspondence
 
-The gate driver uses `kernel::live_scalar` for all 24 draws. The extracted
+The driver uses `kernel::live_scalar` for all 26 draws through beta. The extracted
 loop holds four words and a cursor. It sends each raw eight-byte trial to
 the receipt before checking whether the integer is below the Goldilocks
 modulus. Completion on the last permitted trial succeeds. Exhaustion
@@ -14764,15 +14765,43 @@ with T + 79 commands and 8T + 1,728 output bytes. The child transcript
 ends at 36,269 bytes. On failure the fork adds seven commands and 192
 output bytes to the bounds above.
 
-The service checker extracts the scheduler and arithmetic separately.
-It checks the Rust forwarding code against the calls modeled in
-`roundEngine`, `gateExecution`, `linearGateExecution` and
-`forkGateExecution`. The proof assumes successful allocation, matching
-profile constants and the shared oracle contracts. It takes the circuit,
-its ordered claims, completed auxiliary memory, parent prefix and finish
-fields as inputs.
-Constructing those inputs, the concrete SHAKE adapter and subsequent
-WHIR opening phases remain outside this theorem.
+#### Root folding and matrix openings
+
+After the terminal frame, `gate::prove` draws the root coefficient and
+returns it in `Segment.root`. The child transcript now has 37,623 bytes.
+`rootExecutionExact` recovers the linear and root challenges in both
+the honest generator and verifier, together with the same gate batch
+and observation log. An exhausted root draw ends the prefix before the
+matrix calculation.
+
+Use the challenges to prepare the two folded weight columns. Pass these,
+the two short lookup columns and the four rows to `Segment::open`.
+This consumes the segment, retaining the registration domain and fuel.
+It runs `matrix_cross` and serializes the twelve off-diagonal values in
+row order. The payload has a one-byte count and twelve 33-byte quartics.
+The complete frame adds 439 bytes before beta. `betaExecutionExact`
+connects these values to the honest wire for the registered lookup
+and matching rows and columns.
+
+`stageExecutionExact` continues the successful root prefix. The verifier
+reads the Rust cross terms and the generator computes the honest cross
+terms. Both reach the same beta, final transcript and shared log.
+For T total eight-byte trials, the costs include the fork and receipts.
+
+| Through | Child bytes | Oracle commands | Output bytes |
+| --- | ---: | ---: | ---: |
+| Root coefficient | 37,623 | T + 82 | 8T + 1,792 |
+| Stage beta | 39,406 | T + 85 | 8T + 1,856 |
+
+If beta exhausts its fuel, the generator stops with at most 7 + 26(F + 3)
+commands and 192 + 26(8F + 64) output bytes. The counter must fit 26F.
+The service checker extracts the scheduler and arithmetic separately and
+checks the Rust forwarding calls at the source boundary. The proofs
+assume successful allocation, matching profile constants and the shared
+oracle contracts. The caller supplies the registered circuit and claims,
+completed memory rows, parent prefix, finish fields and weight columns.
+Their construction, the concrete SHAKE adapter and the remaining WHIR
+opening phases are outside these theorems.
 
 #### Terminal gate openings
 

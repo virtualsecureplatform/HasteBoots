@@ -2084,3 +2084,32 @@ pub fn fork_child<D: ForkOracle>(
     let digest = domain.read64(b"HasteBoots consumed field bytes v1");
     emit_block(emit_block(pending, &frames.receipt), &digest)
 }
+
+/// Draw the root coefficient only after the four terminal openings.
+pub fn gate_fold<S, D: LiveXof<S>>(
+    domain: &D,
+    post: Vec<u8>,
+    descriptor: &[u8; 1158],
+    fuel: usize,
+) -> Option<(Vec<u8>, [u64; 4], usize)> {
+    live_scalar(
+        domain,
+        post,
+        descriptor,
+        b"AuxZkBatch root fold gamma v1",
+        fuel,
+    )
+}
+
+/// The caller supplies the twelve off-diagonal entries in row order.
+pub fn gate_beta<S, D: LiveXof<S>>(
+    domain: &D,
+    mut post: Vec<u8>,
+    descriptor: &[u8; 1158],
+    fuel: usize,
+    cross: &Vec<[u64; 4]>,
+) -> Option<(Vec<u8>, [u64; 4], usize)> {
+    let payload = cross.write_stage(Vec::new());
+    post.extend_from_slice(&stage_frame(b"AuxZkBatch cross evals v1", &payload));
+    live_scalar(domain, post, descriptor, b"AuxZkBatch stage beta v1", fuel)
+}

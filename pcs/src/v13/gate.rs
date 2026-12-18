@@ -39,18 +39,22 @@ impl kernel::ForkOracle for Shake256 {
 }
 
 /// Exact child transcript growth for a completed segment, including receipts.
-pub const SEGMENT_BYTES: usize = 34553;
+pub const SEGMENT_BYTES: usize = 35907;
 
 #[cfg(test)]
 const Z: &[u8] = b"AuxZkBatch gate sc z";
 
 /// A successful gate segment, including the transcript for the next phase.
 pub struct Segment {
+    domain: Shake256,
+    fuel: usize,
+    /// Root folding challenge drawn after the gate terminal frame.
+    pub root: Cell,
     /// Linear batching coefficient bound to the multiplicity claims.
     pub lin: Cell,
     /// Wire fields in increasing round order.
     pub proof: body::Gate,
-    /// Transcript after absorbing the four terminal openings.
+    /// Transcript through the root folding receipt.
     pub post: Vec<u8>,
     /// Equality point, masking scalar and fold challenges.
     pub challenges: ([Cell; 11], Cell, [Cell; 11]),
@@ -155,7 +159,7 @@ pub fn prove(
     let domain = Domain::Online(slot, salt).shake();
     let mut pre = kernel::fork_child(&domain, prior, finish, &FORK);
     let end = 1716 + SEGMENT_BYTES;
-    pre.try_reserve_exact(SEGMENT_BYTES).ok()?;
+    pre.try_reserve_exact(SEGMENT_BYTES + 1783).ok()?;
     let Circuit {
         aux,
         gates,
@@ -208,16 +212,77 @@ pub fn prove(
         claim,
         trials,
     )?;
+    let trials = first.checked_add(trials)?;
+    let (post, root, used) = kernel::gate_fold(&domain, post, include_bytes!("scalar.bin"), fuel)?;
     if post.len() != end {
         return None;
     }
     Some(Segment {
+        domain,
+        fuel,
+        root,
         lin,
         proof: body::Gate { y, polys, sent },
         post,
         challenges: (r, rho, z),
-        trials: first.checked_add(trials)?,
+        trials: trials.checked_add(used)?,
     })
+}
+
+/// Four rows and their weight columns, prepared using the gate challenges.
+pub struct Matrix<'a> {
+    /// Auxiliary, rotation, switching and balanced gate rows, in order.
+    pub rows: [&'a Auxiliary; 4],
+    /// Folded auxiliary column.
+    pub aux: &'a [Cell; 32768],
+    /// Rotation lookup column without the fixed blind entry.
+    pub rotation: &'a [Cell; 1534],
+    /// Switching lookup column without the fixed blind entry.
+    pub switching: &'a [Cell; 255],
+    /// Folded gate column.
+    pub gate: &'a [Cell; 32768],
+}
+
+/// Completed cross openings and their batching challenge.
+pub struct Stage {
+    /// Gate wire fields.
+    pub proof: body::Gate,
+    /// Off-diagonal openings in row-major order.
+    pub cross: [Cell; 12],
+    /// Linear, root and stage batching challenges, in order.
+    pub batching: [Cell; 3],
+    /// Equality point, masking scalar and gate challenges.
+    pub challenges: ([Cell; 11], Cell, [Cell; 11]),
+    /// Child transcript through the beta receipt.
+    pub post: Vec<u8>,
+    /// Cumulative eight-byte trials including rejections.
+    pub trials: usize,
+}
+
+impl Segment {
+    /// Compute the twelve openings and bind them before sampling beta.
+    pub fn open(self, m: Matrix<'_>) -> Option<Stage> {
+        let [a, b, d, g] = m.rows;
+        let cross = fold::matrix_cross(a, b, d, g, m.aux, m.rotation, m.switching, m.gate);
+        let (post, beta, used) = kernel::gate_beta(
+            &self.domain,
+            self.post,
+            include_bytes!("scalar.bin"),
+            self.fuel,
+            &cross.to_vec(),
+        )?;
+        if post.len() != 39406 {
+            return None;
+        }
+        Some(Stage {
+            proof: self.proof,
+            cross,
+            batching: [self.lin, self.root, beta],
+            challenges: self.challenges,
+            post,
+            trials: self.trials.checked_add(used)?,
+        })
+    }
 }
 
 #[cfg(test)]
@@ -427,10 +492,44 @@ mod tests {
             None,
             &result.proof.sent,
         );
+        pre = check(
+            pre,
+            b"AuxZkBatch root fold gamma v1",
+            result.root,
+            &mut trials,
+        );
         assert_eq!(pre.len(), 1716 + SEGMENT_BYTES);
         assert_eq!(pre, result.post);
         assert_eq!(trials, result.trials);
         assert!(kernel::gate_poly_frame(11, &result.proof.sent).is_none());
+        let make_weights = |cell| -> Box<[Cell; 32768]> {
+            vec![cell; 32768].into_boxed_slice().try_into().unwrap()
+        };
+        let u = make_weights(result.lin);
+        let v = make_weights(result.root);
+        let stage = result
+            .open(Matrix {
+                rows: [&aux, &row, &aux, &row],
+                aux: &u,
+                rotation: &[[2; 4]; 1534],
+                switching: &[[3; 4]; 255],
+                gate: &v,
+            })
+            .unwrap();
+        frame(
+            &mut pre,
+            b"AuxZkBatch cross evals v1",
+            Some(12),
+            &stage.cross,
+        );
+        pre = check(
+            pre,
+            b"AuxZkBatch stage beta v1",
+            stage.batching[2],
+            &mut trials,
+        );
+        assert_eq!(pre, stage.post);
+        assert_eq!(trials, stage.trials);
     }
 
     #[test]
