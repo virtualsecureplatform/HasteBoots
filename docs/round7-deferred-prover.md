@@ -13800,11 +13800,41 @@ condition. Accepting a canonical output that differs from
 the modeled PBS result triggers `WhirDynamicCharge.fault`. This connects
 the output representation to the existing game failure event.
 
-Rust exposes `RegisteredRequest<P>` with a checked `ClaimedOutput`.
-The proof payload `P` remains generic. Its Lean components include
-functions such as auxiliary memory. Their finite encodings, the byte
-decoder, online verifier and honest sender for this format still need
-Rust implementations and refinement proofs.
+Rust exposes `PlanRequest<D>` as a registered request with a checked
+`ClaimedOutput`, parsed `Fields` and a design `D`. The two encodings
+serve different purposes.
+
+* `Body::batch_bytes` and `Body::from_batch_bytes` implement the Lean
+  `WhirEnvelope.batch` layout at k = 11. The caller supplies two parent
+  roots, checked on read, and the representation flags. The lookup stage
+  supplies multiplicity claims separately. The parser corresponds to
+  `read`. The additional gate depth check in `readFor` belongs to the
+  verifier. The service audit regenerates a 7,037-byte Lean fixture
+  and compares it with the Rust test input. Rust checks both directions
+  and rejects malformed tags, widths, roots, truncation and trailing data.
+* `Fields::to_bytes` and `Fields::from_bytes` transport the fixed profile
+  locally. An eight-byte little-endian byte count precedes the prior
+  transcript frames in `TranscriptFrame.encodeMany` format. The body
+  preserves raw 64-bit limbs, packs 16 flags in row order and omits
+  lengths for fixed arrays. `bodyBytesExact` and `fieldsBytesExact`
+  give the modeled sizes. The body takes 5,674 bytes plus the rows,
+  masks, path lengths, nodes and opening blocks counted by
+  `variableBytes`. Fields add eight bytes and the prior frame bytes.
+
+`bodyRoundtrip`, `bodyRepack`, `fieldsRoundtrip` and `fieldsUnique`
+relate the extracted Rust types to the Lean values under the stated
+representation bounds. `profileSender` recovers fixed header parameters
+for honest submissions. `acceptedFieldsFit` derives the proof vector
+bounds from verifier acceptance. On a 64-bit target, `checkedPlan64`
+proves honest reconstruction, acceptance and exact remaining command
+budget given valid registration and a prior frame encoding that fits
+in usize. `planRequestFault` connects accepted incorrect outputs to
+the game failure event.
+
+The byte readers and writers have tests. The typed proofs do not verify
+their Rust control flow, allocation success or machine time. The design
+still needs finite representations for the case, auxiliary memory,
+encoded banks and seed, plus a concrete online verifier and honest sender.
 The ROM bound applies to the interpreted kernel under the model
 assumptions. It gives no security guarantee for
 arbitrary implementations of the callback traits.
