@@ -13865,6 +13865,37 @@ the ceiling of max(0, n − a) / 65,536. A zero-length read never skips
 a header. `cursorStep` links the empty and length checks and successful
 copy to the replay loop's list-based record under successful allocation.
 
+The extracted `replay_payload` initializes the physical cursor and runs
+`replay_record` with the Rust `Payload` implementation of `Record`.
+`payloadStart` proves the machine-word arithmetic is safe for every
+opened suffix. `payloadTake` proves that oversize reads reject, successful
+reads copy the requested bytes in order, and reservation failure rejects.
+The Rust allocator adapter uses `try_reserve_exact`. The Lean interface
+requires a reservation to return either failure or an empty vector.
+Aeneas models successful vector extension without allocator exhaustion.
+
+`CollectorView` relates collector states to Lean programs by their next
+command, answer width, continuation on every answer of that width and
+final output. Under this relation, `payloadLoop` and `payloadWork` prove
+that the extracted loop agrees with list replay, including the command
+debit on rejection, if reservations succeed. With fallible reservations
+the additional outcome is early rejection after at least one debit.
+`payloadSound` connects success to `WhirHonestNativeRecord.readBack`.
+`profilePayload` instantiates the honest calculation for the two logs
+of a registered recipe. The implementation of the collector must still
+establish the state relation.
+
+`replayCopiesBound` and `openedCopyBudget` have no collector state
+correspondence premise. For any returning execution on an opened suffix
+under the reservation contract, `ReplayCopies` records the answer vectors
+passed to the collector. Their total length is at most the reply length
+and their count is at most the number of commands debited. On success
+both bounds are exact. Charging one unit per answer byte plus one per
+debited command gives an upper bound of suffix length − 301 + initial
+budget. The first 301 bytes are the first header and four roots. The
+bound excludes the work of validating the frames, allocating memory
+and executing the collector itself.
+
 For any Rust byte slice, `validReplayExact` proves that `valid_replay`
 accepts exactly the image of `encodeMany (splitBytes bs)`. It checks
 the kind, label, both length fields and canonical chunk boundaries.
