@@ -1337,3 +1337,86 @@ fn native_masking_matches_wide_arithmetic_in_both_banks() {
     check(masked_rotation_stage, rotation_stage);
     check(masked_switching_stage, switching_stage);
 }
+
+#[test]
+fn native_folds_match_packed_evaluation() {
+    use algebra::matrix_weighted::{Matrix, MatrixPair, PackedTable};
+    use algebra::{Field, Goldilocks as F};
+    use pcs::v13::fold::{Cell, Weights, evaluate};
+    use rand::RngCore;
+    let mut rng = StdRng::seed_from_u64(396);
+    let mut word = || rng.next_u64();
+    let pairs: Vec<Weights> = (0..16)
+        .map(|_| std::array::from_fn(|_| std::array::from_fn(|_| std::array::from_fn(|_| word()))))
+        .collect();
+    let matrix =
+        |m: &[Cell; 4]| Matrix::new(4, m.iter().flatten().copied().map(F::new).collect()).unwrap();
+    let query: Vec<_> = pairs
+        .iter()
+        .map(|p| MatrixPair {
+            zero: matrix(&p[0]),
+            one: matrix(&p[1]),
+        })
+        .collect();
+    let check = |mut cells: Vec<Cell>, d: usize| {
+        let input: Vec<_> = cells.iter().flatten().copied().map(F::new).collect();
+        let expected = PackedTable::evaluate_slice(d, 4, &input, &query[..d]).unwrap();
+        let got = evaluate(&mut cells, &pairs[..d]).unwrap();
+        assert_eq!(got.map(F::new).as_slice(), expected.as_slice());
+        assert_eq!(got, cells[0]);
+    };
+    for d in [0, 1, 2, 9, 10, 16] {
+        let cells: Vec<_> = (0..1 << d)
+            .map(|_| std::array::from_fn(|_| word()))
+            .collect();
+        check(cells, d);
+    }
+    let mut padded = vec![[0; 4]; 1024];
+    padded[7] = [1, u64::MAX, 0, 5];
+    check(padded.clone(), 10);
+    padded[519] = padded[7];
+    check(padded, 10);
+    check(vec![[0, 1, u64::MAX, 7]; 1024], 10);
+    assert_eq!(evaluate(&mut [], &[]), None);
+    assert_eq!(evaluate(&mut [[0; 4]; 3], &pairs[..1]), None);
+    assert_eq!(evaluate(&mut [[0; 4]; 2], &[[[[0; 4]; 4]; 2]; 17]), None);
+}
+
+#[test]
+fn native_banks_fold_mask_and_pack_in_row_order() {
+    use pcs::v13::replay::{
+        StagePlan, rotation_from_rows, rotation_stage, switching_from_rows, switching_stage,
+    };
+    let mut pair = [[[0; 4]; 4]; 2];
+    for lane in 0..4 {
+        pair[0][lane][lane] = 2;
+        pair[1][lane][(lane + 1) % 4] = 3;
+    }
+    let row = |i: usize| vec![[i as u64; 4], [1, 2, 3, 4]];
+    let word = |j: usize| (2 * (j / 4) + 3 * ((j + 1) % 4 + 1) + j) as u64;
+    let parts = |p| match p {
+        StagePlan::Gamma(r, c, m, s, n) => (r, c, m, s, n),
+        _ => panic!("expected gamma"),
+    };
+    let rotation = rotation_from_rows(
+        std::array::from_fn(row),
+        &[pair],
+        &std::array::from_fn(|i| i as u64),
+    );
+    assert_eq!(
+        parts(rotation.unwrap()),
+        parts(rotation_stage(&std::array::from_fn(word)))
+    );
+    let switching = switching_from_rows(
+        std::array::from_fn(row),
+        &[pair],
+        &std::array::from_fn(|i| i as u64),
+    );
+    assert_eq!(
+        parts(switching.unwrap()),
+        parts(switching_stage(&std::array::from_fn(word)))
+    );
+    let mut bad = std::array::from_fn(row);
+    bad[24].pop();
+    assert!(switching_from_rows(bad, &[pair], &[0; 100]).is_none());
+}

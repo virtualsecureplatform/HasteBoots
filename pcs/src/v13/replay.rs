@@ -148,3 +148,24 @@ mod tests {
         assert_eq!(calls.get(), 1);
     }
 }
+
+/// Fold a native rotation bank and mask its result before replay.
+pub fn rotation_from_rows(
+    rows: [Vec<super::fold::Cell>; 186],
+    query: &[super::fold::Weights],
+    pads: &[u64; 744],
+) -> Option<StagePlan> {
+    Some(masked_rotation_stage(super::fold::bank(rows, query)?, pads))
+}
+
+/// Fold a native switching bank and mask its result before replay.
+pub fn switching_from_rows(
+    rows: [Vec<super::fold::Cell>; 25],
+    query: &[super::fold::Weights],
+    pads: &[u64; 100],
+) -> Option<StagePlan> {
+    Some(masked_switching_stage(
+        super::fold::bank(rows, query)?,
+        pads,
+    ))
+}

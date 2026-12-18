@@ -9,6 +9,7 @@
 mod batch;
 mod binding;
 mod body_bytes;
+pub mod fold;
 mod kernel;
 pub mod native;
 pub mod replay;
