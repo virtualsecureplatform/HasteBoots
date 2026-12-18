@@ -13686,7 +13686,7 @@ key and one nonzero mask rotation.
 The extraction covers dispatch, payment, pair handling, domain and group
 framing, arithmetic helpers, the 728-control loop and the bounded verifier
 command loop. Lean models the tree reduction using extracted headers and
-ideal digests. The proof uses Lean symbols as leaf values.
+ideal digests.
 
 `scalarPBSExact` connects the extracted rotation and digit functions,
 the scalar native NTT models, pointwise products and output extraction
@@ -13708,6 +13708,27 @@ including the zero padding after the last rotation. The proof uses the
 extracted `row_position`, `row_source`, `gadget_digit` and `top_flag` functions.
 Lean interprets the vector reads and field operations in `Trace::witness`.
 
+`blindKeyExact` and `switchKeyExact` check indexing and padding for the
+96 blind key rows and 13 switching key rows using scalar transforms.
+`coefficientExact` and `borrowCellExact` connect the extracted computations
+for all 15 coefficient and 12 borrow rows to the final accumulator.
+The buffer accessors return canonical words in the model.
+
+`allTreesExact` proves equality of all six roots for every oracle world.
+`bufferedPacketExact` uses a separate world for setup and registration and
+proves the assembled packet agrees with Lean, including reuse of the first
+16 plan digests. It assumes the trusted key comes from the Lean setup.
+
+The row encoders use the Möbius stages and radix-2 decimation-in-frequency
+FFT model shared with `check-hasteboots-lift-budget`. `mobiusBlock` proves
+that each aligned block contains its monomial coefficients after the
+corresponding strides. `fftCellExact` connects zero extension, repeated
+squaring of the domain root and bit-reversed FFT output to the WHIR
+evaluation. The proof covers both layouts, with two words per row per
+lifted leaf and four per plain leaf. The service audit uses these shared
+mathematical definitions directly. It does not translate the optimized
+FFT driver or its cache and fallback selection.
+
 The cached-key model in `transformBudget` counts 23,322 forward transforms
 for the reusable key. Each PBS uses 11,661 digit transforms, 1,458 inverse
 transforms and 23,881,728 pointwise multiply-adds. These counts refer to
@@ -13722,8 +13743,13 @@ number of installations by the smaller of the initial vacancy count and
 `floor(W / 2)`. These are counts for the modeled traversal. Measuring
 processor cycles or peak memory requires separate benchmarks.
 
-The Rust callback implementations, remaining row construction, optimized
-transform backend, buffers, SHAKE, salt sampling and I/O remain outside extraction.
+`differenceBudget` applies the same installation bound to the Möbius
+subtractions. The serial stage model counts 226,638,848 field subtractions
+for the key trees and 212,640,768 for each installation. This excludes
+the FFT butterflies and the PBS computations.
+
+The Rust callback implementations, physical buffer access, optimized
+transform backend, SHAKE, salt sampling and I/O remain outside extraction.
 In particular the scalar NTT proof does not certify SIMD instructions.
 
 The service proof interprets trusted callbacks on typed Lean values.
