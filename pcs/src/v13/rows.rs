@@ -15,6 +15,7 @@ use sha3::{
 
 const N: usize = 1024;
 const D: usize = 728;
+#[cfg(test)]
 const ROW: usize = 1 << 18;
 const MODULUS: u64 = 18446744069414584321;
 
@@ -223,6 +224,18 @@ struct Trace {
     body: F,
 }
 
+impl kernel::SwitchingTrace for Trace {
+    #[inline]
+    fn nonce(&self, j: usize) -> u64 {
+        self.nonce[j].value()
+    }
+
+    #[inline]
+    fn increment(&self, half: usize, j: usize) -> u64 {
+        self.increment[half][j].value()
+    }
+}
+
 impl Trace {
     fn output(&self) -> [u64; 729] {
         std::array::from_fn(|i| match i {
@@ -264,16 +277,11 @@ impl Trace {
     }
 
     fn coefficients(&self, row: usize, k: usize) -> F {
-        let x = self.nonce[k % N];
-        match row {
-            13 => self.increment[k / N][k % N],
-            14 => x,
-            _ => F::new(kernel::gadget_digit(x.value(), 5, row)),
-        }
+        F::new(kernel::coefficient(self, row, k))
     }
 
     fn borrows(&self, row: usize, k: usize) -> F {
-        F::new(kernel::borrow(self.nonce[k % N].value(), 1u64 << (5 * (row + 1))) as u64)
+        F::new(kernel::borrow_cell(self, row, k) as u64)
     }
 }
 
@@ -375,15 +383,15 @@ impl PublicKey {
         };
         let key = Domain::Key.shake();
         let blind = tree(&key, contexts.lift, Tree::Blind, |j, k| {
-            let pos = j % 3 * ROW + k;
-            if pos < D * N {
-                self.blind[16 * (pos / N) + j / 6][(j % 6) / 3][pos % N]
-            } else {
-                zero()
-            }
+            let Some((control, pos)) = kernel::row_position(j, k) else {
+                return zero();
+            };
+            let (entry, half) = kernel::blind_entry(control, j);
+            self.blind[entry][half][pos]
         });
         let switch = tree(&key, contexts.plain, Tree::Switch, |i, k| {
-            self.switch[i][k / N][k % N]
+            let (half, pos) = kernel::switch_position(k);
+            self.switch[i][half][pos]
         });
         Registered::new(
             Native {
@@ -494,6 +502,47 @@ mod tests {
             let expected = (k < D * N).then_some((k / N, k % N));
             assert_eq!(kernel::row_position(48 + k / ROW, k % ROW), expected);
             assert_eq!(kernel::row_position(183 + k / ROW, k % ROW), expected);
+        }
+    }
+
+    #[test]
+    fn key_and_switch_rows() {
+        for control in 0..D {
+            for row in 0..96 {
+                let (entry, half) = kernel::blind_entry(control, row);
+                assert_eq!(entry, control * 16 + row / 6);
+                assert_eq!(half, (row / 3) % 2);
+            }
+        }
+        let mut trace = Trace {
+            steps: vec![],
+            nonce: vec![zero(); N],
+            increment: empty(),
+            body: zero(),
+        };
+        for j in 0..N {
+            trace.nonce[j] = F::new(match j {
+                0 => 0,
+                1 => MODULUS - 1,
+                2 => MODULUS - 2,
+                _ => (j as u64).wrapping_mul(0x9e3779b97f4a7c15) % MODULUS,
+            });
+            for h in 0..2 {
+                trace.increment[h][j] = F::new((h * N + j) as u64);
+            }
+        }
+        for k in 0..2 * N {
+            let x = trace.nonce[k % N].value();
+            assert_eq!(trace.coefficients(13, k).value(), k as u64);
+            assert_eq!(trace.coefficients(14, k).value(), x);
+            for row in 0..13 {
+                assert_eq!(trace.coefficients(row, k).value(), (x >> (5 * row)) & 31);
+            }
+            for row in 0..12 {
+                let mask = (1u64 << (5 * (row + 1))) - 1;
+                let expected = (x & mask) > ((MODULUS - 1) & mask);
+                assert_eq!(trace.borrows(row, k).value(), u64::from(expected));
+            }
         }
     }
 

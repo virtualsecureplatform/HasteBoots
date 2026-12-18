@@ -404,6 +404,50 @@ pub fn row_source(row: usize) -> RowSource {
     }
 }
 
+/// Flat transformed key entry and output half for an active key cell.
+/// The control comes from row_position and the key row is below 96.
+#[inline]
+pub fn blind_entry(control: usize, row: usize) -> (usize, usize) {
+    (16 * control + row / 6, (row % 6) / 3)
+}
+
+/// Half and polynomial index for a column in a 2048-element row.
+#[inline]
+pub fn switch_position(column: usize) -> (usize, usize) {
+    (column / 1024, column % 1024)
+}
+
+/// Canonical field words retained by key switching.
+pub trait SwitchingTrace {
+    /// Coefficient of the negated mask.
+    fn nonce(&self, j: usize) -> u64;
+    /// Coefficient of the switch product.
+    fn increment(&self, half: usize, j: usize) -> u64;
+}
+
+/// The coefficient tree stores 13 radix-32 levels, the product and the nonce.
+#[inline]
+pub fn coefficient<T: SwitchingTrace>(trace: &T, row: usize, column: usize) -> u64 {
+    let (half, j) = switch_position(column);
+    if row == 13 {
+        trace.increment(half, j)
+    } else {
+        let x = trace.nonce(j);
+        if row == 14 {
+            x
+        } else {
+            gadget_digit(x, 5, row)
+        }
+    }
+}
+
+/// Borrow rows zero through eleven compare the low 5 through 60 bits.
+#[inline]
+pub fn borrow_cell<T: SwitchingTrace>(trace: &T, row: usize, column: usize) -> bool {
+    let (_, j) = switch_position(column);
+    borrow(trace.nonce(j), 1u64 << (5 * (row + 1)))
+}
+
 /// One blind rotation control. The accumulator state may also record witness rows.
 pub trait RotationRound<A> {
     /// Apply the control at the given position, in ascending key order.
