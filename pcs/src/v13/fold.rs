@@ -601,6 +601,116 @@ pub fn gate_next(message: &[Cell; 4], challenge: Cell) -> Cell {
     )
 }
 
+/// Scratch space for the eleven rounds. Each row holds the two affine
+/// factors, their unmasked product and the equality weight, in that order.
+pub type GateTable = [[Cell; 4]; 2048];
+
+/// Initialize from the equality weights at the verifier point r.
+/// Discard the scratch table on failure.
+pub fn gate_start(
+    aux: &Auxiliary,
+    gates: &[Gate],
+    weights: &[Cell; 2048],
+    table: &mut GateTable,
+) -> bool {
+    if gates.is_empty() || gates.len() > 2048 {
+        return false;
+    }
+    let mut i = 0;
+    while i < 2048 {
+        let w = weights[i];
+        if i < gates.len() {
+            let gate = &gates[i];
+            let Some(a) = gate_affine(aux, &gate.a) else {
+                return false;
+            };
+            let Some(b) = gate_affine(aux, &gate.b) else {
+                return false;
+            };
+            let a = canonical_cell(a);
+            let b = canonical_cell(b);
+            table[i] = [a, b, super::veil::gate_product(a, b, [0; 4]), w];
+        } else {
+            table[i] = [[0; 4], [0; 4], [0; 4], w];
+        }
+        i += 1;
+    }
+    true
+}
+
+fn gate_pair(acc: [Cell; 3], lo: &[Cell; 4], hi: &[Cell; 4]) -> [Cell; 3] {
+    let da = gate_difference(hi[0], lo[0]);
+    let db = gate_difference(hi[1], lo[1]);
+    let de = gate_difference(hi[3], lo[3]);
+    let q0 = gate_difference(super::veil::gate_product(lo[0], lo[1], [0; 4]), lo[2]);
+    let end = gate_difference(super::veil::gate_product(hi[0], hi[1], [0; 4]), hi[2]);
+    let q2 = super::veil::gate_product(da, db, [0; 4]);
+    let q1 = gate_difference(gate_difference(end, q0), q2);
+    let linear = super::veil::gate_product(de, q0, acc[0]);
+    let quadratic = super::veil::gate_product(de, q1, acc[1]);
+    [
+        super::veil::gate_product(lo[3], q1, linear),
+        super::veil::gate_product(lo[3], q2, quadratic),
+        super::veil::gate_product(de, q2, acc[2]),
+    ]
+}
+
+/// Accumulate only the three positive degrees of the current round.
+pub fn gate_positive(table: &GateTable, round: usize) -> Option<[Cell; 3]> {
+    if round >= 11 {
+        return None;
+    }
+    let count = 1024_usize >> round;
+    let mut acc = [[0; 4]; 3];
+    let mut i = 0;
+    while i < count {
+        acc = gate_pair(acc, &table[2 * i], &table[2 * i + 1]);
+        i += 1;
+    }
+    Some(acc)
+}
+
+fn gate_line(x: Cell, y: Cell, z: Cell) -> Cell {
+    super::veil::gate_product(z, gate_difference(y, x), x)
+}
+
+/// Bind a challenge after absorbing the current message. Only the new
+/// active prefix may be read by the following round.
+pub fn gate_bind(table: &mut GateTable, round: usize, z: Cell) -> bool {
+    if round >= 11 {
+        return false;
+    }
+    let count = 1024_usize >> round;
+    let mut i = 0;
+    while i < count {
+        let lo = table[2 * i];
+        let hi = table[2 * i + 1];
+        table[i] = [
+            gate_line(lo[0], hi[0], z),
+            gate_line(lo[1], hi[1], z),
+            gate_line(lo[2], hi[2], z),
+            gate_line(lo[3], hi[3], z),
+        ];
+        i += 1;
+    }
+    true
+}
+
+/// Compute the current masked cubic without reading this round's challenge.
+pub fn gate_round(
+    aux: &Auxiliary,
+    gm: usize,
+    table: &GateTable,
+    round: usize,
+    rho: Cell,
+    claim: Cell,
+) -> Option<[Cell; 4]> {
+    let Some(positive) = gate_positive(table, round) else {
+        return None;
+    };
+    gate_message(aux, gm, round, rho, claim, &positive)
+}
+
 /// Construct Body::cross in row order, skipping each diagonal. The fourth
 /// base row must already include the correction at the gate blind slot.
 #[allow(clippy::too_many_arguments)]

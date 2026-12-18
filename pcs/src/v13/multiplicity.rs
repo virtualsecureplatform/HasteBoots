@@ -66,6 +66,95 @@ mod tests {
     use rand::{SeedableRng, rngs::StdRng};
 
     #[test]
+    fn gate_rounds_match_direct_boolean_suffix_sums() {
+        use super::super::fold::{
+            Gate, GateExpr, GateTable, gate_bind, gate_initial, gate_next, gate_round, gate_start,
+            gate_weights,
+        };
+        const Q: u128 = 0xffff_ffff_0000_0001;
+        let mul = |x: u128, y: u128| (x * y) % Q;
+        let scalar = |x: u128| [x as u64, 0, 0, 0];
+        let expr = |x| GateExpr {
+            constant: scalar(x),
+            terms: vec![],
+        };
+        let gates: Vec<_> = (0..13)
+            .map(|j| Gate {
+                a: expr(7 + j),
+                b: expr(3 + j * j),
+                offset: 0,
+            })
+            .collect();
+        let mut aux: Box<Auxiliary> = vec![0; 32768].into_boxed_slice().try_into().unwrap();
+        let gm = 256;
+        for j in 0..34 {
+            aux[gm + 4 * j] = (j + 1) as u64;
+        }
+        let r = std::array::from_fn(|i| scalar(3 + i as u128));
+        let mut weights = [[0; 4]; 2048];
+        gate_weights(&r, &mut weights);
+        let mut table: Box<GateTable> = vec![[[99; 4]; 4]; 2048]
+            .into_boxed_slice()
+            .try_into()
+            .unwrap();
+        assert!(!gate_start(&aux, &[], &weights, &mut table));
+        assert!(gate_start(&aux, &gates, &weights, &mut table));
+        let rho = scalar(17);
+        let mut claim = gate_initial(&aux, gm, rho).unwrap();
+        let challenge = |i: usize| 19 + i as u128;
+        for i in 0..11 {
+            let msg = gate_round(&aux, gm, &table, i, rho, claim).unwrap();
+            let endpoint = |x| gate_next(&msg, scalar(x))[0] as u128;
+            assert_eq!((endpoint(0) + endpoint(1)) % Q, claim[0] as u128);
+            for x in 0..4 {
+                let mut sum = 0;
+                for suffix in 0..(1024usize >> i) {
+                    let y: [u128; 11] = std::array::from_fn(|j| {
+                        if j < i {
+                            challenge(j)
+                        } else if j == i {
+                            x
+                        } else {
+                            ((suffix >> (j - i - 1)) & 1) as u128
+                        }
+                    });
+                    let mut equality = 1;
+                    let mut mask = 1;
+                    for (j, &t) in y.iter().enumerate() {
+                        let u = r[j][0] as u128;
+                        equality = mul(equality, (mul(Q + 1 - u, Q + 1 - t) + mul(u, t)) % Q);
+                        for d in 1..=3 {
+                            mask += (1 + 3 * j + d) as u128 * t.pow(d as u32);
+                        }
+                    }
+                    let (mut a, mut b, mut product) = (0, 0, 0);
+                    for (j, g) in gates.iter().enumerate() {
+                        let w = y.iter().enumerate().fold(1, |w, (k, &t)| {
+                            mul(w, if j & (1 << k) == 0 { Q + 1 - t } else { t })
+                        });
+                        let left = g.a.constant[0] as u128;
+                        let right = g.b.constant[0] as u128;
+                        a = (a + mul(w, left)) % Q;
+                        b = (b + mul(w, right)) % Q;
+                        product = (product + mul(w, left * right)) % Q;
+                    }
+                    sum = (sum + mul(equality, (mul(a, b) + Q - product) % Q) + 17 * mask) % Q;
+                }
+                assert_eq!(
+                    gate_next(&msg, scalar(x)),
+                    scalar(sum),
+                    "round {i}, point {x}"
+                );
+            }
+            let z = scalar(challenge(i));
+            claim = gate_next(&msg, z);
+            assert!(gate_bind(&mut table, i, z));
+        }
+        assert_eq!(gate_round(&aux, gm, &table, 11, rho, claim), None);
+        assert!(!gate_bind(&mut table, usize::MAX, rho));
+    }
+
+    #[test]
     fn gate_masks_follow_the_running_boolean_claim() {
         use super::super::fold::{gate_initial, gate_message, gate_next};
         const Q: u128 = 0xffff_ffff_0000_0001;

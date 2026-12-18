@@ -14580,7 +14580,7 @@ and `capturedCross` uses that same balanced row and matches the wire's
 `usize`. The caller must still supply the registered circuit data and
 derive the linear challenge from the transcript.
 
-#### Cubic mask and running claim
+#### Cubic coefficients, mask and running claim
 
 The registered gate sumcheck has eleven rounds. Use the same completed
 auxiliary memory and circuit mask offset throughout. The mask occupies
@@ -14590,14 +14590,20 @@ auxiliary memory and circuit mask offset throughout. The mask occupies
    pad occurs 2,048 times in the Boolean sum and the 33 positive powers
    each occur 1,024 times. The Rust loop starts with the constant pad
    and then adds all 34 pads, including that first pad again.
-2. At zero-based round i, supply `fold::gate_message` with the running
-   claim and the three positive-degree coefficients of the normalized
-   unmasked cubic in ascending degree order. Each receives its own
-   quartic pad multiplied by ρ times 2^(10 − i). The constant is half
-   the running claim minus half the sum of the three masked coefficients.
-   The function returns four canonical cells starting at degree zero.
-3. Absorb the cubic before deriving the next challenge. Call
-   `fold::gate_next` with that challenge to obtain the next claim.
+2. Compute equality weights with `fold::gate_weights` at the initial
+   point r. Call `fold::gate_start` with those weights and a reusable
+   256 KiB table. Each row holds the two affine values A and B, their
+   product C and the equality weight E. Padding clears A, B and C
+   while retaining E. After a fold, C need no longer equal A times B.
+3. At zero-based round i call `fold::gate_round`. It interpolates
+   adjacent rows and sums the three positive-degree coefficients of
+   E(AB − C). Each coefficient receives its own quartic pad multiplied
+   by ρ times 2^(10 − i). The constant is half the running claim minus
+   half the sum of the three masked coefficients. The function returns
+   four canonical cells starting at degree zero.
+4. Absorb the cubic before deriving the next challenge. Supply that
+   challenge to both `fold::gate_next` for the new claim and
+   `fold::gate_bind` for the in-place fold of all four columns.
 
 `positiveMask` proves the positive-degree formula by subtracting the
 line value at zero. This cancels masks from all other coordinates.
@@ -14605,14 +14611,20 @@ line value at zero. This cancels masks from all other coordinates.
 earlier round challenges. `gateInitialExact` counts 34 pad additions.
 Each round uses three quartic multiply-adds for masking, three quartic
 subtractions and two base-field scalings. The subsequent Horner
-evaluation uses three quartic multiplications. These counts exclude
-computing the unmasked coefficients and transcript work.
+evaluation uses three quartic multiplications.
 
-`cubicBatch` and `capturedCross` identify the resulting messages with
-`gates.polys` given the unmasked inputs from Lean. The Rust prover
-still needs to generate those three coefficients per round and drive
-the challenge sequence. The arithmetic helpers do not enforce the
-order of transcript operations.
+`positiveFromPairs` groups the Lean cube sum into blocks of 2^(i + 1)
+identical terms. The normalization cancels this factor. The extracted
+coefficient and bind loops each visit 2^(10 − i) pairs, or 2,047 over
+eleven rounds. Per pair the coefficient loop calls the quartic product
+helper eight times and the difference helper seven times. Binding adds
+four calls to each. These counts exclude initialization and transcript
+work. They do not measure machine cycles.
+
+`coreBatch` and `capturedCross` identify the computed cubics with
+`gates.polys` for the registered circuit and completed auxiliary memory.
+The caller still has to drive the live transcript and enforce challenge
+order.
 
 #### Terminal gate openings
 
