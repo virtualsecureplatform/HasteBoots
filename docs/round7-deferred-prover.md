@@ -13702,13 +13702,28 @@ retains exactly 728 records. At each index the saved input accumulator,
 rotation difference and external product agree with the corresponding
 Lean witness values. The proof models the Rust vector as a list.
 
+`rotationTreesExact` connects that same buffer to the 84 witness rows and
+six flag rows before WHIR encoding. It covers every column below 262,144,
+including the zero padding after the last rotation. The proof uses the
+extracted `row_position`, `row_source`, `gadget_digit` and `top_flag` functions.
+Lean interprets the vector reads and field operations in `Trace::witness`.
+
 The cached-key model in `transformBudget` counts 23,322 forward transforms
 for the reusable key. Each PBS uses 11,661 digit transforms, 1,458 inverse
 transforms and 23,881,728 pointwise multiply-adds. These counts refer to
 the 1024-point products and exclude the separate WHIR encodings.
 
-The Rust callback implementations, row construction, optimized transform
-backend, buffers, SHAKE, salt sampling and I/O remain outside extraction.
+`rowVolume` models the raw field elements read by the six commitment
+trees using the extracted tree dimensions. The two key trees read
+25,192,448 elements once. Each successful installation adds 23,648,256
+elements across four trees. Encoding supplies four leaf words per raw
+element, including padding. For prepaid work `W`, `rowBudget` bounds the
+number of installations by the smaller of the initial vacancy count and
+`floor(W / 2)`. These are counts for the modeled traversal. Measuring
+processor cycles or peak memory requires separate benchmarks.
+
+The Rust callback implementations, remaining row construction, optimized
+transform backend, buffers, SHAKE, salt sampling and I/O remain outside extraction.
 In particular the scalar NTT proof does not certify SIMD instructions.
 
 The service proof interprets trusted callbacks on typed Lean values.
