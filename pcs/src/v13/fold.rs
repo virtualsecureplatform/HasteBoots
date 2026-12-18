@@ -918,3 +918,32 @@ pub(super) fn product_column(weights: &[Cell; 2048]) -> SparseColumn {
     }
     out
 }
+
+fn append_cubic(out: &mut SparseColumn, offset: usize, a: Cell, b: Cell, c: Cell) {
+    append_block(out, offset, a);
+    append_block(out, offset + 4, b);
+    append_block(out, offset + 8, c);
+}
+
+/// One constant and eleven cubics in the registered sumcheck mask order.
+pub(super) fn sumcheck_columns(gm: usize, z: &[Cell; 11]) -> Option<(SparseColumn, SparseColumn)> {
+    if gm > 32128 {
+        return None;
+    }
+    let mut eval = Vec::with_capacity(136);
+    let mut sum = Vec::with_capacity(136);
+    append_block(&mut eval, gm, [1, 0, 0, 0]);
+    append_block(&mut sum, gm, [2048, 0, 0, 0]);
+    let half = [1024, 0, 0, 0];
+    let mut i = 0;
+    while i < 11 {
+        let off = gm + 4 + 12 * i;
+        let x = z[i];
+        let square = super::veil::gate_product(x, x, [0; 4]);
+        let cube = super::veil::gate_product(square, x, [0; 4]);
+        append_cubic(&mut eval, off, x, square, cube);
+        append_cubic(&mut sum, off, half, half, half);
+        i += 1;
+    }
+    Some((eval, sum))
+}

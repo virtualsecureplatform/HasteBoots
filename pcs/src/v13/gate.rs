@@ -48,6 +48,7 @@ const Z: &[u8] = b"AuxZkBatch gate sc z";
 pub struct Segment {
     factors: (fold::SparseColumn, fold::SparseColumn, fold::SparseColumn),
     product: fold::SparseColumn,
+    masks: (fold::SparseColumn, fold::SparseColumn),
     domain: Shake256,
     fuel: usize,
     /// Root folding challenge drawn after the gate terminal frame.
@@ -221,7 +222,9 @@ pub fn prove(
     }
     let factors = fold::factor_columns(gates, &weights)?;
     let product = fold::product_column(&weights);
+    let masks = fold::sumcheck_columns(gm, &z)?;
     Some(Segment {
+        masks,
         factors,
         product,
         domain,
@@ -239,8 +242,8 @@ pub fn prove(
 pub struct Matrix<'a> {
     /// Auxiliary, rotation, switching and balanced gate rows, in order.
     pub rows: [&'a Auxiliary; 4],
-    /// Auxiliary ledger, mask evaluation and mask sum columns.
-    pub aux: [fold::SparseColumn; 3],
+    /// Auxiliary ledger column.
+    pub aux: fold::SparseColumn,
     /// Scratch holding the folded auxiliary weights on success.
     pub aux_out: &'a mut [Cell; 32768],
     /// Rotation lookup column without the fixed blind entry.
@@ -273,9 +276,9 @@ impl Segment {
     /// Compute the twelve openings and bind them before sampling beta.
     pub fn open(self, m: Matrix<'_>) -> Option<Stage> {
         let [a, b, d, g] = m.rows;
-        let [ledger, eval, sum] = m.aux;
+        let (eval, sum) = self.masks;
         let (left, right, mask) = self.factors;
-        let aux = [ledger, left, right, mask, eval, sum];
+        let aux = [m.aux, left, right, mask, eval, sum];
         let gate = [m.gate, self.product];
         if !fold::fold_columns(&aux, self.root, false, m.aux_out)
             || !fold::fold_columns(&gate, self.root, true, m.gate_out)
@@ -537,10 +540,35 @@ mod tests {
         assert_eq!(result.product.len(), 8192);
         assert_eq!(&result.product[..8], result.factors.2);
         assert_eq!(result.product[8188], (8188, weights[2047]));
+        let mul = |a, b| super::super::veil::gate_product(a, b, [0; 4]);
+        let check_masks = |gm, eval: &fold::SparseColumn, sum: &fold::SparseColumn| {
+            assert_eq!((eval.len(), sum.len()), (136, 136));
+            for j in 0..34 {
+                let mut power = one;
+                if j > 0 {
+                    for _ in 0..=(j - 1) % 3 {
+                        power = mul(power, z[(j - 1) / 3]);
+                    }
+                }
+                let scale = if j == 0 { 2048 } else { 1024 };
+                for k in 0..4 {
+                    let mut basis = [0; 4];
+                    basis[k] = 1;
+                    let i = 4 * j + k;
+                    assert_eq!(eval[i], (gm + i, mul(power, basis)));
+                    basis[k] = scale;
+                    assert_eq!(sum[i], (gm + i, basis));
+                }
+            }
+        };
+        check_masks(256, &result.masks.0, &result.masks.1);
+        let (eval, sum) = fold::sumcheck_columns(32128, &z).unwrap();
+        check_masks(32128, &eval, &sum);
+        assert!(fold::sumcheck_columns(32129, &z).is_none());
         let stage = result
             .open(Matrix {
                 rows: [&aux, &row, &aux, &row],
-                aux: [vec![(9000, lin)], vec![], vec![(9001, one)]],
+                aux: vec![(9000, lin)],
                 aux_out: &mut u,
                 rotation: &[[2; 4]; 1534],
                 switching: &[[3; 4]; 255],
@@ -549,12 +577,15 @@ mod tests {
             })
             .unwrap();
         assert_eq!(u[9000], lin);
-        let mul = |a, b| super::super::veil::gate_product(a, b, [0; 4]);
         let mut power = one;
-        for _ in 0..5 {
+        for _ in 0..4 {
             power = mul(power, root);
         }
-        assert_eq!(u[9001], power);
+        let fifth = mul(power, root);
+        assert_eq!(
+            u[256],
+            super::super::veil::gate_product(fifth, [2048, 0, 0, 0], power)
+        );
         assert_eq!(u[12], mul(root, weights[0]));
         assert_eq!(u[17], mul(mul(root, root), weights[1]));
         assert_eq!(v[8188], mul(root, weights[2047]));
