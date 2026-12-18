@@ -101,7 +101,21 @@ impl PublicKey {
         self.trace::<false>(pair).output()
     }
 
+    /// Return the claimed result and the two pre-bias accumulator
+    /// polynomials for the registered transcript in one evaluation.
+    pub fn evaluate_with_accumulator(&self, pair: &Pair) -> ([u64; 729], [u64; 2048]) {
+        let (trace, acc) = self.trace_and_accumulator::<false>(pair);
+        (
+            trace.output(),
+            std::array::from_fn(|i| acc[i / N][i % N].value()),
+        )
+    }
+
     fn trace<const SAVE: bool>(&self, pair: &Pair) -> Trace {
+        self.trace_and_accumulator::<SAVE>(pair).0
+    }
+
+    fn trace_and_accumulator<const SAVE: bool>(&self, pair: &Pair) -> (Trace, Cipher) {
         let round = Blind::<SAVE> {
             key: self,
             words: pair.words(),
@@ -128,12 +142,13 @@ impl PublicKey {
             5,
             13,
         );
-        Trace {
+        let trace = Trace {
             steps,
             nonce,
             increment,
             body: acc[1][0] + scale,
-        }
+        };
+        (trace, acc)
     }
 }
 
@@ -640,6 +655,10 @@ mod tests {
         let mut expected = [0; 729];
         expected[D] = 2 * (MODULUS / 8);
         assert_eq!(key.evaluate(&pair), expected);
+        let (result, acc) = key.evaluate_with_accumulator(&pair);
+        assert_eq!(result, expected);
+        assert_eq!(acc[..N], [0; N]);
+        assert_eq!(acc[N], MODULUS / 8);
         let saved = key.trace::<true>(&pair);
         assert_eq!(saved.steps.len(), D);
         assert_eq!(saved.output(), expected);
