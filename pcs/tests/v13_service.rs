@@ -998,7 +998,7 @@ fn field_request_binds_every_trial_and_only_finishes_when_complete() {
 fn registered_scalar_uses_four_words_and_the_binomial_basis() {
     use pcs::v13::body::Fields;
     use pcs::v13::native::Query;
-    use pcs::v13::replay::{Entry, Monitor, append, scalar_request};
+    use pcs::v13::replay::{Entry, Monitor, append, scalar_replay, scalar_request};
     fn frame(out: &mut Vec<u8>, kind: u8, label: &[u8], payload: &[u8]) {
         out.push(kind);
         for item in [label, payload] {
@@ -1035,7 +1035,10 @@ fn registered_scalar_uses_four_words_and_the_binomial_basis() {
     let mut fields = Fields::from_bytes(&[0; 5682]).unwrap();
     let mut payload = vec![0; 256];
     payload.extend([255; 8]);
-    payload.extend([0; 32]);
+    let words = [0, 0x0123456789abcdefu64, 18446744069414584320, 7];
+    for word in words {
+        payload.extend(word.to_le_bytes());
+    }
     payload.extend([1; 64]);
     append(&mut fields.prefix, &payload).unwrap();
     let machine = scalar_request(vec![17, 18], b"alpha", 5).unwrap();
@@ -1046,4 +1049,34 @@ fn registered_scalar_uses_four_words_and_the_binomial_basis() {
     assert!(matches!(&log[0].0, Query::Start(msg) if msg == &expected));
     assert!(matches!(&log[5].0, Query::Read(msg, 32, 8) if msg == &expected));
     assert!(matches!(&log[7].0, Query::Read(msg, 0, 64) if msg.ends_with(&payload[256..296])));
+
+    let collect = |fields: &Fields, fuel, budget| {
+        fields.read_back(&[], budget, |_| {
+            scalar_replay(vec![17, 18], b"alpha".to_vec(), fuel).unwrap()
+        })
+    };
+    let (out, left) = collect(&fields, 5, 9);
+    let value = out.unwrap().1.unwrap();
+    assert_eq!(left, 1);
+    assert_eq!(value.words, words);
+    let mut receipt = 40u128.to_le_bytes().to_vec();
+    receipt.extend([1; 64]);
+    frame(&mut expected, 5, b"alpha", &receipt);
+    assert_eq!(value.input, expected);
+
+    let (out, left) = collect(&fields, 5, 7);
+    assert!(out.is_none());
+    assert_eq!(left, 0);
+    assert!(collect(&fields, 4, 9).0.is_none());
+    let mut partial = Fields::from_bytes(&[0; 5682]).unwrap();
+    append(&mut partial.prefix, &payload[..288]).unwrap();
+    let (out, left) = collect(&partial, 4, 9);
+    assert!(out.unwrap().1.is_none());
+    assert_eq!(left, 4);
+    let mut short = Fields::from_bytes(&[0; 5682]).unwrap();
+    append(&mut short.prefix, &payload[..359]).unwrap();
+    let (out, left) = collect(&short, 5, 9);
+    assert!(out.is_none());
+    assert_eq!(left, 1);
+    assert!(scalar_replay(vec![], vec![], usize::MAX).is_none());
 }

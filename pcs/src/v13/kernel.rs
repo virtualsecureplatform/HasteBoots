@@ -1066,3 +1066,123 @@ pub fn gold_scalar(
     }
     GoldRequest::new(emit_block(input, descriptor), label, 4, fuel)
 }
+
+/// Append the kind-5 receipt with the byte count of all attempted words.
+fn gold_finish(mut input: Vec<u8>, label: &[u8], consumed: usize, digest: &[u8]) -> Vec<u8> {
+    input = emit_block(input, &[5]);
+    input = emit_block(input, &(label.len() as u64).to_le_bytes());
+    input.extend_from_slice(label);
+    input = emit_block(input, &80u64.to_le_bytes());
+    input = emit_block(input, &(consumed as u128).to_le_bytes());
+    input.extend_from_slice(digest);
+    input
+}
+
+/// Updated transcript and four base-field coordinates in basis order.
+pub struct ScalarValue {
+    /// The transcript after absorbing the receipt.
+    pub input: Vec<u8>,
+    /// Accepted Goldilocks representatives.
+    pub words: Vec<u64>,
+}
+
+/// State shared between trial reads and the final receipt.
+pub struct ScalarState {
+    reads: GoldReads,
+    label: Vec<u8>,
+    words: Vec<u64>,
+}
+
+/// Local value replay. The enclosing verifier checks the oracle answers.
+pub enum ScalarReplay {
+    /// Start the prepared field reader.
+    Begin(ScalarState),
+    /// Read the next word or start the receipt.
+    Trial(ScalarState),
+    /// Read the receipt digest.
+    Digest(ScalarState),
+    /// Completed scalar.
+    Complete(ScalarValue),
+    /// Incorrect reply width or transition.
+    Invalid,
+}
+
+pub fn scalar_replay(
+    input: Vec<u8>,
+    descriptor: &[u8; 1158],
+    label: Vec<u8>,
+    fuel: usize,
+) -> Option<ScalarReplay> {
+    // Both frames carry the label. Their other bytes total 41 + 97.
+    if label.len() > (usize::MAX - 1296) / 2 || input.len() > usize::MAX - 1296 - 2 * label.len() {
+        return None;
+    }
+    if fuel > (usize::MAX - 34) / 8 {
+        return None;
+    }
+    let message = gold_pending(emit_block(input, descriptor), &label, 4);
+    let reads = GoldReads {
+        message,
+        offset: 0,
+        remaining: 4,
+        fuel,
+    };
+    Some(ScalarReplay::Begin(ScalarState {
+        reads,
+        label,
+        words: Vec::with_capacity(4),
+    }))
+}
+
+impl Collector<usize, Vec<u8>, Option<ScalarValue>> for ScalarReplay {
+    fn step(self) -> ReplayStep<Self, usize, Option<ScalarValue>> {
+        match self {
+            Self::Begin(_) => ReplayStep::Need(self, 0),
+            Self::Trial(ref s) => {
+                if s.reads.remaining == 0 {
+                    ReplayStep::Need(self, 0)
+                } else if s.reads.fuel == 0 {
+                    ReplayStep::Done(None)
+                } else {
+                    ReplayStep::Need(self, 8)
+                }
+            }
+            Self::Digest(_) => ReplayStep::Need(self, 64),
+            Self::Complete(value) => ReplayStep::Done(Some(value)),
+            Self::Invalid => ReplayStep::Reject,
+        }
+    }
+
+    // Aeneas models Vec::len directly, while Vec::is_empty is opaque.
+    #[allow(clippy::len_zero)]
+    fn resume(self, answer: Vec<u8>) -> Self {
+        match self {
+            Self::Begin(s) if answer.len() == 0 => Self::Trial(s),
+            Self::Trial(mut s) => {
+                if s.reads.remaining == 0 {
+                    return if answer.len() == 0 {
+                        Self::Digest(s)
+                    } else {
+                        Self::Invalid
+                    };
+                }
+                if s.reads.fuel == 0 || answer.len() != 8 {
+                    return Self::Invalid;
+                }
+                if let Some(x) = gold_word(&answer) {
+                    s.words.push(x);
+                }
+                s.reads = s.reads.resume(&answer);
+                Self::Trial(s)
+            }
+            Self::Digest(s) if answer.len() == 64 => {
+                let input = gold_finish(s.reads.message, &s.label, s.reads.offset, &answer);
+                Self::Complete(ScalarValue {
+                    input,
+                    words: s.words,
+                })
+            }
+            _ => Self::Invalid,
+        }
+    }
+}
