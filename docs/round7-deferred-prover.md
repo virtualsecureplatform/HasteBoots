@@ -13921,10 +13921,34 @@ to fail early. It assumes log reservation preserves entries and succeeds
 below the phase command cap. The Rust adapter uses `try_reserve(1)`.
 The extracted push and failure transitions are checked separately.
 
-Concrete phase machines still need proofs that they issue the registered
-commands on every well-sized reply path, respect their command bounds,
-and derive the sampler job from the producer log. These replay results
-do not cover online oracle verification or bound CPU time.
+The first concrete machine, `GoldReads`, implements the collection loop
+in `NativeFieldVector.collect` between the field start and its receipt.
+Initialize it with the pending transcript bytes, the number of bytes
+already consumed, the outstanding word count and the remaining trial
+fuel. `goldStart` checks that the offset can advance by eight bytes per
+trial without wrapping. `goldWordExact` verifies little-endian decoding
+and the strict comparison with the Goldilocks modulus.
+
+`goldCollection` proves the phase relation by induction over fuel for
+all eight-byte replies. Each trial advances the offset by eight and
+uses one unit of fuel. Only accepted words decrease the outstanding
+count. The monitor keeps rejected words as well, since the receipt
+covers all consumed bytes. A finished log can represent a suspended
+request when fuel ran out. The caller must check completion before
+issuing a receipt.
+
+For a separate collection record with B reply bytes and F trials,
+`goldWork` and `goldReplay` bound command debits by the smaller of F
+and ⌊B / 8⌋ + 1. The extra command covers a truncated final attempt.
+Successful replay agrees with the Lean observation log and remaining
+budget under the reservation contracts above. Each issued read clones
+the pending message for the owned log entry. The command count excludes
+the cost of those clones and assumes the extracted vector clone succeeds.
+
+Full producer and sampler correspondence still needs the field framing
+and receipt, the computations between draws, the phase command bounds
+and sampler job derivation. Online oracle verification and CPU time
+remain separate obligations.
 
 `replayCopiesBound` and `openedCopyBudget` have no collector state
 correspondence premise. For any returning execution on an opened suffix
