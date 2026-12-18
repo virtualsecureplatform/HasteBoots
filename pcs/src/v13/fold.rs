@@ -250,3 +250,61 @@ pub(super) fn weighted_column<const N: usize, const M: usize>(
     }
     acc
 }
+
+#[inline]
+fn challenge(draws: &[Vec<u64>], i: usize) -> Cell {
+    let x = &draws[i];
+    [x[0], x[1], x[2], x[3]]
+}
+
+/// Replay supplies gamma, beta, and exactly N complete row challenges.
+/// Beta has exponent zero in the registered single-stage banks.
+pub(super) fn bank_challenges<const N: usize>(draws: &[Vec<u64>]) -> (Cell, [Cell; N]) {
+    let gamma = challenge(draws, 0);
+    let mut weights = [[0; 4]; N];
+    let mut i = 0;
+    while i < N {
+        weights[i] = challenge(draws, i + 2);
+        i += 1;
+    }
+    (gamma, weights)
+}
+
+fn canonical_cell(x: Cell) -> Cell {
+    [
+        algebra::modulus::to_canonical_u64(x[0]),
+        algebra::modulus::to_canonical_u64(x[1]),
+        algebra::modulus::to_canonical_u64(x[2]),
+        algebra::modulus::to_canonical_u64(x[3]),
+    ]
+}
+
+fn tail_entry<const N: usize>(
+    weights: &[Cell; N],
+    tail: &[u64; 912],
+    rows: Option<&[u64; 5700]>,
+    k: usize,
+) -> Cell {
+    let i = 4 * k;
+    let acc = [tail[i], tail[i + 1], tail[i + 2], tail[i + 3]];
+    let value = match rows {
+        None => acc,
+        Some(r) => weighted_column(acc, weights, r, 228, k),
+    };
+    canonical_cell(value)
+}
+
+/// Produce the complete canonical VEIL tail in wire order.
+pub(super) fn bank_tail<const N: usize>(
+    weights: &[Cell; N],
+    tail: &[u64; 912],
+    rows: Option<&[u64; 5700]>,
+) -> Vec<Cell> {
+    let mut out = Vec::with_capacity(228);
+    let mut k = 0;
+    while k < 228 {
+        out.push(tail_entry(weights, tail, rows, k));
+        k += 1;
+    }
+    out
+}

@@ -68,10 +68,8 @@ fn bank_words<const N: usize>(
     tail: &[u64; 912],
     rows: Option<&[u64; 5700]>,
 ) -> VeilWords {
-    // Beta has exponent zero for the single registered stage.
-    let weights: [fold::Cell; N] =
-        std::array::from_fn(|i| std::array::from_fn(|j| draws[i + 2][j]));
-    let gamma = quartic(&draws[0]);
+    let (first, weights) = fold::bank_challenges::<N>(draws);
+    let gamma = quartic(&first);
     // Sum each column before Horner evaluation, so only three quartic
     // multiplications are needed, regardless of the number of rows.
     let column = |j| {
@@ -85,15 +83,8 @@ fn bank_words<const N: usize>(
     };
     let poly = ((column(3) * gamma + column(2)) * gamma + column(1)) * gamma + column(0);
     let otp = quartic(&memory[offset + 4 * N..]) + poly;
-    let coeff = tail.chunks_exact(4).enumerate().map(|(k, words)| {
-        let acc = [words[0], words[1], words[2], words[3]];
-        let cell = match rows {
-            None => acc,
-            Some(r) => fold::weighted_column(acc, &weights, r, 228, k),
-        };
-        cell.map(|x| F::new(x).value())
-    });
-    VeilWords::new(canonical(otp), coeff.collect()).expect("228 quartic coefficients")
+    VeilWords::new(canonical(otp), fold::bank_tail(&weights, tail, rows))
+        .expect("228 quartic coefficients")
 }
 
 impl VeilSource for Bank<'_> {
