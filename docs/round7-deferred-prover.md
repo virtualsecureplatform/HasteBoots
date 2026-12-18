@@ -13945,10 +13945,35 @@ budget under the reservation contracts above. Each issued read clones
 the pending message for the owned log entry. The command count excludes
 the cost of those clones and assumes the extracted vector clone succeeds.
 
-Full producer and sampler correspondence still needs the field framing
-and receipt, the computations between draws, the phase command bounds
-and sampler job derivation. Online oracle verification and CPU time
-remain separate obligations.
+`GoldRequest::new` starts from the prepared transcript, a label, a
+base-field word count and a trial limit. `goldPending` checks the kind-4
+frame, including the 16-byte little-endian modulus and eight-byte count.
+`goldRequest` proves the oracle command sequence for the entire request.
+The first command starts the field reader. Completion starts a separate
+reader on the domain string followed by every raw trial in order and
+reads its first 64 bytes. Zero requested words still trigger the receipt.
+Exhausting fuel with outstanding words ends the log without a receipt.
+
+For the scalar challenge, `replay::scalar_request` accepts the transcript
+before preparation. It prepends the three typed extension frames to the
+field request and asks for four Goldilocks words. The 1,158 fixed bytes
+in `scalar.bin` include the multiplication table for the basis with
+X⁴ = 7. The service audit regenerates the bytes with Lean and checks the
+file used by Rust. `goldScalar` establishes command correspondence with
+`WhirForkExecution.scalar` given that byte equality. The Rust test also
+constructs the table independently.
+
+`phaseWork` bounds replay work for any modeled phase. For a standalone
+scalar record, `goldScalarReplay` bounds the Rust debit by trial fuel
+plus three commands, including failed attempts and truncated records.
+It identifies the exact observations and remaining budget on success
+under the reservation contracts above. The receipt bytes are supplied
+by the record. Checking them against the online oracle remains necessary.
+
+Full producer and sampler correspondence still needs the scalar value
+and updated transcript used by subsequent commands, the computations
+between draws, the phase command bounds and sampler job derivation.
+The command bounds exclude allocation, message copies and CPU time.
 
 `replayCopiesBound` and `openedCopyBudget` have no collector state
 correspondence premise. For any returning execution on an opened suffix
