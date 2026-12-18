@@ -14042,6 +14042,30 @@ holds for non-rejection. This checks replay of supplied bytes only.
 The caller must separately authenticate oracle replies and establish
 that the frames came from the required computations.
 
+Two constructors reduce the inputs required for stage replay.
+`stage_plan` takes serialized row and cross payloads. It writes the
+operation byte, both little-endian lengths, and the registered labels.
+`stageFrameExact`, `stagePlanExact` and `framedStageReplay` account for
+47 row header bytes and 49 cross header bytes.
+
+`typed_stage_plan` takes nested Rust vectors. `RowValues` relates each
+stage, table, query and cell to the public shape and corresponding raw
+word. `CrossValues` relates each missing table and its evaluations to
+the four coordinates in order. These are caller obligations. The
+constructor does not validate the shape or check the field range.
+`stageLengthExact` covers the four standard unsigned length encodings.
+`rowPayloadExact` and `crossPayloadExact` prove that the writers append
+the registered encodings to any sufficiently small existing buffer.
+Quartics include a vector length of four before the four 64-bit words.
+
+`typedStageReplay` connects these value relations directly to the
+extracted plan constructor and replay loop. On completion the transcript
+grows by the two encoded payload lengths, the middle and suffix lengths,
+and 5,514 + 1,356 × N bytes. The same command bound applies. This Rust
+path materializes the two payloads and copies them into their frames.
+Transcript growth alone does not account for those copies or for buffer
+growth during serialization.
+
 Full producer and sampler correspondence still needs the computations
 between draws, the phase command bounds and sampler job derivation.
 The command bounds exclude allocation, message copies and CPU time.
