@@ -13970,8 +13970,30 @@ It identifies the exact observations and remaining budget on success
 under the reservation contracts above. The receipt bytes are supplied
 by the record. Checking them against the online oracle remains necessary.
 
-Full producer and sampler correspondence still needs the scalar value
-and updated transcript used by subsequent commands, the computations
+Use `replay::scalar_replay` to reconstruct a value from a standalone
+scalar record after opening its public prefix and roots. It takes
+ownership of the transcript and label, retains up to four accepted
+words, and advances a byte counter for every trial. It avoids cloning
+the pending transcript on each read. It still charges one command for
+each reader start and each attempted read, including receipt commands.
+
+The outer option returned by `Fields::read_back` reports record success.
+On success, the inner option distinguishes a suspended scalar request
+from a completed one. A completed `ScalarValue` contains four canonical
+Goldilocks words in basis order and the input for the next operation.
+`goldFinish` verifies the kind-5 frame. Its payload contains a 16-byte
+little-endian count of consumed trial bytes followed by the 64-byte
+receipt digest. Rejected trials contribute to that byte count.
+
+`scalarValueReplay` compares the extracted collector to local replay of
+`WhirForkExecution.scalar` for arbitrary replies under the descriptor,
+size and allocation contracts. `recordingWork` transfers the fuel-plus-three
+command bound to value reconstruction. The proof interprets the words
+using the registered degree-four basis. Value reconstruction alone cannot
+authenticate the supplied replies or digest. Online verification still
+needs the original queries.
+
+Full producer and sampler correspondence still needs the computations
 between draws, the phase command bounds and sampler job derivation.
 The command bounds exclude allocation, message copies and CPU time.
 
