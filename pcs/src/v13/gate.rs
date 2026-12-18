@@ -1,4 +1,4 @@
-//! Registered gate sumcheck from the transcript immediately before y.
+//! Registered gate sumcheck from the transcript before the multiplicity claims.
 //! The caller supplies the registered circuit and completed auxiliary memory.
 
 use super::{
@@ -12,13 +12,15 @@ use sha3::{
 };
 
 /// Exact transcript growth for a completed segment, including receipts.
-pub const SEGMENT_BYTES: usize = 33086;
+pub const SEGMENT_BYTES: usize = 34553;
 
 #[cfg(test)]
 const Z: &[u8] = b"AuxZkBatch gate sc z";
 
 /// A successful gate segment, including the transcript for the next phase.
 pub struct Segment {
+    /// Linear batching coefficient bound to the multiplicity claims.
+    pub lin: Cell,
     /// Wire fields in increasing round order.
     pub proof: body::Gate,
     /// Transcript after absorbing the four terminal openings.
@@ -102,8 +104,8 @@ pub struct Circuit<'a> {
     pub equations: &'a [GateExpr],
     /// First word of the 34 quartic sumcheck masks.
     pub gm: usize,
-    /// Previously drawn linear batching challenge.
-    pub lin: Cell,
+    /// Ordered multiplicity claims for this registered circuit.
+    pub claims: [Cell; 2],
 }
 
 /// Prove the gate segment under the online registration domain. Fuel is
@@ -128,10 +130,18 @@ pub fn prove(
         gates,
         equations,
         gm,
-        lin,
+        claims,
     } = circuit;
-    let y = fold::gate_claim(aux, gates, equations, lin, row)?;
     let domain = Domain::Online(slot, salt).shake();
+    let (pre, lin, first) = kernel::gate_linear(
+        &domain,
+        pre,
+        include_bytes!("scalar.bin"),
+        fuel,
+        &claims[0],
+        &claims[1],
+    )?;
+    let y = fold::gate_claim(aux, gates, equations, lin, row)?;
     let kernel::GateSeeds {
         input,
         point: r,
@@ -172,10 +182,11 @@ pub fn prove(
         return None;
     }
     Some(Segment {
+        lin,
         proof: body::Gate { y, polys, sent },
         post,
         challenges: (r, rho, z),
-        trials,
+        trials: first.checked_add(trials)?,
     })
 }
 
@@ -266,13 +277,20 @@ mod tests {
             gates: &gates,
             equations: &[],
             gm: 256,
-            lin: [1, 2, 3, 4],
+            claims: [[1, 2, 3, 4], [7, 5, 6, 2]],
         };
         let mut pre = vec![1, 2, 3];
         assert!(prove(7, [3; 32], pre.clone(), 3, circuit(), &mut row, &mut table).is_none());
         let result = prove(7, [3; 32], pre.clone(), 16, circuit(), &mut row, &mut table).unwrap();
         let (r, rho, z) = result.challenges;
         let mut trials = 0;
+        frame(
+            &mut pre,
+            b"HasteBoots AuxZkBatch mult tilde claims v1",
+            None,
+            &circuit().claims,
+        );
+        pre = check(pre, b"AuxZkBatch gamma_lin v1", result.lin, &mut trials);
         frame(
             &mut pre,
             b"AuxZkBatch y_lin_gate v1",

@@ -2001,3 +2001,20 @@ pub fn gate_rounds<S, D: LiveXof<S>, E: GateEngine>(
         trials,
     })
 }
+
+/// Bind both multiplicity claims before sampling the ledger coefficient.
+pub fn gate_linear<S, D: LiveXof<S>>(
+    domain: &D,
+    mut input: Vec<u8>,
+    descriptor: &[u8; 1158],
+    fuel: usize,
+    left: &[u64; 4],
+    right: &[u64; 4],
+) -> Option<(Vec<u8>, [u64; 4], usize)> {
+    let payload = right.write_stage(left.write_stage(Vec::new()));
+    input.extend_from_slice(&stage_frame(
+        b"HasteBoots AuxZkBatch mult tilde claims v1",
+        &payload,
+    ));
+    live_scalar(domain, input, descriptor, b"AuxZkBatch gamma_lin v1", fuel)
+}

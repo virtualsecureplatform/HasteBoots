@@ -14628,32 +14628,37 @@ The registered gate driver below supplies those challenges.
 #### Live gate transcript
 
 Call `v13::gate::prove` with the slot and salt of the registration, the
-transcript immediately before the initial claim, the registered circuit
-and completed auxiliary bank. The linear batching scalar must already
-have been sampled. Supply a row for the balanced products and a reusable
+child transcript immediately before the multiplicity claims, the registered
+circuit with its two ordered claims and the completed auxiliary bank.
+Supply a row for the balanced products and a reusable
 gate table. Retain the balanced row for subsequent openings on success.
 Discard both scratch outputs on failure.
 
-The driver absorbs the initial claim, draws eleven equality coordinates
+The driver absorbs both claims in a single 125-byte frame and samples
+the linear batching coefficient. Its request and receipt add 1,342 bytes.
+The driver uses that coefficient to compute the initial gate claim and
+returns it in `Segment.lin` for the opening phase.
+
+The driver absorbs the initial gate claim, draws eleven equality coordinates
 and then draws ρ. A zero ρ aborts. Each cubic is absorbed with its
 zero-based ordinal before drawing its challenge. The driver returns the
 wire fields, challenges, updated transcript and eight-byte trial count.
 Each draw uses one SHAKE stream for candidates and another for the
 receipt digest. The receipt covers rejected and accepted words in order.
 Fuel bounds trials separately for each scalar. For T trials in a
-successful segment the two streams per draw return 8T + 23 × 64 bytes
+successful segment the two streams per draw return 8T + 24 × 64 bytes
 in total. This excludes the cost of absorbing the growing prefixes.
 
 `gateSegmentLength` proves fixed growth of 33,086 bytes in the Lean
-run. The thirteen gate messages account for 2,186 bytes. The 23 scalar
-requests and receipts account for 30,900. Rust reserves this space once
-and checks final growth. `gateFrameRun` connects the extracted Rust
+run after the linear draw. The thirteen gate messages account for 2,186 bytes. The 23 scalar
+requests and receipts account for 30,900. Including the linear draw and
+multiplicity claims, Rust reserves 34,553 bytes once and checks final growth. `gateFrameRun` connects the extracted Rust
 frame writers to the initial, round and terminal messages of a completed
 Lean run with the same observations.
 
 #### Streaming scalar correspondence
 
-The gate driver uses `kernel::live_scalar` for all 23 draws. The extracted
+The gate driver uses `kernel::live_scalar` for all 24 draws. The extracted
 loop holds four words and a cursor. It sends each raw eight-byte trial to
 the receipt before checking whether the integer is below the Goldilocks
 modulus. Completion on the last permitted trial succeeds. Exhaustion
@@ -14664,8 +14669,14 @@ to `WhirForkExecution.scalar` for a fixed world, arbitrary input and label,
 the registered descriptor and sufficient machine-word capacity. For T
 trials the successful log contains T + 3 observations with 8T + 64 output
 bytes. An exhausted draw uses exactly the fuel allowance T and has T + 1
-observations with 8T output bytes. These are oracle costs. Hashing the
-prefix and field arithmetic have separate computational costs.
+observations with 8T output bytes.
+
+`LiveAbsorption` also accounts for the bytes supplied to the two streams
+after domain selection. Given a prefix of P bytes and a label of L bytes,
+the candidate stream absorbs P + L + 1,199 bytes. The receipt stream
+absorbs 34 + 8T bytes, including on exhaustion. This counts each candidate
+prefix once. It excludes domain setup, SHAKE permutation costs and field
+arithmetic.
 
 `StreamSpec` requires both streams to use the same domain and tracks
 their input bytes and positions. `oracleScalar` instantiates the proof
@@ -14713,19 +14724,27 @@ continuations to those beginning with that coordinate.
 
 On success the decoded Rust gate proof is accepted by the Lean gate
 verifier with the same final transcript and observation log. For T
-attempted words the full segment adds 33,086 transcript bytes and
+attempted words the gate sumcheck adds 33,086 transcript bytes and
 uses T + 69 oracle commands with 8T + 1,472 output bytes. On failure
 the generator and extracted schedule stop with the same log. The
 bounds then are 23(F + 3) commands and 23(8F + 64) output bytes. The
 full theorem requires space for the transcript and receipt input,
 and 23F must fit the trial counter.
 
+`linearGateExecutionExact` composes the multiplicity frame and linear
+draw with that sumcheck in one shared world. On success the full
+segment uses T + 72 commands and 8T + 1,536 output bytes, counting
+trials across all 24 draws. Failure preserves the stopping log with
+at most 24(F + 3) commands and 24(8F + 64) output bytes. The proof
+requires 24F to fit the trial counter and space for the transcript and
+receipt. The driver rejects fuel below four before starting.
+
 The service checker extracts the scheduler and arithmetic separately.
 It checks the Rust forwarding code against the calls modeled in
-`roundEngine` and `gateExecution`. The proof assumes successful
-allocation, the registered scalar descriptor and the streaming
-oracle contract. It starts with the circuit, completed auxiliary
-memory, linear batching challenge and transcript prefix supplied.
+`roundEngine`, `gateExecution` and `linearGateExecution`. The proof
+assumes successful allocation, the registered scalar descriptor and
+the streaming oracle contract. It takes the circuit, its ordered claims,
+completed auxiliary memory and child transcript prefix as inputs.
 Constructing those inputs, the concrete SHAKE adapter and subsequent
 WHIR opening phases remain outside this theorem.
 
