@@ -534,6 +534,73 @@ pub fn gate_sent(
     Some(acc)
 }
 
+fn gate_scale(x: Cell, factor: u64) -> Cell {
+    canonical_cell([
+        lane_mac(0, x[0], factor),
+        lane_mac(0, x[1], factor),
+        lane_mac(0, x[2], factor),
+        lane_mac(0, x[3], factor),
+    ])
+}
+
+fn gate_add(x: Cell, y: Cell) -> Cell {
+    canonical_cell([
+        lane_mac(x[0], y[0], 1),
+        lane_mac(x[1], y[1], 1),
+        lane_mac(x[2], y[2], 1),
+        lane_mac(x[3], y[3], 1),
+    ])
+}
+
+/// Boolean sum before round zero. The constant pad occurs 2048 times,
+/// and each positive power occurs 1024 times.
+pub fn gate_initial(aux: &Auxiliary, gm: usize, rho: Cell) -> Option<Cell> {
+    if gm > 32128 {
+        return None;
+    }
+    let mut acc = gate_pad(aux, gm);
+    let mut j = 0;
+    while j < 34 {
+        acc = gate_add(acc, gate_pad(aux, gm + 4 * j));
+        j += 1;
+    }
+    Some(super::veil::gate_product(
+        gate_scale(rho, 1024),
+        acc,
+        [0; 4],
+    ))
+}
+
+/// Add the round's cubic mask to the three positive-degree coefficients
+/// of the normalized, unmasked sum. Recover the constant from the running
+/// claim before sampling this round's challenge.
+pub fn gate_message(
+    aux: &Auxiliary,
+    gm: usize,
+    round: usize,
+    rho: Cell,
+    claim: Cell,
+    positive: &[Cell; 3],
+) -> Option<[Cell; 4]> {
+    if gm > 32128 || round >= 11 {
+        return None;
+    }
+    let off = gm + 4 + 12 * round;
+    let scale = gate_scale(rho, 1024_u64 >> round);
+    let a = super::veil::gate_product(scale, gate_pad(aux, off), positive[0]);
+    let b = super::veil::gate_product(scale, gate_pad(aux, off + 4), positive[1]);
+    let c = super::veil::gate_product(scale, gate_pad(aux, off + 8), positive[2]);
+    let twice = gate_difference(gate_difference(gate_difference(claim, a), b), c);
+    Some([gate_scale(twice, 0x7fff_ffff_8000_0001), a, b, c])
+}
+
+/// Advance the running claim only after the cubic has been absorbed.
+pub fn gate_next(message: &[Cell; 4], challenge: Cell) -> Cell {
+    super::veil::horner(
+        challenge, message[0], message[1], message[2], message[3], [0; 4],
+    )
+}
+
 /// Construct Body::cross in row order, skipping each diagonal. The fourth
 /// base row must already include the correction at the gate blind slot.
 #[allow(clippy::too_many_arguments)]

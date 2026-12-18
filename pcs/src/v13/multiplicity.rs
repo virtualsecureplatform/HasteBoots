@@ -66,6 +66,46 @@ mod tests {
     use rand::{SeedableRng, rngs::StdRng};
 
     #[test]
+    fn gate_masks_follow_the_running_boolean_claim() {
+        use super::super::fold::{gate_initial, gate_message, gate_next};
+        const Q: u128 = 0xffff_ffff_0000_0001;
+        let mut aux: Box<Auxiliary> = vec![0; 32768].into_boxed_slice().try_into().unwrap();
+        let gm = 32128;
+        for j in 0..34 {
+            aux[gm + 4 * j] = (j + 1) as u64;
+        }
+        let rho = [3, 0, 0, 0];
+        let mut claim = gate_initial(&aux, gm, rho).unwrap();
+        assert_eq!(claim, [3 * 1024 * (1 + 34 * 35 / 2), 0, 0, 0]);
+        let positive = [[13, 0, 0, 0], [29, 0, 0, 0], [37, 0, 0, 0]];
+        for i in 0..11 {
+            let msg = gate_message(&aux, gm, i, rho, claim, &positive).unwrap();
+            let mut boolean = 2 * msg[0][0] as u128;
+            for j in 1..4 {
+                let v = positive[j - 1][0] + 3 * (1024 >> i) * (3 * i + j + 1) as u64;
+                assert_eq!(msg[j], [v, 0, 0, 0]);
+                boolean += v as u128;
+            }
+            assert_eq!(boolean % Q, claim[0] as u128);
+            let x = (i + 2) as u64;
+            let want = msg
+                .iter()
+                .enumerate()
+                .map(|(j, c)| c[0] as u128 * (x as u128).pow(j as u32))
+                .sum::<u128>()
+                % Q;
+            claim = gate_next(&msg, [x, 0, 0, 0]);
+            assert_eq!(claim, [want as u64, 0, 0, 0]);
+        }
+        assert_eq!(gate_initial(&aux, gm + 1, rho), None);
+        assert_eq!(
+            gate_message(&aux, usize::MAX, 0, rho, claim, &positive),
+            None
+        );
+        assert_eq!(gate_message(&aux, gm, 11, rho, claim, &positive), None);
+    }
+
+    #[test]
     fn terminal_gate_weights_and_openings() {
         use super::super::fold::{Gate, GateExpr, gate_row, gate_sent, gate_weights};
         const Q: u128 = 0xffff_ffff_0000_0001;

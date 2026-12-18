@@ -14580,6 +14580,40 @@ and `capturedCross` uses that same balanced row and matches the wire's
 `usize`. The caller must still supply the registered circuit data and
 derive the linear challenge from the transcript.
 
+#### Cubic mask and running claim
+
+The registered gate sumcheck has eleven rounds. Use the same completed
+auxiliary memory and circuit mask offset throughout. The mask occupies
+34 quartic pads, so the largest physical starting offset is 32,128.
+
+1. Call `fold::gate_initial` with the masking challenge ρ. The constant
+   pad occurs 2,048 times in the Boolean sum and the 33 positive powers
+   each occur 1,024 times. The Rust loop starts with the constant pad
+   and then adds all 34 pads, including that first pad again.
+2. At zero-based round i, supply `fold::gate_message` with the running
+   claim and the three positive-degree coefficients of the normalized
+   unmasked cubic in ascending degree order. Each receives its own
+   quartic pad multiplied by ρ times 2^(10 − i). The constant is half
+   the running claim minus half the sum of the three masked coefficients.
+   The function returns four canonical cells starting at degree zero.
+3. Absorb the cubic before deriving the next challenge. Call
+   `fold::gate_next` with that challenge to obtain the next claim.
+
+`positiveMask` proves the positive-degree formula by subtracting the
+line value at zero. This cancels masks from all other coordinates.
+`positiveInputCausal` proves that the unmasked inputs depend only on
+earlier round challenges. `gateInitialExact` counts 34 pad additions.
+Each round uses three quartic multiply-adds for masking, three quartic
+subtractions and two base-field scalings. The subsequent Horner
+evaluation uses three quartic multiplications. These counts exclude
+computing the unmasked coefficients and transcript work.
+
+`cubicBatch` and `capturedCross` identify the resulting messages with
+`gates.polys` given the unmasked inputs from Lean. The Rust prover
+still needs to generate those three coefficients per round and drive
+the challenge sequence. The arithmetic helpers do not enforce the
+order of transcript operations.
+
 #### Terminal gate openings
 
 Once all eleven gate challenges are available, pass them in transcript
@@ -14608,8 +14642,8 @@ gate products and preservation of the padded cube by the correction.
 This justifies skipping the unused suffix even though Lean sums the
 third opening over all 2,048 positions. `gateBatchSent` and
 `capturedCross` match the resulting cells to the honest batch and
-the registered wire's `gates.sent` field. Generating the intervening
-cubic messages and deriving the challenges remain separate steps.
+the registered wire's `gates.sent` field. The cubic steps above use
+the same challenges and auxiliary row.
 
 #### Raw gate products
 
