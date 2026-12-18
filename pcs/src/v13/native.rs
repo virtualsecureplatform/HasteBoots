@@ -45,6 +45,31 @@ pub struct RegisteredRequest<P> {
     pub proof: P,
 }
 
+/// Proof inputs remaining after reconstructing the fixed commitment plan.
+pub struct Plan<D> {
+    /// Case, memory, encoded row banks and seed for the verifier.
+    pub design: D,
+    /// Framed header and typed multiplicity body.
+    pub fields: super::body::Fields,
+}
+
+/// Submission payload with the fixed-profile commitment fields decoded.
+pub type PlanRequest<D> = RegisteredRequest<Plan<D>>;
+
+impl<D> RegisteredRequest<Plan<D>> {
+    /// Validate the output and field framing before passing the proof to the
+    /// online verifier. The verifier remains responsible for checking the design.
+    pub fn from_plan(output: [u64; 729], design: D, fields: &[u8]) -> Option<Self> {
+        Some(Self {
+            output: ClaimedOutput::new(output)?,
+            proof: Plan {
+                design,
+                fields: super::body::Fields::from_bytes(fields)?,
+            },
+        })
+    }
+}
+
 /// A typed request. The backend owns the verification key and profile.
 pub struct Submission<Q> {
     /// The inputs claimed by this request.

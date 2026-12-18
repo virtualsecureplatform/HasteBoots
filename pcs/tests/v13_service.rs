@@ -118,8 +118,8 @@ fn admission() {
 
 use pcs::utils::hash::Digest512;
 use pcs::v13::native::{
-    ClaimedOutput, Contexts, Packet as Public, Pair, Registered, RegisteredRequest, SessionRoots,
-    Submission, Tables,
+    ClaimedOutput, Contexts, Packet as Public, Pair, PlanRequest, Registered, RegisteredRequest,
+    SessionRoots, Submission, Tables,
 };
 
 struct InputsOnly;
@@ -139,7 +139,7 @@ impl pcs::v13::Program<pcs::v13::native::Query, Vec<u8>> for TestProgram {
     }
 }
 
-impl Tables<RegisteredRequest<u8>> for InputsOnly {
+impl Tables<PlanRequest<u8>> for InputsOnly {
     type Verifier = TestProgram;
     fn roots(&self, setup: &Shake256, _: &Pair) -> SessionRoots {
         SessionRoots {
@@ -150,9 +150,10 @@ impl Tables<RegisteredRequest<u8>> for InputsOnly {
         }
     }
 
-    fn program(&self, p: &Pair, _: &Public, payload: &RegisteredRequest<u8>) -> TestProgram {
+    fn program(&self, p: &Pair, _: &Public, payload: &PlanRequest<u8>) -> TestProgram {
         assert_eq!(p.words()[1457], 17);
-        assert_eq!(payload.proof, 1);
+        assert_eq!(payload.proof.design, 1);
+        assert_eq!(payload.proof.fields.body.proof.last.nonce, 251);
         assert_eq!(payload.output.words()[0], 19);
         assert_eq!(payload.output.words()[728], 23);
         TestProgram(false)
@@ -213,10 +214,10 @@ fn registered_groups_and_canonical_inputs() {
         let mut output = [0; 729];
         output[0] = 19;
         output[728] = 23;
-        RegisteredRequest {
-            output: ClaimedOutput::new(output).unwrap(),
-            proof,
-        }
+        let mut fields = vec![0; 5682];
+        // The final nonce precedes two empty opening vectors.
+        fields[5658..5666].copy_from_slice(&251u64.to_le_bytes());
+        PlanRequest::from_plan(output, proof, &fields).unwrap()
     };
     words[1457] = 17;
     let pair = Pair::new(words).unwrap();
