@@ -4,10 +4,10 @@
 
 use super::body::*;
 
-struct Writer(Vec<u8>);
+pub(super) struct Writer(pub(super) Vec<u8>);
 
 impl Writer {
-    fn number(&mut self, x: u64) {
+    pub(super) fn number(&mut self, x: u64) {
         let n = match x {
             0..=250 => {
                 self.0.push(x as u8);
@@ -31,7 +31,7 @@ impl Writer {
     fn hash(&mut self, x: &Hash) {
         self.0.extend_from_slice(x);
     }
-    fn words(&mut self, x: &[u64]) {
+    pub(super) fn words(&mut self, x: &[u64]) {
         self.number(x.len() as u64);
         for w in x {
             self.0.extend_from_slice(&w.to_le_bytes());

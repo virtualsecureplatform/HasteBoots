@@ -668,3 +668,65 @@ fn replay_binds_complete_public_prefix_and_preserves_root_order() {
     reject(&fields.prefix);
     reject(&[0; 1024]);
 }
+
+#[test]
+fn lean_registered_public_frames() {
+    use pcs::utils::hash::Digest512;
+    use pcs::v13::native::{ClaimedOutput, Packet, Pair};
+    let roots = |i: usize| Digest512(std::array::from_fn(|j| (i + j) as u8));
+    let packet = Packet {
+        blind: std::array::from_fn(roots),
+        switch: std::array::from_fn(|i| roots(32 + i)),
+        plan: std::array::from_fn(|i| roots(64 + i)),
+        rotation: [Digest512::default(); 18],
+        switching: [Digest512::default(); 25],
+    };
+    let pair = Pair::new(std::array::from_fn(|i| i as u64)).unwrap();
+    let output = ClaimedOutput::new(std::array::from_fn(|i| 1458 + i as u64)).unwrap();
+    let mut acc = std::array::from_fn(|i| 3000 + i as u64);
+    let actual = packet.public_frames(&pair, &output, &acc).unwrap();
+    let expected = include_bytes!("data/v13_public.bin");
+    assert_eq!(actual.len(), expected.len());
+    assert_eq!(actual.iter().zip(expected).position(|(a, b)| a != b), None);
+    use pcs::v13::replay::{Collector, ReplayStep, append, replay_limit};
+    struct Read(bool);
+    impl Collector<usize, Vec<u8>, u8> for Read {
+        fn step(self) -> ReplayStep<Self, usize, u8> {
+            if self.0 {
+                ReplayStep::Done(7)
+            } else {
+                ReplayStep::Need(self, 1)
+            }
+        }
+        fn resume(self, bytes: Vec<u8>) -> Self {
+            assert_eq!(bytes, [7]);
+            Self(true)
+        }
+    }
+    let mut fields = pcs::v13::body::Fields::from_bytes(&[0; 5682]).unwrap();
+    fields.prefix = actual;
+    let mut data = vec![5; 256];
+    data.push(7);
+    append(&mut fields.prefix, &data).unwrap();
+    let request = PlanRequest::from_plan(*output.words(), (), &fields.to_bytes().unwrap()).unwrap();
+    assert_eq!(
+        request.read_registered(&pair, &packet, &acc, |_| Read(false)),
+        (Some(([[5; 64]; 4], 7)), replay_limit() - 1)
+    );
+    let reject = |pair: &Pair, packet: &Packet, acc: &[u64; 2048]| {
+        assert_eq!(
+            request
+                .read_registered::<u8, Read>(pair, packet, acc, |_| panic!("unexpected binding")),
+            (None, replay_limit())
+        );
+    };
+    reject(&Pair::new([0; 1458]).unwrap(), &packet, &acc);
+    acc[2047] += 1;
+    reject(&pair, &packet, &acc);
+    acc[2047] -= 1;
+    let mut packet = packet;
+    packet.plan[22].0[63] ^= 1;
+    reject(&pair, &packet, &acc);
+    acc[2047] = 18446744069414584321;
+    assert!(packet.public_frames(&pair, &output, &acc).is_none());
+}

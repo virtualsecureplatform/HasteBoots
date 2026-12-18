@@ -7,6 +7,7 @@
 //! arbitrary backend does not give it the security properties of the model.
 
 mod batch;
+mod binding;
 mod body_bytes;
 mod kernel;
 pub mod native;
