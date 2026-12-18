@@ -13893,14 +13893,33 @@ the extracted reader with the registered command limit. The caller is
 responsible for supplying the correct accumulator and packet. This API
 does not check that the accumulator follows from the input and key.
 
-The service audit uses `V13PublicFixture.lean` to regenerate the fixed
-884-byte preamble and marker (`front.bin`), 19 parameter digests
-(`contexts.bin`) and a 39,437-byte public transcript fixture with
-distinct keys, roots, words and rows. The integration test compares the
-whole Rust encoding and exercises the registered reader on changed
-inputs, roots and accumulator values. A general Rust encoder proof,
-allocation and adapter control flow, and the concrete collector remain
-open.
+The service audit uses `V13PublicFixture.lean` to regenerate three fixed
+sections from the Lean profile. The 981-byte `lead.bin` includes the
+preamble, marker, frame header and setup fields through the first key
+count. The 144-byte `middle.bin` separates the key vectors. The 1,089
+bytes of `roles.bin` encode the 17 context digests and their count.
+The integration test compares a complete 39,437-byte Lean fixture and
+exercises the registered reader on changed inputs, roots and rows.
+
+`publicBytesExact` proves the extracted Rust encoder emits exactly
+39,437 bytes for arbitrary arrays of the registered widths.
+`PublicValues` relates the three fixed sections, key roots, ciphertext
+words, plan roots and accumulator to a typed header and body. Under
+those conditions, `publicFramesExact` derives the length of the message
+and equality to the Lean frame encoding. `registeredOpening` composes
+this result with the extracted reader in both directions.
+
+For traces with at most one such encoding per submission and none on
+other events, `publicVolume` counts the emitted bytes, including work
+on submissions rejected after encoding. `publicBudget` adds one unit
+per byte to the service bill. With a bill of at most W and the established
+check cap, `commandsWithPublic` bounds service commands plus emitted bytes
+by 1,052,699 + W + 2,105,388 per successful installation + 39,437 per
+submission. The coarser bound of 1,052,699 + 1,052,695 W still applies.
+This accounting excludes allocator costs, temporary copies and CPU
+instructions. The trace
+condition, adapter control flow, field representation at the call site
+and the concrete collector still require refinement.
 
 `bodyRoundtrip`, `bodyRepack`, `fieldsRoundtrip` and `fieldsUnique`
 relate the extracted Rust types to the Lean values under the stated
