@@ -100,6 +100,13 @@ pub fn row_folds(input: Vec<u8>, count: usize, fuel: usize) -> Option<RowFolds<'
     super::kernel::row_folds(include_bytes!("scalar.bin"), input, count, fuel)
 }
 
+pub use super::kernel::{DrawPlan, ScalarChain, StagePlan};
+
+/// Replay a scalar schedule with a shared transcript and command budget.
+pub fn scalar_chain<P: DrawPlan>(input: Vec<u8>, fuel: usize, plan: P) -> ScalarChain<'static, P> {
+    super::kernel::scalar_chain(include_bytes!("scalar.bin"), input, fuel, plan)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

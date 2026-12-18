@@ -1266,3 +1266,142 @@ impl Collector<usize, Vec<u8>, Option<FoldValues>> for RowFolds<'_> {
         }
     }
 }
+
+/// A continuation may use all previously accepted extension coordinates.
+/// Return the extra transcript bytes and label for the next scalar.
+pub trait DrawPlan: Sized {
+    /// Return the next frame and label, or finish with all collected words.
+    fn next(self, words: &[Vec<u64>]) -> Option<(Self, Vec<u8>, Vec<u8>)>;
+}
+
+pub struct ChainCursor<'a, P> {
+    descriptor: &'a [u8; 1158],
+    fuel: usize,
+    plan: P,
+    words: Vec<Vec<u64>>,
+}
+
+/// Scalar replay with transcript frames between draws.
+pub enum ScalarChain<'a, P> {
+    /// The next draw has yet to be selected.
+    Start(ChainCursor<'a, P>, Vec<u8>),
+    /// One scalar is in progress.
+    Active(ChainCursor<'a, P>, ScalarReplay),
+    /// A reply arrived without a pending draw.
+    Invalid,
+}
+
+pub fn scalar_chain<P: DrawPlan>(
+    descriptor: &[u8; 1158],
+    input: Vec<u8>,
+    fuel: usize,
+    plan: P,
+) -> ScalarChain<'_, P> {
+    ScalarChain::Start(
+        ChainCursor {
+            descriptor,
+            fuel,
+            plan,
+            words: Vec::new(),
+        },
+        input,
+    )
+}
+
+fn begin_chain<P: DrawPlan>(
+    cursor: ChainCursor<'_, P>,
+    mut input: Vec<u8>,
+) -> ReplayStep<ScalarChain<'_, P>, usize, Option<FoldValues>> {
+    let (plan, extra, label) = match cursor.plan.next(&cursor.words) {
+        None => return ReplayStep::Done(Some((input, cursor.words))),
+        Some(request) => request,
+    };
+    if extra.len() > usize::MAX - input.len() {
+        return ReplayStep::Reject;
+    }
+    input.extend_from_slice(&extra);
+    match scalar_replay(input, cursor.descriptor, label, cursor.fuel) {
+        Some(draw) => {
+            ReplayStep::Need(ScalarChain::Active(ChainCursor { plan, ..cursor }, draw), 0)
+        }
+        None => ReplayStep::Reject,
+    }
+}
+
+impl<P: DrawPlan> Collector<usize, Vec<u8>, Option<FoldValues>> for ScalarChain<'_, P> {
+    fn step(self) -> ReplayStep<Self, usize, Option<FoldValues>> {
+        match self {
+            Self::Start(cursor, input) => begin_chain(cursor, input),
+            Self::Active(mut cursor, draw) => match draw.step() {
+                ReplayStep::Need(pending, n) => ReplayStep::Need(Self::Active(cursor, pending), n),
+                ReplayStep::Done(Some(value)) => {
+                    cursor.words.push(value.words);
+                    begin_chain(cursor, value.input)
+                }
+                ReplayStep::Done(None) => ReplayStep::Done(None),
+                ReplayStep::Reject => ReplayStep::Reject,
+            },
+            Self::Invalid => ReplayStep::Reject,
+        }
+    }
+
+    fn resume(self, answer: Vec<u8>) -> Self {
+        match self {
+            Self::Active(cursor, draw) => Self::Active(cursor, draw.resume(answer)),
+            _ => Self::Invalid,
+        }
+    }
+}
+
+/// Frames supplied by the stage reader, in their registered wire format.
+pub enum StagePlan {
+    /// Row frame, cross frame, middle, suffix and row-fold count.
+    Gamma(Vec<u8>, Vec<u8>, Vec<u8>, Vec<u8>, usize),
+    /// Cross frame, middle, suffix and row-fold count.
+    Beta(Vec<u8>, Vec<u8>, Vec<u8>, usize),
+    /// Pending extra bytes, suffix and remaining row-fold count.
+    Rows(Vec<u8>, Vec<u8>, usize),
+    /// The second DEEP challenge remains.
+    Second,
+    /// All stage challenges have been collected.
+    Done,
+}
+
+impl DrawPlan for StagePlan {
+    fn next(self, _: &[Vec<u64>]) -> Option<(Self, Vec<u8>, Vec<u8>)> {
+        match self {
+            Self::Gamma(row, cross, middle, suffix, n) => Some((
+                Self::Beta(cross, middle, suffix, n),
+                row,
+                emit_block(Vec::new(), b"WHIR deferred batch gamma v1"),
+            )),
+            Self::Beta(cross, middle, suffix, n) => Some((
+                Self::Rows(middle, suffix, n),
+                cross,
+                emit_block(Vec::new(), b"LiftWHIR deferred stage beta v1"),
+            )),
+            Self::Rows(mut extra, suffix, n) => {
+                if n == 0 {
+                    extra.extend_from_slice(&suffix);
+                    Some((
+                        Self::Second,
+                        extra,
+                        emit_block(Vec::new(), b"LiftWHIR DEEP batch gamma"),
+                    ))
+                } else {
+                    Some((
+                        Self::Rows(Vec::new(), suffix, n - 1),
+                        extra,
+                        emit_block(Vec::new(), b"LiftWHIR multi-root row fold r"),
+                    ))
+                }
+            }
+            Self::Second => Some((
+                Self::Done,
+                Vec::new(),
+                emit_block(Vec::new(), b"LiftWHIR DEEP batch gamma round 2"),
+            )),
+            Self::Done => None,
+        }
+    }
+}

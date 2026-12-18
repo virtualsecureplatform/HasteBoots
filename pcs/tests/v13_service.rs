@@ -1135,3 +1135,93 @@ fn row_folds_share_transcript_and_budget() {
     assert!(row_folds(vec![], usize::MAX, 5).is_none());
     assert!(row_folds(vec![], 3, usize::MAX).is_none());
 }
+
+#[test]
+fn stage_chain_matches_individual_draws_and_suspends_on_short_fuel() {
+    use pcs::v13::body::Fields;
+    use pcs::v13::replay::{StagePlan, append, scalar_chain, scalar_replay};
+    fn record(bytes: &[u8]) -> Fields {
+        let mut fields = Fields::from_bytes(&[0; 5682]).unwrap();
+        let mut payload = vec![0; 256];
+        payload.extend(bytes);
+        append(&mut fields.prefix, &payload).unwrap();
+        fields
+    }
+    let run = |bytes: &[u8], count, budget| {
+        let plan = StagePlan::Gamma(vec![2, 3], vec![4], vec![5, 6], vec![7], count);
+        record(bytes).read_back(&[], budget, |_| scalar_chain(vec![1], 5, plan))
+    };
+    for count in [0, 1, 3] {
+        let mut input = vec![1];
+        let mut expected = Vec::new();
+        let mut payload = Vec::new();
+        let mut draws = vec![
+            (vec![2, 3], "WHIR deferred batch gamma v1"),
+            (vec![4], "LiftWHIR deferred stage beta v1"),
+        ];
+        for j in 0..count {
+            draws.push((
+                if j == 0 { vec![5, 6] } else { vec![] },
+                "LiftWHIR multi-root row fold r",
+            ));
+        }
+        draws.push((
+            if count == 0 { vec![5, 6, 7] } else { vec![7] },
+            "LiftWHIR DEEP batch gamma",
+        ));
+        draws.push((vec![], "LiftWHIR DEEP batch gamma round 2"));
+        for (i, (extra, label)) in draws.into_iter().enumerate() {
+            input.extend(extra);
+            let mut bytes = [255; 8].to_vec();
+            bytes.extend([i as u8; 32]);
+            bytes.extend([i as u8 + 10; 64]);
+            let draw = scalar_replay(input, label.as_bytes().to_vec(), 5).unwrap();
+            let (out, _) = record(&bytes).read_back(&[], 8, |_| draw);
+            let value = out.unwrap().1.unwrap();
+            input = value.input;
+            expected.push(value.words);
+            payload.extend(bytes);
+        }
+        let cost = 8 * (count as u64 + 4);
+        let (out, left) = run(&payload, count, cost + 1);
+        assert_eq!(left, 1);
+        assert_eq!(input.len(), 7 + 5418 + 1356 * count);
+        assert_eq!(out.unwrap().1.unwrap(), (input, expected));
+        assert!(run(&payload, count, cost - 1).0.is_none());
+        assert!(run(&payload[..payload.len() - 1], count, cost).0.is_none());
+        let mut suspended = payload[..104].to_vec();
+        suspended.extend([255; 40]);
+        let (out, left) = run(&suspended, count, 19);
+        assert!(out.unwrap().1.is_none());
+        assert_eq!(left, 5);
+    }
+}
+
+#[test]
+fn adaptive_draw_plan_uses_prior_coordinates() {
+    use pcs::v13::body::Fields;
+    use pcs::v13::replay::{DrawPlan, append, scalar_chain};
+    struct Plan;
+    impl DrawPlan for Plan {
+        fn next(self, words: &[Vec<u64>]) -> Option<(Self, Vec<u8>, Vec<u8>)> {
+            match words.len() {
+                0 => Some((self, vec![], vec![42])),
+                1 if words[0][0] != 0 => Some((self, words[0][0].to_le_bytes().to_vec(), vec![43])),
+                _ => None,
+            }
+        }
+    }
+    for bit in [0u8, 1] {
+        let mut fields = Fields::from_bytes(&[0; 5682]).unwrap();
+        let mut bytes = vec![0; 256 + 96 * (1 + usize::from(bit))];
+        bytes[256] = bit;
+        append(&mut fields.prefix, &bytes).unwrap();
+        let (out, left) = fields.read_back(&[], 14, |_| scalar_chain(vec![], 4, Plan));
+        let (post, rows) = out.unwrap().1.unwrap();
+        assert_eq!(rows.len(), 1 + usize::from(bit));
+        assert_eq!(left, if bit == 0 { 7 } else { 0 });
+        if bit == 1 {
+            assert_eq!(&post[1298..1306], &1u64.to_le_bytes());
+        }
+    }
+}
