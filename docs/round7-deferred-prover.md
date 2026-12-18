@@ -13383,6 +13383,79 @@ Here R counts distinct catalog positions independently of the number of calls. N
 covers an unbounded stream of newly registered ciphertext pairs or
 unrestricted fresh prover choices at each step.
 
+#### Dynamic registration, decoder switching and shared work
+
+`WhirDynamicLifetime.security` proves a joint guarantee for a **salted
+registration extension** of the Lean v13 protocol. Fix one trusted public
+key, one context, a finite number of initially empty slots and a work
+limit Lᵢ for each slot. Let **W ≥ ∑ᵢ (Lᵢ + 3)**. For every adaptive
+strategy the probability of either failure below during the paid prefix
+is at most **W / 2¹²⁸**.
+
+* A registered verifier accepts a request whose claim violates the
+  selected key and input pair, the PBS result equation or canonicality.
+* For a newly registered job, the native honest sender fails to produce
+  a matching request accepted by that decoder on its persistent tape.
+  The honest selector must use at most 2⁴⁶ online commands. This includes
+  any history the selector itself replays.
+
+For example, a total reservation of 2⁴⁸ gives a lifetime error bound of
+2⁻⁸⁰. The 128 bits describe the work-normalized bound. A fixed lifetime
+error of 2⁻¹²⁸ at this workload would be a stronger guarantee.
+
+**Protocol and history.** A registration chooses the ciphertext pair,
+memories, masking parameters and honest selection policy from the history
+so far. The server reveals a uniform 256-bit salt and the public source
+commitments. A policy can use both values and run an adaptive online
+program to choose the roots, cursor and mask. The key and its two arrays
+of key roots stay fixed (`WhirDynamicLocal.reuse`). Slots are write-once.
+The strategy can revisit any occupied slot, submit a new request and
+branch on the actual Boolean answer. Duplicate registrations and
+submissions to empty slots return an invalid response. An explicit
+key-and-pair check rejects mismatched claims before verification.
+`WhirDynamicBinding.honest` proves that the native sender satisfies it.
+
+The same registered honest choice can be reused after any number of
+switches because its sender and verifier read the same tape each time.
+A fresh honest policy can be selected by registering another slot, even
+for the same pair. This guarantee does not quantify over arbitrary new
+honest policies chosen after seeing that slot's online history. Honest
+delivery is a property checked at registration. The game returns the
+public registration and verification answers to the strategy and does
+not give it a free honest-proof oracle.
+
+**Domain separation.** Each public oracle input starts with a fixed-width
+slot encoding, 32 salt bytes and the setup or online byte. The encodings
+are injective. `WhirDynamicSecurity.shared` proves the product law of the
+views of one ideal byte oracle. Strategies can query any slot and salt,
+including before registration. For a fixed slot, the proof holds the
+other histories fixed and simulates all switches. Before activation the
+strategy can test at most Lᵢ candidate salts on its paid prefix. The
+chance of touching the selected salt early is at most Lᵢ / 2²⁵⁶.
+Otherwise, varying its tape cannot change the prior choice of job.
+The proof integrates over that tape and counts early hits as failures
+in the upper bound. It never assumes that returning to a decoder resets
+the oracle or erases previous verification outcomes.
+
+**Accounting.** Every action costs one unit plus the oracle commands of
+the query program or public verifier. Each slot keeps its spent work
+across switches. Setup preprocessing and honest generation are outside
+this adversarial ledger. The three extra units per slot cover the
+single-decoder setup allowance, honest delivery and premature salt
+queries. The guarantee stops before the first command exceeding its
+slot's remaining limit. `WhirDynamicTrace.total` proves that adding a
+charge increases the sum by exactly the cost of the command.
+`WhirDynamicSecurity.pooled` separately permits an arbitrary distribution
+of W units across n slots and gives **n(W + 3) / 2¹²⁸**. The tighter
+reservation bound requires the limits to be fixed before the game.
+
+These results require independent server salt coins and the ideal
+random oracle. The proof is conditional on the trusted key and context.
+The salted framing, registration state and pair check are Lean protocol
+changes. Their implementation and correspondence to the Rust verifier
+are separate obligations. The claims concern PBS verification soundness
+and honest delivery, without a claim about FHE confidentiality.
+
 #### Fixed-budget error estimates
 
 For a **fixed-budget error of 2⁻¹²⁸**, the following estimates apply.
