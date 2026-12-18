@@ -1860,3 +1860,76 @@ pub fn live_scalar<S, D: LiveXof<S>>(
     let post = gold_finish(pending, label, 8 * used, &digest);
     Some((post, words, used))
 }
+
+/// Draw the equality point after absorbing the initial gate claim.
+fn gate_point<S, D: LiveXof<S>>(
+    domain: &D,
+    mut input: Vec<u8>,
+    descriptor: &[u8; 1158],
+    fuel: usize,
+) -> Option<(Vec<u8>, [[u64; 4]; 11], usize)> {
+    let mut point = [[0; 4]; 11];
+    let mut trials = 0usize;
+    let mut i = 0;
+    while i < 11 {
+        let Some((post, x, used)) = live_scalar(
+            domain,
+            input,
+            descriptor,
+            b"AuxZkBatch gate zerocheck r",
+            fuel,
+        ) else {
+            return None;
+        };
+        if used > usize::MAX - trials {
+            return None;
+        }
+        trials += used;
+        point[i] = x;
+        input = post;
+        i += 1;
+    }
+    Some((input, point, trials))
+}
+
+pub struct GateSeeds {
+    pub input: Vec<u8>,
+    pub point: [[u64; 4]; 11],
+    pub rho: [u64; 4],
+    pub trials: usize,
+}
+
+/// Commit to y before sampling the equality point and masking scalar.
+pub fn gate_seeds<S, D: LiveXof<S>>(
+    domain: &D,
+    mut input: Vec<u8>,
+    descriptor: &[u8; 1158],
+    fuel: usize,
+    y: &[u64; 4],
+) -> Option<GateSeeds> {
+    input.extend_from_slice(&gate_y_frame(y));
+    let Some((input, point, trials)) = gate_point(domain, input, descriptor, fuel) else {
+        return None;
+    };
+    let Some((input, rho, used)) = live_scalar(
+        domain,
+        input,
+        descriptor,
+        b"AuxZkBatch gate zerocheck rho",
+        fuel,
+    ) else {
+        return None;
+    };
+    if used > usize::MAX - trials {
+        return None;
+    }
+    if (rho[0] | rho[1] | rho[2] | rho[3]) == 0 {
+        return None;
+    }
+    Some(GateSeeds {
+        input,
+        point,
+        rho,
+        trials: trials + used,
+    })
+}

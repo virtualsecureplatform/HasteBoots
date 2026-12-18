@@ -14,8 +14,6 @@ use sha3::{
 /// Exact transcript growth for a completed segment, including receipts.
 pub const SEGMENT_BYTES: usize = 33086;
 
-const R: &[u8] = b"AuxZkBatch gate zerocheck r";
-const RHO: &[u8] = b"AuxZkBatch gate zerocheck rho";
 const Z: &[u8] = b"AuxZkBatch gate sc z";
 
 /// A successful gate segment, including the transcript for the next phase.
@@ -125,21 +123,19 @@ pub fn prove(
         lin,
     } = circuit;
     let y = fold::gate_claim(aux, gates, equations, lin, row)?;
+    let domain = Domain::Online(slot, salt).shake();
+    let kernel::GateSeeds {
+        input,
+        point: r,
+        rho,
+        trials,
+    } = kernel::gate_seeds(&domain, pre, include_bytes!("scalar.bin"), fuel, &y)?;
     let mut draws = Draws {
-        domain: Domain::Online(slot, salt).shake(),
-        input: pre,
+        domain,
+        input,
         fuel,
-        trials: 0,
+        trials,
     };
-    draws.input.extend_from_slice(&kernel::gate_y_frame(&y));
-    let mut r = [[0; 4]; 11];
-    for x in &mut r {
-        *x = draws.scalar(R)?;
-    }
-    let rho = draws.scalar(RHO)?;
-    if rho == [0; 4] {
-        return None;
-    }
     let mut claim = fold::gate_initial(aux, gm, rho)?;
     let mut weights = [[0; 4]; 2048];
     fold::gate_weights(&r, &mut weights);
@@ -341,6 +337,67 @@ mod tests {
                     &56u128.to_le_bytes()
                 );
                 assert!(post.ends_with(&[19; 64]));
+            }
+        }
+    }
+
+    #[test]
+    fn gate_seeds_stop_at_the_first_failed_draw_or_zero_mask() {
+        use std::cell::Cell as Counter;
+        struct Tape {
+            opened: Counter<usize>,
+            finished: Counter<usize>,
+            fail: usize,
+            mask: Cell,
+        }
+        impl kernel::LiveXof<usize> for Tape {
+            fn open(&self, _: &[u8], _: &[u8; 34]) -> usize {
+                self.opened.set(self.opened.get() + 1);
+                0
+            }
+            fn trial(&self, state: &mut usize) -> [u8; 8] {
+                let draw = self.opened.get();
+                let word = if draw == self.fail {
+                    u64::MAX
+                } else if draw == 12 {
+                    self.mask[*state]
+                } else {
+                    draw as u64
+                };
+                *state += 1;
+                word.to_le_bytes()
+            }
+            fn absorb(&self, _: &mut usize, _: &[u8; 8]) {}
+            fn digest(&self, _: usize) -> [u8; 64] {
+                self.finished.set(self.finished.get() + 1);
+                [0; 64]
+            }
+        }
+        let run = |fail, mask| {
+            let tape = Tape {
+                opened: Counter::new(0),
+                finished: Counter::new(0),
+                fail,
+                mask,
+            };
+            let out = kernel::gate_seeds(&tape, vec![], include_bytes!("scalar.bin"), 4, &[9; 4]);
+            assert_eq!(tape.opened.get(), fail.min(12));
+            assert_eq!(tape.finished.get(), (fail - 1).min(12));
+            out
+        };
+        for fail in 1..=12 {
+            assert!(run(fail, [1; 4]).is_none());
+        }
+        assert!(run(13, [0; 4]).is_none());
+        for j in 0..4 {
+            let mut mask = [0; 4];
+            mask[j] = 1;
+            let seeds = run(13, mask).unwrap();
+            assert_eq!(seeds.rho, mask);
+            assert_eq!(seeds.trials, 48);
+            assert_eq!(seeds.input.len(), 16278);
+            for (i, x) in seeds.point.iter().enumerate() {
+                assert_eq!(*x, [i as u64 + 1; 4]);
             }
         }
     }

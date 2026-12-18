@@ -14672,8 +14672,31 @@ their input bytes and positions. `oracleScalar` instantiates the proof
 directly for any Lean byte oracle. Rust instantiates the four operations
 with SHAKE256. Tests compare the resulting transcript with the request
 and replay machines and force rejections at the modulus boundary. The
-SHAKE adapter, scheduling across draws, supplied transcript prefix and
-circuit, and subsequent opening phases remain outside this theorem.
+SHAKE adapter remains outside the scalar theorem.
+
+#### Equality point and nonzero masking scalar
+
+The extracted `kernel::gate_seeds` appends the 74-byte y frame and runs
+eleven equality draws followed by the masking draw. Each draw starts
+from the previous receipt. Exhaustion ends this sequence immediately.
+The mask is rejected exactly when all four canonical words are zero.
+A zero mask has already incurred the full cost of its receipt.
+
+`gateSeedsExact` preserves the result and log for any continuation after
+this prefix. `gateSeedPrefix` connects the balanced row and initial claim
+to `WhirHonestGate.generate`. On success the Lean continuation starts
+with the same point, mask and transcript as the Rust cubic rounds. For
+T attempted words the prefix adds 16,278 bytes to the transcript and
+uses T + 36 oracle commands with 8T + 768 output bytes. Failure preserves
+the log up to and including the stopping draw. With per-scalar fuel F,
+both paths use at most 12(F + 3) commands and 12(8F + 64) output bytes.
+
+The proof requires room for the transcript, a receipt input of 34 + 8F
+bytes and a trial counter of up to 12F, all within `usize`. Rust checks
+trial addition and returns failure on overflow. The theorem covers
+registered circuit data and completed auxiliary memory. Constructing
+those inputs and composing the eleven cubic draws with later openings
+still require correspondence proofs.
 
 #### Terminal gate openings
 
