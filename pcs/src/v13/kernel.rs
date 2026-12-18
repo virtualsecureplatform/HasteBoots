@@ -975,3 +975,94 @@ impl PhaseMachine for GoldReads {
         self
     }
 }
+
+/// Append the field start frame to the prepared transcript.
+fn gold_pending(mut input: Vec<u8>, label: &[u8], count: usize) -> Vec<u8> {
+    input = emit_block(input, &[4]);
+    input = emit_block(input, &(label.len() as u64).to_le_bytes());
+    input.extend_from_slice(label);
+    input = emit_block(input, &24u64.to_le_bytes());
+    input = emit_block(input, &18446744069414584321u128.to_le_bytes());
+    emit_block(input, &(count as u64).to_le_bytes())
+}
+
+/// Oracle commands for a Goldilocks field vector, including its receipt.
+/// A suspended request ends without issuing the receipt query.
+pub enum GoldRequest {
+    /// Start the reader for the framed request.
+    Begin(GoldReads, Vec<u8>),
+    /// Accumulate the raw trials in the receipt message.
+    Collect(GoldReads, Vec<u8>),
+    /// Read the digest after starting the receipt reader.
+    Digest(Vec<u8>),
+    /// The receipt has been read.
+    Done,
+}
+
+impl GoldRequest {
+    /// Count is in base-field words. The caller supplies the prepared transcript.
+    pub fn new(input: Vec<u8>, label: &[u8], count: usize, fuel: usize) -> Option<Self> {
+        if label.len() > usize::MAX - 41 || input.len() > usize::MAX - 41 - label.len() {
+            return None;
+        }
+        if fuel > (usize::MAX - 34) / 8 {
+            return None;
+        }
+        let pending = gold_pending(input, label, count);
+        let receipt = emit_block(Vec::new(), b"HasteBoots consumed field bytes v1");
+        let reads = GoldReads {
+            message: pending,
+            offset: 0,
+            remaining: count,
+            fuel,
+        };
+        Some(Self::Begin(reads, receipt))
+    }
+}
+
+impl PhaseMachine for GoldRequest {
+    fn next(self) -> Option<(Self, PhaseQuery)> {
+        match self {
+            Self::Begin(reads, receipt) => {
+                let start = PhaseQuery::Start(reads.message.clone());
+                Some((Self::Begin(reads, receipt), start))
+            }
+            Self::Collect(reads, receipt) => {
+                if reads.remaining == 0 {
+                    let start = PhaseQuery::Start(receipt.clone());
+                    return Some((Self::Digest(receipt), start));
+                }
+                match reads.next() {
+                    Some((pending, query)) => Some((Self::Collect(pending, receipt), query)),
+                    None => None,
+                }
+            }
+            Self::Digest(receipt) => Some((Self::Done, PhaseQuery::Read(receipt, 0, 64))),
+            Self::Done => None,
+        }
+    }
+
+    fn resume(self, answer: &[u8]) -> Self {
+        match self {
+            Self::Begin(reads, receipt) => Self::Collect(reads, receipt),
+            Self::Collect(reads, mut receipt) => {
+                receipt.extend_from_slice(answer);
+                Self::Collect(reads.resume(answer), receipt)
+            }
+            state => state,
+        }
+    }
+}
+
+/// The scalar challenge has one extension element with four base-field words.
+pub fn gold_scalar(
+    input: Vec<u8>,
+    descriptor: &[u8; 1158],
+    label: &[u8],
+    fuel: usize,
+) -> Option<GoldRequest> {
+    if input.len() > usize::MAX - 1158 {
+        return None;
+    }
+    GoldRequest::new(emit_block(input, descriptor), label, 4, fuel)
+}

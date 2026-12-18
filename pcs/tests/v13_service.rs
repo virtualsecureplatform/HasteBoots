@@ -940,3 +940,110 @@ fn collection_debits_rejected_goldilocks_candidates() {
     assert_eq!(run(&[], 2, 0, 4).0.unwrap().len(), 0);
     assert_eq!(run(&[], 0, 3, 4).0.unwrap().len(), 0);
 }
+
+#[test]
+fn field_request_binds_every_trial_and_only_finishes_when_complete() {
+    use pcs::v13::body::Fields;
+    use pcs::v13::native::Query;
+    use pcs::v13::replay::{Entry, GoldRequest, Monitor, append};
+    const Q: u64 = 18446744069414584321;
+    let label = b"x\0y";
+    let run = |payload: &[u8], count, fuel, budget| {
+        let mut fields = Fields::from_bytes(&[0; 5682]).unwrap();
+        let mut record = vec![0; 256];
+        record.extend_from_slice(payload);
+        append(&mut fields.prefix, &record).unwrap();
+        let request = GoldRequest::new(vec![77, 99], label, count, fuel).unwrap();
+        let (out, left) = fields.read_back(&[], budget, |_| {
+            Monitor::Ready(request, Vec::<Entry>::new())
+        });
+        (out.map(|(_, log)| log), left)
+    };
+    let mut pending = vec![77, 99, 4];
+    pending.extend(3u64.to_le_bytes());
+    pending.extend(label);
+    pending.extend(24u64.to_le_bytes());
+    pending.extend(u128::from(Q).to_le_bytes());
+    pending.extend(2u64.to_le_bytes());
+    let mut bytes = Vec::new();
+    for x in [Q, 42, u64::MAX, 0] {
+        bytes.extend(x.to_le_bytes());
+    }
+    let mut receipt = b"HasteBoots consumed field bytes v1".to_vec();
+    receipt.extend(&bytes);
+    let (suspended, left) = run(&bytes[..24], 2, 3, 7);
+    assert_eq!(left, 3);
+    assert_eq!(suspended.unwrap().len(), 4);
+    assert!(run(&bytes, 2, 4, 7).0.is_none());
+    bytes.extend([23; 64]);
+    let (out, left) = run(&bytes, 2, 4, 9);
+    assert_eq!(left, 2);
+    let log = out.unwrap();
+    assert_eq!(log.len(), 7);
+    assert!(matches!(&log[0].0, Query::Start(x) if *x == pending));
+    for i in 0..4 {
+        assert!(matches!(&log[i+1].0, Query::Read(x, off, 8) if *x == pending && *off == i*8));
+    }
+    assert!(matches!(&log[5].0, Query::Start(x) if *x == receipt));
+    assert!(matches!(&log[6].0, Query::Read(x, 0, 64) if *x == receipt));
+    assert_eq!(log[6].1, [23; 64]);
+    assert!(run(&bytes, 2, 4, 6).0.is_none());
+    assert!(run(&bytes, 2, 3, 7).0.is_none());
+    assert_eq!(run(&[0; 64], 0, 0, 3).0.unwrap().len(), 3);
+    assert_eq!(run(&[], 1, 0, 1).0.unwrap().len(), 1);
+    assert!(GoldRequest::new(vec![], &[], 1, usize::MAX).is_none());
+}
+
+#[test]
+fn registered_scalar_uses_four_words_and_the_binomial_basis() {
+    use pcs::v13::body::Fields;
+    use pcs::v13::native::Query;
+    use pcs::v13::replay::{Entry, Monitor, append, scalar_request};
+    fn frame(out: &mut Vec<u8>, kind: u8, label: &[u8], payload: &[u8]) {
+        out.push(kind);
+        for item in [label, payload] {
+            out.extend((item.len() as u64).to_le_bytes());
+            out.extend(item);
+        }
+    }
+    let mut basis = 4u64.to_le_bytes().to_vec();
+    for i in 0..4 {
+        for j in 0..4 {
+            for k in 0..4 {
+                let coefficient: u128 = match (i + j == k, i + j == k + 4) {
+                    (true, _) => 1,
+                    (_, true) => 7,
+                    _ => 0,
+                };
+                basis.extend(coefficient.to_le_bytes());
+            }
+        }
+    }
+    let mut expected = vec![17, 18];
+    frame(&mut expected, 1, b"typed request kind", b"scalar");
+    frame(
+        &mut expected,
+        1,
+        b"field challenge kind",
+        b"extension vector",
+    );
+    frame(&mut expected, 1, b"extension basis", &basis);
+    let mut request = 18446744069414584321u128.to_le_bytes().to_vec();
+    request.extend(4u64.to_le_bytes());
+    frame(&mut expected, 4, b"alpha", &request);
+
+    let mut fields = Fields::from_bytes(&[0; 5682]).unwrap();
+    let mut payload = vec![0; 256];
+    payload.extend([255; 8]);
+    payload.extend([0; 32]);
+    payload.extend([1; 64]);
+    append(&mut fields.prefix, &payload).unwrap();
+    let machine = scalar_request(vec![17, 18], b"alpha", 5).unwrap();
+    let (out, left) = fields.read_back(&[], 8, |_| Monitor::Ready(machine, Vec::<Entry>::new()));
+    let (_, log) = out.unwrap();
+    assert_eq!(left, 0);
+    assert_eq!(log.len(), 8);
+    assert!(matches!(&log[0].0, Query::Start(msg) if msg == &expected));
+    assert!(matches!(&log[5].0, Query::Read(msg, 32, 8) if msg == &expected));
+    assert!(matches!(&log[7].0, Query::Read(msg, 0, 64) if msg.ends_with(&payload[256..296])));
+}

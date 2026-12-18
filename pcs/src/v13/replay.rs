@@ -40,7 +40,7 @@ pub fn read(bytes: &[u8]) -> Option<impl Iterator<Item = &[u8]> + Clone> {
 use super::body::{Fields, Hash};
 use super::kernel::{AnswerBuffer, replay_payload};
 pub use super::kernel::{Collector, Phases, ReplayStep, Sampler, replay_limit};
-pub use super::kernel::{GoldReads, gold_word};
+pub use super::kernel::{GoldReads, GoldRequest, gold_word};
 
 struct FallibleBuffer;
 
@@ -78,6 +78,12 @@ impl PhaseLog for Vec<Entry> {
         self.try_reserve(1).ok()?;
         Some(super::kernel::push_log(self, query, answer))
     }
+}
+
+/// Record the registered scalar challenge from an unprepared transcript.
+/// The receipt is present only after four words have been accepted.
+pub fn scalar_request(input: Vec<u8>, label: &[u8], fuel: usize) -> Option<GoldRequest> {
+    super::kernel::gold_scalar(input, include_bytes!("scalar.bin"), label, fuel)
 }
 
 #[cfg(test)]
