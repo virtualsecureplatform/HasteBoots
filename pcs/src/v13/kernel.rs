@@ -121,3 +121,103 @@ pub fn dispatch<P, D, Q, B: Backend<P, D, Q>>(
         None => None,
     }
 }
+
+/// A source tree behind a group of public commitments.
+pub enum Tree {
+    /// Reusable blind rotation key.
+    Blind,
+    /// Reusable switching key.
+    Switch,
+    /// Registered witnesses.
+    Witness,
+    /// Registered selector flags.
+    Flags,
+    /// Registered key switching coefficients.
+    Coefficients,
+    /// Registered radix borrows.
+    Borrows,
+}
+
+/// Position in a published key or registration packet.
+pub enum Section {
+    /// Sixteen key roots.
+    Blind,
+    /// Thirteen key roots.
+    Switch,
+    /// Eighteen blind rotation roots.
+    Rotation,
+    /// Twenty-five switching roots.
+    Switching,
+    /// Twenty-three roots used by the honest plan.
+    Plan,
+}
+
+/// Exact group binding fields, with fixed-width little-endian suffixes.
+pub enum Binding {
+    /// LiftWHIR group descriptor.
+    Lift(Tree, [u8; 8], [u8; 39], [u8; 4], [u8; 4]),
+    /// Plain WHIR group descriptor.
+    Plain(Tree, [u8; 8], [u8; 35], [u8; 4], [u8; 4]),
+}
+
+fn lift_group(tree: Tree, slot: u32, count: u32) -> Binding {
+    Binding::Lift(
+        tree,
+        39u64.to_le_bytes(),
+        *b"HasteBoots LiftWHIR group bound root v2",
+        slot.to_le_bytes(),
+        count.to_le_bytes(),
+    )
+}
+
+fn plain_group(tree: Tree, slot: u32, count: u32) -> Binding {
+    Binding::Plain(
+        tree,
+        35u64.to_le_bytes(),
+        *b"HasteBoots WHIR group bound root v1",
+        slot.to_le_bytes(),
+        count.to_le_bytes(),
+    )
+}
+
+/// Select the tree and the complete descriptor of a public digest.
+pub fn binding(section: Section, index: u32) -> Option<Binding> {
+    match section {
+        Section::Blind if index < 16 => Some(lift_group(Tree::Blind, index, 16)),
+        Section::Switch if index < 13 => Some(plain_group(Tree::Switch, index, 13)),
+        Section::Rotation if index < 16 => Some(lift_group(Tree::Witness, index, 23)),
+        Section::Rotation if index < 18 => Some(lift_group(Tree::Flags, index - 16, 2)),
+        Section::Switching if index < 13 => Some(plain_group(Tree::Coefficients, index, 15)),
+        Section::Switching if index < 25 => Some(plain_group(Tree::Borrows, index - 13, 12)),
+        Section::Plan if index < 23 => Some(lift_group(Tree::Witness, index, 23)),
+        _ => None,
+    }
+}
+
+/// Two ciphertexts in left, right order. Each contains 728 mask
+/// coefficients followed by the body, all canonical Goldilocks words.
+pub type Inputs = [u64; 1458];
+
+/// Reject noncanonical physical words before entering the registry.
+pub fn canonical(pair: &Inputs) -> bool {
+    let mut i = 0;
+    while i < 1458 {
+        if pair[i] >= 18446744069414584321 {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+/// Compare both masks and bodies. All inputs are public.
+pub fn same_inputs(left: &Inputs, right: &Inputs) -> bool {
+    let mut i = 0;
+    while i < 1458 {
+        if left[i] != right[i] {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}

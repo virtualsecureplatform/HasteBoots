@@ -115,3 +115,139 @@ fn admission() {
     assert!(svc.execute(0, Command::Register(0)).is_none());
     assert_eq!(svc.remaining(), 1);
 }
+
+use pcs::utils::hash::Digest512;
+use pcs::v13::native::{
+    Contexts, Packet as Public, Pair, Registered, SessionRoots, Submission, Tables,
+};
+
+struct InputsOnly;
+
+impl Tables<u8> for InputsOnly {
+    fn roots(&self, setup: &Shake256, _: &Pair) -> SessionRoots {
+        SessionRoots {
+            witness: Digest512(digest(setup.clone(), b"witness")),
+            flags: Digest512(digest(setup.clone(), b"flags")),
+            coefficients: Digest512(digest(setup.clone(), b"coef")),
+            borrows: Digest512(digest(setup.clone(), b"borrow")),
+        }
+    }
+
+    fn verify(&self, _: &Shake256, p: &Pair, _: &Public, payload: &u8) -> bool {
+        assert_eq!(p.words()[1457], 17);
+        assert_eq!(*payload, 1);
+        true
+    }
+}
+
+fn bound(
+    h: Shake256,
+    lift: bool,
+    ctx: Digest512,
+    tree: Digest512,
+    index: u32,
+    count: u32,
+) -> Digest512 {
+    let tag: &[u8] = if lift {
+        b"HasteBoots LiftWHIR group bound root v2"
+    } else {
+        b"HasteBoots WHIR group bound root v1"
+    };
+    let bytes = bincode::serde::encode_to_vec(
+        (tag, ctx, tree, index, count),
+        bincode::config::standard().with_fixed_int_encoding(),
+    )
+    .unwrap();
+    Digest512(digest(h, &bytes))
+}
+
+#[test]
+fn registered_groups_and_canonical_inputs() {
+    let mut words = [0; 1458];
+    for i in [0, 727, 728, 729, 1456, 1457] {
+        words[i] = 18_446_744_069_414_584_321;
+        assert!(Pair::new(words).is_none());
+        words[i] -= 1;
+        assert!(Pair::new(words).is_some());
+        words[i] = 0;
+    }
+    words[1457] = 17;
+    let pair = Pair::new(words).unwrap();
+    let setup = Contexts {
+        lift: Digest512([3; 64]),
+        plain: Digest512([4; 64]),
+    };
+    let blind = Digest512([1; 64]);
+    let switch = Digest512([2; 64]);
+    let server = Registered::new(InputsOnly, setup, blind, switch);
+    let mut svc = Service::new(server, StdRng::seed_from_u64(99), 1, 2 + VERIFY * 7);
+    let Some(Response::Issued(s, packet)) = svc.execute(0, Command::Register(pair.clone())) else {
+        panic!()
+    };
+    let h = Domain::Setup(0, s).shake();
+    let r = InputsOnly.roots(&h, &pair);
+    for i in 0..16 {
+        assert_eq!(
+            packet.blind[i],
+            bound(Domain::Key.shake(), true, setup.lift, blind, i as u32, 16)
+        );
+    }
+    for i in 0..13 {
+        assert_eq!(
+            packet.switch[i],
+            bound(
+                Domain::Key.shake(),
+                false,
+                setup.plain,
+                switch,
+                i as u32,
+                13
+            )
+        );
+    }
+    for i in 0..23 {
+        assert_eq!(
+            packet.plan[i],
+            bound(h.clone(), true, setup.lift, r.witness, i as u32, 23)
+        );
+    }
+    assert_eq!(packet.rotation[..16], packet.plan[..16]);
+    for i in 16..18 {
+        assert_eq!(
+            packet.rotation[i],
+            bound(h.clone(), true, setup.lift, r.flags, i as u32 - 16, 2)
+        );
+    }
+    for i in 0..25 {
+        let (root, slot, count) = if i < 13 {
+            (r.coefficients, i, 15)
+        } else {
+            (r.borrows, i - 13, 12)
+        };
+        assert_eq!(
+            packet.switching[i],
+            bound(h.clone(), false, setup.plain, root, slot as u32, count)
+        );
+    }
+    for i in [0, 727, 728, 729, 1456, 1457] {
+        let mut bad = words;
+        bad[i] ^= 1;
+        let q = Submission {
+            inputs: Pair::new(bad).unwrap(),
+            payload: 0,
+        };
+        assert!(matches!(
+            svc.execute(0, Command::Submit(q)),
+            Some(Response::Decision(false))
+        ));
+    }
+    let q = Submission {
+        inputs: pair,
+        payload: 1,
+    };
+    assert!(matches!(
+        svc.execute(0, Command::Submit(q)),
+        Some(Response::Decision(true))
+    ));
+    assert_eq!(svc.remaining(), 0);
+}

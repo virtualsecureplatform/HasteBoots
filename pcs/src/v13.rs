@@ -7,6 +7,7 @@
 //! arbitrary backend does not give it the security properties of the model.
 
 mod kernel;
+pub mod native;
 pub use kernel::{Backend, Command, Domain, Reply, Salt};
 use rand::CryptoRng;
 use sha3::Shake256;
