@@ -66,6 +66,57 @@ mod tests {
     use rand::{SeedableRng, rngs::StdRng};
 
     #[test]
+    fn gate_claim_uses_last_mask_and_increasing_challenge_powers() {
+        use super::super::fold::{Gate, GateExpr, gate_claim};
+        const Q: u64 = 0xffff_ffff_0000_0001;
+        let mut aux: Box<Auxiliary> = vec![0; 32768].into_boxed_slice().try_into().unwrap();
+        aux[4..8].copy_from_slice(&[11, 12, 13, 14]);
+        aux[32264..32268].copy_from_slice(&[23, 0, 1, 7]);
+        let mut out = aux.clone();
+        let literal = |x| GateExpr {
+            constant: [x, 0, 0, 0],
+            terms: vec![],
+        };
+        let gates = [
+            Gate {
+                a: literal(2),
+                b: literal(3),
+                offset: 0,
+            },
+            Gate {
+                a: literal(5),
+                b: literal(7),
+                offset: 4,
+            },
+        ];
+        let eq = |indices: &[usize]| GateExpr {
+            constant: [0; 4],
+            terms: indices.iter().map(|&i| (i, [1, 0, 0, 0])).collect(),
+        };
+        let lin = [0, 0, 0, 1];
+        // The constant is pad(4) - blind. The other terms are
+        // (6 + 46) X^3 + 12 X^6, with X^4 = 7.
+        let equations = [eq(&[0, 4]), eq(&[5])];
+        assert_eq!(
+            gate_claim(&aux, &gates, &equations, lin, &mut out),
+            Some([Q - 12, 12, 96, 59])
+        );
+        assert_eq!(out[..8], [6, 0, 0, 0, 46, 12, 13, 14]);
+        assert_eq!(out[32276..32280], [Q - 58, 0, Q - 1, Q - 7]);
+        for (rows, challenge) in [(&equations[..], [0; 4]), (&[][..], lin)] {
+            assert_eq!(
+                gate_claim(&aux, &gates, rows, challenge, &mut out),
+                Some([Q - 12, 12, 12, 7])
+            );
+        }
+        assert_eq!(gate_claim(&aux, &[], &equations, lin, &mut out), None);
+        assert_eq!(
+            gate_claim(&aux, &gates, &[eq(&[usize::MAX])], lin, &mut out),
+            None
+        );
+    }
+
+    #[test]
     fn raw_gate_products_match_schoolbook() {
         use super::super::fold::{Cell, Gate, GateExpr, raw_gates};
         const Q: u128 = 0xffff_ffff_0000_0001;

@@ -410,6 +410,57 @@ pub fn balance_gate(aux: &Auxiliary, gate: &mut Auxiliary, mask: usize, last_gat
     true
 }
 
+/// Evaluate and balance a registered gate row. Derive both correction
+/// addresses from the same circuit used for the products. Discard the
+/// scratch row on failure.
+pub fn gate_row(aux: &Auxiliary, gates: &[Gate], out: &mut Auxiliary) -> bool {
+    if !raw_gates(aux, gates, out) {
+        return false;
+    }
+    let last = gates.len() - 1;
+    balance_gate(aux, out, gates[last].offset, last)
+}
+
+fn gate_ledger(row: &Auxiliary, equations: &[GateExpr], lin: Cell) -> Option<Cell> {
+    let mut acc = [0; 4];
+    let mut i = equations.len();
+    while i > 0 {
+        i -= 1;
+        let Some(value) = gate_affine(row, &equations[i]) else {
+            return None;
+        };
+        acc = super::veil::gate_product(lin, acc, value);
+    }
+    Some(acc)
+}
+
+/// Construct the balanced row and the first gate batch claim. Supply the
+/// gate terms of each ledger equation in circuit order with zero constant.
+/// The linear challenge is independent of later sumcheck challenges.
+/// Discard the scratch row if the function returns None.
+pub fn gate_claim(
+    aux: &Auxiliary,
+    gates: &[Gate],
+    equations: &[GateExpr],
+    lin: Cell,
+    out: &mut Auxiliary,
+) -> Option<Cell> {
+    if !gate_row(aux, gates, out) {
+        return None;
+    }
+    let Some(acc) = gate_ledger(out, equations, lin) else {
+        return None;
+    };
+    let base = 4 * (gates.len() - 1);
+    let pad = [
+        lookup_limb(out, base, 32276, 0),
+        lookup_limb(out, base, 32276, 1),
+        lookup_limb(out, base, 32276, 2),
+        lookup_limb(out, base, 32276, 3),
+    ];
+    Some(super::veil::gate_product(lin, acc, pad))
+}
+
 /// Construct Body::cross in row order, skipping each diagonal. The fourth
 /// base row must already include the correction at the gate blind slot.
 #[allow(clippy::too_many_arguments)]

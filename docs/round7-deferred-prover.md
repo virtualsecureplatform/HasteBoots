@@ -14548,6 +14548,38 @@ calculation gives field values. `registeredDiagonals` proves they equal
 the decoded precommitted multiplicity words under the existing row
 validity and separation conditions.
 
+#### First gate batch claim
+
+Use `fold::gate_claim(aux, gates, equations, lin, out)` to produce both
+the canonical claim `y` and the balanced row used in `matrix_cross`.
+The inputs are the completed auxiliary memory, the registered gates,
+the gate terms of each equation and the quartic linear challenge.
+Encode each equation as a `GateExpr` with zero constant and preserve
+circuit order. Discard the scratch row on `None`. For the balanced row
+alone, use `fold::gate_row`. Both entry points take the mask offset and
+last index from the gate list. They run the raw and correction steps
+below internally. Do not repeat those steps after calling either one.
+
+For N equations, write Eᵢ for the gate terms of equation i evaluated on
+the balanced row. The claim is the sum of the gate blind pad, the last
+gate pad and ∑ᵢ linⁱ⁺¹ Eᵢ for i from 0 through N − 1. Rust evaluates
+the equations in reverse with Horner's rule. The final multiply-add
+shifts the powers by one and adds the two pads. No later sumcheck
+challenge is needed. An empty equation list or zero challenge yields
+just the pad sum.
+
+`gateRowExact` covers deriving the final addresses from the same list
+used to compute the products. `gateLedgerExact` counts N Horner updates
+and the sum of the equation term counts in the nested affine loops.
+Beyond row construction, T equation terms cost 4T base field
+multiply-adds. The claim also takes N + 1 quartic multiply-adds and
+four calls to `lookup_limb` for the pad sum. These are source operation
+counts. `gateBatchClaim` matches the encoded field of the honest batch,
+and `capturedCross` uses that same balanced row and matches the wire's
+`gates.y`. The Lean encodings require equation and term counts to fit
+`usize`. The caller must still supply the registered circuit data and
+derive the linear challenge from the transcript.
+
 #### Raw gate products
 
 Call `fold::raw_gates(aux, gates, out)` with the registered circuit in
@@ -14579,9 +14611,8 @@ and auxiliary layout remains a separate integration step.
 
 #### Gate row correction
 
-After computing the raw gate products with pads, call
-`fold::balance_gate(aux, gate, mask, last_gate)` once before using the
-gate row in `matrix_cross`. Here `mask` is the auxiliary word offset of
+The low-level routine `fold::balance_gate(aux, gate, mask, last_gate)`
+corrects the raw gate products in place. Here `mask` is the auxiliary word offset of
 the last gate's pad and `last_gate` is a zero-based gate index. A mask
 above 32,260 or a gate index above 8,065 returns false and leaves the
 row unchanged. These checks enforce the physical layout. The caller
