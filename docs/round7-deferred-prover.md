@@ -14508,8 +14508,45 @@ iteration. The pair takes 65,536 iterations and 262,144 multiply-adds,
 excluding initialization and canonicalization. `capturedDiagonal`
 shows that the same captured trace produces both rows before the
 weights are selected. The theorem takes arbitrary weight vectors.
-Deriving those weights from the protocol transcript and computing
-the other matrix entries remain separate obligations.
+
+#### Compact lookup claims and matrix cross terms
+
+For the registered lookup vectors, use `fold::lookup_claims` for the
+two diagonals and `fold::matrix_cross` for the twelve off-diagonal
+cells. The latter emits `Body.cross` in row order, skipping the diagonal
+in each row. The rows are auxiliary, rotation, switching and balanced
+gate. The auxiliary and gate columns take full vectors.
+
+`lookupDotExact` uses `WhirMultiplicity.opening` to justify reading just
+the prefix and two blocks of four field words from each row. The first
+block immediately follows the prefix. The second starts at index 32,268
+for rotation and 32,272 for switching. Both blocks contribute in the
+registered quartic basis. The Rust regression test constructs the dense
+vectors independently and compares all fourteen canonical results.
+
+| Calls across both functions | Calls | Weighted iterations per call | Total |
+| --- | ---: | ---: | ---: |
+| Auxiliary and gate | 6 | 32,768 | 196,608 |
+| Rotation | 4 | 1,534 | 6,136 |
+| Switching | 4 | 255 | 1,020 |
+| Total | 14 | | 203,764 |
+
+`MatrixWork` records the column paths. The cross terms account for
+201,975 iterations and the two diagonals for 1,789. At four lane
+multiply-adds per iteration plus four pad additions via `lane_mac`
+for each compact call, this gives 815,088 source-level lane calls.
+Evaluating all fourteen vectors densely takes 458,752 iterations.
+These counts exclude weight generation, row construction,
+canonicalization and serialization. They do not predict wall time.
+
+`registeredCross` identifies all twelve decoded cells with the cross
+field of `WhirHonestWire.wire`. `capturedCross` specializes the lengths
+to the native tables and uses both histograms from one 728-round
+capture. The caller still supplies the completed auxiliary and
+balanced gate rows and the transcript-dependent weights. The diagonal
+calculation gives field values. `registeredDiagonals` proves they equal
+the decoded precommitted multiplicity words under the existing row
+validity and separation conditions.
 
 #### Replay accounting and wire checks
 

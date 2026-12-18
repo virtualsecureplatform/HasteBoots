@@ -66,6 +66,58 @@ mod tests {
     use rand::{SeedableRng, rngs::StdRng};
 
     #[test]
+    fn registered_matrix_matches_dense_openings_in_wire_order() {
+        use super::super::fold::{Cell, lookup_claims, matrix_cross, multiplicity_dot};
+        type Column = [Cell; 32768];
+        const Q: u64 = 0xffff_ffff_0000_0001;
+        let mut state = 101_u64;
+        let mut sample = || {
+            state = state.wrapping_mul(6364136223846793005).wrapping_add(1);
+            state % Q
+        };
+        let rows: [Box<Auxiliary>; 4] = std::array::from_fn(|_| {
+            (0..32768)
+                .map(|_| sample())
+                .collect::<Vec<_>>()
+                .into_boxed_slice()
+                .try_into()
+                .unwrap()
+        });
+        let mut cols: [Box<Column>; 4] =
+            std::array::from_fn(|_| vec![[0; 4]; 32768].into_boxed_slice().try_into().unwrap());
+        for (col, n) in cols.iter_mut().zip([32768, 1534, 255, 32768]) {
+            for cell in &mut col[..n] {
+                *cell = std::array::from_fn(|_| sample());
+            }
+        }
+        for (i, n, blind) in [(1, 1534, 32268), (2, 255, 32272)] {
+            for j in 0..4 {
+                cols[i][n + j][j] = 1;
+                cols[i][blind + j][j] = 1;
+            }
+        }
+        let br = cols[1][..1534].try_into().unwrap();
+        let ks = cols[2][..255].try_into().unwrap();
+        let diag = lookup_claims(&rows[1], &rows[2], br, ks);
+        let cross = matrix_cross(
+            &rows[0], &rows[1], &rows[2], &rows[3], &cols[0], br, ks, &cols[3],
+        );
+        let mut slot = 0;
+        for (i, row) in rows.iter().enumerate() {
+            for (j, col) in cols.iter().enumerate() {
+                let expected = multiplicity_dot(row, col);
+                if i != j {
+                    assert_eq!(cross[slot], expected, "row {i}, column {j}");
+                    slot += 1;
+                } else if i == 1 || i == 2 {
+                    assert_eq!(diag[i - 1], expected);
+                }
+            }
+        }
+        assert_eq!(slot, 12);
+    }
+
+    #[test]
     fn diagonal_claim_includes_the_masked_tail() {
         const Q: u64 = 0xffff_ffff_0000_0001;
         let mut row = Box::new([0; 32768]);

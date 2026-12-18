@@ -285,6 +285,64 @@ pub fn multiplicity_dot(row: &Auxiliary, weights: &[Cell; 32768]) -> Cell {
     canonical_cell(weighted_column([0; 4], weights, row, 1, 0))
 }
 
+/// The lookup vector has two basis blocks beyond the weighted prefix.
+fn lookup_limb(row: &Auxiliary, length: usize, blind: usize, j: usize) -> u64 {
+    lane_mac(row[length + j], row[blind + j], 1)
+}
+
+fn lookup_dot<const N: usize>(row: &Auxiliary, weights: &[Cell; N], blind: usize) -> Cell {
+    let pads = [
+        lookup_limb(row, N, blind, 0),
+        lookup_limb(row, N, blind, 1),
+        lookup_limb(row, N, blind, 2),
+        lookup_limb(row, N, blind, 3),
+    ];
+    canonical_cell(weighted_column(pads, weights, row, 1, 0))
+}
+
+/// Rotation and switching claims in registration order. The inputs are the
+/// first 1534 and 255 coefficients of the respective opening vectors.
+pub fn lookup_claims(
+    rotation: &Auxiliary,
+    switching: &Auxiliary,
+    br: &[Cell; 1534],
+    ks: &[Cell; 255],
+) -> [Cell; 2] {
+    [
+        lookup_dot(rotation, br, 32268),
+        lookup_dot(switching, ks, 32272),
+    ]
+}
+
+/// Construct Body::cross in row order, skipping each diagonal. The fourth
+/// base row must already include the correction at the gate blind slot.
+#[allow(clippy::too_many_arguments)]
+pub fn matrix_cross(
+    aux: &Auxiliary,
+    rotation: &Auxiliary,
+    switching: &Auxiliary,
+    gate: &Auxiliary,
+    aux_weights: &[Cell; 32768],
+    br: &[Cell; 1534],
+    ks: &[Cell; 255],
+    gate_weights: &[Cell; 32768],
+) -> [Cell; 12] {
+    [
+        lookup_dot(aux, br, 32268),
+        lookup_dot(aux, ks, 32272),
+        multiplicity_dot(aux, gate_weights),
+        multiplicity_dot(rotation, aux_weights),
+        lookup_dot(rotation, ks, 32272),
+        multiplicity_dot(rotation, gate_weights),
+        multiplicity_dot(switching, aux_weights),
+        lookup_dot(switching, br, 32268),
+        multiplicity_dot(switching, gate_weights),
+        multiplicity_dot(gate, aux_weights),
+        lookup_dot(gate, br, 32268),
+        lookup_dot(gate, ks, 32272),
+    ]
+}
+
 fn tail_entry<const N: usize>(
     weights: &[Cell; N],
     tail: &[u64; 912],
