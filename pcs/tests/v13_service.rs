@@ -1278,3 +1278,37 @@ fn stage_vectors_preserve_boundaries_and_quartic_order() {
     }
     assert_eq!(cross[49..], expected);
 }
+
+#[test]
+fn native_stages_match_typed_frames_and_replay_at_exact_budget() {
+    use pcs::v13::body::Fields;
+    use pcs::v13::replay::{
+        StagePlan, append, rotation_stage, scalar_chain, switching_stage, typed_stage_plan,
+    };
+    fn check<const N: usize>(build: fn(&[u64; N]) -> StagePlan, frame_size: usize) {
+        let words = std::array::from_fn(|i| (i as u64).wrapping_mul(0x123456789abcdef));
+        let rows = vec![vec![vec![words.to_vec()]]];
+        let folds = N / 4;
+        let expected = typed_stage_plan(&rows, &vec![], vec![], vec![], folds);
+        let parts = |p| match p {
+            StagePlan::Gamma(r, c, m, s, n) => (r, c, m, s, n),
+            _ => panic!("expected gamma"),
+        };
+        let actual = parts(build(&words));
+        assert_eq!(actual.0.len() + actual.1.len(), frame_size);
+        assert_eq!(actual, parts(expected));
+        let draws = folds + 4;
+        let mut fields = Fields::from_bytes(&[0; 5682]).unwrap();
+        append(&mut fields.prefix, &vec![0; 256 + 96 * draws]).unwrap();
+        let run = |b| fields.read_back(&[], b, |_| scalar_chain(vec![], 4, build(&words)));
+        let cost = 7 * draws as u64;
+        let (out, left) = run(cost);
+        assert_eq!(left, 0);
+        let (bytes, challenges) = out.unwrap().1.unwrap();
+        assert_eq!(bytes.len(), frame_size + 5418 + 1356 * folds);
+        assert_eq!(challenges, vec![vec![0; 4]; draws]);
+        assert!(run(cost - 1).0.is_none());
+    }
+    check(rotation_stage, 6055);
+    check(switching_stage, 901);
+}

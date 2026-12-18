@@ -1487,3 +1487,37 @@ pub fn typed_stage_plan(
     let cross = crosses.write_stage(Vec::new());
     stage_plan(&row, &cross, middle, suffix, folds)
 }
+
+// The native book has one stage, one table, one query, four lanes per
+// physical row and no missing tables. Emit words directly into the frame.
+fn native_stage<const N: usize, const H: usize>(
+    words: &[u64; N],
+    header: &[u8; H],
+    folds: usize,
+) -> StagePlan {
+    let row = emit_block(Vec::new(), header);
+    let row = emit_words(row, words, 0, N);
+    let cross = emit_block(
+        Vec::new(),
+        b"\x01\x20\0\0\0\0\0\0\0LiftWHIR deferred cross evals v1\x01\0\0\0\0\0\0\0\0",
+    );
+    StagePlan::Gamma(row, cross, Vec::new(), Vec::new(), folds)
+}
+
+/// Native blind-rotation stage with 186 four-lane rows and a 5,958-byte payload.
+pub fn rotation_stage(words: &[u64; 744]) -> StagePlan {
+    native_stage(
+        words,
+        b"\x01\x1e\0\0\0\0\0\0\0LiftWHIR deferred row evals v1\x46\x17\0\0\0\0\0\0\x01\x01\x01\xfb\xe8\x02",
+        186,
+    )
+}
+
+/// Native key-switch stage with 25 four-lane rows and an 804-byte payload.
+pub fn switching_stage(words: &[u64; 100]) -> StagePlan {
+    native_stage(
+        words,
+        b"\x01\x1e\0\0\0\0\0\0\0LiftWHIR deferred row evals v1\x24\x03\0\0\0\0\0\0\x01\x01\x01\x64",
+        25,
+    )
+}

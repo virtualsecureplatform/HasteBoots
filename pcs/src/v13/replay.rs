@@ -101,7 +101,8 @@ pub fn row_folds(input: Vec<u8>, count: usize, fuel: usize) -> Option<RowFolds<'
 }
 
 pub use super::kernel::{
-    DrawPlan, ScalarChain, StagePlan, StageWrite, stage_plan, typed_stage_plan,
+    DrawPlan, ScalarChain, StagePlan, StageWrite, rotation_stage, stage_plan, switching_stage,
+    typed_stage_plan,
 };
 
 /// Replay a scalar schedule with a shared transcript and command budget.
