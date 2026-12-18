@@ -66,6 +66,82 @@ mod tests {
     use rand::{SeedableRng, rngs::StdRng};
 
     #[test]
+    fn raw_gate_products_match_schoolbook() {
+        use super::super::fold::{Cell, Gate, GateExpr, raw_gates};
+        const Q: u128 = 0xffff_ffff_0000_0001;
+        let mut aux: Box<Auxiliary> = (0..32768)
+            .map(|j| (Q - 1 - j) as u64)
+            .collect::<Vec<_>>()
+            .into_boxed_slice()
+            .try_into()
+            .unwrap();
+        let mut out = aux.clone();
+        let empty = || GateExpr {
+            constant: [0; 4],
+            terms: Vec::new(),
+        };
+        let blank = || Gate {
+            a: empty(),
+            b: empty(),
+            offset: 0,
+        };
+        assert!(!raw_gates(&aux, &[], &mut out));
+        let mut gates = vec![
+            Gate {
+                a: GateExpr {
+                    constant: [1, 2, 3, 4],
+                    terms: vec![
+                        (0, [3, 5, 7, 11]),
+                        (32263, [(Q - 1) as u64; 4]),
+                        (0, [1; 4]),
+                    ],
+                },
+                b: GateExpr {
+                    constant: [23, 0, 99, 17],
+                    terms: vec![(7, [1, 9, 5, 8])],
+                },
+                offset: 32260,
+            },
+            blank(),
+        ];
+        aux[7] = 123;
+        let affine = |expr: &GateExpr| -> Cell {
+            std::array::from_fn(|j| {
+                expr.terms.iter().fold(expr.constant[j], |acc, (i, w)| {
+                    ((acc as u128 + aux[*i] as u128 * w[j] as u128) % Q) as u64
+                })
+            })
+        };
+        let a = affine(&gates[0].a);
+        let b = affine(&gates[0].b);
+        let mut want = [0u128; 4];
+        for (i, x) in a.iter().enumerate() {
+            for (j, y) in b.iter().enumerate() {
+                let v = (*x as u128 * *y as u128) % Q;
+                want[(i + j) % 4] += if i + j >= 4 { 7 * v } else { v };
+            }
+        }
+        assert!(raw_gates(&aux, &gates, &mut out));
+        for j in 0..4 {
+            assert_eq!(out[j] as u128, (want[j] + aux[32260 + j] as u128) % Q);
+        }
+        assert_eq!(out[4..8], aux[..4]);
+        assert!(out[8..].iter().all(|&x| x == 0));
+        gates[1].offset = usize::MAX;
+        assert!(!raw_gates(&aux, &gates, &mut out));
+        gates[1].offset = 0;
+        gates[1].b.terms.push((32264, [1; 4]));
+        assert!(!raw_gates(&aux, &gates, &mut out));
+        gates[1] = blank();
+        gates.resize_with(8066, blank);
+        assert!(raw_gates(&aux, &gates, &mut out));
+        assert_eq!(out[32260..32264], aux[..4]);
+        assert!(out[32264..].iter().all(|&x| x == 0));
+        gates.push(blank());
+        assert!(!raw_gates(&aux, &gates, &mut out));
+    }
+
+    #[test]
     fn gate_balance_preserves_every_other_word() {
         use super::super::fold::balance_gate;
         const Q: u64 = 0xffff_ffff_0000_0001;

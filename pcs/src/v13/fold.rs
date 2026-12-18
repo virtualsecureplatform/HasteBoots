@@ -314,6 +314,84 @@ pub fn lookup_claims(
     ]
 }
 
+/// Sparse affine form over the registered auxiliary memory.
+pub struct GateExpr {
+    /// Constant in quartic basis order.
+    pub constant: Cell,
+    /// Auxiliary word index and quartic coefficient, in circuit order.
+    pub terms: Vec<(usize, Cell)>,
+}
+
+/// A masked multiplication in the registered circuit.
+pub struct Gate {
+    /// Left factor.
+    pub a: GateExpr,
+    /// Right factor.
+    pub b: GateExpr,
+    /// First auxiliary word of the additive pad.
+    pub offset: usize,
+}
+
+fn gate_affine(aux: &Auxiliary, expr: &GateExpr) -> Option<Cell> {
+    let mut acc = expr.constant;
+    let mut i = 0;
+    while i < expr.terms.len() {
+        let (index, w) = expr.terms[i];
+        if index >= 32264 {
+            return None;
+        }
+        let x = aux[index];
+        acc = [
+            lane_mac(acc[0], w[0], x),
+            lane_mac(acc[1], w[1], x),
+            lane_mac(acc[2], w[2], x),
+            lane_mac(acc[3], w[3], x),
+        ];
+        i += 1;
+    }
+    Some(acc)
+}
+
+fn gate_cell(aux: &Auxiliary, gate: &Gate) -> Option<Cell> {
+    let off = gate.offset;
+    if off > 32260 {
+        return None;
+    }
+    let Some(a) = gate_affine(aux, &gate.a) else {
+        return None;
+    };
+    let Some(b) = gate_affine(aux, &gate.b) else {
+        return None;
+    };
+    let pad = [aux[off], aux[off + 1], aux[off + 2], aux[off + 3]];
+    Some(super::veil::gate_product(a, b, pad))
+}
+
+/// Evaluate the masked gate products and zero the unused suffix.
+/// Discard the partially written row on failure.
+pub fn raw_gates(aux: &Auxiliary, gates: &[Gate], out: &mut Auxiliary) -> bool {
+    if gates.is_empty() || gates.len() > 8066 {
+        return false;
+    }
+    let mut i = 0;
+    while i < gates.len() {
+        let Some(cell) = gate_cell(aux, &gates[i]) else {
+            return false;
+        };
+        out[4 * i] = cell[0];
+        out[4 * i + 1] = cell[1];
+        out[4 * i + 2] = cell[2];
+        out[4 * i + 3] = cell[3];
+        i += 1;
+    }
+    let mut j = 4 * i;
+    while j < 32768 {
+        out[j] = 0;
+        j += 1;
+    }
+    true
+}
+
 /// Install the ledger correction after computing the gate products.
 /// `mask` is the auxiliary word offset of the final gate's pad.
 /// `last_gate` is its zero-based gate index. Reject out-of-layout

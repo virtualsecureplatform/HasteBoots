@@ -14542,11 +14542,40 @@ canonicalization and serialization. They do not predict wall time.
 `registeredCross` identifies all twelve decoded cells with the cross
 field of `WhirHonestWire.wire`. `capturedCross` specializes the lengths
 to the native tables and uses both histograms from one 728-round
-capture. The caller supplies the completed auxiliary row, raw gate
-products with pads and the transcript-dependent weights. The diagonal
+capture. The caller supplies the completed auxiliary row, circuit
+description and transcript-dependent weights. The diagonal
 calculation gives field values. `registeredDiagonals` proves they equal
 the decoded precommitted multiplicity words under the existing row
 validity and separation conditions.
+
+#### Raw gate products
+
+Call `fold::raw_gates(aux, gates, out)` with the registered circuit in
+gate order. Each `GateExpr` starts with a quartic constant. Each term
+contributes the quartic coefficient times one auxiliary word. Repeated
+indices contribute separately. For every gate, Rust multiplies the two
+affine values, adds four consecutive auxiliary words as a quartic pad
+and writes four canonical words. It clears all remaining output words.
+Discard the output on failure since earlier gates may already be written.
+The bounds checks alone cannot authenticate a circuit description.
+
+For G gates with T terms across both factors, the successful computation
+takes T affine updates with four lane multiply-adds each, G quartic
+products and G quartic pad additions. It writes 4G product words and
+32,768 − 4G zeros. There is one final loop check per expression, one
+for the gate loop and one for the suffix. This accounting excludes
+constructing the circuit and allocating the term vectors.
+
+`circuitWordsExact` constructs the Rust representation in Lean given
+term counts that fit `usize`. `gateAffineExact` and `gateCellExact` track
+the expression paths and masked values. `rawGatesExact` checks the
+gate and suffix loop paths, and `rawGatesBank` equates all 32,768 output
+words with the encoding of `WhirPbsWord.memory` for any initial buffer.
+The extraction checker pins the quartic adapter to the same multiplication
+and addition used by the registered Horner calculation. A Rust test
+checks the result against schoolbook multiplication modulo X⁴ − 7.
+Producing the registered gate records from the live Rust transcript
+and auxiliary layout remains a separate integration step.
 
 #### Gate row correction
 
@@ -14569,8 +14598,7 @@ check. The four updates use twelve row reads, eight calls to
 `balanceGateExact` proves the loop count and the resulting memory for
 any circuit satisfying Lean's layout bounds. `balanceGateBank` identifies
 the entire output array with the encoding of `WhirGateBalance.balanced`.
-`capturedCross` uses that same array in the matrix calculation. Constructing
-the raw products from the affine gate expressions remains separate.
+`capturedCross` uses that same array in the matrix calculation.
 
 #### Replay accounting and wire checks
 

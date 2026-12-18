@@ -122,6 +122,11 @@ fn canonical(x: K) -> fold::Cell {
 }
 
 #[inline]
+pub(super) fn gate_product(a: fold::Cell, b: fold::Cell, pad: fold::Cell) -> fold::Cell {
+    canonical(quartic(&a) * quartic(&b) + quartic(&pad))
+}
+
+#[inline]
 pub(super) fn horner(
     gamma: fold::Cell,
     c0: fold::Cell,
