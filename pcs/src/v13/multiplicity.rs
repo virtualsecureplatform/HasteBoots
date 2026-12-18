@@ -66,6 +66,26 @@ mod tests {
     use rand::{SeedableRng, rngs::StdRng};
 
     #[test]
+    fn diagonal_claim_includes_the_masked_tail() {
+        const Q: u64 = 0xffff_ffff_0000_0001;
+        let mut row = Box::new([0; 32768]);
+        let mut weights: Box<[[u64; 4]; 32768]> =
+            vec![[0; 4]; 32768].into_boxed_slice().try_into().unwrap();
+        let mut expected = [0u64; 4];
+        for (i, (x, w)) in row.iter_mut().zip(weights.iter_mut()).enumerate() {
+            *x = Q - 1 - i as u64;
+            *w = [i as u64, Q - 1, (i as u64).pow(4), u64::from(i == 32767)];
+            for (a, b) in expected.iter_mut().zip(*w) {
+                *a = ((u128::from(*a) + u128::from(*x) * u128::from(b)) % u128::from(Q)) as u64;
+            }
+        }
+        assert_eq!(
+            super::super::fold::multiplicity_dot(&row, &weights),
+            expected
+        );
+    }
+
+    #[test]
     fn bin_layout_matches_first_occurrence_of_complete_tables() {
         type Bin = fn(usize, u16) -> Option<u16>;
         for (rotation, heights, width, bin) in [

@@ -279,6 +279,12 @@ fn canonical_cell(x: Cell) -> Cell {
     ]
 }
 
+/// Evaluate one diagonal claim of the registered lookup matrix, including
+/// all sampled tail positions. Return canonical limbs in the registered basis.
+pub fn multiplicity_dot(row: &Auxiliary, weights: &[Cell; 32768]) -> Cell {
+    canonical_cell(weighted_column([0; 4], weights, row, 1, 0))
+}
+
 fn tail_entry<const N: usize>(
     weights: &[Cell; N],
     tail: &[u64; 912],
