@@ -897,3 +897,46 @@ fn monitored_replay_preserves_queries_and_replies() {
     assert!(out.is_none());
     assert_eq!(left, 7);
 }
+
+#[test]
+fn collection_debits_rejected_goldilocks_candidates() {
+    use pcs::v13::body::Fields;
+    use pcs::v13::native::Query;
+    use pcs::v13::replay::{Entry, GoldReads, Monitor, append, gold_word};
+    const Q: u64 = 18446744069414584321;
+    assert_eq!(gold_word(&[0; 7]), None);
+    assert_eq!(gold_word(&[0; 9]), None);
+    for x in [0, 1, 0x0102030405060708, Q - 1, Q, u64::MAX] {
+        assert_eq!(gold_word(&x.to_le_bytes()), (x < Q).then_some(x));
+    }
+    assert!(GoldReads::new(vec![], usize::MAX - 7, 1, 1).is_none());
+    assert!(GoldReads::new(vec![], usize::MAX - 8, 1, 1).is_some());
+    let run = |words: &[u64], remaining, fuel, budget| {
+        let mut fields = Fields::from_bytes(&[0; 5682]).unwrap();
+        let mut record = vec![0; 256];
+        for word in words {
+            record.extend(word.to_le_bytes());
+        }
+        append(&mut fields.prefix, &record).unwrap();
+        let machine = GoldReads::new(vec![9], 16, remaining, fuel).unwrap();
+        let (result, left) = fields.read_back(&[], budget, |_| {
+            Monitor::Ready(machine, Vec::<Entry>::new())
+        });
+        (result.map(|(_, log)| log), left)
+    };
+    let words = [Q, Q - 1, u64::MAX, 0];
+    let (result, left) = run(&words, 2, 10, 7);
+    assert_eq!(left, 3);
+    let log = result.unwrap();
+    assert_eq!(log.len(), words.len());
+    for (i, (query, answer)) in log.iter().enumerate() {
+        assert!(matches!(query, Query::Read(m, off, 8) if m == &[9] && *off == 16 + 8 * i));
+        assert_eq!(*answer, words[i].to_le_bytes());
+    }
+    let (result, left) = run(&words, 2, 10, 3);
+    assert!(result.is_none());
+    assert_eq!(left, 0);
+    assert_eq!(run(&words[..3], 2, 3, 4).0.unwrap().len(), 3);
+    assert_eq!(run(&[], 2, 0, 4).0.unwrap().len(), 0);
+    assert_eq!(run(&[], 0, 3, 4).0.unwrap().len(), 0);
+}

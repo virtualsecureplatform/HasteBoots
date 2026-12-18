@@ -915,3 +915,63 @@ impl<P: PhaseMachine, L: PhaseLog> Collector<usize, Vec<u8>, L> for Monitor<P, L
         }
     }
 }
+
+/// Decode one Goldilocks candidate without reducing rejected samples.
+pub fn gold_word(reply: &[u8]) -> Option<u64> {
+    if reply.len() != 8 {
+        return None;
+    }
+    let value = u64::from_le_bytes([
+        reply[0], reply[1], reply[2], reply[3], reply[4], reply[5], reply[6], reply[7],
+    ]);
+    if value < 18446744069414584321 {
+        Some(value)
+    } else {
+        None
+    }
+}
+
+/// Collection part of a field request, after the start and before the receipt.
+/// The enclosing monitor retains all candidates, including rejected bytes.
+pub struct GoldReads {
+    message: Vec<u8>,
+    offset: usize,
+    remaining: usize,
+    fuel: usize,
+}
+
+impl GoldReads {
+    /// A suspended collection can resume at an existing stream offset.
+    pub fn new(message: Vec<u8>, offset: usize, remaining: usize, fuel: usize) -> Option<Self> {
+        if fuel > (usize::MAX - offset) / 8 {
+            return None;
+        }
+        Some(Self {
+            message,
+            offset,
+            remaining,
+            fuel,
+        })
+    }
+}
+
+impl PhaseMachine for GoldReads {
+    fn next(self) -> Option<(Self, PhaseQuery)> {
+        if self.fuel == 0 || self.remaining == 0 {
+            return None;
+        }
+        let query = PhaseQuery::Read(self.message.clone(), self.offset, 8);
+        Some((self, query))
+    }
+
+    fn resume(mut self, answer: &[u8]) -> Self {
+        if self.fuel != 0 && self.remaining != 0 && answer.len() == 8 {
+            self.fuel -= 1;
+            self.offset += 8;
+            if gold_word(answer).is_some() {
+                self.remaining -= 1;
+            }
+        }
+        self
+    }
+}
