@@ -49,6 +49,7 @@ pub struct Segment {
     factors: (fold::SparseColumn, fold::SparseColumn, fold::SparseColumn),
     product: fold::SparseColumn,
     masks: (fold::SparseColumn, fold::SparseColumn),
+    ledgers: (fold::SparseColumn, fold::SparseColumn),
     domain: Shake256,
     fuel: usize,
     /// Root folding challenge drawn after the gate terminal frame.
@@ -136,6 +137,8 @@ pub struct Circuit<'a> {
     pub gates: &'a [Gate],
     /// Gate terms of the ledger equations.
     pub equations: &'a [GateExpr],
+    /// Auxiliary terms in the same equation order, before weighting.
+    pub auxiliary: &'a [fold::SparseColumn],
     /// First word of the 34 quartic sumcheck masks.
     pub gm: usize,
     /// Ordered multiplicity claims for this registered circuit.
@@ -167,6 +170,7 @@ pub fn prove(
         aux,
         gates,
         equations,
+        auxiliary,
         gm,
         claims,
     } = circuit;
@@ -223,7 +227,9 @@ pub fn prove(
     let factors = fold::factor_columns(gates, &weights)?;
     let product = fold::product_column(&weights);
     let masks = fold::sumcheck_columns(gm, &z)?;
+    let ledgers = fold::ledger_columns(gates, equations, auxiliary, lin)?;
     Some(Segment {
+        ledgers,
         masks,
         factors,
         product,
@@ -242,16 +248,12 @@ pub fn prove(
 pub struct Matrix<'a> {
     /// Auxiliary, rotation, switching and balanced gate rows, in order.
     pub rows: [&'a Auxiliary; 4],
-    /// Auxiliary ledger column.
-    pub aux: fold::SparseColumn,
     /// Scratch holding the folded auxiliary weights on success.
     pub aux_out: &'a mut [Cell; 32768],
     /// Rotation lookup column without the fixed blind entry.
     pub rotation: &'a [Cell; 1534],
     /// Switching lookup column without the fixed blind entry.
     pub switching: &'a [Cell; 255],
-    /// Gate ledger column, including its balancing block.
-    pub gate: fold::SparseColumn,
     /// Scratch holding the folded gate weights on success.
     pub gate_out: &'a mut [Cell; 32768],
 }
@@ -278,8 +280,9 @@ impl Segment {
         let [a, b, d, g] = m.rows;
         let (eval, sum) = self.masks;
         let (left, right, mask) = self.factors;
-        let aux = [m.aux, left, right, mask, eval, sum];
-        let gate = [m.gate, self.product];
+        let (ledger, gate_ledger) = self.ledgers;
+        let aux = [ledger, left, right, mask, eval, sum];
+        let gate = [gate_ledger, self.product];
         if !fold::fold_columns(&aux, self.root, false, m.aux_out)
             || !fold::fold_columns(&gate, self.root, true, m.gate_out)
         {
@@ -389,10 +392,22 @@ mod tests {
                 offset: 4,
             },
         ];
+        let unit = [1, 0, 0, 0];
+        let equation = |terms| GateExpr {
+            constant: [0; 4],
+            terms,
+        };
+        let equations = [
+            equation(vec![(0, unit)]),
+            equation(vec![]),
+            equation(vec![(1, unit), (1, unit)]),
+        ];
+        let auxiliary = [vec![(9000, unit)], vec![], vec![(32263, unit)]];
         let circuit = || Circuit {
             aux: &aux,
             gates: &gates,
-            equations: &[],
+            equations: &equations,
+            auxiliary: &auxiliary,
             gm: 256,
             claims: [[1, 2, 3, 4], [7, 5, 6, 2]],
         };
@@ -565,14 +580,28 @@ mod tests {
         let (eval, sum) = fold::sumcheck_columns(32128, &z).unwrap();
         check_masks(32128, &eval, &sum);
         assert!(fold::sumcheck_columns(32129, &z).is_none());
+        let third = mul(mul(lin, lin), lin);
+        let (a, g) = &result.ledgers;
+        assert_eq!(&a[4..], [(9000, lin), (32263, third)]);
+        assert_eq!(&g[4..], [(0, lin), (1, third), (1, third)]);
+        for i in 0..4 {
+            let mut basis = [0; 4];
+            basis[i] = 1;
+            assert_eq!(g[i], (4 + i, basis));
+            basis[i] = 0xffff_ffff_0000_0000;
+            assert_eq!(a[i], (4 + i, basis));
+        }
+        assert!(fold::ledger_columns(&gates, &equations, &auxiliary[..2], lin).is_none());
+        assert!(fold::ledger_columns(&[], &[], &[], lin).is_none());
+        let empty = fold::ledger_columns(&gates, &[], &[], lin).unwrap();
+        assert_eq!(empty.0, a[..4]);
+        assert_eq!(empty.1, g[..4]);
         let stage = result
             .open(Matrix {
                 rows: [&aux, &row, &aux, &row],
-                aux: vec![(9000, lin)],
                 aux_out: &mut u,
                 rotation: &[[2; 4]; 1534],
                 switching: &[[3; 4]; 255],
-                gate: vec![(9000, one), (9000, one), (32263, one)],
                 gate_out: &mut v,
             })
             .unwrap();
@@ -589,8 +618,18 @@ mod tests {
         assert_eq!(u[12], mul(root, weights[0]));
         assert_eq!(u[17], mul(mul(root, root), weights[1]));
         assert_eq!(v[8188], mul(root, weights[2047]));
-        assert_eq!(v[9000], [2, 0, 0, 0]);
-        assert_eq!(v[32263], one);
+        assert_eq!(u[32263], third);
+        assert_eq!(
+            v[0],
+            super::super::veil::gate_product(root, weights[0], lin)
+        );
+        let mut second = [0; 4];
+        second[1] = 1;
+        let twice = super::super::veil::gate_product(third, one, third);
+        assert_eq!(
+            v[1],
+            super::super::veil::gate_product(root, mul(weights[0], second), twice)
+        );
         for (column, off) in [(&u, 32264), (&v, 32276)] {
             for j in 0..4 {
                 let mut basis = [0; 4];

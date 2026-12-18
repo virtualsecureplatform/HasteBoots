@@ -947,3 +947,35 @@ pub(super) fn sumcheck_columns(gm: usize, z: &[Cell; 11]) -> Option<(SparseColum
     }
     Some((eval, sum))
 }
+
+/// The last gate fixes both balancing blocks. Share each power of the
+/// linear challenge across the two sides, even for empty equations.
+pub(super) fn ledger_columns(
+    gates: &[Gate],
+    equations: &[GateExpr],
+    auxiliary: &[SparseColumn],
+    lin: Cell,
+) -> Option<(SparseColumn, SparseColumn)> {
+    if gates.is_empty() || gates.len() > 2048 || auxiliary.len() != equations.len() {
+        return None;
+    }
+    let last = gates.len() - 1;
+    let offset = gates[last].offset;
+    if offset > 32260 {
+        return None;
+    }
+    let mut a = Vec::new();
+    let mut g = Vec::new();
+    let one = [1, 0, 0, 0];
+    append_block(&mut a, offset, gate_difference([0; 4], one));
+    append_block(&mut g, last * 4, one);
+    let mut power = one;
+    let mut i = 0;
+    while i < equations.len() {
+        power = super::veil::gate_product(power, lin, [0; 4]);
+        append_scaled(&mut a, &auxiliary[i], power);
+        append_scaled(&mut g, &equations[i].terms, power);
+        i += 1;
+    }
+    Some((a, g))
+}

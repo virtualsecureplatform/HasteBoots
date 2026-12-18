@@ -14786,9 +14786,17 @@ weight is one and the sum weight is 2,048. For each subsequent cubic
 the evaluation weights are the challenge, its square and its cube.
 The sum weight is 1,024 for each positive degree.
 
-Pass `Segment::open` the auxiliary and gate ledgers, both short lookup
-columns and the four rows. Each sparse column owns a vector of word
-indices and quartic coefficients. The driver puts the three factor
+Supply the unweighted auxiliary terms in `Circuit.auxiliary` in the
+same order as the gate terms in `Circuit.equations`. The last gate
+selects both balancing blocks. The auxiliary ledger starts with the
+negative basis at that gate's mask offset. The gate ledger starts with
+the positive basis at four times its zero-based gate index. Then
+`ledger_columns` multiplies each side of equation i by the linear
+challenge raised to i + 1, starting with i = 0. An empty equation still
+advances the shared power.
+
+Pass `Segment::open` both short lookup columns and the four rows.
+The segment owns all eight sparse columns. The driver puts the three factor
 columns and then both sumcheck columns after the auxiliary ledger.
 The padded product follows the gate ledger.
 Supply two reusable 32,768-cell scratch buffers. On success these hold
@@ -14818,11 +14826,26 @@ oracle calls.
 three-block writes. Each of the 68 blocks takes four products and four
 pushes. Including the eleven squares and cubes gives 294 calls to
 `gate_product`, 272 pushes and no oracle calls for the two sumcheck
-columns. These counts exclude allocator and vector growth costs.
+columns.
+
+For N equations with E unweighted terms across both sides,
+`ledgerColumnsExact` accounts for two four-word balancing blocks, N
+power updates and E term writes. This takes N + E + 8 product calls,
+E + 8 pushes and one quartic subtraction to form the negative unit.
+There are no additional oracle calls. All counts exclude allocation
+and vector growth costs.
+
+`stageSparseCount` proves that S = E + L + 4G + 8,472 for every
+choice of challenges, including zeros. The fixed contribution is
+8,192 padded product terms, 272 sumcheck terms and eight balancing
+terms. Combining the loop counts gives 2S + N + 30 calls to
+`gate_product` for constructing and folding all eight columns. This
+excludes the earlier equality table and subsequent matrix products.
 
 `factorStageExact` proves the resulting lists match the registered order
-of `WhirStageWeights.auxCols` and `WhirStageWeights.gateCols` when the
-two ledger columns and mask offset match and the factor lengths fit `usize`.
+of `WhirStageWeights.auxCols` and `WhirStageWeights.gateCols` given
+the registered equations, matching gates, mask offset and equality
+table, and lengths that fit `usize`.
 `packedStageExact` passes both computed arrays to the next operation.
 The driver retains the registration domain and fuel from the segment.
 It runs `matrix_cross` and serializes the twelve off-diagonal values in
@@ -14846,9 +14869,9 @@ commands and 192 + 26(8F + 64) output bytes. The counter must fit 26F.
 The service checker extracts the scheduler and arithmetic separately and
 checks the Rust forwarding calls at the source boundary. The proofs
 assume successful allocation, matching profile constants and the shared
-oracle contracts. The caller supplies the registered circuit and claims,
-completed memory rows, parent prefix, finish fields, short lookup columns
-and the two ledger columns described above.
+oracle contracts. The caller supplies the registered circuit with unweighted
+equations, claims, completed memory rows, parent prefix, finish fields
+and short lookup columns.
 Their construction, the concrete SHAKE adapter and the remaining WHIR
 opening phases are outside these theorems.
 
