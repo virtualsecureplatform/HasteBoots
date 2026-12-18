@@ -76,3 +76,78 @@ pub(super) fn bank<const N: usize, const R: usize>(
     }
     Some(out)
 }
+
+pub(super) trait StageRead {
+    fn witness(&self, row: usize, column: usize) -> u64;
+    fn blind(&self, row: usize, column: usize) -> u64;
+    fn coefficient(&self, row: usize, column: usize) -> u64;
+    fn borrow(&self, row: usize, column: usize) -> u64;
+}
+
+#[inline]
+fn source_word<S: StageRead>(source: &S, rotation: bool, row: usize, column: usize) -> u64 {
+    if rotation {
+        if row < 84 || row >= 180 {
+            source.witness(row, column)
+        } else {
+            source.blind(row - 84, column)
+        }
+    } else if row < 13 {
+        source.coefficient(row, column)
+    } else {
+        source.borrow(row - 13, column)
+    }
+}
+
+fn stage_row<S: StageRead>(source: &S, rotation: bool, row: usize, count: usize) -> Vec<Cell> {
+    let mut cells = Vec::with_capacity(count);
+    let mut j = 0;
+    while j < count {
+        let k = j * 4;
+        cells.push([
+            source_word(source, rotation, row, k),
+            source_word(source, rotation, row, k + 1),
+            source_word(source, rotation, row, k + 2),
+            source_word(source, rotation, row, k + 3),
+        ]);
+        j += 1;
+    }
+    cells
+}
+
+fn stream<S: StageRead, const N: usize>(
+    source: &S,
+    rotation: bool,
+    count: usize,
+    query: &[Weights],
+) -> Option<[u64; N]> {
+    let mut out = [0; N];
+    let mut i = 0;
+    while i < N / 4 {
+        let mut cells = stage_row(source, rotation, i, count);
+        let v = match evaluate(&mut cells, query) {
+            Some(v) => v,
+            None => return None,
+        };
+        out[4 * i] = v[0];
+        out[4 * i + 1] = v[1];
+        out[4 * i + 2] = v[2];
+        out[4 * i + 3] = v[3];
+        i += 1;
+    }
+    Some(out)
+}
+
+pub(super) fn rotation_bank<S: StageRead>(source: &S, query: &[Weights]) -> Option<[u64; 744]> {
+    if query.len() != 16 {
+        return None;
+    }
+    stream(source, true, 65536, query)
+}
+
+pub(super) fn switching_bank<S: StageRead>(source: &S, query: &[Weights]) -> Option<[u64; 100]> {
+    if query.len() != 9 {
+        return None;
+    }
+    stream(source, false, 512, query)
+}

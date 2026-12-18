@@ -1,7 +1,8 @@
 //! Canonical Protocol 13 row production from coefficient-domain evaluation keys.
 //! Only the online proof program is supplied by the caller.
 
-use super::kernel::{self, Tree};
+use super::fold::{self, Weights};
+use super::kernel::{self, StagePlan, Tree};
 use super::native::{Contexts, Packet, Pair, Query, Registered, SessionRoots, Tables};
 use super::{Domain, Program};
 use crate::utils::hash::Digest512;
@@ -109,6 +110,22 @@ impl PublicKey {
             trace.output(),
             std::array::from_fn(|i| acc[i / N][i % N].value()),
         )
+    }
+
+    /// Capture the native PBS trace once for both four-lane stages.
+    pub fn stage_trace(&self, pair: &Pair) -> StageTrace<'_> {
+        StageTrace {
+            key: self,
+            trace: self.trace::<true>(pair),
+        }
+    }
+
+    fn blind_word(&self, row: usize, column: usize) -> F {
+        let Some((control, pos)) = kernel::row_position(row, column) else {
+            return zero();
+        };
+        let (entry, half) = kernel::blind_entry(control, row);
+        self.blind[entry][half][pos]
     }
 
     fn trace<const SAVE: bool>(&self, pair: &Pair) -> Trace {
@@ -237,6 +254,48 @@ struct Trace {
     nonce: Vec<F>,
     increment: Cipher,
     body: F,
+}
+
+/// Saved rotation and switching state for one input pair.
+pub struct StageTrace<'a> {
+    key: &'a PublicKey,
+    trace: Trace,
+}
+
+impl fold::StageRead for StageTrace<'_> {
+    fn witness(&self, row: usize, column: usize) -> u64 {
+        self.trace.witness(row, column).value()
+    }
+
+    fn blind(&self, row: usize, column: usize) -> u64 {
+        self.key.blind_word(row, column).value()
+    }
+
+    fn coefficient(&self, row: usize, column: usize) -> u64 {
+        self.trace.coefficients(row, column).value()
+    }
+
+    fn borrow(&self, row: usize, column: usize) -> u64 {
+        self.trace.borrows(row, column).value()
+    }
+}
+
+impl StageTrace<'_> {
+    /// Fold the 186 physical rotation rows one at a time at depth 16.
+    pub fn rotation_stage(&self, query: &[Weights], pads: &[u64; 744]) -> Option<StagePlan> {
+        Some(kernel::masked_rotation_stage(
+            fold::rotation_bank(self, query)?,
+            pads,
+        ))
+    }
+
+    /// Fold the 13 coefficient and 12 borrow rows at depth 9.
+    pub fn switching_stage(&self, query: &[Weights], pads: &[u64; 100]) -> Option<StagePlan> {
+        Some(kernel::masked_switching_stage(
+            fold::switching_bank(self, query)?,
+            pads,
+        ))
+    }
 }
 
 impl kernel::SwitchingTrace for Trace {
@@ -398,11 +457,7 @@ impl PublicKey {
         };
         let key = Domain::Key.shake();
         let blind = tree(&key, contexts.lift, Tree::Blind, |j, k| {
-            let Some((control, pos)) = kernel::row_position(j, k) else {
-                return zero();
-            };
-            let (entry, half) = kernel::blind_entry(control, j);
-            self.blind[entry][half][pos]
+            self.blind_word(j, k)
         });
         let switch = tree(&key, contexts.plain, Tree::Switch, |i, k| {
             let (half, pos) = kernel::switch_position(k);
@@ -599,6 +654,105 @@ mod tests {
         assert_eq!(trace.borrows(0, N).value(), 1);
         assert_eq!(trace.output()[1], MODULUS - 2);
         assert_eq!(trace.output()[D], 11);
+    }
+
+    fn select_first() -> Weights {
+        let mut pair = [[[0; 4]; 4]; 2];
+        for j in 0..4 {
+            pair[0][j][j] = 1;
+        }
+        pair
+    }
+
+    fn parts(stage: StagePlan) -> (Vec<u8>, Vec<u8>, Vec<u8>, Vec<u8>, usize) {
+        let StagePlan::Gamma(r, c, m, s, n) = stage else {
+            panic!("missing stage")
+        };
+        (r, c, m, s, n)
+    }
+
+    #[test]
+    fn switching_trace_supplies_all_digits_and_borrows() {
+        let key = PublicKey {
+            blind: vec![],
+            switch: vec![],
+            table: transform().unwrap(),
+        };
+        let mut trace = Trace {
+            steps: vec![],
+            nonce: (0..N).map(|j| F::new((j as u64 + 1) * 123456789)).collect(),
+            increment: empty(),
+            body: zero(),
+        };
+        trace.nonce[0] = F::new(MODULUS - 2);
+        let stage = StageTrace { key: &key, trace };
+        let pads = std::array::from_fn(|j| j as u64);
+        assert!(
+            stage
+                .rotation_stage(&[select_first(); 9], &[0; 744])
+                .is_none()
+        );
+        assert!(stage.switching_stage(&[], &pads).is_none());
+        let mut query = [select_first(); 9];
+        // Select column 1020 rather than the first cell.
+        for pair in &mut query[..8] {
+            pair.swap(0, 1);
+        }
+        let expected = std::array::from_fn(|i| {
+            let k = 1020 + i % 4;
+            if i / 4 < 13 {
+                stage.trace.coefficients(i / 4, k).value()
+            } else {
+                stage.trace.borrows(i / 4 - 13, k).value()
+            }
+        });
+        assert_eq!(
+            parts(stage.switching_stage(&query, &pads).unwrap()),
+            parts(kernel::masked_switching_stage(expected, &pads))
+        );
+    }
+
+    #[test]
+    #[ignore = "full 728-control trace and 186 physical rows, run in release mode"]
+    fn streamed_trace_stages() {
+        let mut blind = vec![empty(); D * 16];
+        blind[0][0][0] = F::new(97);
+        blind[15][1][0] = F::new(31);
+        let key = PublicKey::new(blind, vec![empty(); 13]).unwrap();
+        let mut words = [0; 1458];
+        words[0] = MODULUS / 2;
+        let pair = Pair::new(words).unwrap();
+        let stage = key.stage_trace(&pair);
+        let pads = std::array::from_fn(|j| j as u64);
+        let expected = std::array::from_fn(|j| {
+            let (i, k) = (j / 4, j % 4);
+            if (84..180).contains(&i) {
+                key.blind_word(i - 84, k).value()
+            } else {
+                stage.trace.witness(i, k).value()
+            }
+        });
+        assert_eq!(expected[84 * 4], 97);
+        assert_eq!(expected[177 * 4], 31);
+        assert_eq!(
+            parts(stage.rotation_stage(&[select_first(); 16], &pads).unwrap()),
+            parts(kernel::masked_rotation_stage(expected, &pads))
+        );
+        let small = std::array::from_fn(|j| {
+            if j / 4 < 13 {
+                stage.trace.coefficients(j / 4, j % 4).value()
+            } else {
+                stage.trace.borrows(j / 4 - 13, j % 4).value()
+            }
+        });
+        assert_eq!(
+            parts(
+                stage
+                    .switching_stage(&[select_first(); 9], &[0; 100])
+                    .unwrap()
+            ),
+            parts(kernel::masked_switching_stage(small, &[0; 100]))
+        );
     }
 
     #[test]
