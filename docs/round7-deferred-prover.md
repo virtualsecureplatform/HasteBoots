@@ -14298,10 +14298,20 @@ registered job. The Lean adapters decode the challenge history, call the
 extracted column loops, evaluate the cubic in the quartic field and pass
 canonical words to the extracted VEIL constructor. `rotationSourceExact`
 and `switchingSourceExact` discharge the callback condition at this level.
-The Rust adapter wiring, including field conversions, Horner evaluation,
-array construction and collection, is checked at source level. The audit
-does not extract those adapters as a whole. Consequently the theorem
-still relies on their agreement with the modeled operations.
+
+Run both FormalProof4FHE checks. `scripts/check-whir-v13-service`
+covers the registered replay, sampling and column loops.
+`scripts/check-hasteboots-whir-check` takes the Horner expression from
+`bank_words`, supplies the four column results and memory quartet as
+inputs and lowers the arithmetic to the extracted field kernels.
+`veil_basis_exact` identifies their four coordinates with the registered
+basis. `veil_horner_exact` proves the expression using the optimized
+quartic multiplier and Goldilocks addition.
+
+The two checks meet at the field formula. The type bindings, conversion
+and indexing adapters, operator dispatch, array construction and result
+collection are checked at source level. The complete Rust callback still
+needs a single extraction proof covering these connections.
 
 `veilSampleWork` accounts for the four private buffers in call order.
 They use 32,768, 912, 912 and 5,700 field samples. With six attempts per
