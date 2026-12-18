@@ -527,3 +527,30 @@ pub fn replay_record<M, A, T, S: Collector<M, A, T>, R: Record<M, A>>(
 pub fn replay_limit() -> u64 {
     35_184_372_088_832
 }
+
+fn copy_part(bytes: &[u8], pos: usize, n: usize, mut out: Vec<u8>) -> Vec<u8> {
+    let rest = bytes.split_at(pos).1;
+    out.extend_from_slice(rest.split_at(n).0);
+    out
+}
+
+/// Copy one response from a validated replay suffix. The cursor counts
+/// physical bytes. Only payload bytes count towards the requested length.
+pub fn chunks_take(
+    bytes: &[u8],
+    mut pos: usize,
+    mut avail: usize,
+    mut n: usize,
+    mut out: Vec<u8>,
+) -> (usize, usize, Vec<u8>) {
+    while n > avail {
+        out = copy_part(bytes, pos, avail, out);
+        n -= avail;
+        pos += avail;
+        pos += 45;
+        let rest = bytes.len() - pos;
+        avail = if rest > 65536 { 65536 } else { rest };
+    }
+    out = copy_part(bytes, pos, n, out);
+    (pos + n, avail - n, out)
+}

@@ -53,13 +53,14 @@ use super::body::{Fields, Hash};
 pub use super::kernel::{Collector, ReplayStep, replay_limit};
 use super::kernel::{Record, replay_record};
 
-struct Payload<'a, I> {
-    frames: I,
-    current: &'a [u8],
+struct Payload<'a> {
+    bytes: &'a [u8],
+    pos: usize,
+    avail: usize,
     left: usize,
 }
 
-impl<'a, I: Iterator<Item = &'a [u8]>> Record<usize, Vec<u8>> for Payload<'a, I> {
+impl Record<usize, Vec<u8>> for Payload<'_> {
     fn empty(&self) -> bool {
         self.left == 0
     }
@@ -68,16 +69,8 @@ impl<'a, I: Iterator<Item = &'a [u8]>> Record<usize, Vec<u8>> for Payload<'a, I>
         self.left = self.left.checked_sub(n)?;
         let mut answer = Vec::new();
         answer.try_reserve_exact(n).ok()?;
-        while answer.len() < n {
-            if self.current.is_empty() {
-                self.current = self.frames.next()?;
-            }
-            let (part, rest) = self
-                .current
-                .split_at(self.current.len().min(n - answer.len()));
-            answer.extend_from_slice(part);
-            self.current = rest;
-        }
+        (self.pos, self.avail, answer) =
+            super::kernel::chunks_take(self.bytes, self.pos, self.avail, n, answer);
         Some((self, answer))
     }
 }
@@ -109,8 +102,9 @@ impl Fields {
         }
         let left = suffix.len() - HEADER * suffix.len().div_ceil(CHUNK + HEADER) - 256;
         let payload = Payload {
-            frames,
-            current,
+            bytes: suffix,
+            pos: HEADER + 256,
+            avail: current.len(),
             left,
         };
         let (answer, remaining) = replay_record(payload, build(&roots), budget);

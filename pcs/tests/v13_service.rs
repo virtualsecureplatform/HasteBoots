@@ -554,3 +554,41 @@ fn replay_work_on_rejection() {
         (None, cap)
     );
 }
+
+#[test]
+fn replay_cursor_boundaries() {
+    use pcs::v13::body::Fields;
+    use pcs::v13::replay::{Collector, ReplayStep, append};
+    struct Reads<'a>(&'a [usize], usize);
+    impl Collector<usize, Vec<u8>, usize> for Reads<'_> {
+        fn step(self) -> ReplayStep<Self, usize, usize> {
+            match self.0.first().copied() {
+                Some(n) => ReplayStep::Need(self, n),
+                None => ReplayStep::Done(self.1),
+            }
+        }
+        fn resume(self, bytes: Vec<u8>) -> Self {
+            assert_eq!(bytes.len(), self.0[0]);
+            for (i, b) in bytes.iter().enumerate() {
+                assert_eq!(*b, ((self.1 + i) % 251) as u8);
+            }
+            Self(&self.0[1..], self.1 + bytes.len())
+        }
+    }
+    for widths in [
+        &[0, 0][..],
+        &[65536 - 256, 0],
+        &[65536 - 256, 0, 1, 65535, 0, 65536, 1],
+        &[65535 - 256, 2, 131072, 65535, 0],
+    ] {
+        let n = widths.iter().sum::<usize>();
+        let mut data = vec![0; 256];
+        data.extend((0..n).map(|i| (i % 251) as u8));
+        let mut fields = Fields::from_bytes(&[0; 5682]).unwrap();
+        append(&mut fields.prefix, &data).unwrap();
+        assert_eq!(
+            fields.read_back(&[], widths.len() as u64, |_| Reads(widths, 0)),
+            (Some(([[0; 64]; 4], n)), 0)
+        );
+    }
+}
