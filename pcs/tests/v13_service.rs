@@ -1420,3 +1420,78 @@ fn native_banks_fold_mask_and_pack_in_row_order() {
     bad[24].pop();
     assert!(switching_from_rows(bad, &[pair], &[0; 100]).is_none());
 }
+
+#[test]
+fn veil_suffix_uses_complete_fold_history_at_first_deep_draw() {
+    use pcs::v13::replay::{DrawPlan, StagePlan, VeilPlan, VeilSource, VeilWords};
+    use std::cell::Cell;
+
+    fn frame(label: &[u8], values: &[[u64; 4]], vector: bool) -> Vec<u8> {
+        let mut payload = Vec::new();
+        if vector {
+            payload.push(228);
+        }
+        for value in values {
+            payload.push(4);
+            for word in value {
+                payload.extend(word.to_le_bytes());
+            }
+        }
+        let mut out = vec![1];
+        out.extend((label.len() as u64).to_le_bytes());
+        out.extend(label);
+        out.extend((payload.len() as u64).to_le_bytes());
+        out.extend(payload);
+        out
+    }
+    struct Source<'a>(&'a Cell<usize>, usize);
+    impl VeilSource for Source<'_> {
+        fn finish(&self, draws: &[Vec<u64>]) -> VeilWords {
+            self.0.set(self.0.get() + 1);
+            assert_eq!(draws.len(), self.1 + 2);
+            for (i, draw) in draws.iter().enumerate() {
+                assert_eq!(draw, &[i as u64, 1, 2, 3]);
+            }
+            let otp = draws.last().unwrap().as_slice().try_into().unwrap();
+            let tail = (0..228).map(|i| [i, 3, 5, draws[1][0]]).collect();
+            VeilWords::new(otp, tail).unwrap()
+        }
+    }
+    for n in [0, 1, 25, 186] {
+        let calls = Cell::new(0);
+        let start = |suffix| StagePlan::Gamma(vec![2], vec![3], vec![4], suffix, n);
+        assert!(VeilPlan::new(start(vec![1]), Source(&calls, n)).is_none());
+        assert!(VeilPlan::new(StagePlan::Second, Source(&calls, n)).is_none());
+        let mut plan = VeilPlan::new(start(vec![]), Source(&calls, n)).unwrap();
+        let mut draws = Vec::new();
+        for j in 0..n + 4 {
+            let (next, extra, _) = plan.next(&draws).unwrap();
+            assert_eq!(calls.get(), usize::from(j >= n + 2));
+            let mut expected = match j {
+                0 => vec![2],
+                1 => vec![3],
+                2 => vec![4],
+                _ => vec![],
+            };
+            if j == n + 2 {
+                let mut bytes = frame(
+                    b"LiftWHIR VEIL ZK blinded y_eval_otp v1",
+                    &[[n as u64 + 1, 1, 2, 3]],
+                    false,
+                );
+                let tail: Vec<_> = (0..228).map(|i| [i, 3, 5, 1]).collect();
+                bytes.extend(frame(b"LiftWHIR VEIL ZK combined tail v1", &tail, true));
+                assert_eq!(bytes.len(), 7663);
+                expected.extend(bytes);
+            }
+            assert_eq!(extra, expected);
+            draws.push(vec![j as u64, 1, 2, 3]);
+            plan = next;
+        }
+        assert!(plan.next(&draws).is_none());
+        assert_eq!(calls.get(), 1);
+    }
+    for n in [0, 227, 229] {
+        assert!(VeilWords::new([0; 4], vec![[0; 4]; n]).is_none());
+    }
+}

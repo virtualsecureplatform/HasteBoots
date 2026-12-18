@@ -1549,3 +1549,82 @@ pub fn masked_rotation_stage(folded: [u64; 744], pads: &[u64; 744]) -> StagePlan
 pub fn masked_switching_stage(folded: [u64; 100], pads: &[u64; 100]) -> StagePlan {
     switching_stage(&mask_lanes(folded, pads))
 }
+
+/// The blinded evaluation and 228 combined quartic tail coefficients.
+pub struct VeilWords {
+    otp: [u64; 4],
+    tail: Vec<[u64; 4]>,
+}
+
+impl VeilWords {
+    /// Coordinates must use the canonical representatives of the installed job.
+    pub fn new(otp: [u64; 4], tail: Vec<[u64; 4]>) -> Option<Self> {
+        if tail.len() != 228 {
+            return None;
+        }
+        Some(Self { otp, tail })
+    }
+
+    /// Encode both frames in transcript order.
+    pub fn suffix(&self) -> Vec<u8> {
+        let otp = self.otp.write_stage(Vec::new());
+        let tail = self.tail.write_stage(Vec::new());
+        let mut out = stage_frame(b"LiftWHIR VEIL ZK blinded y_eval_otp v1", &otp);
+        let end = stage_frame(b"LiftWHIR VEIL ZK combined tail v1", &tail);
+        out.extend_from_slice(&end);
+        out
+    }
+}
+
+/// Compute the VEIL values from gamma, beta and all row challenges, in order.
+pub trait VeilSource {
+    /// Each draw contains four canonical coordinates.
+    fn finish(&self, draws: &[Vec<u64>]) -> VeilWords;
+}
+
+/// Stage replay that computes its suffix after the last row draw.
+pub struct VeilPlan<S> {
+    stage: StagePlan,
+    source: S,
+}
+
+impl<S: VeilSource> VeilPlan<S> {
+    /// Start from a fresh stage without a precomputed suffix.
+    pub fn new(stage: StagePlan, source: S) -> Option<Self> {
+        match stage {
+            StagePlan::Gamma(row, cross, middle, suffix, n) => {
+                #[allow(clippy::len_zero)] // Vec::len has an extracted model.
+                if suffix.len() != 0 {
+                    return None;
+                }
+                Some(Self {
+                    stage: StagePlan::Gamma(row, cross, middle, suffix, n),
+                    source,
+                })
+            }
+            _ => None,
+        }
+    }
+}
+
+impl<S: VeilSource> DrawPlan for VeilPlan<S> {
+    fn next(self, words: &[Vec<u64>]) -> Option<(Self, Vec<u8>, Vec<u8>)> {
+        let stage = match self.stage {
+            StagePlan::Rows(extra, _, 0) => {
+                StagePlan::Rows(extra, self.source.finish(words).suffix(), 0)
+            }
+            other => other,
+        };
+        match stage.next(words) {
+            None => None,
+            Some((stage, extra, label)) => Some((
+                Self {
+                    stage,
+                    source: self.source,
+                },
+                extra,
+                label,
+            )),
+        }
+    }
+}
