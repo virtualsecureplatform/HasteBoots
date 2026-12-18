@@ -14018,6 +14018,30 @@ with four canonical words each and a final transcript length of the
 original length plus 1,356 × N. The proof uses the same descriptor and
 allocation contracts as scalar replay.
 
+The generic `DrawPlan` interface lets a Rust plan inspect prior accepted
+coordinates before choosing the next label and frame. For `drawReplay`,
+the plan must agree with the Lean continuation on every reachable
+canonical history. The number of draws and total transcript growth must
+be fixed across branches. The Rust test for a data-dependent early stop
+exercises a case outside this theorem.
+
+Starting from `StagePlan::Gamma`, `stageProgramExact` and `stageReplay`
+cover the challenge sequence in `WhirStageExecution.run`. The caller
+supplies the registered row and cross frames, middle bytes and suffix.
+Gamma and beta precede N row folds and two DEEP draws. When N is zero,
+the first DEEP draw takes both the middle bytes and the suffix. The
+projection keeps the final transcript and all N + 4 challenges in order.
+On completion the transcript grows by the four supplied byte lengths
+plus 5,418 + 1,356 × N bytes.
+
+For F trials per draw, the entire stage debits at most (N + 4) × (F + 3)
+commands from one budget. Under the descriptor, buffer, size and opening
+contracts, reliable allocation gives exact local replay and remaining
+budget even on rejection. With fallible allocation the same equality
+holds for non-rejection. This checks replay of supplied bytes only.
+The caller must separately authenticate oracle replies and establish
+that the frames came from the required computations.
+
 Full producer and sampler correspondence still needs the computations
 between draws, the phase command bounds and sampler job derivation.
 The command bounds exclude allocation, message copies and CPU time.
