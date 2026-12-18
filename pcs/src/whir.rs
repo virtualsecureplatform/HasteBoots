@@ -1982,7 +1982,7 @@ fn fft_bit_reversed_ntt_staged<F: NTTField>(
 
 /// Serial in-place fast Möbius transform (uses AVX-512 `sub_assign_slice` on Goldilocks).
 #[inline]
-fn evals_to_monomial_coeffs_serial<F: Field>(values: &mut [F]) {
+pub(crate) fn evals_to_monomial_coeffs_serial<F: Field>(values: &mut [F]) {
     let n = values.len();
     debug_assert!(n.is_power_of_two());
     visit_monomial_stages(n, &mut |stride, step| {
@@ -2227,7 +2227,7 @@ fn fft_bit_reversed_ntt_serial_from_coeffs_into<F: NTTField>(
 
 /// Zero-skipping serial cyclic DIF FFT from a possibly shorter coefficient slice (`coeffs.len() <= domain_len`),
 /// skipping butterfly additions/subtractions on zero-padded upper halves.
-fn fft_bit_reversed_ntt_serial_from_coeffs<F: NTTField>(
+pub(crate) fn fft_bit_reversed_ntt_serial_from_coeffs<F: NTTField>(
     coeffs: &[F],
     domain_len: usize,
     omega: F,

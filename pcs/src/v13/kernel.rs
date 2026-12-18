@@ -279,3 +279,62 @@ pub fn skip(same: bool, position: usize, offset: usize) -> Option<usize> {
         None
     }
 }
+
+/// Public tree dimensions in Protocol 13. The tuple gives leaf depth,
+/// physical rows, words per row in one leaf, and the leaf tag.
+pub fn geometry(tree: &Tree) -> (u32, usize, usize, [u8; 4]) {
+    match tree {
+        Tree::Blind => (19, 96, 2, *b"LWH1"),
+        Tree::Switch => (11, 13, 4, *b"WHG1"),
+        Tree::Witness => (19, 84, 2, *b"LWH1"),
+        Tree::Flags => (19, 6, 2, *b"LWH1"),
+        Tree::Coefficients => (11, 15, 4, *b"WHG1"),
+        Tree::Borrows => (11, 12, 4, *b"WHG1"),
+    }
+}
+
+/// Location and payload size following the context digest of a leaf.
+pub fn leaf_words(location: u64, count: u64) -> ([u8; 8], [u8; 8]) {
+    (location.to_le_bytes(), count.to_le_bytes())
+}
+
+/// Position and level before both child digests. Parents start at level one.
+pub fn parent(level: u8, index: u32) -> ([u8; 2], [u8; 4]) {
+    ([1, level], index.to_le_bytes())
+}
+
+/// Rounded modulus switch of a canonical Goldilocks coefficient.
+pub fn rotation(x: u64) -> u64 {
+    let q = 18446744069414584321u128;
+    (((x as u128 * 2048 + q / 2) / q) % 2048) as u64
+}
+
+/// Comparison flag for the top four bytes of a canonical coefficient.
+pub fn top_flag(x: u64) -> bool {
+    x / 4294967296 == 4294967295
+}
+
+/// Test whether the low digits exceed those of the greatest field residue.
+/// The caller supplies 32 raised to the digit count (one through twelve).
+pub fn borrow(x: u64, power: u64) -> bool {
+    (18446744069414584320 % power) < (x % power)
+}
+
+/// Inner commitment contexts of the fixed registered profile.
+/// These differ from the role-specific outer transcript digests.
+pub fn profile_contexts() -> ([u8; 64], [u8; 64]) {
+    (
+        [
+            192, 93, 77, 88, 17, 229, 27, 214, 78, 60, 176, 121, 205, 4, 27, 84, 183, 232, 103,
+            191, 81, 84, 224, 58, 170, 125, 200, 45, 173, 126, 192, 84, 179, 15, 132, 189, 61, 34,
+            68, 37, 163, 195, 119, 173, 228, 237, 56, 241, 74, 50, 95, 62, 116, 190, 227, 60, 163,
+            22, 118, 223, 211, 5, 131, 16,
+        ],
+        [
+            224, 94, 247, 143, 165, 135, 185, 247, 191, 107, 228, 187, 184, 190, 187, 69, 82, 63,
+            92, 230, 85, 182, 205, 186, 156, 28, 96, 222, 223, 235, 230, 221, 157, 218, 79, 168,
+            28, 118, 77, 50, 230, 126, 219, 144, 132, 134, 228, 90, 84, 159, 150, 36, 122, 208, 17,
+            87, 104, 224, 181, 80, 182, 170, 252, 219,
+        ],
+    )
+}

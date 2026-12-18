@@ -1,0 +1,549 @@
+//! Canonical Protocol 13 row production from coefficient-domain evaluation keys.
+//! Only the online proof program is supplied by the caller.
+
+use super::kernel::{self, Tree};
+use super::native::{Contexts, Packet, Pair, Query, Registered, SessionRoots, Tables};
+use super::{Domain, Program};
+use crate::utils::hash::Digest512;
+use crate::whir::{evals_to_monomial_coeffs_serial, fft_bit_reversed_ntt_serial_from_coeffs};
+use algebra::{Field, Goldilocks as F, NTTField, transformation::AbstractNTT};
+use rayon::prelude::*;
+use sha3::{
+    Shake256,
+    digest::{ExtendableOutput, Update, XofReader},
+};
+
+const N: usize = 1024;
+const D: usize = 728;
+const ROW: usize = 1 << 18;
+const MODULUS: u64 = 18446744069414584321;
+
+type Cipher = [Vec<F>; 2];
+type Transform = <F as NTTField>::Table;
+
+fn zero() -> F {
+    F::new(0)
+}
+fn empty() -> Cipher {
+    std::array::from_fn(|_| vec![zero(); N])
+}
+
+/// Input key shape or native transform mismatch.
+#[derive(Debug, PartialEq, Eq)]
+pub enum KeyError {
+    /// Expected 728 controls of sixteen rows and thirteen switching rows.
+    Dimensions,
+    /// The native 1024-point negacyclic transform is unavailable or incompatible.
+    Transform,
+}
+
+/// Trusted key in the native transform basis.
+pub struct PublicKey {
+    blind: Vec<Cipher>,
+    switch: Vec<Cipher>,
+    table: std::sync::Arc<Transform>,
+}
+
+fn transform() -> Result<std::sync::Arc<Transform>, KeyError> {
+    let table = F::get_ntt_table(10).map_err(|_| KeyError::Transform)?;
+    let mut x = vec![zero(); N];
+    x[1] = F::new(1);
+    table.transform_slice(&mut x);
+    let psi = F::new(455906449640507599);
+    let mut expected = psi;
+    for i in 0..N {
+        let j = i.reverse_bits() >> (usize::BITS - 10);
+        if x[j].value() != expected.value() {
+            return Err(KeyError::Transform);
+        }
+        expected *= psi * psi;
+    }
+    Ok(table)
+}
+
+impl PublicKey {
+    /// Each row is a pair of coefficient polynomials, mask then body.
+    /// Blind rows are ordered by control, source half and ascending byte level.
+    /// Switching rows use ascending five-bit levels.
+    pub fn new(
+        mut blind: Vec<[Vec<F>; 2]>,
+        mut switch: Vec<[Vec<F>; 2]>,
+    ) -> Result<Self, KeyError> {
+        if blind.len() != D * 16
+            || switch.len() != 13
+            || blind.iter().chain(&switch).flatten().any(|p| p.len() != N)
+        {
+            return Err(KeyError::Dimensions);
+        }
+        let table = transform()?;
+        blind
+            .par_iter_mut()
+            .chain(switch.par_iter_mut())
+            .for_each(|c| {
+                for p in c {
+                    for x in p.iter_mut() {
+                        *x = x.canonicalized();
+                    }
+                    table.transform_slice(p);
+                }
+            });
+        Ok(Self {
+            blind,
+            switch,
+            table,
+        })
+    }
+
+    /// Recompute the canonical public PBS output. The two polynomials
+    /// of each key row remain in memory across registrations.
+    pub fn evaluate(&self, pair: &Pair) -> [u64; 729] {
+        self.trace(pair).output()
+    }
+
+    fn trace(&self, pair: &Pair) -> Trace {
+        let words = pair.words();
+        let rotation = |i: usize| {
+            kernel::rotation((F::new(words[i]) + F::new(words[729 + i])).value()) as usize
+        };
+        let mut acc = empty();
+        let scale = F::new(MODULUS / 8);
+        let shift = 2 * N - rotation(D);
+        for j in 0..N {
+            let target = (j + shift) % (2 * N);
+            let value = if j < 768 { scale } else { -scale };
+            acc[1][target % N] = if target < N { value } else { -value };
+        }
+        let mut steps = Vec::with_capacity(D);
+        for i in 0..D {
+            let e = rotation(i);
+            let mut delta = empty();
+            for h in 0..2 {
+                for j in 0..N {
+                    let source = (2 * N + j - e) % (2 * N);
+                    let value = acc[h][source % N];
+                    delta[h][j] = (if source < N { value } else { -value }) - acc[h][j];
+                }
+            }
+            let product = multiply(&self.table, &self.blind[16 * i..16 * i + 16], &delta, 8, 8);
+            let mut after = acc.clone();
+            for h in 0..2 {
+                for j in 0..N {
+                    after[h][j] += product[h][j];
+                }
+            }
+            steps.push(Step {
+                before: acc,
+                delta,
+                product,
+            });
+            acc = after;
+        }
+        let nonce = acc[0].iter().map(|v| -*v).collect::<Vec<_>>();
+        let increment = multiply(
+            &self.table,
+            &self.switch,
+            std::slice::from_ref(&nonce),
+            5,
+            13,
+        );
+        Trace {
+            steps,
+            nonce,
+            increment,
+            body: acc[1][0] + scale,
+        }
+    }
+}
+
+fn multiply(
+    table: &Transform,
+    key: &[Cipher],
+    source: &[Vec<F>],
+    bits: usize,
+    levels: usize,
+) -> Cipher {
+    let mut result = empty();
+    let mut digit = vec![zero(); N];
+    for (level, row) in key.iter().enumerate() {
+        let poly = &source[level / levels];
+        let shift = (level % levels) * bits;
+        for (d, x) in digit.iter_mut().zip(poly) {
+            *d = F::new((x.value() >> shift) & ((1 << bits) - 1));
+        }
+        table.transform_slice(&mut digit);
+        for h in 0..2 {
+            for i in 0..N {
+                result[h][i] += digit[i] * row[h][i];
+            }
+        }
+    }
+    for poly in &mut result {
+        table.inverse_transform_slice(poly);
+    }
+    result
+}
+
+struct Step {
+    before: Cipher,
+    delta: Cipher,
+    product: Cipher,
+}
+struct Trace {
+    steps: Vec<Step>,
+    nonce: Vec<F>,
+    increment: Cipher,
+    body: F,
+}
+
+impl Trace {
+    fn output(&self) -> [u64; 729] {
+        std::array::from_fn(|i| match i {
+            0 => self.increment[0][0].value(),
+            D => (self.body + self.increment[1][0]).value(),
+            _ => (-self.increment[0][N - i]).value(),
+        })
+    }
+
+    fn witness(&self, row: usize, pos: usize) -> F {
+        let k = row % 3 * ROW + pos;
+        if k >= D * N {
+            return zero();
+        }
+        let step = &self.steps[k / N];
+        let j = k % N;
+        if row < 48 {
+            let x = step.delta[row / 24][j].value();
+            return F::new((x >> (8 * ((row / 3) % 8))) & 255);
+        }
+        if row >= 78 {
+            return step.delta[(row - 78) / 3][j];
+        }
+        let h = (row % 6) / 3;
+        let a = step.before[h][j];
+        let d = step.delta[h][j];
+        let e = step.product[h][j];
+        match (row - 48) / 6 {
+            0 => e,
+            1 => a,
+            2 => d + a,
+            3 => d,
+            _ => a + e,
+        }
+    }
+
+    fn flags(&self, row: usize, pos: usize) -> F {
+        let k = row % 3 * ROW + pos;
+        if k >= D * N {
+            return zero();
+        }
+        F::new(kernel::top_flag(self.steps[k / N].delta[row / 3][k % N].value()) as u64)
+    }
+
+    fn coefficients(&self, row: usize, k: usize) -> F {
+        let x = self.nonce[k % N];
+        match row {
+            13 => self.increment[k / N][k % N],
+            14 => x,
+            _ => F::new((x.value() >> (5 * row)) & 31),
+        }
+    }
+
+    fn borrows(&self, row: usize, k: usize) -> F {
+        F::new(kernel::borrow(self.nonce[k % N].value(), 1u64 << (5 * (row + 1))) as u64)
+    }
+}
+
+fn encode(row: Vec<F>, depth: u32, width: usize) -> Vec<F> {
+    let mut row = row;
+    evals_to_monomial_coeffs_serial(&mut row);
+    let size = (1usize << depth) * width;
+    let mut root = F::new(1753635133440165772);
+    for _ in size.ilog2()..32 {
+        root = root * root;
+    }
+    fft_bit_reversed_ntt_serial_from_coeffs(&row, size, root)
+}
+
+fn digest(mut hash: Shake256, bytes: &[u8]) -> Digest512 {
+    hash.update(bytes);
+    let mut d = Digest512::default();
+    hash.finalize_xof().read(&mut d.0);
+    d
+}
+
+fn tree(
+    domain: &Shake256,
+    ctx: Digest512,
+    kind: Tree,
+    at: impl Fn(usize, usize) -> F + Sync,
+) -> Digest512 {
+    let (depth, rows, width, tag) = kernel::geometry(&kind);
+    let leaves = 1usize << depth;
+    let mut prefix = domain.clone();
+    prefix.update(&tag);
+    prefix.update(&ctx.0);
+    let symbols: Vec<_> = (0..rows)
+        .into_par_iter()
+        .map(|i| {
+            let raw = (0..leaves * width / 4).map(|k| at(i, k)).collect();
+            encode(raw, depth, width)
+        })
+        .collect();
+    let mut layer: Vec<_> = (0..leaves)
+        .into_par_iter()
+        .map_init(
+            || Vec::with_capacity(16 + 8 * width * rows),
+            |buf, i| {
+                buf.clear();
+                let (location, count) = kernel::leaf_words(i as u64, (width * rows) as u64);
+                buf.extend_from_slice(&location);
+                buf.extend_from_slice(&count);
+                for row in &symbols {
+                    for v in &row[width * i..width * (i + 1)] {
+                        buf.extend_from_slice(&v.value().to_le_bytes());
+                    }
+                }
+                digest(prefix.clone(), buf)
+            },
+        )
+        .collect();
+    drop(symbols);
+    for level in 1..=depth {
+        layer = layer
+            .par_chunks_exact(2)
+            .enumerate()
+            .map(|(i, children)| {
+                let (tag, index) = kernel::parent(level as u8, i as u32);
+                let mut h = domain.clone();
+                h.update(&tag);
+                h.update(&index);
+                h.update(&children[0].0);
+                digest(h, &children[1].0)
+            })
+            .collect();
+    }
+    layer[0]
+}
+
+/// Remaining boundary between typed online proof data and the command loop.
+/// The constructor is trusted verifier code, never supplied by the client.
+pub trait Verifier<Q> {
+    /// The deterministic command machine for this type of proof.
+    type State: Program<Query, Vec<u8>>;
+    /// Bind one request to the trusted key, pair and registered packet.
+    fn start(&self, key: &PublicKey, inputs: &Pair, packet: &Packet, proof: &Q) -> Self::State;
+}
+
+/// Concrete key and registration tree producer with an online verifier.
+pub struct Native<V> {
+    key: PublicKey,
+    contexts: Contexts,
+    verifier: V,
+}
+
+impl PublicKey {
+    /// Compute both reusable commitments once, on the independent key domain.
+    pub fn register<V>(self, verifier: V) -> Registered<Native<V>> {
+        let (lift, plain) = kernel::profile_contexts();
+        let contexts = Contexts {
+            lift: Digest512(lift),
+            plain: Digest512(plain),
+        };
+        let key = Domain::Key.shake();
+        let blind = tree(&key, contexts.lift, Tree::Blind, |j, k| {
+            let pos = j % 3 * ROW + k;
+            if pos < D * N {
+                self.blind[16 * (pos / N) + j / 6][(j % 6) / 3][pos % N]
+            } else {
+                zero()
+            }
+        });
+        let switch = tree(&key, contexts.plain, Tree::Switch, |i, k| {
+            self.switch[i][k / N][k % N]
+        });
+        Registered::new(
+            Native {
+                key: self,
+                contexts,
+                verifier,
+            },
+            contexts,
+            blind,
+            switch,
+        )
+    }
+}
+
+impl<V: Verifier<Q>, Q> Tables<Q> for Native<V> {
+    type Verifier = V::State;
+
+    fn roots(&self, setup: &Shake256, inputs: &Pair) -> SessionRoots {
+        let trace = self.key.trace(inputs);
+        SessionRoots {
+            witness: tree(setup, self.contexts.lift, Tree::Witness, |i, k| {
+                trace.witness(i, k)
+            }),
+            flags: tree(setup, self.contexts.lift, Tree::Flags, |i, k| {
+                trace.flags(i, k)
+            }),
+            coefficients: tree(setup, self.contexts.plain, Tree::Coefficients, |i, k| {
+                trace.coefficients(i, k)
+            }),
+            borrows: tree(setup, self.contexts.plain, Tree::Borrows, |i, k| {
+                trace.borrows(i, k)
+            }),
+        }
+    }
+
+    fn program(&self, inputs: &Pair, packet: &Packet, payload: &Q) -> V::State {
+        self.verifier.start(&self.key, inputs, packet, payload)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn native_product() {
+        let table = transform().unwrap();
+        let mut key = vec![empty(); 13];
+        key[0][0][1] = F::new(1);
+        key[1][1][0] = F::new(2);
+        for row in &mut key {
+            for poly in row {
+                table.transform_slice(poly);
+            }
+        }
+        let mut source = vec![zero(); N];
+        source[N - 1] = F::new(35);
+        let product = multiply(&table, &key, &[source], 5, 13);
+        assert_eq!(product[0][0].value(), MODULUS - 3);
+        assert_eq!(product[1][N - 1].value(), 2);
+        assert!(product[0][1..].iter().all(|v| v.value() == 0));
+    }
+
+    #[test]
+    fn point_order() {
+        let mut row = vec![zero(); 2048];
+        for (j, x) in row.iter_mut().enumerate() {
+            *x = F::new(((j & 1) + 2 * ((j >> 1) & 1)) as u64);
+        }
+        let symbols = encode(row, 11, 4);
+        let mut root = F::new(1753635133440165772);
+        for _ in 0..19 {
+            root = root * root;
+        }
+        let mut x = F::new(1);
+        for i in 0usize..8192 {
+            let index = i.reverse_bits() >> (usize::BITS - 13);
+            assert_eq!(symbols[index].value(), (x + x * x * F::new(2)).value());
+            x *= root;
+        }
+    }
+
+    #[test]
+    fn padded_rows_and_key_switch() {
+        let mut trace = Trace {
+            steps: vec![Step {
+                before: empty(),
+                delta: empty(),
+                product: empty(),
+            }],
+            nonce: vec![zero(); N],
+            increment: empty(),
+            body: F::new(11),
+        };
+        trace.steps[0].delta[1][0] = F::new(MODULUS - 1);
+        trace.increment[0][N - 1] = F::new(2);
+        trace.nonce[0] = F::new(33);
+        assert_eq!(trace.flags(3, 0).value(), 1);
+        assert_eq!(trace.witness(36, 0).value(), 255);
+        assert_eq!(trace.witness(83, ROW - 1).value(), 0);
+        assert_eq!(trace.coefficients(1, N).value(), 1);
+        assert_eq!(trace.borrows(0, N).value(), 1);
+        assert_eq!(trace.output()[1], MODULUS - 2);
+        assert_eq!(trace.output()[D], 11);
+    }
+
+    #[test]
+    fn switching_root_matches_constant_rows() {
+        let ctx = Digest512([37; 64]);
+        let actual = tree(&Domain::Key.shake(), ctx, Tree::Switch, |r, _| {
+            F::new(r as u64)
+        });
+        let hash = |bytes: &[u8]| {
+            let mut h = Shake256::default();
+            h.update(&[0]);
+            h.update(bytes);
+            let mut out = [0; 64];
+            h.finalize_xof().read(&mut out);
+            out
+        };
+        let mut nodes: Vec<_> = (0u64..2048)
+            .map(|i| {
+                let mut bytes = b"WHG1".to_vec();
+                bytes.extend(ctx.0);
+                bytes.extend(i.to_le_bytes());
+                bytes.extend(52u64.to_le_bytes());
+                for row in 0u64..13 {
+                    bytes.extend(row.to_le_bytes().repeat(4));
+                }
+                hash(&bytes)
+            })
+            .collect();
+        for level in 1..=11 {
+            nodes = nodes
+                .chunks_exact(2)
+                .enumerate()
+                .map(|(i, children)| {
+                    let mut bytes = vec![1, level];
+                    bytes.extend((i as u32).to_le_bytes());
+                    bytes.extend(children.concat());
+                    hash(&bytes)
+                })
+                .collect();
+        }
+        assert_eq!(actual.0, nodes[0]);
+    }
+
+    #[test]
+    #[ignore = "full 728-control key and six commitment trees, run in release mode"]
+    fn full_registration() {
+        let mut blind = vec![empty(); D * 16];
+        // Noncanonical zero must have the same image as canonical zero.
+        blind[0][0][0] = F::new(MODULUS);
+        let key = PublicKey::new(blind, vec![empty(); 13]).unwrap();
+        let mut words = [0; 1458];
+        words[0] = MODULUS / 2;
+        let pair = Pair::new(words).unwrap();
+        let mut expected = [0; 729];
+        expected[D] = 2 * (MODULUS / 8);
+        assert_eq!(key.evaluate(&pair), expected);
+        let backend = key.register(TestVerifier);
+        use crate::v13::{Backend, native::Submission};
+        let p = <Registered<_> as Backend<Pair, Packet, Submission<()>>>::packet(
+            &backend,
+            Domain::Setup(3, [4; 32]),
+            &pair,
+        );
+        assert_eq!(p.plan[..16], p.rotation[..16]);
+        assert_ne!(p.plan[0], p.plan[1]);
+        assert_ne!(p.switch[0], p.switching[0]);
+    }
+    struct TestVerifier;
+    impl Verifier<()> for TestVerifier {
+        type State = Self;
+        fn start(&self, _: &PublicKey, _: &Pair, _: &Packet, _: &()) -> Self {
+            panic!("registration must not run the verifier")
+        }
+    }
+    impl Program<Query, Vec<u8>> for TestVerifier {
+        fn next(self) -> kernel::Next<Self, Query> {
+            unreachable!()
+        }
+        fn resume(self, _: Vec<u8>) -> Self {
+            unreachable!()
+        }
+    }
+}
