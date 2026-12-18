@@ -13852,9 +13852,22 @@ minus the initial tree construction cost. For arbitrary record contents,
 `replayWork`, using subtraction that stops at zero. The first command
 whose answer is missing costs one unit when budget remains. Checking
 for trailing bytes costs no command. The count excludes framing, allocation,
-byte copies and the collector's internal arithmetic. The Rust payload
-cursor, public prefix and concrete collector still require correspondence
-proofs. The online oracle allowance remains separate.
+byte copies and the collector's internal arithmetic. The online oracle
+allowance remains separate.
+
+The audit also extracts the byte copy loop `chunks_take`. For a canonical
+Lean record, `cursorStart` establishes the initial byte offset (301),
+the available bytes in the first frame and the logical remaining length.
+`cursorRead` proves that an in-range read of n bytes copies exactly n
+payload bytes and preserves the cursor invariant. If a bytes remain
+in the current frame, the physical cursor advances by n plus 45 times
+the ceiling of max(0, n − a) / 65,536. A zero-length read never skips
+a header. `cursorStep` links the empty and length checks and successful
+copy to the replay loop's list-based record under successful allocation.
+
+The Rust validation of headers, extraction of the public prefix and
+roots, allocation and adapter control flow, and the concrete collector
+still require correspondence proofs.
 
 `bodyRoundtrip`, `bodyRepack`, `fieldsRoundtrip` and `fieldsUnique`
 relate the extracted Rust types to the Lean values under the stated
