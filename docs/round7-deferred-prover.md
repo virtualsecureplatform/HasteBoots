@@ -13254,6 +13254,76 @@ The same registered decoder retains the 2⁻¹²⁸ honest failure bound.
 These statements do not certify the Rust implementation or a concrete
 hash, prove privacy, or bound arbitrary repeated submissions.
 
+#### Adaptive submissions under reusable public parameters
+
+`WhirMultiSecurity.sender` proves the following lifetime guarantee for
+the domain-separated Lean v13 game. For each positive budget W, the
+probability of **setup failure or an accepted incorrect claim** within
+the two limits below is at most **W / 2¹²⁸**. Setup failure is included
+even when the adversary makes no submissions.
+
+* The adversary uses q oracle commands and makes n submissions through
+  the first accepted incorrect claim, with q + 256n ≤ W.
+* At most 2³⁸ submissions contribute to that prefix of the interaction.
+
+The verifier's own commands are free in this result. The fee of 256
+per submission is an explicit work convention, including for rejected
+and malformed requests. It is motivated by the 256 words of the final
+polynomial in the single-proof transmission model. The Lean game does
+not prove a minimum communication cost for every malformed request.
+At W = 2⁴² this accounting already forces n ≤ 2³⁴.
+`WhirMultiSecurity.original` gives **2⁻⁸⁶** for that entire interaction
+without a separate limit on n.
+
+Two further theorems distinguish larger workloads.
+
+| Theorem | Lifetime work limit | Additional condition |
+| --- | --- | --- |
+| `WhirMultiSecurity.volume` | q + 256n ≤ W | v + C ≤ V for an envelope V satisfying `WhirMultiPrice.Room W V` |
+| `WhirMultiSecurity.total` | q + v + 256n ≤ W | No separate limit on the number of submissions |
+
+Here v counts the actual commands needed to return public verification
+decisions, including the winning call. C = 110,580,000,000,000 is the
+verifier timeout and allows one replay in the reduction. The volume
+theorem requires V ≤ 2⁴⁰ W, V ≤ 2¹¹⁴ and V² ≤ 2¹²⁵ W. These are sufficient
+bounds from the analysis. They do not estimate an attack cost. The
+proof does not establish a bound of q / 2¹²⁸ with unlimited free
+submissions and verification.
+
+**Game and setup.** One raw random oracle supplies both domains.
+`WhirMultiDomains.key` prefixes every registration input with byte 0
+and every online input with byte 1. Hash and stream reads within a
+domain retain the shared SHAKE semantics. `WhirMultiDomains.shared`
+proves the joint distribution of the two views. The tags are a protocol
+choice for this extension. The theorem does not cover input collisions
+between untagged setup and online queries.
+
+The trusted key template, initial recipe inputs x and y, context,
+memories and masks are fixed. Registration derives the public key
+digests and source commitments once. The strategy sees all four arrays.
+The same registered profile and decoder serve every submission. Each
+submission chooses the entire request, including the claimed ciphertexts.
+The decoder still checks its public frame and registration constraints.
+This is a soundness guarantee for adversarial requests. It does not
+establish that the honest generator supports every new ciphertext pair
+under a fixed initial recipe.
+
+`WhirMultiInteraction.Strategy` permits queries to either domain between
+submissions. Each continuation sees the actual Boolean verdict, including
+rejection on timeout, and can retain the complete previous history.
+`WhirMultiGame.replay` stops at the first accepted incorrect claim and
+recovers it from the path through the strategy. This avoids a multiplicative
+loss from guessing the winning index. The proof separately counts
+matching WHIR inputs, at most 71 per verifier call, and the full command
+history. `WhirMultiCompose.joint` integrates over setup and includes its
+2⁻⁴⁶⁰ failure probability within the work bound.
+
+This result concerns classical adaptive soundness in the random-oracle
+model. It does not certify the concrete hash, Rust implementation,
+privacy, or a joint completeness bound for multiple honest submissions.
+
+#### Fixed-budget error estimates
+
 For a **fixed-budget error of 2⁻¹²⁸**, the following estimates apply.
 At the same command allowance
 q = 115,000,000,000,000, the earlier 80-bit proof charges about 46.71 bits for
