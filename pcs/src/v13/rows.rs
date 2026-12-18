@@ -97,47 +97,28 @@ impl PublicKey {
     /// Recompute the canonical public PBS output. The two polynomials
     /// of each key row remain in memory across registrations.
     pub fn evaluate(&self, pair: &Pair) -> [u64; 729] {
-        self.trace(pair).output()
+        self.trace::<false>(pair).output()
     }
 
-    fn trace(&self, pair: &Pair) -> Trace {
-        let words = pair.words();
-        let rotation = |i: usize| {
-            kernel::rotation((F::new(words[i]) + F::new(words[729 + i])).value()) as usize
+    fn trace<const SAVE: bool>(&self, pair: &Pair) -> Trace {
+        let round = Blind::<SAVE> {
+            key: self,
+            words: pair.words(),
         };
         let mut acc = empty();
         let scale = F::new(MODULUS / 8);
-        let shift = kernel::inverse_rotation(rotation(D));
+        let shift = kernel::inverse_rotation(round.rotation(D));
         for j in 0..N {
             let (source, negate) = kernel::rotation_source(j, shift);
             let value = if source < 768 { scale } else { -scale };
             acc[1][j] = if negate { -value } else { value };
         }
-        let mut steps = Vec::with_capacity(D);
-        for i in 0..D {
-            let e = rotation(i);
-            let mut delta = empty();
-            for h in 0..2 {
-                for j in 0..N {
-                    let (source, negate) = kernel::rotation_source(j, e);
-                    let value = acc[h][source];
-                    delta[h][j] = (if negate { -value } else { value }) - acc[h][j];
-                }
-            }
-            let product = multiply(&self.table, &self.blind[16 * i..16 * i + 16], &delta, 8, 8);
-            let mut after = acc.clone();
-            for h in 0..2 {
-                for j in 0..N {
-                    after[h][j] += product[h][j];
-                }
-            }
-            steps.push(Step {
-                before: acc,
-                delta,
-                product,
-            });
-            acc = after;
-        }
+        let steps = if SAVE {
+            Vec::with_capacity(D)
+        } else {
+            Vec::new()
+        };
+        let (acc, steps) = kernel::blind_rounds(&round, (acc, steps));
         let nonce = acc[0].iter().map(|v| -*v).collect::<Vec<_>>();
         let increment = multiply(
             &self.table,
@@ -152,6 +133,53 @@ impl PublicKey {
             increment,
             body: acc[1][0] + scale,
         }
+    }
+}
+
+struct Blind<'a, const SAVE: bool> {
+    key: &'a PublicKey,
+    words: &'a [u64; 1458],
+}
+
+impl<const SAVE: bool> Blind<'_, SAVE> {
+    fn rotation(&self, i: usize) -> usize {
+        kernel::rotation((F::new(self.words[i]) + F::new(self.words[729 + i])).value()) as usize
+    }
+}
+
+impl<const SAVE: bool> kernel::RotationRound<(Cipher, Vec<Step>)> for Blind<'_, SAVE> {
+    fn advance(&self, i: usize, (mut acc, mut steps): (Cipher, Vec<Step>)) -> (Cipher, Vec<Step>) {
+        let e = self.rotation(i);
+        let mut delta = empty();
+        for h in 0..2 {
+            for j in 0..N {
+                let (source, negate) = kernel::rotation_source(j, e);
+                let value = acc[h][source];
+                delta[h][j] = (if negate { -value } else { value }) - acc[h][j];
+            }
+        }
+        let product = multiply(
+            &self.key.table,
+            &self.key.blind[16 * i..16 * i + 16],
+            &delta,
+            8,
+            8,
+        );
+        // Evaluation alone can update the accumulator in place.
+        let before = SAVE.then(|| acc.clone());
+        for h in 0..2 {
+            for j in 0..N {
+                acc[h][j] += product[h][j];
+            }
+        }
+        if let Some(before) = before {
+            steps.push(Step {
+                before,
+                delta,
+                product,
+            });
+        }
+        (acc, steps)
     }
 }
 
@@ -378,7 +406,7 @@ impl<V: Verifier<Q>, Q> Tables<Q> for Native<V> {
     type Verifier = V::State;
 
     fn roots(&self, setup: &Shake256, inputs: &Pair) -> SessionRoots {
-        let trace = self.key.trace(inputs);
+        let trace = self.key.trace::<true>(inputs);
         SessionRoots {
             witness: tree(setup, self.contexts.lift, Tree::Witness, |i, k| {
                 trace.witness(i, k)
@@ -542,6 +570,10 @@ mod tests {
         let mut expected = [0; 729];
         expected[D] = 2 * (MODULUS / 8);
         assert_eq!(key.evaluate(&pair), expected);
+        let saved = key.trace::<true>(&pair);
+        assert_eq!(saved.steps.len(), D);
+        assert_eq!(saved.output(), expected);
+        drop(saved);
         let backend = key.register(TestVerifier);
         use crate::v13::{Backend, native::Submission};
         let p = <Registered<_> as Backend<Pair, Packet, Submission<()>>>::packet(

@@ -363,3 +363,19 @@ pub fn gadget_digit(x: u64, bits: usize, level: usize) -> u64 {
         shifted % 32
     }
 }
+
+/// One blind rotation control. The accumulator state may also record witness rows.
+pub trait RotationRound<A> {
+    /// Apply the control at the given position, in ascending key order.
+    fn advance(&self, index: usize, state: A) -> A;
+}
+
+/// Traverse the 728 controls in the fixed public profile.
+pub fn blind_rounds<A, R: RotationRound<A>>(round: &R, mut state: A) -> A {
+    let mut i = 0usize;
+    while i < 728 {
+        state = round.advance(i, state);
+        i += 1;
+    }
+    state
+}
