@@ -34,7 +34,13 @@ impl<R: rand::CryptoRng> fold::PrivateWords for Private<'_, R> {
 /// Sample private stream zero once per job. Retain it for that job's other
 /// auxiliary computations. Discard the job if a word exhausts its attempts.
 pub fn sample_auxiliary<R: rand::CryptoRng>(rng: &mut R) -> Option<Box<fold::Auxiliary>> {
-    let mut memory: Box<fold::Auxiliary> = vec![0; 32768].into_boxed_slice().try_into().ok()?;
+    sample_private(rng)
+}
+
+pub(super) fn sample_private<R: rand::CryptoRng, const N: usize>(
+    rng: &mut R,
+) -> Option<Box<[u64; N]>> {
+    let mut memory: Box<[u64; N]> = vec![0; N].into_boxed_slice().try_into().ok()?;
     if fold::fill_private(&mut Private(rng), &mut *memory) {
         Some(memory)
     } else {
@@ -871,6 +877,22 @@ mod tests {
         let (direct_l, direct_r) = stage.registered_stages(&aux);
         assert_eq!(parts(sampled_l), parts(direct_l));
         assert_eq!(parts(sampled_r), parts(direct_r));
+        fn complete(mut plan: impl kernel::DrawPlan, count: usize) {
+            let mut draws = Vec::new();
+            for i in 0..count + 4 {
+                let (next, extra, _) = plan.next(&draws).unwrap();
+                if i == count + 2 {
+                    assert_eq!(extra.len(), 7663);
+                }
+                draws.push(vec![i as u64; 4]);
+                plan = next;
+            }
+            assert!(plan.next(&draws).is_none());
+        }
+        let job = super::super::veil::VeilJob::sample(&mut rng).unwrap();
+        let (first, second) = job.stages(&stage);
+        complete(first, 186);
+        complete(second, 25);
         assert_eq!(expected[84 * 4], 97);
         assert_eq!(expected[177 * 4], 31);
         assert_eq!(

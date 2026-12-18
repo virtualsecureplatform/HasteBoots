@@ -14,6 +14,7 @@ mod kernel;
 pub mod native;
 pub mod replay;
 pub mod rows;
+pub mod veil;
 pub use kernel::{Backend, Command, Domain, Next, Program, Reply, Salt, body};
 use rand::CryptoRng;
 use sha3::Shake256;
