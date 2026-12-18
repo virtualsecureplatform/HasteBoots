@@ -10,6 +10,7 @@ mod batch;
 mod body_bytes;
 mod kernel;
 pub mod native;
+pub mod replay;
 pub mod rows;
 pub use kernel::{Backend, Command, Domain, Next, Program, Reply, Salt, body};
 use rand::CryptoRng;

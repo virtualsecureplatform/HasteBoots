@@ -13821,6 +13821,14 @@ serve different purposes.
   masks, path lengths, nodes and opening blocks counted by
   `variableBytes`. Fields add eight bytes and the prior frame bytes.
 
+For the lookup replay suffix, `replay::append` writes canonical frames
+directly into the prefix. `replay::read` validates the entire suffix
+before returning borrowed slices. The caller must first separate the
+public frames. For n bytes, `replaySize` gives n plus 45 bytes per
+65,536-byte chunk, counting one chunk even at n = 0. `replayPrefixFits`
+reduces the 64-bit length check to the public encoding length and n.
+Neither check establishes that the recorded answers are correct.
+
 `bodyRoundtrip`, `bodyRepack`, `fieldsRoundtrip` and `fieldsUnique`
 relate the extracted Rust types to the Lean values under the stated
 representation bounds. `profileSender` recovers fixed header parameters

@@ -430,3 +430,28 @@ fn lean_auxiliary_batch() {
         assert!(Body::from_batch_bytes(&bad, &roots, 0).is_none());
     }
 }
+
+#[test]
+fn canonical_lookup_replay() {
+    use pcs::v13::replay;
+    assert!(replay::read(&[]).is_none());
+    assert_eq!(replay::encoded_len(usize::MAX), None);
+    for n in [0usize, 1, 65535, 65536, 65537, 131072, 131073] {
+        let data: Vec<_> = (0..n).map(|i| (i % 251) as u8).collect();
+        let mut prefix = vec![42];
+        replay::append(&mut prefix, &data).unwrap();
+        assert_eq!(prefix[0], 42);
+        let wire = &prefix[1..];
+        assert_eq!(wire.len(), n + 45 * n.div_ceil(65536).max(1));
+        assert_eq!(Some(wire.len()), replay::encoded_len(n));
+        assert!(replay::read(wire).unwrap().flatten().eq(data.iter()));
+        assert!(replay::read(&wire[..wire.len() - 1]).is_none());
+        for pos in [0, 1, 9, 37, 44] {
+            let mut bad = wire.to_vec();
+            bad[pos] ^= 1;
+            assert!(replay::read(&bad).is_none());
+        }
+        replay::append(&mut prefix, &[]).unwrap();
+        assert!(replay::read(&prefix[1..]).is_none());
+    }
+}
