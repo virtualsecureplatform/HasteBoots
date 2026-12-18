@@ -13688,15 +13688,18 @@ framing, arithmetic helpers, the 728-control loop and the bounded verifier
 command loop. Lean models the tree reduction using extracted headers and
 ideal digests.
 
-`scalarPBSExact` connects the extracted rotation and digit functions,
-the scalar native NTT models, pointwise products and output extraction
-to `CanonicalPBS.evaluate`. The proof constructs the 1024-point table.
-`scalarSound` identifies the claim of an accepted valid submission
-with that evaluator. `runPBSExact` proves the Rust control loop returns
-the canonical result after 728 calls when each callback implements the
-specified scalar operation. Direct Rust evaluation updates one accumulator
+`nativePBSExact` connects the extracted rotation and digit functions,
+native NTT models, pointwise products and output extraction to
+`CanonicalPBS.evaluate`. The proof constructs the 1024-point table.
+`planForwardExact` and `planInverseExact` justify independent choices
+of scalar, AVX2 or AVX-512 models for key transforms, digit transforms
+and inverse transforms. `scalarPBSExact` specializes all three to scalar.
+`nativeSound` identifies the claim of an accepted valid submission with
+that evaluator. `runPBSExact` proves the extracted control loop returns
+the canonical result after 728 calls under the modeled callbacks.
+Direct Rust evaluation updates one accumulator
 in place. Only registration keeps the 728 witness records.
-For the scalar registration callback, `capturedExact` proves that the
+For the modeled registration callback, `capturedExact` proves that the
 extracted loop ends with the same accumulator as the Lean protocol and
 retains exactly 728 records. At each index the saved input accumulator,
 rotation difference and external product agree with the corresponding
@@ -13709,7 +13712,7 @@ extracted `row_position`, `row_source`, `gadget_digit` and `top_flag` functions.
 Lean interprets the vector reads and field operations in `Trace::witness`.
 
 `blindKeyExact` and `switchKeyExact` check indexing and padding for the
-96 blind key rows and 13 switching key rows using scalar transforms.
+96 blind key rows and 13 switching key rows with the selected key transform.
 `coefficientExact` and `borrowCellExact` connect the extracted computations
 for all 15 coefficient and 12 borrow rows to the final accumulator.
 The buffer accessors return canonical words in the model.
@@ -13725,9 +13728,13 @@ that each aligned block contains its monomial coefficients after the
 corresponding strides. `fftCellExact` connects zero extension, repeated
 squaring of the domain root and bit-reversed FFT output to the WHIR
 evaluation. The proof covers both layouts, with two words per row per
-lifted leaf and four per plain leaf. The service audit uses these shared
-mathematical definitions directly. It does not translate the optimized
-FFT driver or its cache and fallback selection.
+lifted leaf and four per plain leaf. `runRowExact` connects this specification
+to the extracted Möbius stage loop, root squaring, slice copy, sparse
+split and plan selection. Each row may start with any valid cache.
+The model permits cache refreshes from reachable states at each level
+and independent scalar or SIMD choices for each odd transform.
+Source checks pin the outer driver and cache dispatch. Lean models
+their control flow and the dense fallback.
 
 The cached-key model in `transformBudget` counts 23,322 forward transforms
 for the reusable key. Each PBS uses 11,661 digit transforms, 1,458 inverse
@@ -13750,7 +13757,8 @@ the FFT butterflies and the PBS computations.
 
 The Rust callback implementations, physical buffer access, optimized
 transform backend, SHAKE, salt sampling and I/O remain outside extraction.
-In particular the scalar NTT proof does not certify SIMD instructions.
+The transform proofs cover mathematical models of the SIMD kernels.
+They do not certify compiled instructions or runtime feature detection.
 
 The service proof interprets trusted callbacks on typed Lean values.
 For other state representations, `machineChecked` transfers the decision
