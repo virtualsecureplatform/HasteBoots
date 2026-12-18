@@ -305,45 +305,31 @@ impl fold::StageRead for StageTrace<'_> {
     }
 }
 
+impl kernel::LookupTrace for StageTrace<'_> {
+    fn delta(&self, round: usize, half: usize, column: usize) -> u64 {
+        self.trace.steps[round].delta[half][column].value()
+    }
+
+    fn mask(&self, column: usize) -> u64 {
+        self.trace.nonce[column].value()
+    }
+}
+
 impl StageTrace<'_> {
-    /// Stream all registered comparison requests from the captured trace.
-    /// Both logical halves repeat each coefficient, including the padded rounds.
+    /// Count both logical copies of each comparison and aggregate zero padding.
     pub fn multiplicities(
         &self,
         coins: &super::veil::ProofCoins,
     ) -> Option<(Box<fold::Auxiliary>, Box<fold::Auxiliary>)> {
-        let mut rotation = coins.rotation_multiplicity();
-        let mut bins = [0u16; 9 * 1024];
-        for step in &self.trace.steps {
-            for half in &step.delta {
-                for (block, word) in bins.chunks_exact_mut(9).zip(half) {
-                    for (level, address) in block.iter_mut().enumerate() {
-                        *address = kernel::rotation_address(word.value(), level)?;
-                    }
-                }
-                rotation = rotation.extend(&bins)?.extend(&bins)?;
-            }
+        let mut rotation = coins.rotation_multiplicity().finish();
+        if !kernel::lookup_histogram(self, true, &mut rotation) {
+            return None;
         }
-        for block in bins.chunks_exact_mut(9) {
-            for (level, address) in block.iter_mut().enumerate() {
-                *address = kernel::rotation_address(0, level)?;
-            }
+        let mut switching = coins.switching_multiplicity().finish();
+        if !kernel::lookup_histogram(self, false, &mut switching) {
+            return None;
         }
-        for _ in 728..1024 {
-            for _ in 0..2 {
-                rotation = rotation.extend(&bins)?.extend(&bins)?;
-            }
-        }
-
-        let mut switching = coins.switching_multiplicity();
-        let mut keys = [0u16; 13 * 1024];
-        for (block, word) in keys.chunks_exact_mut(13).zip(&self.trace.nonce) {
-            for (level, address) in block.iter_mut().enumerate() {
-                *address = kernel::switching_address(word.value(), level)?;
-            }
-        }
-        switching = switching.extend(&keys)?.extend(&keys)?;
-        Some((rotation.finish(), switching.finish()))
+        Some((rotation, switching))
     }
 
     /// Start a fresh job and retain its sampled auxiliary words alongside both plans.

@@ -1742,3 +1742,58 @@ pub fn switching_address(x: u64, level: usize) -> Option<u16> {
     };
     switching_bin(level, position as u16)
 }
+
+/// Saved canonical words used by the registered lookup producer.
+pub trait LookupTrace {
+    fn delta(&self, round: usize, half: usize, column: usize) -> u64;
+    fn mask(&self, column: usize) -> u64;
+}
+
+/// Each rotation word represents two copies. A single zero word covers
+/// both copies of the 296 padded rounds, each containing 2048 words.
+#[inline]
+fn lookup_word<T: LookupTrace>(trace: &T, rotation: bool, i: usize) -> (u64, u64) {
+    if !rotation {
+        (trace.mask(i), 2)
+    } else if i < 1_490_944 {
+        (trace.delta(i / 2048, (i / 1024) % 2, i % 1024), 2)
+    } else {
+        (0, 1_212_416)
+    }
+}
+
+/// Process every level while the coefficient is in a register.
+#[inline]
+fn lookup_block(rotation: bool, word: u64, weight: u64, row: &mut [u64; 32768]) -> bool {
+    let stride = if rotation { 9 } else { 13 };
+    let mut level = 0;
+    while level < stride {
+        let address = if rotation {
+            rotation_address(word, level)
+        } else {
+            switching_address(word, level)
+        };
+        let Some(bin) = address else {
+            return false;
+        };
+        let j = bin as usize;
+        row[j] = masked_word(row[j], weight);
+        level += 1;
+    }
+    true
+}
+
+/// Count 728 pairs of 1024-word halves and one padding word, or 1024 nonces.
+#[inline]
+pub fn lookup_histogram<T: LookupTrace>(trace: &T, rotation: bool, row: &mut [u64; 32768]) -> bool {
+    let end = if rotation { 1_490_945 } else { 1024 };
+    let mut i = 0;
+    while i < end {
+        let (word, weight) = lookup_word(trace, rotation, i);
+        if !lookup_block(rotation, word, weight, row) {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
