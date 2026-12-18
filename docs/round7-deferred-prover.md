@@ -14192,9 +14192,44 @@ decoding. Neither theorem requires preassembled row contents.
 the actual loop transitions. These are operation counts. Individual
 trace reads, key preparation, allocation and processor cycles have
 no unit cost assigned here. The audit checks the Rust trace adapters
-and forwarding calls by source matching. The Lean construction of
-matrix and pad arrays still needs a corresponding online Rust producer
-that derives them from transcript state and sampler outputs.
+and forwarding calls by source matching. For other chains, `stages_with_queries`
+still takes the two matrix arrays from its caller.
+
+#### Fixed projections and auxiliary memory in the registered job
+
+For the concrete v13 job, `StageTrace::registered_stages` takes only
+the first 32,768 field words of auxiliary memory. It uses the same
+captured trace for both stages. The public roots and the two fixed
+chains come from the Lean registration. The Rust code needs no matrix
+array for this particular computation.
+
+The key fact is that `WhirHonestNativeAllocation.chain` initializes
+the terminal point coordinates to zero. `rotationProjection` and
+`switchingProjection` prove the exact effect on **arbitrary** source
+tables for these two installed chains. The scalar lane map sends the
+first word to the constant coefficient of the extension field and
+clears the other three lanes. Each subsequent fold keeps its zero
+child. Consequently a row contributes `[row[0], 0, 0, 0]` before
+masking. This simplification applies only to the fixed source
+projections. The other transcript draws and opening checks still
+apply. A change to the registered chains must preserve these proofs
+or use the general folds with the corresponding matrices.
+
+| Stage | Source words read | Auxiliary word indices | Mask updates |
+| --- | ---: | --- | ---: |
+| Rotation | 186 | 29000–29743 | 744 |
+| Switching | 25 | 30000–30099 | 100 |
+
+`ProjectPath` and `PadPath` count the successful iterations of the
+extracted projection and pad loops. Each iteration reads one word.
+The fixed projection needs no row buffer or matrix products.
+`publishedStages` connects both projections and masked replays to
+the published roots and stream zero of `WhirConcreteV13Protocol.job`.
+`fixedStagesExact` also accepts other word representatives of the same
+auxiliary memory. These words are realized field samples. Generating
+them with the required distribution and supplying fresh memory for
+each job remain outside this correspondence proof. The counts exclude
+the cost of computing each source word and preparing the trace.
 
 Full producer and sampler correspondence still needs the computations
 between draws, the phase command bounds and sampler job derivation.
