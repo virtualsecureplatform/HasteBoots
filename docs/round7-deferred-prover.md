@@ -13320,7 +13320,68 @@ history. `WhirMultiCompose.joint` integrates over setup and includes its
 
 This result concerns classical adaptive soundness in the random-oracle
 model. It does not certify the concrete hash, Rust implementation,
-privacy, or a joint completeness bound for multiple honest submissions.
+or privacy. The joint completeness result is given below.
+
+#### Stronger lifetime work bounds
+
+`WhirMultiLifetime` strengthens the bounds above for the same registered
+decoder. The event includes registration failure or an accepted incorrect
+claim. All four rows bound its probability by **W / 2¹²⁸**. As above,
+q counts adversary commands to either domain, v counts public verification
+commands, and n counts submissions through the first forgery.
+
+| Theorem | Work limit | Submission limit | Minimum W |
+| --- | --- | ---: | ---: |
+| `discount` | q + 13n ≤ W | 2³⁴ | 1 |
+| `capacity` | q + 256n ≤ W | 2⁴¹ | 1 |
+| `service` | q + v + n ≤ W | none | 1 |
+| `commands` | q + v ≤ W | none | 2 |
+
+Each row is a separate probability bound. Choose the work model before
+the experiment. The 13-unit fee is an accounting convention for every
+submission, including rejections. It makes no claim about a minimum
+serialized length. At 256 units the submission allowance increases
+eightfold. With both parties' commands charged, the last row eliminates
+the fee entirely.
+
+The reduction replays the winning verification. `WhirMultiReplay.suffix`
+proves that this exact log already ends the interaction, and
+`WhirMultiReplay.keys` proves that repeating it adds no distinct trial
+keys. This removes the extra 71 keys from the trial estimate. The full
+history allowance still includes room for the replay.
+
+#### Adaptive honest completeness
+
+Fix one trusted key template and context, and register N jobs on the
+same setup tape. A job specifies a ciphertext pair, initial memories
+and masking parameters. `WhirMultiComplete.sameKey` proves that the
+installed public key and key digests are identical for every job.
+Source commitments and the matching decoder can vary by job. The
+soundness bounds above concern one registered decoder at a time.
+
+For R rounds, `WhirMultiSchedule.adaptive` bounds the probability of
+any registration failure, missing honest request, or rejection of an
+honest request by
+
+**N / 2⁴⁶⁰ + RN / 2¹²⁸**.
+
+The scheduler can choose among the registered ciphertext pairs after
+observing prior outcomes. The estimate holds simultaneously for every
+schedule, even one selected using the entire realized oracle. For each
+round and job, the honest selection program can use the full public
+registry and up to 2⁴⁶ online commands to choose roots, cursor and mask.
+The bound applies to each program's execution including any history it
+replays. The proof composes this cost with the prover's internal
+selector and draw costs. It does not assume independent rounds.
+`WhirMultiSchedule.lifetime` gives an upper bound of 2⁻⁸⁷ for up to
+2¹⁶ registered jobs and 2²⁴ rounds.
+
+With R fixed choices per job determined from the registry,
+`WhirMultiReuse.unlimited` gives the same probability bound for
+arbitrarily many adaptive selections and repetitions of those choices.
+Here R counts distinct catalog positions independently of the number of calls. Neither theorem
+covers an unbounded stream of newly registered ciphertext pairs or
+unrestricted fresh prover choices at each step.
 
 #### Fixed-budget error estimates
 
