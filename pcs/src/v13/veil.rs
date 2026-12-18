@@ -4,7 +4,6 @@ use super::fold::{self, Auxiliary};
 use super::kernel::{VeilPlan, VeilSource, VeilWords};
 use super::rows::StageTrace;
 use algebra::{AbstractExtensionField, Field, Goldilocks as F, GoldilocksExtension4 as K};
-use num_traits::{One, Zero};
 
 /// Field samples needed at the end of the two registered row folds.
 /// The other private streams belong to the surrounding prover. Use a fresh
@@ -62,6 +61,41 @@ fn canonical(x: K) -> fold::Cell {
     std::array::from_fn(|i| x.as_base_slice()[i].value())
 }
 
+fn bank_words<const N: usize>(
+    draws: &[Vec<u64>],
+    memory: &Auxiliary,
+    offset: usize,
+    tail: &[u64; 912],
+    rows: Option<&[u64; 5700]>,
+) -> VeilWords {
+    // Beta has exponent zero for the single registered stage.
+    let weights: [fold::Cell; N] =
+        std::array::from_fn(|i| std::array::from_fn(|j| draws[i + 2][j]));
+    let gamma = quartic(&draws[0]);
+    // Sum each column before Horner evaluation, so only three quartic
+    // multiplications are needed, regardless of the number of rows.
+    let column = |j| {
+        quartic(&fold::weighted_column(
+            [0; 4],
+            &weights,
+            memory,
+            4,
+            offset + j,
+        ))
+    };
+    let poly = ((column(3) * gamma + column(2)) * gamma + column(1)) * gamma + column(0);
+    let otp = quartic(&memory[offset + 4 * N..]) + poly;
+    let coeff = tail.chunks_exact(4).enumerate().map(|(k, words)| {
+        let acc = [words[0], words[1], words[2], words[3]];
+        let cell = match rows {
+            None => acc,
+            Some(r) => fold::weighted_column(acc, &weights, r, 228, k),
+        };
+        cell.map(|x| F::new(x).value())
+    });
+    VeilWords::new(canonical(otp), coeff.collect()).expect("228 quartic coefficients")
+}
+
 impl VeilSource for Bank<'_> {
     /// Called by scalar replay after gamma, beta and all row challenges.
     ///
@@ -70,38 +104,17 @@ impl VeilSource for Bank<'_> {
     /// Missing rows or short field elements may panic.
     fn finish(&self, draws: &[Vec<u64>]) -> VeilWords {
         let job = self.job;
-        let (off, count, tail) = if self.rotation {
-            (29000, 186, &job.rotation)
+        if self.rotation {
+            bank_words::<186>(draws, &job.auxiliary, 29000, &job.rotation, None)
         } else {
-            (30000, 25, &job.switching)
-        };
-        let gamma = quartic(&draws[0]);
-        let square = gamma * gamma;
-        let powers = [K::one(), gamma, square, square * gamma];
-        let mut otp = quartic(&job.auxiliary[off + 4 * count..]);
-        // The single stage has beta exponent zero. Row weights begin after beta.
-        for (i, draw) in draws[2..2 + count].iter().enumerate() {
-            let weight = quartic(draw);
-            let start = off + 4 * i;
-            let mut pad = K::zero();
-            for j in 0..4 {
-                pad += powers[j] * F::new(job.auxiliary[start + j]);
-            }
-            otp += weight * pad;
+            bank_words::<25>(
+                draws,
+                &job.auxiliary,
+                30000,
+                &job.switching,
+                Some(&job.rows),
+            )
         }
-        // Rotation has zero row tails. Switching reuses the same 25 weights
-        // for all 228 columns without an intermediate coefficient vector.
-        let weights = (!self.rotation)
-            .then(|| std::array::from_fn(|i| std::array::from_fn(|j| draws[i + 2][j])));
-        let coeff = tail.chunks_exact(4).enumerate().map(|(k, words)| {
-            let acc = [words[0], words[1], words[2], words[3]];
-            let cell = match &weights {
-                None => acc,
-                Some(w) => fold::tail_cell(acc, w, &job.rows, k),
-            };
-            cell.map(|x| F::new(x).value())
-        });
-        VeilWords::new(canonical(otp), coeff.collect()).expect("228 quartic coefficients")
     }
 }
 

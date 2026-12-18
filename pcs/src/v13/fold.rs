@@ -227,17 +227,18 @@ pub(super) fn fill_private<S: PrivateWords, const N: usize>(
     true
 }
 
-/// Add the 25 weighted base-field row entries to one switching coefficient.
+/// Add a weighted column of base-field entries into a quartic accumulator.
 /// Each lane remains a possibly noncanonical Goldilocks representative until encoding.
-pub(super) fn tail_cell(
+pub(super) fn weighted_column<const N: usize, const M: usize>(
     mut acc: Cell,
-    weights: &[Cell; 25],
-    rows: &[u64; 5700],
+    weights: &[Cell; N],
+    rows: &[u64; M],
+    stride: usize,
     column: usize,
 ) -> Cell {
     let mut i = 0;
-    while i < 25 {
-        let x = rows[i * 228 + column];
+    while i < N {
+        let x = rows[i * stride + column];
         let w = &weights[i];
         acc = [
             lane_mac(acc[0], w[0], x),
