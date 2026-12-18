@@ -199,10 +199,10 @@ pub fn binding(section: Section, index: u32) -> Option<Binding> {
 pub type Inputs = [u64; 1458];
 
 /// Reject noncanonical physical words before entering the registry.
-pub fn canonical(pair: &Inputs) -> bool {
+pub fn canonical<const N: usize>(words: &[u64; N]) -> bool {
     let mut i = 0;
-    while i < 1458 {
-        if pair[i] >= 18446744069414584321 {
+    while i < N {
+        if words[i] >= 18446744069414584321 {
             return false;
         }
         i += 1;

@@ -118,7 +118,8 @@ fn admission() {
 
 use pcs::utils::hash::Digest512;
 use pcs::v13::native::{
-    Contexts, Packet as Public, Pair, Registered, SessionRoots, Submission, Tables,
+    ClaimedOutput, Contexts, Packet as Public, Pair, Registered, RegisteredRequest, SessionRoots,
+    Submission, Tables,
 };
 
 struct InputsOnly;
@@ -138,7 +139,7 @@ impl pcs::v13::Program<pcs::v13::native::Query, Vec<u8>> for TestProgram {
     }
 }
 
-impl Tables<u8> for InputsOnly {
+impl Tables<RegisteredRequest<u8>> for InputsOnly {
     type Verifier = TestProgram;
     fn roots(&self, setup: &Shake256, _: &Pair) -> SessionRoots {
         SessionRoots {
@@ -149,9 +150,11 @@ impl Tables<u8> for InputsOnly {
         }
     }
 
-    fn program(&self, p: &Pair, _: &Public, payload: &u8) -> TestProgram {
+    fn program(&self, p: &Pair, _: &Public, payload: &RegisteredRequest<u8>) -> TestProgram {
         assert_eq!(p.words()[1457], 17);
-        assert_eq!(*payload, 1);
+        assert_eq!(payload.proof, 1);
+        assert_eq!(payload.output.words()[0], 19);
+        assert_eq!(payload.output.words()[728], 23);
         TestProgram(false)
     }
 }
@@ -178,6 +181,25 @@ fn bound(
 }
 
 #[test]
+fn registered_output_words() {
+    const P: u64 = 18_446_744_069_414_584_321;
+    let mut words = [P - 1; 729];
+    words[728] = 42;
+    let request = RegisteredRequest {
+        output: ClaimedOutput::new(words).unwrap(),
+        proof: (),
+    };
+    assert_eq!(request.output.words(), &words);
+    for i in 0..words.len() {
+        let mut bad = words;
+        bad[i] = P;
+        assert!(ClaimedOutput::new(bad).is_none());
+        bad[i] = u64::MAX;
+        assert!(ClaimedOutput::new(bad).is_none());
+    }
+}
+
+#[test]
 fn registered_groups_and_canonical_inputs() {
     let mut words = [0; 1458];
     for i in [0, 727, 728, 729, 1456, 1457] {
@@ -187,6 +209,15 @@ fn registered_groups_and_canonical_inputs() {
         assert!(Pair::new(words).is_some());
         words[i] = 0;
     }
+    let request = |proof| {
+        let mut output = [0; 729];
+        output[0] = 19;
+        output[728] = 23;
+        RegisteredRequest {
+            output: ClaimedOutput::new(output).unwrap(),
+            proof,
+        }
+    };
     words[1457] = 17;
     let pair = Pair::new(words).unwrap();
     let setup = Contexts {
@@ -250,7 +281,7 @@ fn registered_groups_and_canonical_inputs() {
         bad[i] ^= 1;
         let q = Submission {
             inputs: Pair::new(bad).unwrap(),
-            payload: 0,
+            payload: request(0),
         };
         assert!(matches!(
             svc.execute(0, Command::Submit(q)),
@@ -259,7 +290,7 @@ fn registered_groups_and_canonical_inputs() {
     }
     let q = Submission {
         inputs: pair,
-        payload: 1,
+        payload: request(1),
     };
     assert!(matches!(
         svc.execute(0, Command::Submit(q)),

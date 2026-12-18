@@ -21,6 +21,30 @@ impl Pair {
     }
 }
 
+/// Canonical claimed PBS result, with the body after the 728 mask words.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ClaimedOutput([u64; 729]);
+
+impl ClaimedOutput {
+    /// Reject out-of-field values before constructing the verifier statement.
+    pub fn new(words: [u64; 729]) -> Option<Self> {
+        kernel::canonical(&words).then_some(Self(words))
+    }
+
+    /// Return the mask followed by the body.
+    pub fn words(&self) -> &[u64; 729] {
+        &self.0
+    }
+}
+
+/// The registered verifier obtains the key and inputs from service state.
+pub struct RegisteredRequest<P> {
+    /// Output asserted by the sender.
+    pub output: ClaimedOutput,
+    /// Proof data, excluding the statement.
+    pub proof: P,
+}
+
 /// A typed request. The backend owns the verification key and profile.
 pub struct Submission<Q> {
     /// The inputs claimed by this request.
