@@ -530,6 +530,28 @@ mod tests {
         assert_eq!(p.plan[..16], p.rotation[..16]);
         assert_ne!(p.plan[0], p.plan[1]);
         assert_ne!(p.switch[0], p.switching[0]);
+        // Generated independently by FormalProof4FHE/scripts/v13-registration-vector.py.
+        let mut hash = Shake256::default();
+        for d in p
+            .blind
+            .iter()
+            .chain(&p.switch)
+            .chain(&p.rotation)
+            .chain(&p.switching)
+            .chain(&p.plan)
+        {
+            hash.update(&d.0);
+        }
+        let mut out = [0u8; 64];
+        hash.finalize_xof().read(&mut out);
+        let hex = out.iter().map(|b| format!("{b:02x}")).collect::<String>();
+        assert_eq!(
+            hex,
+            concat!(
+                "e6034742aed3b4cff27b9a23682bb491a9cc8366bd93c318d6f2a31f26d53b8a",
+                "e1b804da6bdb373f48d1e46ff81a2ae026cb9efe3dadb42aff7d79ca209a9728"
+            )
+        );
     }
     struct TestVerifier;
     impl Verifier<()> for TestVerifier {
