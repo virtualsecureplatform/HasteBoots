@@ -14,6 +14,7 @@ use sha3::{
 /// Exact transcript growth for a completed segment, including receipts.
 pub const SEGMENT_BYTES: usize = 33086;
 
+#[cfg(test)]
 const Z: &[u8] = b"AuxZkBatch gate sc z";
 
 /// A successful gate segment, including the transcript for the next phase.
@@ -26,13 +27,6 @@ pub struct Segment {
     pub challenges: ([Cell; 11], Cell, [Cell; 11]),
     /// Number of eight-byte trials, including rejected words.
     pub trials: usize,
-}
-
-struct Draws {
-    domain: Shake256,
-    input: Vec<u8>,
-    fuel: usize,
-    trials: usize,
 }
 
 struct Streams {
@@ -69,18 +63,32 @@ impl kernel::LiveXof<Streams> for Shake256 {
     }
 }
 
-impl Draws {
-    fn scalar(&mut self, label: &[u8]) -> Option<Cell> {
-        let (post, words, used) = kernel::live_scalar(
-            &self.domain,
-            std::mem::take(&mut self.input),
-            include_bytes!("scalar.bin"),
-            label,
-            self.fuel,
-        )?;
-        self.trials = self.trials.checked_add(used)?;
-        self.input = post;
-        Some(words)
+struct Engine<'a> {
+    aux: &'a Auxiliary,
+    gates: &'a [Gate],
+    row: &'a Auxiliary,
+    gm: usize,
+    rho: Cell,
+    weights: &'a mut [Cell; 2048],
+    table: &'a mut GateTable,
+}
+
+impl kernel::GateEngine for Engine<'_> {
+    fn message(&self, i: usize, claim: Cell) -> Option<[Cell; 4]> {
+        fold::gate_round(self.aux, self.gm, self.table, i, self.rho, claim)
+    }
+
+    fn advance(&mut self, i: usize, p: &[Cell; 4], z: Cell) -> Option<Cell> {
+        let next = fold::gate_next(p, z);
+        if !fold::gate_bind(self.table, i, z) {
+            return None;
+        }
+        Some(next)
+    }
+
+    fn terminal(&mut self, z: &[Cell; 11]) -> Option<[Cell; 4]> {
+        fold::gate_weights(z, self.weights);
+        fold::gate_sent(self.aux, self.gates, self.row, self.weights)
     }
 }
 
@@ -130,45 +138,44 @@ pub fn prove(
         rho,
         trials,
     } = kernel::gate_seeds(&domain, pre, include_bytes!("scalar.bin"), fuel, &y)?;
-    let mut draws = Draws {
-        domain,
-        input,
-        fuel,
-        trials,
-    };
-    let mut claim = fold::gate_initial(aux, gm, rho)?;
+    let claim = fold::gate_initial(aux, gm, rho)?;
     let mut weights = [[0; 4]; 2048];
     fold::gate_weights(&r, &mut weights);
     if !fold::gate_start(aux, gates, &weights, table) {
         return None;
     }
-    let mut polys = [[[0; 4]; 4]; 11];
-    let mut z = [[0; 4]; 11];
-    for i in 0..11 {
-        let p = fold::gate_round(aux, gm, table, i, rho, claim)?;
-        draws
-            .input
-            .extend_from_slice(&kernel::gate_poly_frame(i as u8, &p)?);
-        z[i] = draws.scalar(Z)?;
-        claim = fold::gate_next(&p, z[i]);
-        if !fold::gate_bind(table, i, z[i]) {
-            return None;
-        }
-        polys[i] = p;
-    }
-    fold::gate_weights(&z, &mut weights);
-    let sent = fold::gate_sent(aux, gates, row, &weights)?;
-    draws
-        .input
-        .extend_from_slice(&kernel::gate_end_frame(&sent));
-    if draws.input.len() != end {
+    let mut engine = Engine {
+        aux,
+        gates,
+        row,
+        gm,
+        rho,
+        weights: &mut weights,
+        table,
+    };
+    let kernel::GateTrace {
+        post,
+        polys,
+        z,
+        sent,
+        trials,
+    } = kernel::gate_rounds(
+        &domain,
+        include_bytes!("scalar.bin"),
+        fuel,
+        &mut engine,
+        input,
+        claim,
+        trials,
+    )?;
+    if post.len() != end {
         return None;
     }
     Some(Segment {
         proof: body::Gate { y, polys, sent },
-        post: draws.input,
+        post,
         challenges: (r, rho, z),
-        trials: draws.trials,
+        trials,
     })
 }
 
@@ -398,6 +405,85 @@ mod tests {
             assert_eq!(seeds.input.len(), 16278);
             for (i, x) in seeds.point.iter().enumerate() {
                 assert_eq!(*x, [i as u64 + 1; 4]);
+            }
+        }
+    }
+
+    #[test]
+    fn cubic_schedule_stops_before_binding_a_failed_challenge() {
+        use std::cell::Cell as Counter;
+        struct Tape {
+            opened: Counter<usize>,
+            fail: usize,
+        }
+        impl kernel::LiveXof<usize> for Tape {
+            fn open(&self, pending: &[u8], _: &[u8; 34]) -> usize {
+                let i = self.opened.get();
+                assert!(i < 11);
+                let frame = kernel::gate_poly_frame(i as u8, &[[i as u64; 4]; 4]).unwrap();
+                assert!(pending[i * 1512..].starts_with(&frame));
+                self.opened.set(i + 1);
+                i
+            }
+            fn trial(&self, i: &mut usize) -> [u8; 8] {
+                if *i == self.fail {
+                    [255; 8]
+                } else {
+                    (*i as u64 + 1).to_le_bytes()
+                }
+            }
+            fn absorb(&self, _: &mut usize, _: &[u8; 8]) {}
+            fn digest(&self, i: usize) -> [u8; 64] {
+                assert_ne!(i, self.fail);
+                [0; 64]
+            }
+        }
+        struct Engine(usize);
+        impl kernel::GateEngine for Engine {
+            fn message(&self, i: usize, claim: Cell) -> Option<[Cell; 4]> {
+                assert_eq!(i, self.0);
+                assert_eq!(claim, [i as u64; 4]);
+                Some([claim; 4])
+            }
+            fn advance(&mut self, i: usize, p: &[Cell; 4], z: Cell) -> Option<Cell> {
+                assert_eq!(i, self.0);
+                assert_eq!(p, &[[i as u64; 4]; 4]);
+                assert_eq!(z, [i as u64 + 1; 4]);
+                self.0 += 1;
+                Some(z)
+            }
+            fn terminal(&mut self, z: &[Cell; 11]) -> Option<[Cell; 4]> {
+                assert_eq!(self.0, 11);
+                for (i, x) in z.iter().enumerate() {
+                    assert_eq!(*x, [i as u64 + 1; 4]);
+                }
+                Some([[42; 4]; 4])
+            }
+        }
+        for fail in 0..=11 {
+            let tape = Tape {
+                opened: Counter::new(0),
+                fail,
+            };
+            let mut engine = Engine(0);
+            let out = kernel::gate_rounds(
+                &tape,
+                include_bytes!("scalar.bin"),
+                4,
+                &mut engine,
+                vec![],
+                [0; 4],
+                48,
+            );
+            assert_eq!(engine.0, fail);
+            assert_eq!(tape.opened.get(), (fail + 1).min(11));
+            if fail < 11 {
+                assert!(out.is_none());
+            } else {
+                let result = out.unwrap();
+                assert_eq!(result.trials, 92);
+                assert_eq!(result.post.len(), 16808);
+                assert_eq!(result.sent, [[42; 4]; 4]);
             }
         }
     }

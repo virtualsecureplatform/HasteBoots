@@ -1933,3 +1933,71 @@ pub fn gate_seeds<S, D: LiveXof<S>>(
         trials: trials + used,
     })
 }
+
+/// Arithmetic behind a live gate sumcheck. The challenge is unavailable
+/// until the corresponding polynomial has been committed to the transcript.
+pub trait GateEngine {
+    fn message(&self, i: usize, claim: body::Scalar) -> Option<[body::Scalar; 4]>;
+    fn advance(&mut self, i: usize, p: &[body::Scalar; 4], z: body::Scalar)
+    -> Option<body::Scalar>;
+    fn terminal(&mut self, z: &[body::Scalar; 11]) -> Option<[body::Scalar; 4]>;
+}
+
+pub struct GateTrace {
+    pub post: Vec<u8>,
+    pub polys: [[body::Scalar; 4]; 11],
+    pub z: [body::Scalar; 11],
+    pub sent: [body::Scalar; 4],
+    pub trials: usize,
+}
+
+pub fn gate_rounds<S, D: LiveXof<S>, E: GateEngine>(
+    domain: &D,
+    descriptor: &[u8; 1158],
+    fuel: usize,
+    engine: &mut E,
+    mut input: Vec<u8>,
+    mut claim: body::Scalar,
+    mut trials: usize,
+) -> Option<GateTrace> {
+    let mut polys = [[[0; 4]; 4]; 11];
+    let mut z = [[0; 4]; 11];
+    let mut i = 0;
+    while i < 11 {
+        let Some(p) = engine.message(i, claim) else {
+            return None;
+        };
+        let Some(frame) = gate_poly_frame(i as u8, &p) else {
+            return None;
+        };
+        input.extend_from_slice(&frame);
+        let Some((post, x, used)) =
+            live_scalar(domain, input, descriptor, b"AuxZkBatch gate sc z", fuel)
+        else {
+            return None;
+        };
+        if used > usize::MAX - trials {
+            return None;
+        }
+        trials += used;
+        let Some(next) = engine.advance(i, &p, x) else {
+            return None;
+        };
+        claim = next;
+        polys[i] = p;
+        z[i] = x;
+        input = post;
+        i += 1;
+    }
+    let Some(sent) = engine.terminal(&z) else {
+        return None;
+    };
+    input.extend_from_slice(&gate_end_frame(&sent));
+    Some(GateTrace {
+        post: input,
+        polys,
+        z,
+        sent,
+        trials,
+    })
+}

@@ -14694,9 +14694,40 @@ both paths use at most 12(F + 3) commands and 12(8F + 64) output bytes.
 The proof requires room for the transcript, a receipt input of 34 + 8F
 bytes and a trial counter of up to 12F, all within `usize`. Rust checks
 trial addition and returns failure on overflow. The theorem covers
-registered circuit data and completed auxiliary memory. Constructing
-those inputs and composing the eleven cubic draws with later openings
-still require correspondence proofs.
+registered circuit data and completed auxiliary memory.
+
+#### Adaptive gate execution
+
+`kernel::gate_rounds` absorbs each cubic with its zero-based ordinal,
+draws the challenge and only then advances the claim and folds the
+table. A failed draw returns before either update. After all eleven
+rounds it appends the four terminal openings. Rust tests force exhaustion
+at each of the eleven positions and check which updates ran.
+
+`gateExecutionExact` connects the initial claim, seed draws, adaptive
+rounds and terminal openings to `WhirHonestGate.generate`. At each step
+the proof considers every possible completion of the sampled prefix.
+The current arithmetic state must compute the same message for all of
+them. After drawing the next coordinate, the proof restricts the
+continuations to those beginning with that coordinate.
+
+On success the decoded Rust gate proof is accepted by the Lean gate
+verifier with the same final transcript and observation log. For T
+attempted words the full segment adds 33,086 transcript bytes and
+uses T + 69 oracle commands with 8T + 1,472 output bytes. On failure
+the generator and extracted schedule stop with the same log. The
+bounds then are 23(F + 3) commands and 23(8F + 64) output bytes. The
+full theorem requires space for the transcript and receipt input,
+and 23F must fit the trial counter.
+
+The service checker extracts the scheduler and arithmetic separately.
+It checks the Rust forwarding code against the calls modeled in
+`roundEngine` and `gateExecution`. The proof assumes successful
+allocation, the registered scalar descriptor and the streaming
+oracle contract. It starts with the circuit, completed auxiliary
+memory, linear batching challenge and transcript prefix supplied.
+Constructing those inputs, the concrete SHAKE adapter and subsequent
+WHIR opening phases remain outside this theorem.
 
 #### Terminal gate openings
 
