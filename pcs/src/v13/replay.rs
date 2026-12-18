@@ -50,7 +50,7 @@ pub fn read(bytes: &[u8]) -> Option<impl Iterator<Item = &[u8]> + Clone> {
 }
 
 use super::body::{Fields, Hash};
-pub use super::kernel::{Collector, ReplayStep};
+pub use super::kernel::{Collector, ReplayStep, replay_limit};
 use super::kernel::{Record, replay_record};
 
 struct Payload<'a, I> {

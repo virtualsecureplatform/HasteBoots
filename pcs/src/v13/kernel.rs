@@ -522,3 +522,8 @@ pub fn replay_record<M, A, T, S: Collector<M, A, T>, R: Record<M, A>>(
         }
     }
 }
+
+/// Maximum local command allowance needed for an honest registered collector.
+pub fn replay_limit() -> u64 {
+    35_184_372_088_832
+}
