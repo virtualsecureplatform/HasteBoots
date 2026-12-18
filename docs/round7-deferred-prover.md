@@ -13452,9 +13452,8 @@ reservation bound requires the limits to be fixed before the game.
 
 These results require independent server salt coins and the ideal
 random oracle. The proof is conditional on the trusted key and context.
-The salted framing, registration state and pair check are Lean protocol
-changes. Their implementation and correspondence to the Rust verifier
-are separate obligations. The claims concern PBS verification soundness
+The registered Rust kernel implements salted framing, registry
+transitions and pair checks. See the implementation scope below. The claims concern PBS verification soundness
 and honest delivery, without a claim about FHE confidentiality.
 
 #### Concrete Protocol 13 and a freely pooled work budget
@@ -13650,6 +13649,90 @@ its preprocessing and advice. The ideal result uses neither assumption.
 The formal game covers soundness and honest delivery. Rust correspondence,
 side channels, FHE privacy, decryption accuracy and zero knowledge remain
 outside this claim.
+
+#### Rust implementation of the registered Lean format
+
+The experimental `pcs::v13` service uses the registered protocol. The
+single-shot prover and verifier remain separate and use a different
+transcript. Their proofs cannot be submitted to this service.
+
+* `Service` owns the prepaid balance and a fixed number of slots. A
+  successful first registration samples a fresh, private 32-byte salt
+  and publishes it with the packet. Setup and online messages share
+  the slot and salt and have distinct tags. Key commitments use their
+  own domain. A raw read can request any prefix of the shared oracle.
+* `rows::PublicKey` takes coefficient-domain keys, checks dimensions
+  and the 1024-point transform order, and caches the transformed key.
+  `register` constructs two reusable trees. Each installation constructs
+  four more trees. Sixteen rotation entries reuse plan commitments.
+  The native key path pins the two inner profile digests. Only the
+  service operator may choose the verifier and key.
+* `native::Registered` runs a command machine with an online SHAKE256
+  reader. The reader can continue forward on the same input. It restarts
+  for backward seeks or a different input. No reader crosses sessions.
+
+Run `scripts/check-whir-v13-service` in FormalProof4FHE with both
+repositories side by side and the Aeneas tools installed. It runs the
+Rust tests, translates the current `pcs/src/v13/kernel.rs` and checks
+the Lean proofs and their axiom dependencies. On shared build volumes
+choose a common CPU target in `RUSTFLAGS` or a host-specific Cargo target
+directory. Run the full-size test separately from HasteBoots with
+`cargo test --release --locked --offline -p pcs --lib v13::rows::tests::full_registration -- --ignored`.
+The test hashes all 95 published entries in packet order. Regenerate the
+expected digest with `python3 scripts/v13-registration-vector.py` in
+FormalProof4FHE. It uses closed-form polynomial evaluations for a zero
+key and one nonzero mask rotation.
+
+The extraction covers dispatch, payment, pair handling, domain and group
+framing, arithmetic helpers, and the bounded verifier command loop. Lean
+models the tree reduction using extracted headers and ideal digests.
+The proof uses Lean symbols as leaf values. The Rust implementations of
+row construction, NTTs, buffers, SHAKE, salt sampling and I/O remain
+outside that extraction. Tests check selected cases.
+
+The service proof interprets trusted callbacks on typed Lean values.
+For other state representations, `machineChecked` transfers the decision
+and exact command count given a relation between initial states and a
+proof that each command and reply preserves that relation.
+
+For the honest sender, `StaticRequest` retains the case, claim, auxiliary
+memory, two encoded banks, one seed and one field payload. The verifier
+reconstructs the public wiring, checks capacity itself, and derives
+the standalone layout and advice. It uses the same fields for every
+four-root input and sets the installation flag to false.
+`honestRoundtrip` proves this recovers every successful honest output.
+`staticChecked` proves that under the registration validity hypothesis
+the honest output passes the pair check and the interpreted Rust loop,
+with the exact remaining command budget. The adaptive soundness proof
+continues to quantify over the larger request type.
+
+The static representation is still a Lean type. Its components include
+functions such as auxiliary memory. Their finite encodings, the wire
+decoder, online verifier and honest sender for this format still need
+Rust implementations and refinement proofs.
+The ROM bound applies to the interpreted kernel under the model
+assumptions. It gives no security guarantee for
+arbitrary implementations of the callback traits.
+
+| Operation | Prepaid work | Commitment digests | SHAKE256 rate blocks for commitments |
+| --- | ---: | ---: | ---: |
+| Key initialization, once | 0 | 1,052,699 | 6,826,040 |
+| New registration | 2 | 2,105,390 | 8,939,612 |
+| Duplicate registration | 2 | 0 | 0 |
+| Raw oracle read | 2 | 0 | 0 |
+| Submission, including early rejection | 110,580,000,000,001 | 0 | 0 |
+
+The last two columns count the six tree schedules and group bindings
+only. A digest of an input of length m uses floor(m/136) + 1 padded
+blocks for 64 bytes of output. Each submission permits up to
+110,580,000,000,000 online commands. With prepaid budget W and I issued
+packets, `commandBudget` bounds commitment digests plus raw calls plus
+executed online commands by 1,052,699 + W + 2,105,388 I.
+`slotsConserved` proves that I equals the decrease in vacant slots.
+The bound in `capacity` therefore also holds with the configured slot
+count in place of I. Limit the number of slots and raw input and
+output sizes independently. The model does not price CPU cycles,
+allocation, transform work or transport latency.
 
 #### Fixed-budget error estimates
 
