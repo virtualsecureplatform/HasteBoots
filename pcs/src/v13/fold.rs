@@ -342,8 +342,8 @@ pub(super) fn bank_output<const N: usize>(
 pub(super) type MaskWords = [u64; 1048576];
 
 #[inline]
-pub(super) fn mask_coefficient(words: &MaskWords, index: usize) -> Option<Cell> {
-    if index >= 262144 {
+pub(super) fn mask_coefficient<const N: usize>(words: &[u64; N], index: usize) -> Option<Cell> {
+    if index >= N / 4 {
         return None;
     }
     let p = 4 * index;

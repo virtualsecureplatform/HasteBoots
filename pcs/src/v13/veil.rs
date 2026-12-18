@@ -77,6 +77,36 @@ impl MaskedJob {
     }
 }
 
+/// All nine private field streams for one registered proof.
+/// The first two arrays supply the tails after the lookup histograms.
+/// The last mask has 2^15 quartic coefficients.
+pub struct ProofCoins {
+    /// Stream one, indexed by the absolute rotation multiplicity position.
+    pub first: Box<Auxiliary>,
+    /// Stream two, indexed by the absolute switching multiplicity position.
+    pub second: Box<Auxiliary>,
+    final_mask: Box<[u64; 131072]>,
+    /// Stage masks, auxiliary memory and VEIL buffers for this same proof.
+    pub stages: MaskedJob,
+}
+
+impl ProofCoins {
+    /// Attempt each buffer once, propagating any exhaustion to the caller.
+    pub fn sample<R: rand::CryptoRng>(rng: &mut R) -> Option<Self> {
+        Some(Self {
+            first: super::rows::sample_private(rng)?,
+            second: super::rows::sample_private(rng)?,
+            final_mask: super::rows::sample_private(rng)?,
+            stages: MaskedJob::sample(rng)?,
+        })
+    }
+
+    /// Return the final mask in the same coordinate order as the stage masks.
+    pub fn final_mask(&self, index: usize) -> Option<fold::Cell> {
+        fold::mask_coefficient(&self.final_mask, index)
+    }
+}
+
 /// A source tied to the sampled memory and the installed bank.
 pub struct Bank<'a> {
     job: &'a VeilJob,
@@ -189,6 +219,38 @@ mod tests {
             let mut rng = Counter { next: 0, stop };
             assert!(MaskedJob::sample(&mut rng).is_none());
             assert_eq!(rng.next, stop + 6);
+        }
+    }
+
+    #[test]
+    fn nine_stream_order_and_failure_propagation() {
+        let mut rng = Counter {
+            next: 0,
+            stop: u64::MAX,
+        };
+        let job = ProofCoins::sample(&mut rng).unwrap();
+        assert_eq!(rng.next, 2334052);
+        for i in 0..32768 {
+            assert_eq!(job.first[i], i as u64);
+            assert_eq!(job.second[i], 32768 + i as u64);
+            assert_eq!(
+                job.final_mask(i),
+                Some(std::array::from_fn(|j| 65536 + (4 * i + j) as u64))
+            );
+        }
+        assert_eq!(job.final_mask(32768), None);
+        assert_eq!(job.final_mask(usize::MAX), None);
+        assert_eq!(job.stages.veil.auxiliary[0], 196608);
+        assert_eq!(
+            job.stages.switching_mask(262143),
+            Some([2334048, 2334049, 2334050, 2334051])
+        );
+        for stop in [
+            0, 32768, 65536, 196608, 229376, 230288, 231200, 236900, 1285476,
+        ] {
+            let mut broken = Counter { next: 0, stop };
+            assert!(ProofCoins::sample(&mut broken).is_none());
+            assert_eq!(broken.next, stop + 6);
         }
     }
 
