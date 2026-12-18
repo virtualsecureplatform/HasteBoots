@@ -1821,3 +1821,42 @@ pub fn gate_poly_frame(i: u8, p: &[[u64; 4]; 4]) -> Option<Vec<u8>> {
 pub fn gate_end_frame(sent: &[[u64; 4]; 4]) -> Vec<u8> {
     stage_frame(b"AuxZkBatch gate terminal v1", &gate_four(sent, Vec::new()))
 }
+
+/// Streaming operations in one fixed online oracle domain.
+pub trait LiveXof<S> {
+    fn open(&self, pending: &[u8], receipt_tag: &[u8; 34]) -> S;
+    fn trial(&self, state: &mut S) -> [u8; 8];
+    fn absorb(&self, state: &mut S, bytes: &[u8; 8]);
+    fn digest(&self, state: S) -> [u8; 64];
+}
+
+/// The caller reserves the two frames and bounds fuel before entering.
+/// Return the number of attempted words, including all rejections.
+pub fn live_scalar<S, D: LiveXof<S>>(
+    domain: &D,
+    input: Vec<u8>,
+    descriptor: &[u8; 1158],
+    label: &[u8],
+    fuel: usize,
+) -> Option<(Vec<u8>, [u64; 4], usize)> {
+    let pending = gold_pending(emit_block(input, descriptor), label, 4);
+    let mut state = domain.open(&pending, b"HasteBoots consumed field bytes v1");
+    let mut words = [0; 4];
+    let mut count = 0;
+    let mut used = 0;
+    while count < 4 {
+        if used == fuel {
+            return None;
+        }
+        let bytes = domain.trial(&mut state);
+        domain.absorb(&mut state, &bytes);
+        used += 1;
+        if let Some(x) = gold_word(&bytes) {
+            words[count] = x;
+            count += 1;
+        }
+    }
+    let digest = domain.digest(state);
+    let post = gold_finish(pending, label, 8 * used, &digest);
+    Some((post, words, used))
+}

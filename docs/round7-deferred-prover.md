@@ -14649,10 +14649,31 @@ run. The thirteen gate messages account for 2,186 bytes. The 23 scalar
 requests and receipts account for 30,900. Rust reserves this space once
 and checks final growth. `gateFrameRun` connects the extracted Rust
 frame writers to the initial, round and terminal messages of a completed
-Lean run with the same observations. The live SHAKE driver is cross-checked
-against the request and replay machines in a Rust test. Its control flow,
-the supplied transcript prefix and circuit, and subsequent opening phases
-still require end-to-end correspondence.
+Lean run with the same observations.
+
+#### Streaming scalar correspondence
+
+The gate driver uses `kernel::live_scalar` for all 23 draws. The extracted
+loop holds four words and a cursor. It sends each raw eight-byte trial to
+the receipt before checking whether the integer is below the Goldilocks
+modulus. Completion on the last permitted trial succeeds. Exhaustion
+with fewer than four accepted words returns no scalar and emits no digest.
+
+`liveScalarExact` matches the returned value and complete observation log
+to `WhirForkExecution.scalar` for a fixed world, arbitrary input and label,
+the registered descriptor and sufficient machine-word capacity. For T
+trials the successful log contains T + 3 observations with 8T + 64 output
+bytes. An exhausted draw uses exactly the fuel allowance T and has T + 1
+observations with 8T output bytes. These are oracle costs. Hashing the
+prefix and field arithmetic have separate computational costs.
+
+`StreamSpec` requires both streams to use the same domain and tracks
+their input bytes and positions. `oracleScalar` instantiates the proof
+directly for any Lean byte oracle. Rust instantiates the four operations
+with SHAKE256. Tests compare the resulting transcript with the request
+and replay machines and force rejections at the modulus boundary. The
+SHAKE adapter, scheduling across draws, supplied transcript prefix and
+circuit, and subsequent opening phases remain outside this theorem.
 
 #### Terminal gate openings
 

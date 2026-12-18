@@ -37,38 +37,51 @@ struct Draws {
     trials: usize,
 }
 
-impl Draws {
-    // Stream each XOF once. The receipt includes every attempted word.
-    fn scalar(&mut self, label: &[u8]) -> Option<Cell> {
-        let mut input = std::mem::take(&mut self.input);
-        input.extend_from_slice(include_bytes!("scalar.bin"));
-        let pending = kernel::gold_pending(input, label, 4);
-        let mut request = self.domain.clone();
-        request.update(&pending);
-        let mut reader = request.finalize_xof();
-        let mut receipt = self.domain.clone();
-        receipt.update(b"HasteBoots consumed field bytes v1");
-        let mut words = [0; 4];
-        let mut used = 0usize;
-        for word in &mut words {
-            loop {
-                if used == self.fuel {
-                    return None;
-                }
-                let mut bytes = [0; 8];
-                reader.read(&mut bytes);
-                receipt.update(&bytes);
-                used += 1;
-                if let Some(value) = kernel::gold_word(&bytes) {
-                    *word = value;
-                    break;
-                }
-            }
+struct Streams {
+    reader: sha3::Shake256Reader,
+    receipt: Shake256,
+}
+
+impl kernel::LiveXof<Streams> for Shake256 {
+    fn open(&self, pending: &[u8], tag: &[u8; 34]) -> Streams {
+        let mut request = self.clone();
+        request.update(pending);
+        let mut receipt = self.clone();
+        receipt.update(tag);
+        Streams {
+            reader: request.finalize_xof(),
+            receipt,
         }
-        self.trials = self.trials.checked_add(used)?;
+    }
+
+    fn trial(&self, state: &mut Streams) -> [u8; 8] {
+        let mut bytes = [0; 8];
+        state.reader.read(&mut bytes);
+        bytes
+    }
+
+    fn absorb(&self, state: &mut Streams, bytes: &[u8; 8]) {
+        state.receipt.update(bytes);
+    }
+
+    fn digest(&self, state: Streams) -> [u8; 64] {
         let mut digest = [0; 64];
-        receipt.finalize_xof().read(&mut digest);
-        self.input = kernel::gold_finish(pending, label, used.checked_mul(8)?, &digest);
+        state.receipt.finalize_xof().read(&mut digest);
+        digest
+    }
+}
+
+impl Draws {
+    fn scalar(&mut self, label: &[u8]) -> Option<Cell> {
+        let (post, words, used) = kernel::live_scalar(
+            &self.domain,
+            std::mem::take(&mut self.input),
+            include_bytes!("scalar.bin"),
+            label,
+            self.fuel,
+        )?;
+        self.trials = self.trials.checked_add(used)?;
+        self.input = post;
         Some(words)
     }
 }
@@ -281,5 +294,54 @@ mod tests {
         assert_eq!(pre, result.post);
         assert_eq!(trials, result.trials);
         assert!(kernel::gate_poly_frame(11, &result.proof.sent).is_none());
+    }
+
+    #[test]
+    fn rejected_words_are_charged_and_absorbed_even_on_exhaustion() {
+        use std::cell::RefCell;
+        #[derive(Default)]
+        struct Tape {
+            absorbed: RefCell<Vec<u64>>,
+            digests: std::cell::Cell<usize>,
+        }
+        const Q: u64 = 0xffff_ffff_0000_0001;
+        const WORDS: [u64; 7] = [Q, 0, Q - 1, u64::MAX, 3, Q + 1, 4];
+        impl kernel::LiveXof<usize> for Tape {
+            fn open(&self, _: &[u8], tag: &[u8; 34]) -> usize {
+                assert_eq!(tag, b"HasteBoots consumed field bytes v1");
+                0
+            }
+            fn trial(&self, state: &mut usize) -> [u8; 8] {
+                let word = WORDS[*state];
+                *state += 1;
+                word.to_le_bytes()
+            }
+            fn absorb(&self, _: &mut usize, bytes: &[u8; 8]) {
+                self.absorbed.borrow_mut().push(u64::from_le_bytes(*bytes));
+            }
+            fn digest(&self, state: usize) -> [u8; 64] {
+                assert_eq!(state, WORDS.len());
+                self.digests.set(self.digests.get() + 1);
+                [19; 64]
+            }
+        }
+        for fuel in 0..=8 {
+            let tape = Tape::default();
+            let value = kernel::live_scalar(&tape, vec![], include_bytes!("scalar.bin"), Z, fuel);
+            assert_eq!(*tape.absorbed.borrow(), WORDS[..fuel.min(7)]);
+            assert_eq!(tape.digests.get(), usize::from(fuel >= 7));
+            if fuel < 7 {
+                assert!(value.is_none());
+            } else {
+                let (post, words, used) = value.unwrap();
+                assert_eq!(words, [0, Q - 1, 3, 4]);
+                assert_eq!(used, 7);
+                assert_eq!(
+                    &post[post.len() - 80..post.len() - 64],
+                    &56u128.to_le_bytes()
+                );
+                assert!(post.ends_with(&[19; 64]));
+            }
+        }
     }
 }
