@@ -810,3 +810,52 @@ pub(super) fn mask_coefficient<const N: usize>(words: &[u64; N], index: usize) -
     let p = 4 * index;
     Some([words[p], words[p + 1], words[p + 2], words[p + 3]])
 }
+
+/// One sparse column before folding. Indices may occur more than once.
+pub type SparseColumn = Vec<(usize, Cell)>;
+
+fn add_column(out: &mut [Cell; 32768], terms: &SparseColumn, power: Cell) -> bool {
+    let mut i = 0;
+    while i < terms.len() {
+        let (index, weight) = terms[i];
+        if index >= 32264 {
+            return false;
+        }
+        out[index] = super::veil::gate_product(power, weight, out[index]);
+        i += 1;
+    }
+    true
+}
+
+fn install_blind(out: &mut [Cell; 32768], offset: usize) {
+    let mut j = 0;
+    while j < 4 {
+        let mut unit = [0; 4];
+        unit[j] = 1;
+        out[offset + j] = unit;
+        j += 1;
+    }
+}
+
+/// Fold the registered columns in ascending powers of the root challenge.
+/// The gate column uses blind slot three and the auxiliary column slot zero.
+/// Discard scratch on failure.
+pub(super) fn fold_columns<const N: usize>(
+    columns: &[SparseColumn; N],
+    root: Cell,
+    gate: bool,
+    out: &mut [Cell; 32768],
+) -> bool {
+    *out = [[0; 4]; 32768];
+    let mut power = [1, 0, 0, 0];
+    let mut i = 0;
+    while i < N {
+        if !add_column(out, &columns[i], power) {
+            return false;
+        }
+        power = super::veil::gate_product(power, root, [0; 4]);
+        i += 1;
+    }
+    install_blind(out, if gate { 32276 } else { 32264 });
+    true
+}

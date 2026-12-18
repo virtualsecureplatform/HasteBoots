@@ -233,14 +233,18 @@ pub fn prove(
 pub struct Matrix<'a> {
     /// Auxiliary, rotation, switching and balanced gate rows, in order.
     pub rows: [&'a Auxiliary; 4],
-    /// Folded auxiliary column.
-    pub aux: &'a [Cell; 32768],
+    /// Six sparse auxiliary columns in registered order.
+    pub aux: &'a [fold::SparseColumn; 6],
+    /// Scratch holding the folded auxiliary weights on success.
+    pub aux_out: &'a mut [Cell; 32768],
     /// Rotation lookup column without the fixed blind entry.
     pub rotation: &'a [Cell; 1534],
     /// Switching lookup column without the fixed blind entry.
     pub switching: &'a [Cell; 255],
-    /// Folded gate column.
-    pub gate: &'a [Cell; 32768],
+    /// Two sparse gate columns in registered order.
+    pub gate: &'a [fold::SparseColumn; 2],
+    /// Scratch holding the folded gate weights on success.
+    pub gate_out: &'a mut [Cell; 32768],
 }
 
 /// Completed cross openings and their batching challenge.
@@ -263,7 +267,12 @@ impl Segment {
     /// Compute the twelve openings and bind them before sampling beta.
     pub fn open(self, m: Matrix<'_>) -> Option<Stage> {
         let [a, b, d, g] = m.rows;
-        let cross = fold::matrix_cross(a, b, d, g, m.aux, m.rotation, m.switching, m.gate);
+        if !fold::fold_columns(m.aux, self.root, false, m.aux_out)
+            || !fold::fold_columns(m.gate, self.root, true, m.gate_out)
+        {
+            return None;
+        }
+        let cross = fold::matrix_cross(a, b, d, g, m.aux_out, m.rotation, m.switching, m.gate_out);
         let (post, beta, used) = kernel::gate_beta(
             &self.domain,
             self.post,
@@ -505,17 +514,53 @@ mod tests {
         let make_weights = |cell| -> Box<[Cell; 32768]> {
             vec![cell; 32768].into_boxed_slice().try_into().unwrap()
         };
-        let u = make_weights(result.lin);
-        let v = make_weights(result.root);
+        let mut u = make_weights(result.lin);
+        let mut v = make_weights(result.root);
+        let one = [1, 0, 0, 0];
+        let root = result.root;
+        let lin = result.lin;
         let stage = result
             .open(Matrix {
                 rows: [&aux, &row, &aux, &row],
-                aux: &u,
+                aux: &[
+                    vec![(3, lin)],
+                    vec![(4, one)],
+                    vec![],
+                    vec![],
+                    vec![],
+                    vec![(5, one)],
+                ],
+                aux_out: &mut u,
                 rotation: &[[2; 4]; 1534],
                 switching: &[[3; 4]; 255],
-                gate: &v,
+                gate: &[vec![(3, one), (3, one)], vec![(32263, one)]],
+                gate_out: &mut v,
             })
             .unwrap();
+        assert_eq!(u[3], lin);
+        assert_eq!(u[4], root);
+        let mut power = one;
+        for _ in 0..5 {
+            power = super::super::veil::gate_product(power, root, [0; 4]);
+        }
+        assert_eq!(u[5], power);
+        assert_eq!(v[3], [2, 0, 0, 0]);
+        assert_eq!(v[32263], root);
+        for (column, off) in [(&u, 32264), (&v, 32276)] {
+            for j in 0..4 {
+                let mut basis = [0; 4];
+                basis[j] = 1;
+                assert_eq!(column[off + j], basis);
+            }
+            assert_eq!(column[off + 4], [0; 4]);
+            assert_eq!(column[32767], [0; 4]);
+        }
+        assert!(!fold::fold_columns(
+            &[vec![(32264, one)]],
+            root,
+            false,
+            &mut u
+        ));
         frame(
             &mut pre,
             b"AuxZkBatch cross evals v1",

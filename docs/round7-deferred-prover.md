@@ -14774,9 +14774,30 @@ the honest generator and verifier, together with the same gate batch
 and observation log. An exhausted root draw ends the prefix before the
 matrix calculation.
 
-Use the challenges to prepare the two folded weight columns. Pass these,
-the two short lookup columns and the four rows to `Segment::open`.
-This consumes the segment, retaining the registration domain and fuel.
+Pass `Segment::open` the six sparse auxiliary columns, the two sparse
+gate columns, the two short lookup columns and the four rows. Each
+sparse column is a vector of word indices and quartic coefficients in
+the order of `WhirStageWeights.auxCols` or `WhirStageWeights.gateCols`.
+Supply two reusable 32,768-cell scratch buffers. On success these hold
+the folded auxiliary and gate weights. Discard both on failure.
+
+For each group, `fold_columns` clears the output, starts with power one
+and adds each term times the current power to its indexed entry. It
+advances the power even for empty columns. Repeated indices accumulate.
+An index of 32,264 or higher stops the operation before that write.
+After the last column the driver installs the four quartic basis elements
+starting at 32,264 for auxiliary and 32,276 for gate.
+
+`foldColumnsExact` proves the final array equals the registered dense
+weights for any initial scratch contents. `PackWork` counts all outer,
+inner and blind installation iterations. For S total sparse terms across
+both groups, the two folds perform S indexed updates, eight power updates
+and eight blind writes. The first two categories use S + 8 calls to
+`gate_product` in total. The two initial clears cover 65,536 cells.
+These counts exclude constructing the sparse lists.
+
+`packedStageExact` passes both computed arrays to the next operation.
+The driver retains the registration domain and fuel from the segment.
 It runs `matrix_cross` and serializes the twelve off-diagonal values in
 row order. The payload has a one-byte count and twelve 33-byte quartics.
 The complete frame adds 439 bytes before beta. `betaExecutionExact`
@@ -14799,7 +14820,8 @@ The service checker extracts the scheduler and arithmetic separately and
 checks the Rust forwarding calls at the source boundary. The proofs
 assume successful allocation, matching profile constants and the shared
 oracle contracts. The caller supplies the registered circuit and claims,
-completed memory rows, parent prefix, finish fields and weight columns.
+completed memory rows, parent prefix, finish fields, short lookup columns
+and sparse terms for each fold.
 Their construction, the concrete SHAKE adapter and the remaining WHIR
 opening phases are outside these theorems.
 
