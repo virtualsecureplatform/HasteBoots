@@ -1,6 +1,8 @@
 //! Stream masked lookup multiplicities without storing the complete address trace.
 use super::{fold::Auxiliary, kernel, veil::ProofCoins};
 
+pub use super::kernel::{rotation_bin, switching_bin};
+
 /// A masked histogram followed by the untouched sampled tail.
 pub struct Multiplicity {
     row: Box<Auxiliary>,
@@ -8,30 +10,24 @@ pub struct Multiplicity {
 }
 
 impl ProofCoins {
-    /// Use the concatenated height of the distinct rotation tables.
-    pub fn rotation_multiplicity(&self, width: usize) -> Option<Multiplicity> {
-        if width > 6146 {
-            return None;
-        }
-        Some(Multiplicity::new(
+    /// Initialize the registered rotation histogram.
+    pub fn rotation_multiplicity(&self) -> Multiplicity {
+        Multiplicity::new(
             &self.first,
             &self.stages.veil.auxiliary,
             0,
-            width,
-        ))
+            kernel::rotation_width(),
+        )
     }
 
-    /// Use the concatenated height of the distinct switching tables.
-    pub fn switching_multiplicity(&self, width: usize) -> Option<Multiplicity> {
-        if width > 767 {
-            return None;
-        }
-        Some(Multiplicity::new(
+    /// Initialize the registered switching histogram.
+    pub fn switching_multiplicity(&self) -> Multiplicity {
+        Multiplicity::new(
             &self.second,
             &self.stages.veil.auxiliary,
             21504,
-            width,
-        ))
+            kernel::switching_width(),
+        )
     }
 }
 
@@ -70,6 +66,70 @@ mod tests {
     use rand::{SeedableRng, rngs::StdRng};
 
     #[test]
+    fn bin_layout_matches_first_occurrence_of_complete_tables() {
+        type Bin = fn(usize, u16) -> Option<u16>;
+        for (rotation, heights, width, bin) in [
+            (
+                true,
+                [257, 257, 257, 257, 256, 256, 256, 256, 1021].repeat(2),
+                kernel::rotation_width(),
+                rotation_bin as Bin,
+            ),
+            (
+                false,
+                vec![32, 64, 64, 64, 64, 64, 64, 64, 64, 64, 64, 64, 31],
+                kernel::switching_width(),
+                switching_bin,
+            ),
+        ] {
+            let mut distinct: Vec<Vec<Vec<u64>>> = Vec::new();
+            for (i, &height) in heights.iter().enumerate() {
+                let table = (0..height)
+                    .map(|j| {
+                        let j = u64::from(j);
+                        if rotation {
+                            match i % 9 {
+                                0..=3 => {
+                                    if j < 256 {
+                                        vec![j, 0]
+                                    } else {
+                                        vec![0, 1]
+                                    }
+                                }
+                                4..=7 => vec![j],
+                                _ => vec![j + 1],
+                            }
+                        } else {
+                            let digit = (0xffff_ffff_0000_0000u64 >> (5 * i)) & 31;
+                            match i {
+                                0 => vec![j, u64::from(j > digit)],
+                                12 => vec![j / 2, j % 2],
+                                _ => vec![j / 2, j % 2, u64::from(j / 2 + j % 2 > digit)],
+                            }
+                        }
+                    })
+                    .collect::<Vec<_>>();
+                let group = distinct
+                    .iter()
+                    .position(|t| *t == table)
+                    .unwrap_or_else(|| {
+                        distinct.push(table);
+                        distinct.len() - 1
+                    });
+                let base: usize = distinct[..group].iter().map(Vec::len).sum();
+                for j in 0..height {
+                    assert_eq!(bin(i, j), Some(base as u16 + j));
+                }
+                assert_eq!(bin(i, height), None);
+                assert_eq!(bin(i, u16::MAX), None);
+            }
+            assert_eq!(distinct.iter().map(Vec::len).sum::<usize>(), width);
+            assert_eq!(bin(heights.len(), 0), None);
+            assert_eq!(bin(usize::MAX, 0), None);
+        }
+    }
+
+    #[test]
     fn streamed_multiplicity_preserves_absolute_tail_and_shared_bins() {
         let mut coins = ProofCoins::sample(&mut StdRng::seed_from_u64(589)).unwrap();
         const P: u64 = 18446744069414584321;
@@ -78,36 +138,28 @@ mod tests {
         for (off, width, tail, build) in [
             (
                 0,
-                6146,
+                1534,
                 &coins.first,
-                ProofCoins::rotation_multiplicity as fn(&ProofCoins, usize) -> Option<Multiplicity>,
+                ProofCoins::rotation_multiplicity as fn(&ProofCoins) -> Multiplicity,
             ),
             (
                 21504,
-                767,
+                255,
                 &coins.second,
                 ProofCoins::switching_multiplicity,
             ),
         ] {
-            assert!(build(&coins, width + 1).is_none());
-            assert!(
-                build(&coins, width)
-                    .unwrap()
-                    .extend(&[0, width as u16])
-                    .is_none()
-            );
+            assert!(build(&coins).extend(&[0, width as u16]).is_none());
+            let empty = build(&coins).extend(&[]).unwrap().finish();
             assert_eq!(
-                &build(&coins, 0).unwrap().extend(&[]).unwrap().finish(),
-                tail
+                empty[..width],
+                coins.stages.veil.auxiliary[off..off + width]
             );
+            assert_eq!(empty[width..], tail[width..]);
             let last = (width - 1) as u16;
             let bins = [0, last, 0, 17, 17, 0, last];
-            let expected = build(&coins, width)
-                .unwrap()
-                .extend(&bins)
-                .unwrap()
-                .finish();
-            let mut row = build(&coins, width).unwrap();
+            let expected = build(&coins).extend(&bins).unwrap().finish();
+            let mut row = build(&coins);
             for chunk in bins.chunks(2) {
                 row = row.extend(chunk).unwrap();
             }

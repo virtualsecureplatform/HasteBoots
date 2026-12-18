@@ -1653,3 +1653,56 @@ pub fn histogram_batch(row: &mut [u64; 32768], width: usize, bins: &[u16]) -> bo
     }
     true
 }
+
+/// Total height of the three distinct rotation comparison tables.
+pub fn rotation_width() -> usize {
+    1534
+}
+
+/// Total height of the five distinct switching comparison tables.
+pub fn switching_width() -> usize {
+    255
+}
+
+#[inline]
+fn table_bin(base: u16, height: u16, position: u16) -> Option<u16> {
+    if position < height {
+        Some(base + position)
+    } else {
+        None
+    }
+}
+
+/// Map the first matching row within a rotation request to its shared bin.
+#[inline]
+pub fn rotation_bin(request: usize, position: u16) -> Option<u16> {
+    if request >= 18 {
+        return None;
+    }
+    let i = request % 9;
+    if i < 4 {
+        table_bin(0, 257, position)
+    } else if i < 8 {
+        table_bin(257, 256, position)
+    } else {
+        table_bin(513, 1021, position)
+    }
+}
+
+/// Map the first matching row within a switching request to its shared bin.
+#[inline]
+pub fn switching_bin(request: usize, position: u16) -> Option<u16> {
+    if request == 0 {
+        table_bin(0, 32, position)
+    } else if request < 6 {
+        table_bin(32, 64, position)
+    } else if request == 6 {
+        table_bin(96, 64, position)
+    } else if request < 12 {
+        table_bin(160, 64, position)
+    } else if request == 12 {
+        table_bin(224, 31, position)
+    } else {
+        None
+    }
+}
