@@ -13875,9 +13875,32 @@ and establishes the initial cursor invariant for the remaining answers.
 The root block can be arbitrary. Verifying its cryptographic binding is
 a separate operation.
 
-The caller still needs correspondence proofs for public prefix binding,
-copying the block into four fixed arrays, allocation and adapter control
-flow, and the concrete collector.
+The extracted `open_replay` checks the complete public prefix and copies
+the root block into four fixed arrays. `openReplayTotal` proves rejection
+or recovery in the original digest order for arbitrary byte slices.
+`openBoundSound` derives `WhirHonestDecoderPublic.bound` and identifies
+the exact replay suffix when the input encodes the parent transcript
+and the expected prefix encodes the verifier's public envelope.
+`openBoundComplete` gives the reverse direction for that layout.
+
+`Packet::public_frames` reconstructs the registered profile prefix using
+the two key root arrays, the registered pair, the claimed output, the
+23 plan roots and the 2,048 canonical words of the final blind-rotation
+accumulator. The accumulator precedes bias and key switching. The sender
+can obtain it from `PublicKey::evaluate_with_accumulator` in one evaluation.
+`PlanRequest::read_registered` rebuilds the prefix and passes it to
+the extracted reader with the registered command limit. The caller is
+responsible for supplying the correct accumulator and packet. This API
+does not check that the accumulator follows from the input and key.
+
+The service audit uses `V13PublicFixture.lean` to regenerate the fixed
+884-byte preamble and marker (`front.bin`), 19 parameter digests
+(`contexts.bin`) and a 39,437-byte public transcript fixture with
+distinct keys, roots, words and rows. The integration test compares the
+whole Rust encoding and exercises the registered reader on changed
+inputs, roots and accumulator values. A general Rust encoder proof,
+allocation and adapter control flow, and the concrete collector remain
+open.
 
 `bodyRoundtrip`, `bodyRepack`, `fieldsRoundtrip` and `fieldsUnique`
 relate the extracted Rust types to the Lean values under the stated
