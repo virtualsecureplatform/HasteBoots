@@ -308,3 +308,32 @@ pub(super) fn bank_tail<const N: usize>(
     }
     out
 }
+
+fn bank_otp<const N: usize>(
+    gamma: Cell,
+    weights: &[Cell; N],
+    memory: &Auxiliary,
+    offset: usize,
+) -> Cell {
+    // Evaluate the four weighted columns with three quartic products.
+    let c0 = weighted_column([0; 4], weights, memory, 4, offset);
+    let c1 = weighted_column([0; 4], weights, memory, 4, offset + 1);
+    let c2 = weighted_column([0; 4], weights, memory, 4, offset + 2);
+    let c3 = weighted_column([0; 4], weights, memory, 4, offset + 3);
+    let i = offset + 4 * N;
+    let pad = [memory[i], memory[i + 1], memory[i + 2], memory[i + 3]];
+    super::veil::horner(gamma, c0, c1, c2, c3, pad)
+}
+
+/// Compute both payloads from one history and the same registered weights.
+pub(super) fn bank_output<const N: usize>(
+    draws: &[Vec<u64>],
+    memory: &Auxiliary,
+    offset: usize,
+    tail: &[u64; 912],
+    rows: Option<&[u64; 5700]>,
+) -> (Cell, Vec<Cell>) {
+    let (gamma, weights) = bank_challenges::<N>(draws);
+    let otp = bank_otp(gamma, &weights, memory, offset);
+    (otp, bank_tail(&weights, tail, rows))
+}

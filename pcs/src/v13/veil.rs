@@ -61,30 +61,24 @@ fn canonical(x: K) -> fold::Cell {
     std::array::from_fn(|i| x.as_base_slice()[i].value())
 }
 
-fn bank_words<const N: usize>(
-    draws: &[Vec<u64>],
-    memory: &Auxiliary,
-    offset: usize,
-    tail: &[u64; 912],
-    rows: Option<&[u64; 5700]>,
-) -> VeilWords {
-    let (first, weights) = fold::bank_challenges::<N>(draws);
-    let gamma = quartic(&first);
-    // Sum each column before Horner evaluation, so only three quartic
-    // multiplications are needed, regardless of the number of rows.
-    let column = |j| {
-        quartic(&fold::weighted_column(
-            [0; 4],
-            &weights,
-            memory,
-            4,
-            offset + j,
-        ))
-    };
-    let poly = ((column(3) * gamma + column(2)) * gamma + column(1)) * gamma + column(0);
-    let otp = quartic(&memory[offset + 4 * N..]) + poly;
-    VeilWords::new(canonical(otp), fold::bank_tail(&weights, tail, rows))
-        .expect("228 quartic coefficients")
+#[inline]
+pub(super) fn horner(
+    gamma: fold::Cell,
+    c0: fold::Cell,
+    c1: fold::Cell,
+    c2: fold::Cell,
+    c3: fold::Cell,
+    pad: fold::Cell,
+) -> fold::Cell {
+    let gamma = quartic(&gamma);
+    let c0 = quartic(&c0);
+    let c1 = quartic(&c1);
+    let c2 = quartic(&c2);
+    let c3 = quartic(&c3);
+    let pad = quartic(&pad);
+    let poly = ((c3 * gamma + c2) * gamma + c1) * gamma + c0;
+    let otp = pad + poly;
+    canonical(otp)
 }
 
 impl VeilSource for Bank<'_> {
@@ -95,17 +89,18 @@ impl VeilSource for Bank<'_> {
     /// Missing rows or short field elements may panic.
     fn finish(&self, draws: &[Vec<u64>]) -> VeilWords {
         let job = self.job;
-        if self.rotation {
-            bank_words::<186>(draws, &job.auxiliary, 29000, &job.rotation, None)
+        let (otp, tail) = if self.rotation {
+            fold::bank_output::<186>(draws, &job.auxiliary, 29000, &job.rotation, None)
         } else {
-            bank_words::<25>(
+            fold::bank_output::<25>(
                 draws,
                 &job.auxiliary,
                 30000,
                 &job.switching,
                 Some(&job.rows),
             )
-        }
+        };
+        VeilWords::new(otp, tail).expect("228 quartic coefficients")
     }
 }
 
