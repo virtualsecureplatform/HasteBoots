@@ -1521,3 +1521,31 @@ pub fn switching_stage(words: &[u64; 100]) -> StagePlan {
         25,
     )
 }
+
+// Normalize both representatives before adding. Comparing against p-b keeps
+// the addition in range even when both raw inputs are near u64::MAX.
+fn masked_word(x: u64, pad: u64) -> u64 {
+    let a = x % 18446744069414584321;
+    let b = pad % 18446744069414584321;
+    let gap = 18446744069414584321 - b;
+    if a >= gap { a - gap } else { a + b }
+}
+
+fn mask_lanes<const N: usize>(mut folded: [u64; N], pads: &[u64; N]) -> [u64; N] {
+    let mut i = 0;
+    while i < N {
+        folded[i] = masked_word(folded[i], pads[i]);
+        i += 1;
+    }
+    folded
+}
+
+/// Mask the four folded lanes of each rotation row with memory slots 29000..29744.
+pub fn masked_rotation_stage(folded: [u64; 744], pads: &[u64; 744]) -> StagePlan {
+    rotation_stage(&mask_lanes(folded, pads))
+}
+
+/// Mask the four folded lanes of each switching row with memory slots 30000..30100.
+pub fn masked_switching_stage(folded: [u64; 100], pads: &[u64; 100]) -> StagePlan {
+    switching_stage(&mask_lanes(folded, pads))
+}

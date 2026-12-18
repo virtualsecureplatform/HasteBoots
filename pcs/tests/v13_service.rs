@@ -1312,3 +1312,28 @@ fn native_stages_match_typed_frames_and_replay_at_exact_budget() {
     check(rotation_stage, 6055);
     check(switching_stage, 901);
 }
+
+#[test]
+fn native_masking_matches_wide_arithmetic_in_both_banks() {
+    use pcs::v13::replay::{
+        StagePlan, masked_rotation_stage, masked_switching_stage, rotation_stage, switching_stage,
+    };
+    fn check<const N: usize>(
+        masked: fn([u64; N], &[u64; N]) -> StagePlan,
+        plain: fn(&[u64; N]) -> StagePlan,
+    ) {
+        const P: u64 = 18446744069414584321;
+        let edges = [0, 1, 2, P - 2, P - 1, P, P + 1, u64::MAX];
+        let folded = std::array::from_fn(|i| edges[i % 8]);
+        let pads = std::array::from_fn(|i| edges[(i / 8) % 8]);
+        let expected =
+            std::array::from_fn(|i| ((folded[i] as u128 + pads[i] as u128) % P as u128) as u64);
+        let parts = |p| match p {
+            StagePlan::Gamma(r, c, m, s, n) => (r, c, m, s, n),
+            _ => panic!("expected gamma"),
+        };
+        assert_eq!(parts(masked(folded, &pads)), parts(plain(&expected)));
+    }
+    check(masked_rotation_stage, rotation_stage);
+    check(masked_switching_stage, switching_stage);
+}
