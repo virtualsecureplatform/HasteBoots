@@ -1428,3 +1428,62 @@ pub fn stage_plan(
     let cross = stage_frame(b"LiftWHIR deferred cross evals v1", crosses);
     StagePlan::Gamma(row, cross, middle, suffix, folds)
 }
+
+fn stage_length(out: Vec<u8>, n: u64) -> Vec<u8> {
+    if n < 251 {
+        emit_block(out, &[n as u8])
+    } else if n < 65536 {
+        let out = emit_block(out, &[251]);
+        emit_block(out, &(n as u16).to_le_bytes())
+    } else if n < 4294967296 {
+        let out = emit_block(out, &[252]);
+        emit_block(out, &(n as u32).to_le_bytes())
+    } else {
+        let out = emit_block(out, &[253]);
+        emit_block(out, &n.to_le_bytes())
+    }
+}
+
+/// Append a stage value in the registered vector format.
+pub trait StageWrite {
+    /// Return the original buffer extended by this value.
+    fn write_stage(&self, out: Vec<u8>) -> Vec<u8>;
+}
+
+impl StageWrite for u64 {
+    fn write_stage(&self, out: Vec<u8>) -> Vec<u8> {
+        emit_block(out, &self.to_le_bytes())
+    }
+}
+
+impl StageWrite for [u64; 4] {
+    fn write_stage(&self, out: Vec<u8>) -> Vec<u8> {
+        emit_words(emit_block(out, &[4]), self, 0, 4)
+    }
+}
+
+impl<T: StageWrite> StageWrite for Vec<T> {
+    fn write_stage(&self, out: Vec<u8>) -> Vec<u8> {
+        let mut out = stage_length(out, self.len() as u64);
+        let mut i = 0;
+        while i < self.len() {
+            out = self[i].write_stage(out);
+            i += 1;
+        }
+        out
+    }
+}
+
+/// Construct the challenge plan from the stage, table, query and cell axes and
+/// the missing-table vectors of quartic evaluations.
+pub fn typed_stage_plan(
+    rows: &Vec<Vec<Vec<Vec<u64>>>>,
+    crosses: &Vec<Vec<[u64; 4]>>,
+    middle: Vec<u8>,
+    suffix: Vec<u8>,
+    folds: usize,
+) -> StagePlan {
+    let row = rows.write_stage(Vec::new());
+    let cross = crosses.write_stage(Vec::new());
+    stage_plan(&row, &cross, middle, suffix, folds)
+}

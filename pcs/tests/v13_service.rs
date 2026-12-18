@@ -1239,3 +1239,42 @@ fn adaptive_draw_plan_uses_prior_coordinates() {
         }
     }
 }
+
+#[test]
+fn stage_vectors_preserve_boundaries_and_quartic_order() {
+    use pcs::v13::replay::{StagePlan, StageWrite, typed_stage_plan};
+    for (n, prefix) in [
+        (0, vec![0]),
+        (250, vec![250]),
+        (251, vec![251, 251, 0]),
+        (65535, vec![251, 255, 255]),
+        (65536, vec![252, 0, 0, 1, 0]),
+    ] {
+        let encoded = vec![7u64; n].write_stage(vec![42]);
+        assert_eq!(encoded.len(), 1 + prefix.len() + 8 * n);
+        assert_eq!(encoded[0], 42);
+        assert_eq!(encoded[1..1 + prefix.len()], prefix);
+        assert!(
+            encoded[1 + prefix.len()..]
+                .chunks_exact(8)
+                .all(|w| w == 7u64.to_le_bytes())
+        );
+    }
+    let rows = vec![vec![vec![vec![1, 2]], vec![vec![]]], vec![]];
+    let crosses = vec![vec![], vec![[0, 1, 2, u64::MAX]]];
+    let StagePlan::Gamma(row, cross, _, _, 2) =
+        typed_stage_plan(&rows, &crosses, vec![], vec![], 2)
+    else {
+        panic!("expected gamma first");
+    };
+    let mut expected = vec![2, 2, 1, 2];
+    expected.extend(1u64.to_le_bytes());
+    expected.extend(2u64.to_le_bytes());
+    expected.extend([1, 0, 0]);
+    assert_eq!(row[47..], expected);
+    let mut expected = vec![2, 0, 1, 4];
+    for word in [0, 1, 2, u64::MAX] {
+        expected.extend(word.to_le_bytes());
+    }
+    assert_eq!(cross[49..], expected);
+}
