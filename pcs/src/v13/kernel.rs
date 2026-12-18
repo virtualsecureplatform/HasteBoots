@@ -221,3 +221,61 @@ pub fn same_inputs(left: &Inputs, right: &Inputs) -> bool {
     }
     true
 }
+
+/// Next result or request of a deterministic verification program.
+pub enum Next<S, M> {
+    /// Finished without making another query.
+    Finished(bool),
+    /// Suspend on one explicit oracle command.
+    Ask(S, M),
+}
+
+/// A verifier exposes its next command before it receives the answer.
+pub trait Program<M, A>: Sized {
+    /// Finish, or supply a pending state and the next command.
+    fn next(self) -> Next<Self, M>;
+    /// Resume from the pending state after one answer.
+    fn resume(self, answer: A) -> Self;
+}
+
+/// Source of replies to explicit program requests.
+pub trait Oracle<M, A> {
+    /// Execute a single command.
+    fn answer(&self, message: M) -> A;
+}
+
+/// Run at most `budget` commands. No call is made beyond the budget.
+/// Finishing immediately after the last permitted answer is allowed.
+/// The remaining counter is private to the server.
+pub fn interpret<M, A, S: Program<M, A>, O: Oracle<M, A>>(
+    oracle: &O,
+    mut state: S,
+    mut budget: u64,
+) -> (bool, u64) {
+    loop {
+        match state.next() {
+            Next::Finished(bit) => return (bit, budget),
+            Next::Ask(pending, message) => {
+                if budget == 0 {
+                    return (false, 0);
+                }
+                budget -= 1;
+                state = pending.resume(oracle.answer(message));
+            }
+        }
+    }
+}
+
+/// Apply the fixed verifier limit without publishing the residual counter.
+pub fn check<M, A, S: Program<M, A>, O: Oracle<M, A>>(oracle: &O, program: S) -> bool {
+    interpret(oracle, program, 110_580_000_000_000).0
+}
+
+/// Forward-only read on the same input. None requests a fresh reader.
+pub fn skip(same: bool, position: usize, offset: usize) -> Option<usize> {
+    if same {
+        offset.checked_sub(position)
+    } else {
+        None
+    }
+}

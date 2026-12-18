@@ -69,9 +69,13 @@ impl Contexts {
         &self,
         domain: &Shake256,
         section: fn() -> Section,
+        cached: &[Digest512],
         root: impl Fn(Tree) -> Digest512,
     ) -> [Digest512; N] {
         std::array::from_fn(|i| {
+            if let Some(digest) = cached.get(i) {
+                return *digest;
+            }
             let mut h = domain.clone();
             let (ctx, tree, slot, count) =
                 match kernel::binding(section(), i as u32).expect("fixed v13 section length") {
@@ -97,13 +101,14 @@ impl Contexts {
     }
 }
 
-/// The remaining table construction and verification boundary. Every fresh
-/// oracle message must start from a clone of the supplied prefixed state.
+/// Table construction and online verifier program for a fixed public key.
 pub trait Tables<Q> {
+    /// The program owns its state and receives only explicit oracle replies.
+    type Verifier: kernel::Program<Query, Vec<u8>>;
     /// Derive the four joint trees on the registration tape.
     fn roots(&self, setup: &Shake256, inputs: &Pair) -> SessionRoots;
     /// Use the registered pair and the packet on the online tape.
-    fn verify(&self, online: &Shake256, inputs: &Pair, packet: &Packet, payload: &Q) -> bool;
+    fn program(&self, inputs: &Pair, packet: &Packet, payload: &Q) -> Self::Verifier;
 }
 
 /// Instantiates the registry with canonical inputs and the concrete group schedule.
@@ -126,8 +131,8 @@ impl<T> Registered<T> {
         Self {
             tables,
             contexts,
-            blind: contexts.group(&key, || Section::Blind, roots),
-            switch: contexts.group(&key, || Section::Switch, roots),
+            blind: contexts.group(&key, || Section::Blind, &[], roots),
+            switch: contexts.group(&key, || Section::Switch, &[], roots),
         }
     }
 }
@@ -143,12 +148,16 @@ impl<T: Tables<Q>, Q> Backend<Pair, Packet, Submission<Q>> for Registered<T> {
             Tree::Borrows => roots.borrows,
             _ => unreachable!("registration section"),
         };
-        let plan: [Digest512; 23] = self.contexts.group(&setup, || Section::Plan, tree);
+        let plan: [Digest512; 23] = self.contexts.group(&setup, || Section::Plan, &[], tree);
         Packet {
             blind: self.blind,
             switch: self.switch,
-            rotation: self.contexts.group(&setup, || Section::Rotation, tree),
-            switching: self.contexts.group(&setup, || Section::Switching, tree),
+            rotation: self
+                .contexts
+                .group(&setup, || Section::Rotation, &plan[..16], tree),
+            switching: self
+                .contexts
+                .group(&setup, || Section::Switching, &[], tree),
             plan,
         }
     }
@@ -164,7 +173,142 @@ impl<T: Tables<Q>, Q> Backend<Pair, Packet, Submission<Q>> for Registered<T> {
         packet: &Packet,
         request: &Submission<Q>,
     ) -> bool {
-        self.tables
-            .verify(&domain.shake(), inputs, packet, &request.payload)
+        let program = self.tables.program(inputs, packet, &request.payload);
+        kernel::check(&Online::new(domain.shake()), program)
+    }
+}
+
+/// One online verifier command. Messages exclude the session prefix.
+pub enum Query {
+    /// Start a reader. The continuation receives an empty response.
+    Start(Vec<u8>),
+    /// A byte range of a SHAKE stream, with offset and length.
+    Read(Vec<u8>, usize, usize),
+    /// The first 64 bytes of the same stream.
+    Hash(Vec<u8>),
+}
+
+struct Cursor {
+    input: Vec<u8>,
+    position: usize,
+    reader: sha3::Shake256Reader,
+}
+
+struct Online {
+    domain: Shake256,
+    cursor: std::cell::RefCell<Option<Cursor>>,
+}
+
+impl Online {
+    fn new(domain: Shake256) -> Self {
+        Self {
+            domain,
+            cursor: std::cell::RefCell::new(None),
+        }
+    }
+
+    fn open(&self, input: &[u8]) -> sha3::Shake256Reader {
+        let mut hash = self.domain.clone();
+        hash.update(input);
+        hash.finalize_xof()
+    }
+}
+
+impl kernel::Oracle<Query, Vec<u8>> for Online {
+    fn answer(&self, message: Query) -> Vec<u8> {
+        let (input, offset, count) = match message {
+            Query::Start(_) => return Vec::new(),
+            Query::Read(input, off, len) => (input, off, len),
+            Query::Hash(input) => {
+                let mut result = vec![0; 64];
+                self.open(&input).read(&mut result);
+                return result;
+            }
+        };
+        let prev = self.cursor.take();
+        let (mut reader, mut skip) = match prev
+            .and_then(|c| kernel::skip(c.input == input, c.position, offset).map(|n| (c.reader, n)))
+        {
+            Some(pair) => pair,
+            None => (self.open(&input), offset),
+        };
+        let mut discard = [0; 1024];
+        while skip > 0 {
+            let chunk = skip.min(discard.len());
+            reader.read(&mut discard[..chunk]);
+            skip -= chunk;
+        }
+        let mut result = vec![0; count];
+        reader.read(&mut result);
+        if let Some(position) = offset.checked_add(count) {
+            self.cursor.replace(Some(Cursor {
+                input,
+                position,
+                reader,
+            }));
+        }
+        result
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use kernel::{Next, Oracle, Program};
+    use std::cell::Cell;
+
+    struct Count(usize);
+
+    impl Program<(), ()> for Count {
+        fn next(self) -> Next<Self, ()> {
+            if self.0 == 0 {
+                Next::Finished(true)
+            } else {
+                Next::Ask(self, ())
+            }
+        }
+        fn resume(self, _: ()) -> Self {
+            Count(self.0 - 1)
+        }
+    }
+    struct Counter(Cell<usize>);
+
+    impl Oracle<(), ()> for Counter {
+        fn answer(&self, _: ()) {
+            self.0.set(self.0.get() + 1);
+        }
+    }
+
+    #[test]
+    fn exact_timeout() {
+        for (fuel, need, ok, left) in [
+            (0, 0, true, 0),
+            (0, 1, false, 0),
+            (7, 6, true, 1),
+            (7, 7, true, 0),
+            (7, 8, false, 0),
+        ] {
+            let oracle = Counter(Cell::new(0));
+            assert_eq!(kernel::interpret(&oracle, Count(need), fuel), (ok, left));
+            assert_eq!(oracle.0.get() as u64, fuel - left);
+        }
+    }
+
+    #[test]
+    fn shared_ranges() {
+        let oracle = Online::new(Domain::Online(5, [9; 32]).shake());
+        let msg = vec![1, 2, 3];
+        let all = oracle.answer(Query::Read(msg.clone(), 0, 2081));
+        assert_eq!(oracle.answer(Query::Hash(msg.clone())), all[..64]);
+        assert_eq!(
+            oracle.answer(Query::Read(msg.clone(), 2049, 32)),
+            all[2049..]
+        );
+        assert!(oracle.answer(Query::Start(msg.clone())).is_empty());
+        assert_eq!(oracle.answer(Query::Read(msg.clone(), 11, 17)), all[11..28]);
+        assert_eq!(oracle.answer(Query::Read(msg.clone(), 28, 7)), all[28..35]);
+        assert_eq!(oracle.answer(Query::Read(msg.clone(), 47, 9)), all[47..56]);
+        assert_ne!(oracle.answer(Query::Read(vec![4], 56, 11)), all[56..67]);
+        assert_eq!(oracle.answer(Query::Read(msg, 67, 11)), all[67..78]);
     }
 }

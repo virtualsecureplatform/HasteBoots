@@ -8,7 +8,7 @@
 
 mod kernel;
 pub mod native;
-pub use kernel::{Backend, Command, Domain, Reply, Salt};
+pub use kernel::{Backend, Command, Domain, Next, Program, Reply, Salt};
 use rand::CryptoRng;
 use sha3::Shake256;
 use sha3::digest::{ExtendableOutput, Update, XofReader};

@@ -123,7 +123,23 @@ use pcs::v13::native::{
 
 struct InputsOnly;
 
+struct TestProgram(bool);
+impl pcs::v13::Program<pcs::v13::native::Query, Vec<u8>> for TestProgram {
+    fn next(self) -> pcs::v13::Next<Self, pcs::v13::native::Query> {
+        if self.0 {
+            pcs::v13::Next::Finished(true)
+        } else {
+            pcs::v13::Next::Ask(self, pcs::v13::native::Query::Hash(vec![9]))
+        }
+    }
+    fn resume(self, bytes: Vec<u8>) -> Self {
+        assert_eq!(bytes.len(), 64);
+        Self(true)
+    }
+}
+
 impl Tables<u8> for InputsOnly {
+    type Verifier = TestProgram;
     fn roots(&self, setup: &Shake256, _: &Pair) -> SessionRoots {
         SessionRoots {
             witness: Digest512(digest(setup.clone(), b"witness")),
@@ -133,10 +149,10 @@ impl Tables<u8> for InputsOnly {
         }
     }
 
-    fn verify(&self, _: &Shake256, p: &Pair, _: &Public, payload: &u8) -> bool {
+    fn program(&self, p: &Pair, _: &Public, payload: &u8) -> TestProgram {
         assert_eq!(p.words()[1457], 17);
         assert_eq!(*payload, 1);
-        true
+        TestProgram(false)
     }
 }
 
