@@ -13993,6 +13993,31 @@ using the registered degree-four basis. Value reconstruction alone cannot
 authenticate the supplied replies or digest. Online verification still
 needs the original queries.
 
+For a sequence of row-fold coefficients, `replay::row_folds` runs the
+registered `WhirStageExecution.coefficients` program with one cursor and
+one command budget. Every draw uses the same row-fold label and trial
+limit. Each completed draw contributes 1,356 transcript bytes, including
+both copies of the 30-byte label. The constructor checks space for the
+whole sequence before starting. The next draw takes ownership of the
+updated transcript. The collector keeps the coordinates in draw order
+and does not retain intermediate transcripts.
+
+A zero-length sequence returns the original input and an empty list
+without a debit. Exhausting trial fuel suspends the sequence immediately.
+A missing reply, trailing bytes or insufficient command budget rejects
+the record. Finishing a draw and moving to the next costs no additional
+command beyond the new reader start.
+
+`foldProgramExact` identifies the sequence with the registered program,
+converting the indexed coefficients to an ordered list. `rowFoldsReplay`
+compares the extracted Rust collector with Lean on arbitrary record bytes.
+For N coefficients and F trials per coefficient, `coefficientsWork` bounds
+the debit by N × (F + 3). Success preserves the exact remaining budget
+and projected output. On completion, `FoldShape` guarantees N raw rows
+with four canonical words each and a final transcript length of the
+original length plus 1,356 × N. The proof uses the same descriptor and
+allocation contracts as scalar replay.
+
 Full producer and sampler correspondence still needs the computations
 between draws, the phase command bounds and sampler job derivation.
 The command bounds exclude allocation, message copies and CPU time.
