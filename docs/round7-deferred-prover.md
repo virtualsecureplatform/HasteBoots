@@ -13865,9 +13865,19 @@ the ceiling of max(0, n − a) / 65,536. A zero-length read never skips
 a header. `cursorStep` links the empty and length checks and successful
 copy to the replay loop's list-based record under successful allocation.
 
-The Rust validation of headers, extraction of the public prefix and
-roots, allocation and adapter control flow, and the concrete collector
-still require correspondence proofs.
+For any Rust byte slice, `validReplayExact` proves that `valid_replay`
+accepts exactly the image of `encodeMany (splitBytes bs)`. It checks
+the kind, label, both length fields and canonical chunk boundaries.
+`replayRootsComplete` recovers the 256-byte root block of each encoded
+record. In the reverse direction, `replayRootsSound` shows that every
+successful `replay_roots` call yields the matching four encoded digests
+and establishes the initial cursor invariant for the remaining answers.
+The root block can be arbitrary. Verifying its cryptographic binding is
+a separate operation.
+
+The caller still needs correspondence proofs for public prefix binding,
+copying the block into four fixed arrays, allocation and adapter control
+flow, and the concrete collector.
 
 `bodyRoundtrip`, `bodyRepack`, `fieldsRoundtrip` and `fieldsUnique`
 relate the extracted Rust types to the Lean values under the stated
