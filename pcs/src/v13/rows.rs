@@ -233,38 +233,34 @@ impl Trace {
     }
 
     fn witness(&self, row: usize, pos: usize) -> F {
-        let k = row % 3 * ROW + pos;
-        if k >= D * N {
+        use kernel::RowSource;
+        let Some((i, j)) = kernel::row_position(row, pos) else {
             return zero();
-        }
-        let step = &self.steps[k / N];
-        let j = k % N;
-        if row < 48 {
-            let x = step.delta[row / 24][j].value();
-            return F::new(kernel::gadget_digit(x, 8, (row / 3) % 8));
-        }
-        if row >= 78 {
-            return step.delta[(row - 78) / 3][j];
-        }
-        let h = (row % 6) / 3;
-        let a = step.before[h][j];
-        let d = step.delta[h][j];
-        let e = step.product[h][j];
-        match (row - 48) / 6 {
-            0 => e,
-            1 => a,
-            2 => d + a,
-            3 => d,
-            _ => a + e,
+        };
+        let step = &self.steps[i];
+        match kernel::row_source(row) {
+            RowSource::Digit(h, level) => {
+                F::new(kernel::gadget_digit(step.delta[h][j].value(), 8, level))
+            }
+            RowSource::Difference(h) => step.delta[h][j],
+            RowSource::Flag(h) => F::new(kernel::top_flag(step.delta[h][j].value()) as u64),
+            RowSource::Accumulator(h, kind) => {
+                let a = step.before[h][j];
+                let d = step.delta[h][j];
+                let e = step.product[h][j];
+                match kind {
+                    0 => e,
+                    1 => a,
+                    2 => d + a,
+                    3 => d,
+                    _ => a + e,
+                }
+            }
         }
     }
 
     fn flags(&self, row: usize, pos: usize) -> F {
-        let k = row % 3 * ROW + pos;
-        if k >= D * N {
-            return zero();
-        }
-        F::new(kernel::top_flag(self.steps[k / N].delta[row / 3][k % N].value()) as u64)
+        self.witness(180 + row, pos)
     }
 
     fn coefficients(&self, row: usize, k: usize) -> F {
@@ -493,6 +489,15 @@ mod tests {
     }
 
     #[test]
+    fn rotation_row_boundaries() {
+        for k in 0..3 * ROW {
+            let expected = (k < D * N).then_some((k / N, k % N));
+            assert_eq!(kernel::row_position(48 + k / ROW, k % ROW), expected);
+            assert_eq!(kernel::row_position(183 + k / ROW, k % ROW), expected);
+        }
+    }
+
+    #[test]
     fn padded_rows_and_key_switch() {
         let mut trace = Trace {
             steps: vec![Step {
@@ -510,6 +515,22 @@ mod tests {
         assert_eq!(trace.flags(3, 0).value(), 1);
         assert_eq!(trace.witness(36, 0).value(), 255);
         assert_eq!(trace.witness(83, ROW - 1).value(), 0);
+        for h in 0..2 {
+            let a = 17 + h as u64;
+            let d = 0x0807060504030201 + h as u64;
+            let e = 31 + h as u64;
+            trace.steps[0].before[h][1] = F::new(a);
+            trace.steps[0].delta[h][1] = F::new(d);
+            trace.steps[0].product[h][1] = F::new(e);
+            for (l, digit) in d.to_le_bytes().into_iter().enumerate() {
+                assert_eq!(trace.witness(24 * h + 3 * l, 1).value(), digit as u64);
+            }
+            for (kind, value) in [e, a, d + a, d, a + e].into_iter().enumerate() {
+                assert_eq!(trace.witness(48 + 6 * kind + 3 * h, 1).value(), value);
+            }
+            assert_eq!(trace.witness(78 + 3 * h, 1).value(), d);
+            assert_eq!(trace.flags(3 * h, 1).value(), 0);
+        }
         assert_eq!(trace.coefficients(1, N).value(), 1);
         assert_eq!(trace.borrows(0, N).value(), 1);
         assert_eq!(trace.output()[1], MODULUS - 2);

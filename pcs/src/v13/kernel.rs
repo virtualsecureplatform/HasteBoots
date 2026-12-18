@@ -364,6 +364,46 @@ pub fn gadget_digit(x: u64, bits: usize, level: usize) -> u64 {
     }
 }
 
+/// Map a physical row and a column below 2^18 to a saved rotation and
+/// coefficient. The suffix after the final control is zero padding.
+#[inline]
+pub fn row_position(row: usize, column: usize) -> Option<(usize, usize)> {
+    let k = row % 3 * 262144 + column;
+    if k < 745472 {
+        Some((k / 1024, k % 1024))
+    } else {
+        None
+    }
+}
+
+/// Source of a non-padding cell in the two private rotation trees.
+pub enum RowSource {
+    /// Ciphertext half and byte level.
+    Digit(usize, usize),
+    /// Ciphertext half and accumulator expression.
+    Accumulator(usize, usize),
+    /// Raw rotation difference by half.
+    Difference(usize),
+    /// Comparison flag by half.
+    Flag(usize),
+}
+
+/// Physical rows 0..84 contain witnesses and 180..186 contain flags.
+/// The intervening rows belong to the reusable evaluation key.
+#[inline]
+pub fn row_source(row: usize) -> RowSource {
+    if row < 48 {
+        RowSource::Digit(row / 24, (row / 3) % 8)
+    } else if row < 78 {
+        let n = row - 48;
+        RowSource::Accumulator((n % 6) / 3, n / 6)
+    } else if row < 84 {
+        RowSource::Difference((row - 78) / 3)
+    } else {
+        RowSource::Flag((row - 180) / 3)
+    }
+}
+
 /// One blind rotation control. The accumulator state may also record witness rows.
 pub trait RotationRound<A> {
     /// Apply the control at the given position, in ascending key order.
