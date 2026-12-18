@@ -14389,16 +14389,44 @@ allocation, zero initialization and the internal work of the RNG.
 #### Masked lookup multiplicities
 
 Use `StageTrace::multiplicities(&coins)` to obtain both masked rows
-from the same saved PBS trace. The producer generates nine addresses
-per delta coefficient for each half of each of 728 controls. It reuses
-one zero block for the remaining 296 controls and generates thirteen
-addresses per switching nonce. Each block is counted twice, once per
-logical copy. The two scratch arrays occupy 18 KiB and 26 KiB.
-The current loops call the address functions 13,441,024 times on
-success. Rotation uses 13,418,496 calls for the saved controls and
-9,216 for the shared padding block. Switching uses 13,312 calls.
-These counts follow from the Rust loop bounds and are separate from
-the formally counted histogram iterations below.
+from the same saved PBS trace. The registered producer reads each
+coefficient once, then processes all its levels before fetching another
+coefficient. It adds weight two to each bin for the two logical copies.
+All 296 zero-padded rotation rounds share a single nine-level zero
+word with weight 1,212,416 (296 × 2,048 × 2). Each update adds its
+weight to the masked row in the Goldilocks field. The producer uses no
+address arrays.
+
+`WhirWeightedLookup` proves the sum identities for duplicate copies
+and zero padding. `weightedExact` relates the extracted outer loop and
+per-level loop to the flat weighted sum. `capturedLookupWork` uses the
+728 saved rotation records and the switching nonce buffer to prove
+that both resulting rows equal `WhirHonestEntries.row` at every stored
+position, given the registered source consistency and NTT setup.
+
+| Stage | Outer iterations | Weighted updates | Prefix writes | Updates plus writes |
+| --- | ---: | ---: | ---: | ---: |
+| Rotation | 1,490,945 | 13,418,505 | 1,534 | 13,420,039 |
+| Switching | 1,024 | 13,312 | 255 | 13,567 |
+| Combined | 1,491,969 | 13,431,817 | 1,789 | 13,433,606 |
+
+The rotation outer count includes the single synthetic zero word.
+`LookupPath` tracks outer iterations and per-level updates separately.
+The last column counts writes to the masked rows. It excludes allocation,
+tail copies, loop checks, and the cost of the arithmetic within an
+iteration. The checker pins the Rust adapters for trace reads, row
+initialization, stage selection and failure propagation.
+
+To compare both schedules on an x86-64-v3 host, run the standalone
+benchmark from the HasteBoots root. It checks identical output after
+every pair of runs, alternates order, and reports the median of 13
+timed samples after warmup. It measures histogram accumulation on
+synthetic inputs and excludes PBS trace capture and row initialization.
+
+```sh
+rustc --edition 2024 -O -C target-cpu=x86-64-v3 tools/bench_v13_lookup.rs -o /tmp/bench_v13_lookup
+/tmp/bench_v13_lookup
+```
 
 For lower-level streaming, call `ProofCoins::rotation_multiplicity()` or
 `ProofCoins::switching_multiplicity()`. Both constructors now select
@@ -14441,22 +14469,10 @@ chunks are a permutation of the active addresses and the width and
 offset match the registration. The address order and chunk boundaries
 are unrestricted.
 
-`fixedMultiplicityWork` combines the extracted width and routing
-functions with `nativeMultiplicityWork`. Every logical column spans
-the entire cube in this profile. The exact iteration count includes
-one prefix write per distinct bin and one increment per active cell.
-
-| Stage | Successful increments | Prefix writes | Total iterations |
-| --- | ---: | ---: | ---: |
-| Rotation | 37,748,736 | 1,534 | 37,750,270 |
-| Switching | 26,624 | 255 | 26,879 |
-| Combined | 37,775,360 | 1,789 | 37,777,149 |
-
-This tightens the earlier bound. The count excludes allocation,
-copying the two sampled tails, branch and loop checks, and address
-generation. The checker pins the wrapper selecting buffers and offsets.
-`nativeLookupChunks` proves that both address lists have finite Rust
-representations.
+For this lower-level API, `fixedMultiplicityWork` counts 37,748,736
+rotation and 26,624 switching increments, plus 1,789 prefix writes.
+The caller must supply the entire address multiset. The registered
+producer proves its own coverage and combines repeated contributions.
 
 `rotationTraceAddress` and `switchingTraceAddress` prove that for each
 registered lookup cell the extracted Rust address function returns
@@ -14474,11 +14490,26 @@ by the packed source layout.
 
 The release test `streamed_trace_stages` independently counts the
 requests in table order and checks both masked prefixes and tails.
-A proof of the outer Rust traversal is still needed to establish the
-word and level inputs for every call and complete enumeration of the
-active cells. Range checks alone cannot enforce this multiset condition.
 The registered sender also needs opening computations, phase command
 bounds and integration with the verifier.
+
+#### Diagonal claims for the lookup matrix
+
+Call `fold::multiplicity_dot` once per masked row with its 32,768
+quartic weights in the registered basis. It returns four canonical
+Goldilocks limbs. Both calls use every position, including the sampled
+tail. The last-coordinate test isolates the final tail word in one
+limb and compares all four limbs with independent 128-bit arithmetic.
+
+`multiplicityDotExact` connects the extracted Rust function to
+`WhirHonestMatrix.dot`. Each call executes 32,768 iterations of
+`weighted_column`, performing four base-field multiply-adds per
+iteration. The pair takes 65,536 iterations and 262,144 multiply-adds,
+excluding initialization and canonicalization. `capturedDiagonal`
+shows that the same captured trace produces both rows before the
+weights are selected. The theorem takes arbitrary weight vectors.
+Deriving those weights from the protocol transcript and computing
+the other matrix entries remain separate obligations.
 
 #### Replay accounting and wire checks
 
