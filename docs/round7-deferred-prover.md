@@ -14126,9 +14126,39 @@ at the corresponding offset in the fixed-size array. `rotationInputs`
 and `switchingInputs` prove that such arrays exist for every source and
 that the projected sampler agrees with replay using those arrays and
 the canonical memory words. The packed evaluator in these theorems is
-the Lean arithmetic model. Connecting the production Rust fold buffers
-to these arrays, establishing the source and query inputs, and deriving
-the pad memory remain separate implementation obligations.
+the Lean arithmetic model.
+
+### In-place four-lane Rust folds
+
+The `rotation_from_rows` and `switching_from_rows` entry points consume
+186 and 25 owned row buffers respectively. Each cell has four raw
+Goldilocks words. Each query pair contains the zero and one matrices
+in that order, with four rows of four entries per matrix. At depth d,
+every input row needs exactly 2^d cells, with d at most 16. The row
+evaluator checks these conditions before the first write. At depth
+zero, it returns the sole cell. In each subsequent round the evaluator
+reads cells 2i and 2i + 1, applies both matrix products, and writes their
+sum into cell i. This halves the active prefix without reallocating.
+
+`evaluateMalformed` proves rejection with the original row intact for
+a size or depth mismatch. `evaluateExact` covers valid inputs, including
+arbitrary raw representatives. The loop invariant preserves every
+unread pair. `bankExact` establishes the order of all four output lanes
+across rows. For R rows, `BankWork` counts R × (2^d − 1) cell combinations
+along the extracted loop transitions. Each combination uses eight
+four-term dot products. This path processes the full active prefix,
+including constant, duplicated and zero-padded data. The test suite
+compares its field results with `PackedTable::evaluate_slice`, which
+has additional shortcuts. No timing comparison is implied.
+
+`rotationFromRows` and `switchingFromRows` connect the extracted bank
+result to masking and replay. The earlier premise about precomputed
+folds is discharged by the bank proof. The caller must still establish
+the row contents, the query matrices and the pad memory. The audit
+checks the Rust forwarding calls at the source level and substitutes
+the separately extracted Goldilocks multiplication and addition for
+the matching trait calls. It does not verify compiler dispatch, machine
+instructions, memory allocation costs or timing.
 
 Full producer and sampler correspondence still needs the computations
 between draws, the phase command bounds and sampler job derivation.
