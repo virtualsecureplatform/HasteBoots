@@ -554,3 +554,56 @@ pub fn chunks_take(
     out = copy_part(bytes, pos, n, out);
     (pos + n, avail - n, out)
 }
+
+fn replay_matches<const N: usize>(bytes: &[u8], expected: [u8; N]) -> bool {
+    let mut i = 0;
+    while i < N {
+        if bytes[i] != expected[i] {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+fn replay_header(bytes: &[u8], count: usize) -> bool {
+    let fixed = *b"\x01\x1c\0\0\0\0\0\0\0HasteBoots v13 lookup replay";
+    if !replay_matches(bytes, fixed) {
+        return false;
+    }
+    replay_matches(bytes.split_at(37).1, (count as u64).to_le_bytes())
+}
+
+/// Validate all lookup replay headers without visiting payload bytes.
+/// The last frame may be empty only if it is the sole frame.
+pub fn valid_replay(bytes: &[u8]) -> bool {
+    let mut pos = 0;
+    loop {
+        let rest = bytes.split_at(pos).1;
+        if rest.len() < 45 {
+            return false;
+        }
+        if rest.len() == 45 && pos != 0 {
+            return false;
+        }
+        if rest.len() <= 65581 {
+            return replay_header(rest, rest.len() - 45);
+        }
+        if !replay_header(rest, 65536) {
+            return false;
+        }
+        pos += 65581;
+    }
+}
+
+/// Four digests must fit before replaying the adaptive collector.
+pub fn replay_roots(bytes: &[u8]) -> Option<&[u8]> {
+    if bytes.len() < 301 {
+        return None;
+    }
+    if !valid_replay(bytes) {
+        return None;
+    }
+    let payload = bytes.split_at(45).1;
+    Some(payload.split_at(256).0)
+}

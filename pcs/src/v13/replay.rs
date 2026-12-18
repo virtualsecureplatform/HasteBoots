@@ -31,22 +31,10 @@ pub fn append(prefix: &mut Vec<u8>, mut replay: &[u8]) -> Option<()> {
 /// Validate canonical splits before returning borrowed payload slices.
 /// Only the last frame may be short. Only a sole frame may be empty.
 pub fn read(bytes: &[u8]) -> Option<impl Iterator<Item = &[u8]> + Clone> {
-    if bytes.is_empty() {
+    if !super::kernel::valid_replay(bytes) {
         return None;
     }
-    let frames = bytes.chunks(CHUNK + HEADER);
-    for (i, frame) in frames.clone().enumerate() {
-        let (header, data) = frame.split_at_checked(HEADER)?;
-        if (i > 0 && data.is_empty())
-            || header[0] != 1
-            || header[1..9] != (LABEL.len() as u64).to_le_bytes()
-            || &header[9..HEADER - 8] != LABEL
-            || header[HEADER - 8..] != (data.len() as u64).to_le_bytes()
-        {
-            return None;
-        }
-    }
-    Some(frames.map(|f| &f[HEADER..]))
+    Some(bytes.chunks(CHUNK + HEADER).map(|frame| &frame[HEADER..]))
 }
 
 use super::body::{Fields, Hash};
@@ -89,11 +77,7 @@ impl Fields {
         let Some(suffix) = self.prefix.strip_prefix(public) else {
             return (None, budget);
         };
-        let Some(mut frames) = read(suffix) else {
-            return (None, budget);
-        };
-        // All four digests lie in the first chunk of a canonical record.
-        let Some((head, current)) = frames.next().and_then(|b| b.split_at_checked(256)) else {
+        let Some(head) = super::kernel::replay_roots(suffix) else {
             return (None, budget);
         };
         let mut roots = [[0; 64]; 4];
@@ -104,7 +88,7 @@ impl Fields {
         let payload = Payload {
             bytes: suffix,
             pos: HEADER + 256,
-            avail: current.len(),
+            avail: (suffix.len() - HEADER).min(CHUNK) - 256,
             left,
         };
         let (answer, remaining) = replay_record(payload, build(&roots), budget);

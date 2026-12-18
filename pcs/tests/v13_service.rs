@@ -592,3 +592,29 @@ fn replay_cursor_boundaries() {
         );
     }
 }
+
+#[test]
+fn replay_checks_every_header_byte() {
+    use pcs::v13::replay::{append, read};
+    let mut wire = Vec::new();
+    append(&mut wire, &vec![3; 2 * 65536 + 7]).unwrap();
+    let stride = 65536 + 45;
+    for start in [0, stride, 2 * stride] {
+        for pos in start..start + 45 {
+            assert!(read(&wire[..=pos]).is_none());
+            wire[pos] ^= 1;
+            assert!(read(&wire).is_none());
+            wire[pos] ^= 1;
+        }
+        wire[start + 45] ^= 1;
+        assert!(read(&wire).is_some());
+    }
+    assert_eq!(
+        read(&wire).unwrap().map(<[u8]>::len).collect::<Vec<_>>(),
+        [65536, 65536, 7]
+    );
+    let mut short = Vec::new();
+    append(&mut short, &[1; 8]).unwrap();
+    append(&mut short, &[2; 8]).unwrap();
+    assert!(read(&short).is_none());
+}
