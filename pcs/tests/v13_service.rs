@@ -790,3 +790,110 @@ fn adaptive_phase_handoff() {
         (Some((vec![255], vec![])), 0)
     );
 }
+
+#[test]
+fn monitored_replay_preserves_queries_and_replies() {
+    use pcs::v13::body::Fields;
+    use pcs::v13::native::Query;
+    use pcs::v13::replay::{
+        Collector, Entry, Monitor, PhaseLog, PhaseMachine, Phases, ReplayStep, Sampler, append,
+    };
+
+    struct Script(u8, usize);
+    impl PhaseMachine for Script {
+        fn next(self) -> Option<(Self, Query)> {
+            let msg = vec![17, 33];
+            let q = match self.0 {
+                0 => Query::Start(msg),
+                1 => Query::Read(msg, 9, 0),
+                2 => Query::Hash(msg),
+                3 | 4 => Query::Read(msg, 9, self.1),
+                _ => return None,
+            };
+            Some((self, q))
+        }
+        fn resume(self, answer: &[u8]) -> Self {
+            let width = match self.0 {
+                0 | 1 => {
+                    assert!(answer.is_empty());
+                    0
+                }
+                2 => {
+                    assert_eq!(answer.len(), 64);
+                    answer[0] as usize
+                }
+                _ => {
+                    assert_eq!(answer.len(), self.1);
+                    self.1
+                }
+            };
+            Script(self.0 + 1, width)
+        }
+    }
+
+    let mut fields = Fields::from_bytes(&[0; 5682]).unwrap();
+    let mut bytes = vec![0; 256];
+    bytes.extend([2; 64]);
+    bytes.extend([11, 22, 33, 44]);
+    append(&mut fields.prefix, &bytes).unwrap();
+    let begin = || Monitor::Ready(Script(0, 0), Vec::<Entry>::new());
+    let (result, remaining) = fields.read_back(&[], 5, |_| begin());
+    let (_, log) = result.unwrap();
+    assert_eq!(remaining, 0);
+    assert_eq!(log.len(), 5);
+    assert!(matches!(&log[0].0, Query::Start(x) if x == &[17,33]));
+    assert!(matches!(&log[1].0, Query::Read(_, 9, 0)));
+    assert!(matches!(&log[2].0, Query::Hash(_)));
+    assert_eq!(log[2].1, [2; 64]);
+    for i in [3, 4] {
+        assert!(matches!(&log[i].0, Query::Read(x,9,2) if x == &[17,33]));
+    }
+    assert_eq!(log[3].1, [11, 22]);
+    assert_eq!(log[4].1, [33, 44]);
+    let (result, left) = fields.read_back(&[], 4, |_| begin());
+    assert!(result.is_none());
+    assert_eq!(left, 0);
+    let ReplayStep::Need(pending, 0) = begin().step() else {
+        panic!()
+    };
+    assert!(matches!(pending.resume(vec![1]).step(), ReplayStep::Reject));
+    assert!(matches!(begin().resume(vec![]).step(), ReplayStep::Reject));
+
+    type Recorded = Monitor<Script, Vec<Entry>>;
+    struct Derive;
+    impl Sampler<Vec<Entry>, Recorded> for Derive {
+        fn start(self, producer: &Vec<Entry>) -> Recorded {
+            let width = usize::from(producer[2].1[0]);
+            Monitor::Ready(Script(3, width), Vec::new())
+        }
+    }
+    let mut both = Fields::from_bytes(&[0; 5682]).unwrap();
+    bytes.extend([55, 66, 77, 88]);
+    append(&mut both.prefix, &bytes).unwrap();
+    let run = |budget| {
+        both.read_back(&[], budget, |_| {
+            Phases::<_, _, Vec<Entry>, Recorded>::Producer(begin(), Derive)
+        })
+    };
+    let (result, left) = run(9);
+    let (_, (producer, sampler)) = result.unwrap();
+    assert_eq!(left, 2);
+    assert_eq!(producer.len(), 5);
+    assert_eq!(producer[4].1, [33, 44]);
+    assert_eq!(sampler.len(), 2);
+    assert_eq!(sampler[0].1, [55, 66]);
+    assert_eq!(sampler[1].1, [77, 88]);
+    let (result, left) = run(6);
+    assert!(result.is_none());
+    assert_eq!(left, 0);
+
+    struct Full;
+    impl PhaseLog for Full {
+        fn record(self, _: Query, _: Vec<u8>) -> Option<Self> {
+            None
+        }
+    }
+    let (out, left) = fields.read_back(&[], 8, |_| Monitor::Ready(Script(0, 0), Full));
+    assert!(out.is_none());
+    assert_eq!(left, 7);
+}

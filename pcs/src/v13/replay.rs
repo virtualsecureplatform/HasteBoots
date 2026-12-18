@@ -70,6 +70,15 @@ impl Fields {
     }
 }
 
+pub use super::kernel::{Entry, Monitor, PhaseLog, PhaseMachine};
+
+impl PhaseLog for Vec<Entry> {
+    fn record(mut self, query: super::native::Query, answer: Vec<u8>) -> Option<Self> {
+        self.try_reserve(1).ok()?;
+        Some(super::kernel::push_log(self, query, answer))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

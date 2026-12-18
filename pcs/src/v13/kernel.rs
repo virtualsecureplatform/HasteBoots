@@ -469,6 +469,8 @@ pub fn blind_rounds<A, R: RotationRound<A>>(round: &R, mut state: A) -> A {
 
 /// Local replay preserves the result needed to reconstruct the lookup plan.
 pub enum ReplayStep<S, M, T> {
+    /// Stop without returning a partial log or issuing another command.
+    Reject,
     /// The record must end here.
     Done(T),
     /// The next answer width is determined by the pending program.
@@ -500,6 +502,7 @@ pub fn replay_record<M, A, T, S: Collector<M, A, T>, R: Record<M, A>>(
 ) -> (Option<T>, u64) {
     loop {
         match state.step() {
+            ReplayStep::Reject => return (None, budget),
             ReplayStep::Done(value) => {
                 if record.empty() {
                     return (Some(value), budget);
@@ -804,6 +807,7 @@ where
     fn step(self) -> ReplayStep<Self, usize, (X, Y)> {
         let (first, second) = match self {
             Self::Producer(producer, factory) => match producer.step() {
+                ReplayStep::Reject => return ReplayStep::Reject,
                 ReplayStep::Need(pending, n) => {
                     return ReplayStep::Need(Self::Producer(pending, factory), n);
                 }
@@ -815,6 +819,7 @@ where
             Self::Sampling(first, second) => (first, second),
         };
         match second.step() {
+            ReplayStep::Reject => ReplayStep::Reject,
             ReplayStep::Need(pending, n) => ReplayStep::Need(Self::Sampling(first, pending), n),
             ReplayStep::Done(last) => ReplayStep::Done((first, last)),
         }
@@ -824,6 +829,89 @@ where
         match self {
             Self::Producer(p, f) => Self::Producer(p.resume(answer), f),
             Self::Sampling(x, q) => Self::Sampling(x, q.resume(answer)),
+        }
+    }
+}
+
+/// One verifier or replay command. Messages exclude the session prefix.
+pub enum PhaseQuery {
+    /// Start a reader. The continuation receives an empty response.
+    Start(Vec<u8>),
+    /// A byte range of a SHAKE stream, with offset and length.
+    Read(Vec<u8>, usize, usize),
+    /// The first 64 bytes of the same stream.
+    Hash(Vec<u8>),
+}
+
+/// A producer or sampler that inspects replies without owning the log.
+pub trait PhaseMachine: Sized {
+    /// Return a pending command, or finish this phase.
+    fn next(self) -> Option<(Self, PhaseQuery)>;
+    /// Inspect the exact reply before it moves into the observation log.
+    fn resume(self, answer: &[u8]) -> Self;
+}
+
+/// Retain observations in arrival order, including repetitions.
+pub trait PhaseLog: Sized {
+    /// Append a complete response, rejecting on allocation failure.
+    fn record(self, query: PhaseQuery, answer: Vec<u8>) -> Option<Self>;
+}
+
+/// A single observation in the order consumed by native replay.
+pub type Entry = (PhaseQuery, Vec<u8>);
+
+/// Append after a successful reservation.
+pub fn push_log(mut log: Vec<Entry>, query: PhaseQuery, answer: Vec<u8>) -> Vec<Entry> {
+    log.push((query, answer));
+    log
+}
+
+/// The reply width depends on the command, including empty reads.
+pub fn reply_width(query: &PhaseQuery) -> usize {
+    match query {
+        PhaseQuery::Start(_) => 0,
+        PhaseQuery::Read(_, _, len) => *len,
+        PhaseQuery::Hash(_) => 64,
+    }
+}
+
+/// Turn an adaptive machine into a local transcript collector.
+pub enum Monitor<P, L> {
+    /// Ready for the next command.
+    Ready(P, L),
+    /// Awaiting the reply to one issued command.
+    Pending(P, L, PhaseQuery),
+    /// Invalid transition or failed allocation.
+    Failed,
+}
+
+impl<P: PhaseMachine, L: PhaseLog> Collector<usize, Vec<u8>, L> for Monitor<P, L> {
+    fn step(self) -> ReplayStep<Self, usize, L> {
+        match self {
+            Self::Ready(p, log) => match p.next() {
+                None => ReplayStep::Done(log),
+                Some((pending, query)) => {
+                    let n = reply_width(&query);
+                    ReplayStep::Need(Self::Pending(pending, log, query), n)
+                }
+            },
+            _ => ReplayStep::Reject,
+        }
+    }
+
+    fn resume(self, answer: Vec<u8>) -> Self {
+        match self {
+            Self::Pending(p, log, query) => {
+                if answer.len() != reply_width(&query) {
+                    return Self::Failed;
+                }
+                let next = p.resume(&answer);
+                match log.record(query, answer) {
+                    Some(updated) => Self::Ready(next, updated),
+                    None => Self::Failed,
+                }
+            }
+            _ => Self::Failed,
         }
     }
 }

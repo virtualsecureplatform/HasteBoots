@@ -227,15 +227,7 @@ impl<T: Tables<Q>, Q> Backend<Pair, Packet, Submission<Q>> for Registered<T> {
     }
 }
 
-/// One online verifier command. Messages exclude the session prefix.
-pub enum Query {
-    /// Start a reader. The continuation receives an empty response.
-    Start(Vec<u8>),
-    /// A byte range of a SHAKE stream, with offset and length.
-    Read(Vec<u8>, usize, usize),
-    /// The first 64 bytes of the same stream.
-    Hash(Vec<u8>),
-}
+pub use super::kernel::PhaseQuery as Query;
 
 struct Cursor {
     input: Vec<u8>,
