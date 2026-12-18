@@ -13406,7 +13406,8 @@ error of 2⁻¹²⁸ at this workload would be a stronger guarantee.
 **Protocol and history.** A registration chooses the ciphertext pair,
 memories, masking parameters and honest selection policy from the history
 so far. The server reveals a uniform 256-bit salt and the public source
-commitments. A policy can use both values and run an adaptive online
+commitments, including the 23 main commitments. A policy can use
+these values and run an adaptive online
 program to choose the roots, cursor and mask. The key and its two arrays
 of key roots stay fixed (`WhirDynamicLocal.reuse`). Slots are write-once.
 The strategy can revisit any occupied slot, submit a new request and
@@ -13455,6 +13456,73 @@ The salted framing, registration state and pair check are Lean protocol
 changes. Their implementation and correspondence to the Rust verifier
 are separate obligations. The claims concern PBS verification soundness
 and honest delivery, without a claim about FHE confidentiality.
+
+#### Concrete Protocol 13 and a freely pooled work budget
+
+`WhirConcreteV13Pooled.security` covers one reusable generated key, up to
+2⁶⁴ slots and any adaptive client that sees the public key. For **W ≤ 2⁴⁸**,
+the probability of any paid failure is at most **W / 2¹²⁸**.
+`WhirConcreteV13Pooled.sharp` gives the stronger **3W / (4 · 2¹²⁸)**.
+At W = 2⁴⁸ the former gives 2⁻⁸⁰ for the whole interaction. A failure
+means that a newly registered pair lacks an honest proof accepted on
+its tape, or that a paid submission is accepted with a claim different
+from the registered statement and its canonical PBS output. The bound
+covers both events together. It does not give a fixed 2⁻¹²⁸ failure
+probability for an entire 2⁴⁸-unit interaction.
+
+**Construction.** `WhirConcreteV13Key.generate` takes the realized binary
+LWE and ternary ring secrets, nonces and noise polynomials. It builds the
+blind-rotation and key-switch rows. `WhirConcreteV13Rows` proves their
+equations. Setup computes the 16 and 13 reusable roots on the key domain
+of the same ideal oracle. The other domain contains all sessions, each
+framed by an eight-byte little-endian slot, a 32-byte little-endian salt
+and the setup or online tag. `WhirConcreteV13Setup.integrate` allows the
+strategy to depend on the resulting public key.
+
+`WhirConcreteV13Protocol` takes nine realized masking streams per slot.
+The client chooses pairs and requests and may query before registration.
+The sender uses the 23 commitments returned at registration, starts at
+cursor zero and makes no oracle calls to select this plan.
+`WhirDynamicLocal.origin` identifies those roots with the native registry
+binding. The registered sender and verifier use the same online tape.
+`WhirConcreteV13Security.security` also retains the reserved-limit result.
+
+The profile uses Goldilocks with degree-four extension, SHAKE256,
+width four, blowup four, 106 queries and 18 proof-of-work bits.
+From FormalProof4FHE, run `scripts/check-whir-concrete-v13` to compare
+the descriptor and eight digests with the Rust constructor in
+`vfhe/examples/export_whir_profile.rs`.
+
+**Accounting.** Each first registration costs two units. All other
+actions cost one plus the executed oracle commands of the query program
+or verifier, as above. There are no per-slot reservations. The client
+can spend the balance wherever it chooses after each answer.
+`WhirPooledLedger.conserved` charges at most the remaining balance even
+for the last unfinished action. The guarantee covers fully paid actions.
+Key preprocessing and honest proof generation remain outside this
+adversarial work measure.
+
+The proof integrates the number of oracle commands actually reached.
+`WhirPooledAverage.online` uses a replay allowance of twice the charged
+work. In units of 2⁻¹³³ the online bound costs 23 per unit of work plus
+13 per activation. Honest delivery costs at most 32 and setup less
+than one, so two registration units cover these fixed costs.
+`WhirPooledSlot.touched` charges premature salt guesses only for a slot
+that the interaction reaches. This adds at most one per unit of work.
+Summing the expected bills gives 24W · 2⁻¹³³ without multiplying W by
+the number of slots.
+
+For the **original one-unit registration** rule, let B = W + min(n,W).
+`WhirPooledLegacy.bounded` gives 3B / (4 · 2¹²⁸) for the dynamic failure
+trace when B ≤ 2⁴⁸. In particular `WhirPooledJoint.original` gives
+W / 2¹²⁸ if 3n ≤ W and W + n ≤ 2⁴⁸. The previous general pooled bound
+remains available outside this range.
+
+**Scope.** The probability is over independent uniform server salts and
+the ideal oracle, uniformly for fixed key and mask coins. The Lean model
+does not establish concrete RNG or hash security, Rust correspondence,
+FHE privacy, decryption accuracy, or zero knowledge. The work unit is a
+protocol charge, with no translation to CPU time.
 
 #### Fixed-budget error estimates
 
