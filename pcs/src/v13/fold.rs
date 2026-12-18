@@ -193,3 +193,36 @@ pub(super) fn rotation_projection<S: StageRead>(source: &S) -> [u64; 744] {
 pub(super) fn switching_projection<S: StageRead>(source: &S) -> [u64; 100] {
     project(source, false)
 }
+
+pub(super) trait PrivateWords {
+    fn word(&mut self) -> u64;
+}
+
+// Separate from Fiat-Shamir. One accepted candidate per auxiliary address.
+fn private_word<S: PrivateWords>(rng: &mut S) -> Option<u64> {
+    let mut left = 6usize;
+    while left != 0 {
+        let x = rng.word();
+        if x < 18446744069414584321 {
+            return Some(x);
+        }
+        left -= 1;
+    }
+    None
+}
+
+pub(super) fn fill_private<S: PrivateWords, const N: usize>(
+    rng: &mut S,
+    out: &mut [u64; N],
+) -> bool {
+    let mut i = 0;
+    while i < N {
+        let x = match private_word(rng) {
+            Some(x) => x,
+            None => return false,
+        };
+        out[i] = x;
+        i += 1;
+    }
+    true
+}

@@ -23,6 +23,25 @@ const MODULUS: u64 = 18446744069414584321;
 type Cipher = [Vec<F>; 2];
 type Transform = <F as NTTField>::Table;
 
+struct Private<'a, R>(&'a mut R);
+
+impl<R: rand::CryptoRng> fold::PrivateWords for Private<'_, R> {
+    fn word(&mut self) -> u64 {
+        self.0.next_u64()
+    }
+}
+
+/// Sample private stream zero once per job. Retain it for that job's other
+/// auxiliary computations. Discard the job if a word exhausts its attempts.
+pub fn sample_auxiliary<R: rand::CryptoRng>(rng: &mut R) -> Option<Box<fold::Auxiliary>> {
+    let mut memory: Box<fold::Auxiliary> = vec![0; 32768].into_boxed_slice().try_into().ok()?;
+    if fold::fill_private(&mut Private(rng), &mut *memory) {
+        Some(memory)
+    } else {
+        None
+    }
+}
+
 fn zero() -> F {
     F::new(0)
 }
@@ -281,6 +300,16 @@ impl fold::StageRead for StageTrace<'_> {
 }
 
 impl StageTrace<'_> {
+    /// Start a fresh job and retain its sampled auxiliary words alongside both plans.
+    pub fn sample_stages<R: rand::CryptoRng>(
+        &self,
+        rng: &mut R,
+    ) -> Option<(Box<fold::Auxiliary>, StagePlan, StagePlan)> {
+        let memory = sample_auxiliary(rng)?;
+        let (left, right) = self.registered_stages(&memory);
+        Some((memory, left, right))
+    }
+
     /// Compute the two fixed v13 projections using this job's auxiliary memory.
     /// For other GKR chains use stages_with_queries instead.
     pub fn registered_stages(&self, memory: &fold::Auxiliary) -> (StagePlan, StagePlan) {
@@ -685,6 +714,55 @@ mod tests {
         assert_eq!(trace.output()[D], 11);
     }
 
+    #[test]
+    fn private_word_limits() {
+        struct Words(std::vec::IntoIter<u64>);
+        impl fold::PrivateWords for Words {
+            fn word(&mut self) -> u64 {
+                self.0.next().unwrap()
+            }
+        }
+        let mut words = Words(
+            vec![
+                MODULUS,
+                u64::MAX,
+                MODULUS,
+                MODULUS,
+                MODULUS,
+                MODULUS - 1,
+                MODULUS,
+                0,
+                12,
+                25,
+            ]
+            .into_iter(),
+        );
+        let mut out = [99; 3];
+        assert!(fold::fill_private(&mut words, &mut out));
+        assert_eq!(out, [MODULUS - 1, 0, 12]);
+        assert_eq!(words.0.as_slice(), &[25]);
+        let mut words =
+            Words(vec![3, MODULUS, MODULUS, MODULUS, MODULUS, MODULUS, MODULUS, 4].into_iter());
+        assert!(!fold::fill_private(&mut words, &mut out));
+        assert_eq!(words.0.as_slice(), &[4]);
+        assert_eq!(out, [3, 0, 12]);
+    }
+
+    #[test]
+    fn private_auxiliary_matches_draw_order() {
+        use rand::{RngCore, SeedableRng, rngs::StdRng};
+        let mut rng = StdRng::seed_from_u64(73);
+        let mut reference = rng.clone();
+        for _ in 0..2 {
+            let words = sample_auxiliary(&mut rng).unwrap();
+            for word in words.iter() {
+                let expected = (0..6).map(|_| reference.next_u64()).find(|&x| x < MODULUS);
+                assert_eq!(Some(*word), expected);
+            }
+        }
+        assert_eq!(rng.next_u64(), reference.next_u64());
+    }
+
     fn select_first() -> Weights {
         let mut pair = [[[0; 4]; 4]; 2];
         for j in 0..4 {
@@ -788,6 +866,11 @@ mod tests {
         let (fast_l, fast_r) = stage.registered_stages(&memory);
         assert_eq!(parts(fast_l), parts(full_l));
         assert_eq!(parts(fast_r), parts(full_r));
+        let mut rng = <rand::rngs::StdRng as rand::SeedableRng>::seed_from_u64(17);
+        let (aux, sampled_l, sampled_r) = stage.sample_stages(&mut rng).unwrap();
+        let (direct_l, direct_r) = stage.registered_stages(&aux);
+        assert_eq!(parts(sampled_l), parts(direct_l));
+        assert_eq!(parts(sampled_r), parts(direct_r));
         assert_eq!(expected[84 * 4], 97);
         assert_eq!(expected[177 * 4], 31);
         assert_eq!(
