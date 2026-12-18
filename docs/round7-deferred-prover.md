@@ -14623,8 +14623,36 @@ work. They do not measure machine cycles.
 
 `coreBatch` and `capturedCross` identify the computed cubics with
 `gates.polys` for the registered circuit and completed auxiliary memory.
-The caller still has to drive the live transcript and enforce challenge
-order.
+The registered gate driver below supplies those challenges.
+
+#### Live gate transcript
+
+Call `v13::gate::prove` with the slot and salt of the registration, the
+transcript immediately before the initial claim, the registered circuit
+and completed auxiliary bank. The linear batching scalar must already
+have been sampled. Supply a row for the balanced products and a reusable
+gate table. Retain the balanced row for subsequent openings on success.
+Discard both scratch outputs on failure.
+
+The driver absorbs the initial claim, draws eleven equality coordinates
+and then draws ρ. A zero ρ aborts. Each cubic is absorbed with its
+zero-based ordinal before drawing its challenge. The driver returns the
+wire fields, challenges, updated transcript and eight-byte trial count.
+Each draw uses one SHAKE stream for candidates and another for the
+receipt digest. The receipt covers rejected and accepted words in order.
+Fuel bounds trials separately for each scalar. For T trials in a
+successful segment the two streams per draw return 8T + 23 × 64 bytes
+in total. This excludes the cost of absorbing the growing prefixes.
+
+`gateSegmentLength` proves fixed growth of 33,086 bytes in the Lean
+run. The thirteen gate messages account for 2,186 bytes. The 23 scalar
+requests and receipts account for 30,900. Rust reserves this space once
+and checks final growth. `gateFrameRun` connects the extracted Rust
+frame writers to the initial, round and terminal messages of a completed
+Lean run with the same observations. The live SHAKE driver is cross-checked
+against the request and replay machines in a Rust test. Its control flow,
+the supplied transcript prefix and circuit, and subsequent opening phases
+still require end-to-end correspondence.
 
 #### Terminal gate openings
 

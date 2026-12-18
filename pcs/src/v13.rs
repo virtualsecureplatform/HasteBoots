@@ -10,6 +10,7 @@ mod batch;
 mod binding;
 mod body_bytes;
 pub mod fold;
+pub mod gate;
 mod kernel;
 pub mod multiplicity;
 pub mod native;

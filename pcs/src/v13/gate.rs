@@ -1,0 +1,285 @@
+//! Registered gate sumcheck from the transcript immediately before y.
+//! The caller supplies the registered circuit and completed auxiliary memory.
+
+use super::{
+    Domain, body,
+    fold::{self, Auxiliary, Cell, Gate, GateExpr, GateTable},
+    kernel,
+};
+use sha3::{
+    Shake256,
+    digest::{ExtendableOutput, Update, XofReader},
+};
+
+/// Exact transcript growth for a completed segment, including receipts.
+pub const SEGMENT_BYTES: usize = 33086;
+
+const R: &[u8] = b"AuxZkBatch gate zerocheck r";
+const RHO: &[u8] = b"AuxZkBatch gate zerocheck rho";
+const Z: &[u8] = b"AuxZkBatch gate sc z";
+
+/// A successful gate segment, including the transcript for the next phase.
+pub struct Segment {
+    /// Wire fields in increasing round order.
+    pub proof: body::Gate,
+    /// Transcript after absorbing the four terminal openings.
+    pub post: Vec<u8>,
+    /// Equality point, masking scalar and fold challenges.
+    pub challenges: ([Cell; 11], Cell, [Cell; 11]),
+    /// Number of eight-byte trials, including rejected words.
+    pub trials: usize,
+}
+
+struct Draws {
+    domain: Shake256,
+    input: Vec<u8>,
+    fuel: usize,
+    trials: usize,
+}
+
+impl Draws {
+    // Stream each XOF once. The receipt includes every attempted word.
+    fn scalar(&mut self, label: &[u8]) -> Option<Cell> {
+        let mut input = std::mem::take(&mut self.input);
+        input.extend_from_slice(include_bytes!("scalar.bin"));
+        let pending = kernel::gold_pending(input, label, 4);
+        let mut request = self.domain.clone();
+        request.update(&pending);
+        let mut reader = request.finalize_xof();
+        let mut receipt = self.domain.clone();
+        receipt.update(b"HasteBoots consumed field bytes v1");
+        let mut words = [0; 4];
+        let mut used = 0usize;
+        for word in &mut words {
+            loop {
+                if used == self.fuel {
+                    return None;
+                }
+                let mut bytes = [0; 8];
+                reader.read(&mut bytes);
+                receipt.update(&bytes);
+                used += 1;
+                if let Some(value) = kernel::gold_word(&bytes) {
+                    *word = value;
+                    break;
+                }
+            }
+        }
+        self.trials = self.trials.checked_add(used)?;
+        let mut digest = [0; 64];
+        receipt.finalize_xof().read(&mut digest);
+        self.input = kernel::gold_finish(pending, label, used.checked_mul(8)?, &digest);
+        Some(words)
+    }
+}
+
+/// Arguments fixed before the gate claim is absorbed.
+pub struct Circuit<'a> {
+    /// Completed auxiliary bank.
+    pub aux: &'a Auxiliary,
+    /// Ordered multiplication gates.
+    pub gates: &'a [Gate],
+    /// Gate terms of the ledger equations.
+    pub equations: &'a [GateExpr],
+    /// First word of the 34 quartic sumcheck masks.
+    pub gm: usize,
+    /// Previously drawn linear batching challenge.
+    pub lin: Cell,
+}
+
+/// Prove the gate segment under the online registration domain. Fuel is
+/// per scalar. Retain the balanced row for the later opening on success.
+/// Discard scratch contents on failure.
+pub fn prove(
+    slot: u64,
+    salt: super::Salt,
+    mut pre: Vec<u8>,
+    fuel: usize,
+    circuit: Circuit<'_>,
+    row: &mut Auxiliary,
+    table: &mut GateTable,
+) -> Option<Segment> {
+    if fuel < 4 || fuel > (usize::MAX - 34) / 8 {
+        return None;
+    }
+    let end = pre.len().checked_add(SEGMENT_BYTES)?;
+    pre.try_reserve_exact(SEGMENT_BYTES).ok()?;
+    let Circuit {
+        aux,
+        gates,
+        equations,
+        gm,
+        lin,
+    } = circuit;
+    let y = fold::gate_claim(aux, gates, equations, lin, row)?;
+    let mut draws = Draws {
+        domain: Domain::Online(slot, salt).shake(),
+        input: pre,
+        fuel,
+        trials: 0,
+    };
+    draws.input.extend_from_slice(&kernel::gate_y_frame(&y));
+    let mut r = [[0; 4]; 11];
+    for x in &mut r {
+        *x = draws.scalar(R)?;
+    }
+    let rho = draws.scalar(RHO)?;
+    if rho == [0; 4] {
+        return None;
+    }
+    let mut claim = fold::gate_initial(aux, gm, rho)?;
+    let mut weights = [[0; 4]; 2048];
+    fold::gate_weights(&r, &mut weights);
+    if !fold::gate_start(aux, gates, &weights, table) {
+        return None;
+    }
+    let mut polys = [[[0; 4]; 4]; 11];
+    let mut z = [[0; 4]; 11];
+    for i in 0..11 {
+        let p = fold::gate_round(aux, gm, table, i, rho, claim)?;
+        draws
+            .input
+            .extend_from_slice(&kernel::gate_poly_frame(i as u8, &p)?);
+        z[i] = draws.scalar(Z)?;
+        claim = fold::gate_next(&p, z[i]);
+        if !fold::gate_bind(table, i, z[i]) {
+            return None;
+        }
+        polys[i] = p;
+    }
+    fold::gate_weights(&z, &mut weights);
+    let sent = fold::gate_sent(aux, gates, row, &weights)?;
+    draws
+        .input
+        .extend_from_slice(&kernel::gate_end_frame(&sent));
+    if draws.input.len() != end {
+        return None;
+    }
+    Some(Segment {
+        proof: body::Gate { y, polys, sent },
+        post: draws.input,
+        challenges: (r, rho, z),
+        trials: draws.trials,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::{
+        kernel::{Collector, PhaseMachine, PhaseQuery, ReplayStep},
+        replay,
+    };
+    use super::*;
+
+    fn frame(input: &mut Vec<u8>, tag: &[u8], i: Option<u8>, cells: &[Cell]) {
+        input.push(1);
+        input.extend((tag.len() as u64).to_le_bytes());
+        input.extend(tag);
+        input.extend(((cells.len() * 33 + i.is_some() as usize) as u64).to_le_bytes());
+        input.extend(i);
+        for cell in cells {
+            input.push(4);
+            for w in cell {
+                input.extend(w.to_le_bytes());
+            }
+        }
+    }
+
+    fn check(input: Vec<u8>, label: &[u8], expected: Cell, trials: &mut usize) -> Vec<u8> {
+        let mut requests = replay::scalar_request(input.clone(), label, 16).unwrap();
+        let mut reader = replay::scalar_replay(input, label.to_vec(), 16).unwrap();
+        while let Some((pending, q)) = requests.next() {
+            let bytes = match q {
+                PhaseQuery::Start(_) => Vec::new(),
+                PhaseQuery::Read(msg, offset, n) => {
+                    if n == 8 {
+                        *trials += 1;
+                    }
+                    let mut hash = Domain::Online(7, [3; 32]).shake();
+                    hash.update(&msg);
+                    let mut bytes = vec![0; offset + n];
+                    hash.finalize_xof().read(&mut bytes);
+                    bytes.split_off(offset)
+                }
+                PhaseQuery::Hash(_) => panic!("unexpected hash"),
+            };
+            let ReplayStep::Need(next, n) = reader.step() else {
+                panic!("early end")
+            };
+            assert_eq!(n, bytes.len());
+            requests = pending.resume(&bytes);
+            reader = next.resume(bytes);
+        }
+        let ReplayStep::Done(Some(value)) = reader.step() else {
+            panic!("missing scalar")
+        };
+        assert_eq!(value.words, expected);
+        value.input
+    }
+
+    #[test]
+    fn live_gate_matches_registered_requests_and_replay() {
+        let aux: Box<Auxiliary> = (0..32768u64)
+            .collect::<Vec<_>>()
+            .into_boxed_slice()
+            .try_into()
+            .unwrap();
+        let mut row = aux.clone();
+        let mut table: Box<GateTable> = vec![[[0; 4]; 4]; 2048]
+            .into_boxed_slice()
+            .try_into()
+            .unwrap();
+        let literal = |v| GateExpr {
+            constant: [v, 1, 2, 3],
+            terms: vec![],
+        };
+        let gates = [
+            Gate {
+                a: literal(2),
+                b: literal(3),
+                offset: 0,
+            },
+            Gate {
+                a: literal(5),
+                b: literal(7),
+                offset: 4,
+            },
+        ];
+        let circuit = || Circuit {
+            aux: &aux,
+            gates: &gates,
+            equations: &[],
+            gm: 256,
+            lin: [1, 2, 3, 4],
+        };
+        let mut pre = vec![1, 2, 3];
+        assert!(prove(7, [3; 32], pre.clone(), 3, circuit(), &mut row, &mut table).is_none());
+        let result = prove(7, [3; 32], pre.clone(), 16, circuit(), &mut row, &mut table).unwrap();
+        let (r, rho, z) = result.challenges;
+        let mut trials = 0;
+        frame(
+            &mut pre,
+            b"AuxZkBatch y_lin_gate v1",
+            None,
+            &[result.proof.y],
+        );
+        for x in r {
+            pre = check(pre, b"AuxZkBatch gate zerocheck r", x, &mut trials);
+        }
+        pre = check(pre, b"AuxZkBatch gate zerocheck rho", rho, &mut trials);
+        for (i, p) in result.proof.polys.iter().enumerate() {
+            frame(&mut pre, b"AuxZkBatch gate sc poly v1", Some(i as u8), p);
+            pre = check(pre, b"AuxZkBatch gate sc z", z[i], &mut trials);
+        }
+        frame(
+            &mut pre,
+            b"AuxZkBatch gate terminal v1",
+            None,
+            &result.proof.sent,
+        );
+        assert_eq!(pre.len(), 3 + SEGMENT_BYTES);
+        assert_eq!(pre, result.post);
+        assert_eq!(trials, result.trials);
+        assert!(kernel::gate_poly_frame(11, &result.proof.sent).is_none());
+    }
+}

@@ -977,7 +977,7 @@ impl PhaseMachine for GoldReads {
 }
 
 /// Append the field start frame to the prepared transcript.
-fn gold_pending(mut input: Vec<u8>, label: &[u8], count: usize) -> Vec<u8> {
+pub fn gold_pending(mut input: Vec<u8>, label: &[u8], count: usize) -> Vec<u8> {
     input = emit_block(input, &[4]);
     input = emit_block(input, &(label.len() as u64).to_le_bytes());
     input.extend_from_slice(label);
@@ -1068,7 +1068,7 @@ pub fn gold_scalar(
 }
 
 /// Append the kind-5 receipt with the byte count of all attempted words.
-fn gold_finish(mut input: Vec<u8>, label: &[u8], consumed: usize, digest: &[u8]) -> Vec<u8> {
+pub fn gold_finish(mut input: Vec<u8>, label: &[u8], consumed: usize, digest: &[u8]) -> Vec<u8> {
     input = emit_block(input, &[5]);
     input = emit_block(input, &(label.len() as u64).to_le_bytes());
     input.extend_from_slice(label);
@@ -1796,4 +1796,28 @@ pub fn lookup_histogram<T: LookupTrace>(trace: &T, rotation: bool, row: &mut [u6
         i += 1;
     }
     true
+}
+
+/// Gate frames use a fixed array of scalars, without a vector length.
+fn gate_four(p: &[[u64; 4]; 4], out: Vec<u8>) -> Vec<u8> {
+    let out = p[0].write_stage(out);
+    let out = p[1].write_stage(out);
+    let out = p[2].write_stage(out);
+    p[3].write_stage(out)
+}
+
+pub fn gate_y_frame(y: &[u64; 4]) -> Vec<u8> {
+    stage_frame(b"AuxZkBatch y_lin_gate v1", &y.write_stage(Vec::new()))
+}
+
+pub fn gate_poly_frame(i: u8, p: &[[u64; 4]; 4]) -> Option<Vec<u8>> {
+    if i >= 11 {
+        return None;
+    }
+    let payload = gate_four(p, emit_block(Vec::new(), &[i]));
+    Some(stage_frame(b"AuxZkBatch gate sc poly v1", &payload))
+}
+
+pub fn gate_end_frame(sent: &[[u64; 4]; 4]) -> Vec<u8> {
+    stage_frame(b"AuxZkBatch gate terminal v1", &gate_four(sent, Vec::new()))
 }
