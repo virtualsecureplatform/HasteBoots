@@ -14542,11 +14542,35 @@ canonicalization and serialization. They do not predict wall time.
 `registeredCross` identifies all twelve decoded cells with the cross
 field of `WhirHonestWire.wire`. `capturedCross` specializes the lengths
 to the native tables and uses both histograms from one 728-round
-capture. The caller still supplies the completed auxiliary and
-balanced gate rows and the transcript-dependent weights. The diagonal
+capture. The caller supplies the completed auxiliary row, raw gate
+products with pads and the transcript-dependent weights. The diagonal
 calculation gives field values. `registeredDiagonals` proves they equal
 the decoded precommitted multiplicity words under the existing row
 validity and separation conditions.
+
+#### Gate row correction
+
+After computing the raw gate products with pads, call
+`fold::balance_gate(aux, gate, mask, last_gate)` once before using the
+gate row in `matrix_cross`. Here `mask` is the auxiliary word offset of
+the last gate's pad and `last_gate` is a zero-based gate index. A mask
+above 32,260 or a gate index above 8,065 returns false and leaves the
+row unchanged. These checks enforce the physical layout. The caller
+must use the offsets from the registered circuit.
+
+For each of the four limbs, the correction subtracts the auxiliary blind
+word and the masked last gate word from the last gate's auxiliary pad
+word. It writes canonical Goldilocks words to indices 32,276 through
+32,279. The successful loop performs four updates and a final stop
+check. The four updates use twelve row reads, eight calls to
+`lane_mac` with multiplier −1, four canonicalizations and four writes.
+
+`balanceGateReject` proves rejection preserves the entire row.
+`balanceGateExact` proves the loop count and the resulting memory for
+any circuit satisfying Lean's layout bounds. `balanceGateBank` identifies
+the entire output array with the encoding of `WhirGateBalance.balanced`.
+`capturedCross` uses that same array in the matrix calculation. Constructing
+the raw products from the affine gate expressions remains separate.
 
 #### Replay accounting and wire checks
 

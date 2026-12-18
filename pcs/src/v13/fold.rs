@@ -314,6 +314,24 @@ pub fn lookup_claims(
     ]
 }
 
+/// Install the ledger correction after computing the gate products.
+/// `mask` is the auxiliary word offset of the final gate's pad.
+/// `last_gate` is its zero-based gate index. Reject out-of-layout
+/// addresses before changing any word.
+pub fn balance_gate(aux: &Auxiliary, gate: &mut Auxiliary, mask: usize, last_gate: usize) -> bool {
+    if mask > 32260 || last_gate >= 8066 {
+        return false;
+    }
+    let mut i = 0;
+    while i < 4 {
+        let diff = lane_mac(aux[mask + i], aux[32264 + i], 0xffff_ffff_0000_0000);
+        let adj = lane_mac(diff, gate[4 * last_gate + i], 0xffff_ffff_0000_0000);
+        gate[32276 + i] = algebra::modulus::to_canonical_u64(adj);
+        i += 1;
+    }
+    true
+}
+
 /// Construct Body::cross in row order, skipping each diagonal. The fourth
 /// base row must already include the correction at the gate blind slot.
 #[allow(clippy::too_many_arguments)]

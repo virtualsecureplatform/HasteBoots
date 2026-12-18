@@ -66,6 +66,32 @@ mod tests {
     use rand::{SeedableRng, rngs::StdRng};
 
     #[test]
+    fn gate_balance_preserves_every_other_word() {
+        use super::super::fold::balance_gate;
+        const Q: u64 = 0xffff_ffff_0000_0001;
+        let mut aux: Box<Auxiliary> = vec![0; 32768].into_boxed_slice().try_into().unwrap();
+        let mut gate: Box<Auxiliary> = (0..32768)
+            .collect::<Vec<u64>>()
+            .into_boxed_slice()
+            .try_into()
+            .unwrap();
+        for (mask, last) in [(0, 0), (32260, 8065)] {
+            aux[mask..mask + 4].copy_from_slice(&[0, Q - 1, Q - 2, 42]);
+            aux[32264..32268].copy_from_slice(&[Q - 1, 1, Q - 2, 25]);
+            gate[4 * last..4 * last + 4].copy_from_slice(&[Q - 1, 0, 3, 17]);
+            let mut expected = gate.clone();
+            expected[32276..32280].copy_from_slice(&[2, Q - 2, Q - 3, 0]);
+            assert!(balance_gate(&aux, &mut gate, mask, last));
+            assert_eq!(gate[..], expected[..]);
+        }
+        let before = gate.clone();
+        for (mask, last) in [(32261, 0), (0, 8066), (usize::MAX, 0), (0, usize::MAX)] {
+            assert!(!balance_gate(&aux, &mut gate, mask, last));
+            assert_eq!(gate[..], before[..]);
+        }
+    }
+
+    #[test]
     fn registered_matrix_matches_dense_openings_in_wire_order() {
         use super::super::fold::{Cell, lookup_claims, matrix_cross, multiplicity_dot};
         type Column = [Cell; 32768];
