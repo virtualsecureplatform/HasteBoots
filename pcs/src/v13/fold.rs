@@ -151,3 +151,25 @@ pub(super) fn switching_bank<S: StageRead>(source: &S, query: &[Weights]) -> Opt
     }
     stream(source, false, 512, query)
 }
+
+/// The first 2^15 realized field words of the job's auxiliary memory.
+/// These are field representatives, not raw entropy or oracle challenges.
+pub type Auxiliary = [u64; 32768];
+
+fn stage_pads<const N: usize>(memory: &Auxiliary, offset: usize) -> [u64; N] {
+    let mut out = [0; N];
+    let mut i = 0;
+    while i < N {
+        out[i] = memory[offset + i];
+        i += 1;
+    }
+    out
+}
+
+pub(super) fn rotation_pads(memory: &Auxiliary) -> [u64; 744] {
+    stage_pads(memory, 29000)
+}
+
+pub(super) fn switching_pads(memory: &Auxiliary) -> [u64; 100] {
+    stage_pads(memory, 30000)
+}

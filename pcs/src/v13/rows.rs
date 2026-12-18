@@ -281,6 +281,21 @@ impl fold::StageRead for StageTrace<'_> {
 }
 
 impl StageTrace<'_> {
+    /// Use stream zero of this job for both registered stages.
+    pub fn registered_stages(
+        &self,
+        rotation: &[Weights],
+        switching: &[Weights],
+        memory: &fold::Auxiliary,
+    ) -> Option<(StagePlan, StagePlan)> {
+        if rotation.len() != 16 || switching.len() != 9 {
+            return None;
+        }
+        let left = self.rotation_stage(rotation, &fold::rotation_pads(memory))?;
+        let right = self.switching_stage(switching, &fold::switching_pads(memory))?;
+        Some((left, right))
+    }
+
     /// Fold the 186 physical rotation rows one at a time at depth 16.
     pub fn rotation_stage(&self, query: &[Weights], pads: &[u64; 744]) -> Option<StagePlan> {
         Some(kernel::masked_rotation_stage(
@@ -693,6 +708,17 @@ mod tests {
                 .is_none()
         );
         assert!(stage.switching_stage(&[], &pads).is_none());
+        let memory = [0; 32768];
+        assert!(
+            stage
+                .registered_stages(&[select_first(); 16], &[], &memory)
+                .is_none()
+        );
+        assert!(
+            stage
+                .registered_stages(&[], &[select_first(); 9], &memory)
+                .is_none()
+        );
         let mut query = [select_first(); 9];
         // Select column 1020 rather than the first cell.
         for pair in &mut query[..8] {
@@ -723,7 +749,7 @@ mod tests {
         words[0] = MODULUS / 2;
         let pair = Pair::new(words).unwrap();
         let stage = key.stage_trace(&pair);
-        let pads = std::array::from_fn(|j| j as u64);
+        let pads: [u64; 744] = std::array::from_fn(|j| j as u64);
         let expected = std::array::from_fn(|j| {
             let (i, k) = (j / 4, j % 4);
             if (84..180).contains(&i) {
@@ -732,10 +758,17 @@ mod tests {
                 stage.trace.witness(i, k).value()
             }
         });
+        let mut memory = [u64::MAX; 32768];
+        memory[29000..29744].copy_from_slice(&pads);
+        let right = std::array::from_fn(|j| MODULUS - 1 - j as u64);
+        memory[30000..30100].copy_from_slice(&right);
+        let (rotation, switching) = stage
+            .registered_stages(&[select_first(); 16], &[select_first(); 9], &memory)
+            .unwrap();
         assert_eq!(expected[84 * 4], 97);
         assert_eq!(expected[177 * 4], 31);
         assert_eq!(
-            parts(stage.rotation_stage(&[select_first(); 16], &pads).unwrap()),
+            parts(rotation),
             parts(kernel::masked_rotation_stage(expected, &pads))
         );
         let small = std::array::from_fn(|j| {
@@ -746,12 +779,8 @@ mod tests {
             }
         });
         assert_eq!(
-            parts(
-                stage
-                    .switching_stage(&[select_first(); 9], &[0; 100])
-                    .unwrap()
-            ),
-            parts(kernel::masked_switching_stage(small, &[0; 100]))
+            parts(switching),
+            parts(kernel::masked_switching_stage(small, &right))
         );
     }
 
