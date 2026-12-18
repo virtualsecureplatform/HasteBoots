@@ -13696,6 +13696,11 @@ with that evaluator. `runPBSExact` proves the Rust control loop returns
 the canonical result after 728 calls when each callback implements the
 specified scalar operation. Direct Rust evaluation updates one accumulator
 in place. Only registration keeps the 728 witness records.
+For the scalar registration callback, `capturedExact` proves that the
+extracted loop ends with the same accumulator as the Lean protocol and
+retains exactly 728 records. At each index the saved input accumulator,
+rotation difference and external product agree with the corresponding
+Lean witness values. The proof models the Rust vector as a list.
 
 The cached-key model in `transformBudget` counts 23,322 forward transforms
 for the reusable key. Each PBS uses 11,661 digit transforms, 1,458 inverse
