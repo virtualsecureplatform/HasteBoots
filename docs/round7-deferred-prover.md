@@ -14160,6 +14160,42 @@ the separately extracted Goldilocks multiplication and addition for
 the matching trait calls. It does not verify compiler dispatch, machine
 instructions, memory allocation costs or timing.
 
+#### Streaming both stages from one captured trace
+
+`PublicKey::stage_trace` saves one 728-control trace for a pair.
+`StageTrace::rotation_stage` takes 16 matrix pairs and reads witness
+rows 0–83 and 180–185 from that trace. It reads rows 84–179 from
+the transformed blind key. `StageTrace::switching_stage` takes nine
+matrix pairs and reads 13 coefficient rows followed by 12 borrow rows.
+Each method checks the depth before building a row, then folds that
+row in place. The largest temporary row holds 65,536 four-word cells
+(2 MiB of data). This excludes the retained key, saved trace, allocator
+overhead and output. The preassembled rotation bank at the same depth
+holds 372 MiB of cell data.
+
+`registeredStreams` derives both masked stage replays from one capture,
+the two registered projection chains and a common pad memory. The
+theorem uses the calibrated table construction and PBS backend model.
+`stageQueryExact` proves that encoding each projection as pairs of
+four-by-four word matrices recovers the projection in the correct order.
+`padWordsExact` supplies the two slices of pad memory. For callers with
+their own encodings, `stagesFromCapture` requires equality after field
+decoding. Neither theorem requires preassembled row contents.
+
+| Stage | Cells pushed | Cell combinations | Masked lanes |
+| --- | ---: | ---: | ---: |
+| Rotation | 12,189,696 | 12,189,510 | 744 |
+| Switching | 12,800 | 12,775 | 100 |
+
+`RowPath` counts four-word pushes in the extracted builder.
+`StreamPath` sums those counts and the in-place fold counts across
+the actual loop transitions. These are operation counts. Individual
+trace reads, key preparation, allocation and processor cycles have
+no unit cost assigned here. The audit checks the Rust trace adapters
+and forwarding calls by source matching. The Lean construction of
+matrix and pad arrays still needs a corresponding online Rust producer
+that derives them from transcript state and sampler outputs.
+
 Full producer and sampler correspondence still needs the computations
 between draws, the phase command bounds and sampler job derivation.
 The command bounds exclude allocation, message copies and CPU time.
