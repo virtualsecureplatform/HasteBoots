@@ -14335,8 +14335,62 @@ For uniform sampling, `veilExhaustion` bounds the sum of the four
 marginal exhaustion probabilities by 2⁻¹⁷⁶. This covers failure in any
 buffer by the union bound. The bound assumes the stated distribution
 for each buffer and does not establish the security of a concrete RNG.
-Full correspondence still requires the other private streams, computations
-between stages, phase command bounds and the complete sampler job.
+
+#### Private streams for a registered proof
+
+Use `v13::veil::ProofCoins::sample` once per proof. Pass the same
+`coins.stages.veil` to the stage plans and read the two masking
+polynomials through `coins.stages.rotation_mask(i)` and
+`coins.stages.switching_mask(i)`. Read the final mask through
+`coins.final_mask(i)`. A mask read returns four canonical Goldilocks
+words or `None` for an out-of-range index. Any sampling failure discards
+the whole job. The following table gives the allocation order.
+
+| Lean stream | Rust buffer | Field samples | Use |
+| ---: | --- | ---: | --- |
+| 1 | `first` | 32,768 | Rotation multiplicity tail |
+| 2 | `second` | 32,768 | Switching multiplicity tail |
+| 8 | `final_mask` | 131,072 | 32,768 final mask coefficients |
+| 0 | `stages.veil.auxiliary` | 32,768 | Shared auxiliary memory |
+| 4 | `stages.veil.rotation` | 912 | Rotation tail |
+| 6 | `stages.veil.switching` | 912 | Switching tail |
+| 7 | `stages.veil.rows` | 5,700 | Switching row coefficients |
+| 3 | `stages.rotation_mask` | 1,048,576 | 262,144 rotation mask coefficients |
+| 5 | `stages.switching_mask` | 1,048,576 | 262,144 switching mask coefficients |
+
+The two multiplicity buffers use absolute indices. The histogram
+overwrites the logical prefix in the Lean row, so only later entries
+use the sampled tail. `lookupMatrixExact` proves that interpreting the
+finite tail and auxiliary buffers preserves that row and its weighted
+sum. `registeredMaskOpenings` covers the initial stage claims for every
+batch. `finalMaskClaims` covers both the final claim and its encoded
+mask row.
+
+The arrays hold 2,334,052 field words (18,672,416 bytes).
+`sampledProofCoins` bounds the total at 14,004,312 RNG calls including
+rejections and early exits. It recovers the Lean job from successful
+buffers, maps the stream numbers back to allocation order and installs
+the registered stage replays. `finiteJobExact` proves equality of the
+reconstructed job and final mask plan with those of
+`WhirConcreteV13Protocol` for the decoded streams, extended by zero
+outside their stored ranges. `maskCoefficientExact` checks the extracted
+index arithmetic and coordinate order, including rejection before
+multiplication for every out-of-range machine index.
+
+For uniform draws under the individual buffer laws, `proofCoinsExhaustion`
+bounds the sum of the nine exhaustion probabilities by 2⁻¹⁷⁰.
+This is a union bound for sampling failure. It does not establish a
+joint distribution for a concrete RNG, secrecy of the masks, or the
+security of the complete Rust prover. The extraction covers the fill
+loops and coefficient reads. The service checker pins the allocation
+wrappers, lengths and sampling order at source level. The cost excludes
+allocation, zero initialization and the internal work of the RNG.
+
+The registered sender still needs the computations between stages,
+including the Rust histogram and opening computations, their phase
+command bounds, and integration with the complete verifier.
+
+#### Replay accounting and wire checks
 
 `replayCopiesBound` and `openedCopyBudget` have no collector state
 correspondence premise. For any returning execution on an opened suffix
