@@ -1,0 +1,199 @@
+//! The four standalone WHB1 trees of the registered prover.
+//! All private arrays belong to one proof and one saved PBS trace.
+
+use super::{F, StageTrace, digest, encode};
+use crate::v13::{
+    Domain, Salt,
+    body::{Descriptor, Hash},
+    fold::{self, Auxiliary, Gate},
+    gate::{ComparisonRoots, Comparisons},
+    kernel,
+    veil::ProofCoins,
+};
+use algebra::Field;
+use rayon::prelude::*;
+use sha3::{Shake256, digest::Update};
+
+const DEPTH: usize = 15;
+const LEAVES: usize = 1 << DEPTH;
+
+/// A private codeword and its authentication nodes. Leaf indices follow the
+/// bit-reversed transform order. Only open the queries selected by the proof.
+pub struct BaseTree {
+    cells: Vec<[u64; 4]>,
+    layers: Vec<Vec<Hash>>,
+}
+
+impl BaseTree {
+    fn commit(domain: &Shake256, row: &Auxiliary) -> Self {
+        let raw = row.iter().map(|&x| F::new(x)).collect();
+        let symbols = encode(raw, DEPTH as u32, 4);
+        let (tag, ctx, round) = kernel::base_header();
+        let mut prefix = domain.clone();
+        prefix.update(&tag);
+        prefix.update(&ctx);
+        prefix.update(&round);
+        let (cells, leaves): (Vec<_>, Vec<_>) = symbols
+            .par_chunks_exact(4)
+            .enumerate()
+            .map(|(i, xs)| {
+                let block = std::array::from_fn(|j| xs[j].value());
+                let bytes = kernel::base_leaf(i as u64, &block);
+                (block, digest(prefix.clone(), bytes.as_flattened()).0)
+            })
+            .unzip();
+        drop(symbols);
+        let mut layers = Vec::with_capacity(DEPTH + 1);
+        layers.push(leaves);
+        for level in 1..=DEPTH {
+            let layer = layers[level - 1]
+                .par_chunks_exact(2)
+                .enumerate()
+                .map(|(i, pair)| {
+                    let (tag, index) = kernel::parent(level as u8, i as u32);
+                    let mut h = domain.clone();
+                    h.update(&tag);
+                    h.update(&index);
+                    h.update(&pair[0]);
+                    digest(h, &pair[1]).0
+                })
+                .collect();
+            layers.push(layer);
+        }
+        debug_assert_eq!(cells.len(), LEAVES);
+        Self { cells, layers }
+    }
+
+    /// The standalone root needs no group binding hash.
+    pub fn root(&self) -> Hash {
+        self.layers[DEPTH][0]
+    }
+
+    /// Four canonical words at a registered leaf index.
+    pub fn block(&self, index: usize) -> Option<[u64; 4]> {
+        self.cells.get(index).copied()
+    }
+
+    /// Authentication node at a zero-based height above the leaves.
+    pub fn node(&self, height: usize, index: usize) -> Option<Hash> {
+        self.layers.get(height)?.get(index).copied()
+    }
+}
+
+/// Private prover state retained for the later gate and WHIR rounds.
+/// A fresh call samples all nine streams. No root or challenge is supplied
+/// by the caller. The caller still supplies the compiled registered gates.
+pub struct Prepared<'a> {
+    coins: ProofCoins,
+    trace: &'a StageTrace<'a>,
+    gates: &'a [Gate],
+    rows: [Box<Auxiliary>; 3],
+    trees: [BaseTree; 4],
+    comparisons: Comparisons,
+    slot: u64,
+    salt: Salt,
+}
+
+impl<'a> StageTrace<'a> {
+    /// Commit the four rows and prove both masked comparisons in the same
+    /// online domain. Drop all private state on failure. Never reuse coins.
+    pub fn prepare<R: rand::CryptoRng>(
+        &'a self,
+        slot: u64,
+        salt: Salt,
+        gates: &'a [Gate],
+        rng: &mut R,
+    ) -> Option<Prepared<'a>> {
+        if !kernel::base_shape(gates.len()) {
+            return None;
+        }
+        let coins = ProofCoins::sample(rng)?;
+        let aux = &coins.stages.veil.auxiliary;
+        let domain = Domain::Online(slot, salt).shake();
+        let upfront = BaseTree::commit(&domain, aux);
+        let (mut rotation, mut switching) = self.multiplicities(&coins)?;
+        fold::balance_lookup(aux, &mut rotation, true);
+        fold::balance_lookup(aux, &mut switching, false);
+        let mut gate: Box<Auxiliary> = vec![0; 32768].into_boxed_slice().try_into().ok()?;
+        if !fold::gate_row(aux, gates, &mut gate) {
+            return None;
+        }
+        let rows = [rotation, switching, gate];
+        let [br, ks, products] = rows.each_ref().map(|row| BaseTree::commit(&domain, row));
+        let roots = ComparisonRoots {
+            aux: upfront.root(),
+            rotation: br.root(),
+            switching: ks.root(),
+        };
+        let comparisons = Comparisons::prove(slot, salt, &roots, self, aux)?;
+        Some(Prepared {
+            coins,
+            trace: self,
+            gates,
+            rows,
+            trees: [upfront, br, ks, products],
+            comparisons,
+            slot,
+            salt,
+        })
+    }
+}
+
+impl<'a> Prepared<'a> {
+    /// Registration to which every retained hash belongs.
+    pub fn registration(&self) -> (u64, Salt) {
+        (self.slot, self.salt)
+    }
+
+    /// Initial commitments in replay order.
+    pub fn roots(&self) -> [Hash; 4] {
+        self.trees.each_ref().map(BaseTree::root)
+    }
+
+    /// The registered setup always uses four singleton descriptors.
+    pub fn descriptors(&self) -> [Descriptor; 4] {
+        self.roots().map(|tree| Descriptor {
+            tree,
+            slot: 0,
+            count: 1,
+        })
+    }
+
+    /// Public branch messages, challenges and replay answers.
+    pub fn comparisons(&self) -> &Comparisons {
+        &self.comparisons
+    }
+
+    /// Private rows in the same order as the commitments.
+    pub fn rows(&self) -> [&Auxiliary; 4] {
+        [
+            &self.coins.stages.veil.auxiliary,
+            &self.rows[0],
+            &self.rows[1],
+            &self.rows[2],
+        ]
+    }
+
+    /// Retained codewords for the registered opening queries.
+    pub fn trees(&self) -> &[BaseTree; 4] {
+        &self.trees
+    }
+
+    /// Private samples for this proof's remaining masks.
+    pub fn coins(&self) -> &ProofCoins {
+        &self.coins
+    }
+
+    /// The same saved rows used for the two GKR branches.
+    pub fn trace(&self) -> &'a StageTrace<'a> {
+        self.trace
+    }
+
+    /// The gate list used for the fourth commitment.
+    pub fn gates(&self) -> &'a [Gate] {
+        self.gates
+    }
+}
+
+#[cfg(test)]
+mod tests;

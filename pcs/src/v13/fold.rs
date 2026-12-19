@@ -285,6 +285,23 @@ pub fn multiplicity_dot(row: &Auxiliary, weights: &[Cell; 32768]) -> Cell {
     canonical_cell(weighted_column([0; 4], weights, row, 1, 0))
 }
 
+/// Complete one masked histogram for the initial commitment. The blind
+/// block cancels the row pad against its matching auxiliary pad. All other
+/// words, including the sampled tail outside this block, are preserved.
+pub fn balance_lookup(aux: &Auxiliary, row: &mut Auxiliary, rotation: bool) {
+    let (pad, length, blind) = if rotation {
+        (1534, 1534, 32268)
+    } else {
+        (21759, 255, 32272)
+    };
+    let mut i = 0;
+    while i < 4 {
+        let z = lane_mac(aux[pad + i], row[length + i], 0xffff_ffff_0000_0000);
+        row[blind + i] = algebra::modulus::to_canonical_u64(z);
+        i += 1;
+    }
+}
+
 /// The lookup vector has two basis blocks beyond the weighted prefix.
 fn lookup_limb(row: &Auxiliary, length: usize, blind: usize, j: usize) -> u64 {
     lane_mac(row[length + j], row[blind + j], 1)

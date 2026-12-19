@@ -14,6 +14,9 @@ use sha3::{
     digest::{ExtendableOutput, Update, XofReader},
 };
 
+mod base;
+pub use base::{BaseTree, Prepared};
+
 const N: usize = 1024;
 const D: usize = 728;
 #[cfg(test)]

@@ -2617,3 +2617,37 @@ pub fn fraction_leaves<T: LookupTrace>(
     }
     if j == count { Some(leaves) } else { None }
 }
+
+/// The four standalone trees use WHB1 and the inner auxiliary context.
+/// The last field is the zero round in little-endian order.
+pub fn base_header() -> ([u8; 4], [u8; 64], [u8; 4]) {
+    (
+        *b"WHB1",
+        [
+            56, 28, 227, 58, 140, 116, 119, 175, 179, 90, 177, 164, 170, 148, 24, 11, 104, 27, 75,
+            184, 68, 254, 91, 50, 100, 93, 246, 169, 151, 149, 202, 47, 136, 10, 27, 92, 229, 59,
+            213, 230, 186, 103, 128, 240, 95, 100, 102, 165, 100, 202, 113, 127, 141, 0, 185, 45,
+            134, 250, 210, 241, 212, 121, 107, 37,
+        ],
+        0u32.to_le_bytes(),
+    )
+}
+
+/// Four consecutive canonical Goldilocks evaluations of a single base row.
+#[inline]
+pub fn base_leaf(i: u64, values: &[u64; 4]) -> [[u8; 8]; 6] {
+    let (location, count) = leaf_words(i, 4);
+    [
+        location,
+        count,
+        values[0].to_le_bytes(),
+        values[1].to_le_bytes(),
+        values[2].to_le_bytes(),
+        values[3].to_le_bytes(),
+    ]
+}
+
+/// There are 1,744 regular gate positions and a final correction position.
+pub fn base_shape(count: usize) -> bool {
+    count == 1745
+}

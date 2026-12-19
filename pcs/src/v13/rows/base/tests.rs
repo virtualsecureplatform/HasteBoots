@@ -1,0 +1,139 @@
+use super::*;
+use crate::v13::{fold::GateExpr, native::Pair, rows::PublicKey};
+use rand::{SeedableRng, rngs::StdRng};
+use sha3::digest::{ExtendableOutput, XofReader};
+
+fn hash(data: &[u8]) -> Hash {
+    let mut state = Shake256::default();
+    state.update(data);
+    let mut out = [0; 64];
+    state.finalize_xof().read(&mut out);
+    out
+}
+
+// Rebuild a path using independent framing and no prefix reuse.
+fn path(tree: &BaseTree, mut i: usize, slot: u64, salt: Salt) -> Hash {
+    let mut domain = vec![1];
+    domain.extend(slot.to_le_bytes());
+    domain.extend(salt);
+    domain.push(1);
+    let mut leaf = domain.clone();
+    leaf.extend(b"WHB1");
+    leaf.extend(kernel::base_header().1);
+    leaf.extend(0u32.to_le_bytes());
+    leaf.extend((i as u64).to_le_bytes());
+    leaf.extend(4u64.to_le_bytes());
+    for x in tree.block(i).unwrap() {
+        leaf.extend(x.to_le_bytes());
+    }
+    assert_eq!(leaf.len(), 162);
+    let mut current = hash(&leaf);
+    for height in 0..15 {
+        let sibling = tree.node(height, i ^ 1).unwrap();
+        let mut msg = domain.clone();
+        msg.extend([1, 1 + height as u8]);
+        msg.extend(((i / 2) as u32).to_le_bytes());
+        for child in if i % 2 == 0 {
+            [current, sibling]
+        } else {
+            [sibling, current]
+        } {
+            msg.extend(child);
+        }
+        assert_eq!(msg.len(), 176);
+        current = hash(&msg);
+        i /= 2;
+    }
+    current
+}
+
+#[test]
+fn standalone_whb1_closed_form() {
+    let input: Box<Auxiliary> = (0..32768u64)
+        .map(|i| 3 + 5 * (i & 1) + 7 * ((i >> 1) & 1) + 11 * (i >> 14))
+        .collect::<Vec<_>>()
+        .into_boxed_slice()
+        .try_into()
+        .unwrap();
+    let tree = BaseTree::commit(&Domain::Online(7, [3; 32]).shake(), &input);
+    // Generated independently by FormalProof4FHE/scripts/v13-base-vector.py.
+    let expected = "0a0971528f20fd29807299c9e3a15e8755d474f02a2efb8f5f42bcb68fb70de155f2354aac217ea2b13aefefbf58bf398fe916faf092215f9d026e8288baaf08";
+    let actual: String = tree.root().iter().map(|b| format!("{b:02x}")).collect();
+    assert_eq!(actual, expected);
+    for i in [0, 1, 2, 17, 4095, 16384, 32766, 32767] {
+        assert_eq!(tree.root(), path(&tree, i, 7, [3; 32]));
+    }
+    assert_ne!(tree.root(), path(&tree, 0, 8, [3; 32]));
+    assert_ne!(tree.root(), path(&tree, 0, 7, [2; 32]));
+    assert_eq!(tree.node(15, 0), Some(tree.root()));
+    assert_eq!(tree.block(32768), None);
+    assert_eq!(tree.node(0, 32768), None);
+    assert_eq!(tree.node(15, 1), None);
+    assert_eq!(tree.node(16, 0), None);
+    assert_eq!(tree.node(usize::MAX, usize::MAX), None);
+    for count in [0, 1744, 1746, usize::MAX] {
+        assert!(!kernel::base_shape(count));
+    }
+    assert!(kernel::base_shape(1745));
+}
+
+#[test]
+#[ignore = "full PBS trace, all base trees, comparison proofs and terminal stages"]
+fn prepared_from_one_job() {
+    let empty = || [vec![F::new(0); 1024], vec![F::new(0); 1024]];
+    let key = PublicKey::new(vec![empty(); 728 * 16], vec![empty(); 13]).unwrap();
+    let pair = Pair::new(std::array::from_fn(|i| i as u64 * 13579)).unwrap();
+    let trace = key.stage_trace(&pair);
+    let mut rng = StdRng::seed_from_u64(397);
+    // Exercise the layout with fixed synthetic gate expressions.
+    let expr = |j| GateExpr {
+        constant: [1, 2, 3, 4],
+        terms: vec![(j, [0, 1, 2, 3])],
+    };
+    let gates: Vec<_> = (0..1745)
+        .map(|i| Gate {
+            a: expr(i),
+            b: expr(i + 17),
+            offset: 4 * i,
+        })
+        .collect();
+    assert!(
+        trace
+            .prepare(7, [3; 32], &gates[..1744], &mut rng)
+            .is_none()
+    );
+    let start = std::time::Instant::now();
+    let job = trace.prepare(7, [3; 32], &gates, &mut rng).unwrap();
+    eprintln!("committed comparisons in {:?}", start.elapsed());
+    assert_eq!(job.registration(), (7, [3; 32]));
+    assert!(std::ptr::eq(job.trace(), &trace));
+    let roots = job.roots();
+    for (i, t) in job.trees().iter().enumerate() {
+        let d = &job.descriptors()[i];
+        assert_eq!((d.tree, d.slot, d.count), (roots[i], 0, 1));
+        assert_eq!(roots[i], path(t, 32767 - i, 7, [3; 32]));
+        // At physical index zero, x=1 evaluates the last Boolean entry.
+        assert_eq!(t.block(0).unwrap()[0], job.rows()[i][32767]);
+        assert!(!roots[..i].contains(&roots[i]));
+    }
+    let (left, right) = trace.multiplicities(job.coins()).unwrap();
+    for (j, raw, off, len, start) in [(1, left, 0, 1534, 32268), (2, right, 21504, 255, 32272)] {
+        for k in 0..32768 {
+            let expected = if (start..start + 4).contains(&k) {
+                let i = len + (k - start);
+                (F::new(job.rows()[0][off + i]) - F::new(raw[i])).value()
+            } else {
+                raw[k]
+            };
+            assert_eq!(job.rows()[j][k], expected);
+        }
+    }
+    let mut product: Box<Auxiliary> = vec![0; 32768].into_boxed_slice().try_into().unwrap();
+    assert!(fold::gate_row(job.rows()[0], job.gates(), &mut product));
+    assert_eq!(job.rows()[3], &*product);
+    let branches = job.comparisons();
+    assert_eq!(branches.record.starts(), 702);
+    assert!(branches.record.commands() <= 4178);
+    assert!(branches.record.rate_blocks() <= 482181);
+    assert!(branches.record.replies().len() <= 47576);
+}

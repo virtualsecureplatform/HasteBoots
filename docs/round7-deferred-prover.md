@@ -14742,6 +14742,64 @@ writer and cursor method results. They do not derive the concrete
 writer's messages from the witness or price its internal work.
 The Rust forwarding methods and request mapping are source-checked.
 
+#### Four initial standalone trees
+
+Use `StageTrace::prepare` with the registered slot, published salt,
+compiled 1,745-entry initial gate list and a cryptographic RNG. It
+samples one nine-stream job and keeps the full codewords, nodes,
+corrected rows and comparisons in `rows::Prepared`. Only the requested
+openings belong in the public proof. Keep the prover state private
+and discard it on failure.
+
+`StageTrace::multiplicities` ends with the sampled tail. For a
+commitment, `balance_lookup` then replaces four words per row. In
+rotation, the pad at word 1,534 is subtracted from the auxiliary
+pad at 1,534 and written at 32,268. In switching, the pad at 255
+is subtracted from the auxiliary pad at 21,759 and written at
+32,272. `balanceLookupExact` proves both corrections, including
+the unchanged entries. The fourth row has its own gate correction.
+
+The trees commit to the auxiliary, rotation, switching and initial
+gate rows, in that order. Each uses a 15-variable Boolean input,
+a difference transform and a bit-reversed 131,072-point Goldilocks
+transform. Every leaf starts with WHB1, the auxiliary context and
+round zero. The index and count precede four canonical evaluations.
+The online slot and salt apply to both leaves and parents. Each
+descriptor is a singleton and uses its tree root directly.
+
+`basePrepared` connects the same 728-round capture, initial commitments,
+branch runs and recorded replies to the registered starting program
+and successful checked producer. It requires a representation of the
+compiled gate list. The proof covers the extracted header, leaf,
+histogram, correction and product operations, with the row transform
+and tree reduction models. The outer Rust schedule and SHAKE256
+adapter are pinned for source review. Allocation and Rayon are outside
+the extraction.
+
+| Cost in four initial trees | Amount |
+| --- | ---: |
+| Field differences | 983,040 |
+| Butterfly slots, upper bound | 4,456,448 |
+| Leaf hashes | 131,072 |
+| Parent hashes | 131,068 |
+| Hash input bytes before domain separation | 33,291,752 |
+| Digest bytes | 16,776,960 |
+| Padded SHAKE256 input blocks | 524,280 |
+
+Together with the comparison producer this costs at most 266,318
+observations and 1,006,461 padded input blocks. For T comparison
+word trials the payloads total 98,718,497 + 8T input bytes and
+16,799,552 + 8T output bytes. These are logical costs under the
+shared oracle. The replay carries only four roots and the recorded
+comparison answers from this portion. Stage sampling, final gate
+work and WHIR openings are separate.
+
+`scripts/v13-base-vector.py` in FormalProof4FHE computes a reference
+root by direct polynomial evaluation and SHAKE256. The service check
+compares that vector with the Rust test. The full-size
+`v13::rows::base::tests::prepared_from_one_job` test uses synthetic
+gate expressions and checks all four retained rows and paths.
+
 #### Witness-derived comparison branches
 
 Use `gate::Comparisons::prove` for the registered pair. Supply the slot,
