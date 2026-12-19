@@ -41,6 +41,30 @@ impl kernel::WhirField for Arithmetic {
     }
 }
 
+impl kernel::WhirScale for Arithmetic {
+    #[inline]
+    fn scale(&self, value: Cell, point: u64) -> Cell {
+        fold::gate_scale(value, point)
+    }
+
+    #[inline]
+    fn square(&self, point: u64) -> u64 {
+        fold::lane_mac(0, point, point)
+    }
+}
+
+impl kernel::WhirDomain for Arithmetic {
+    #[inline]
+    fn point(&self, position: usize, bits: usize) -> Option<u64> {
+        fold::opening::coset_point(position, bits)
+    }
+
+    #[inline]
+    fn inverse(&self, position: usize, bits: usize) -> Option<u64> {
+        fold::opening::inverse_point(position, bits)
+    }
+}
+
 impl kernel::ChallengeOracle for Shake256 {
     fn bytes<const N: usize>(&self, input: &[u8]) -> [u8; N] {
         let mut state = self.clone();

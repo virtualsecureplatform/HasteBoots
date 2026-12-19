@@ -206,11 +206,10 @@ pub(crate) fn ood(row: &mut [Cell; 32768], mut size: usize, mut point: Cell) -> 
 
 // Read the position in low-bit-first order. Squaring before the next
 // bit computes the bit-reversed exponent without a 64-bit shift.
-fn coset_point(mut position: usize, bits: usize) -> Option<u64> {
+fn coset_power(mut position: usize, bits: usize, mut root: u64) -> Option<u64> {
     if bits > 32 {
         return None;
     }
-    let mut root = 1753635133440165772;
     let mut n = bits;
     while n < 32 {
         root = super::lane_mac(0, root, root);
@@ -230,6 +229,16 @@ fn coset_point(mut position: usize, bits: usize) -> Option<u64> {
         return None;
     }
     Some(super::canonical_cell([value, 0, 0, 0])[0])
+}
+
+// Use the same reversal and shrinking for both directions. In the
+// verifier the reciprocal is public, so no field inversion is needed.
+pub(crate) fn coset_point(position: usize, bits: usize) -> Option<u64> {
+    coset_power(position, bits, 1753635133440165772)
+}
+
+pub(crate) fn inverse_point(position: usize, bits: usize) -> Option<u64> {
+    coset_power(position, bits, 8554224884056360729)
 }
 
 // The smaller domain occupies the start of the next bit-reversed

@@ -3730,3 +3730,164 @@ pub fn whir_later<
     }
     Some(out)
 }
+
+/// Bind the terminal polynomial before testing its nonce. The final point
+/// comparisons visit each authenticated position once, in opening order.
+pub fn whir_open_last<D: ChallengeOracle + ForkOracle>(
+    domain: &D,
+    post: Vec<u8>,
+    root: &body::Hash,
+    proof: &body::Final,
+) -> Option<Vec<usize>> {
+    let committed = whir_final(post, &proof.poly);
+    let Some((_, ordered)) = whir_draw::<D, 272, 34>(domain, committed, proof.nonce, 8191) else {
+        return None;
+    };
+    let ids = whir_unique(&ordered);
+    if !whir_authenticate(
+        domain,
+        root,
+        13,
+        3,
+        &ids,
+        &proof.opening.blocks,
+        &proof.opening.path,
+    ) {
+        return None;
+    }
+    Some(ids)
+}
+
+/// Base field operations for public domain points. A scalar scales
+/// each lane independently in the quartic extension.
+pub trait WhirScale {
+    fn scale(&self, value: body::Scalar, point: u64) -> body::Scalar;
+    fn square(&self, point: u64) -> u64;
+}
+
+/// Fold a bit-reversed pair at x and -x using the supplied reciprocal of x.
+pub fn whir_pair<M: WhirField + WhirScale>(
+    math: &M,
+    a: body::Scalar,
+    b: body::Scalar,
+    alpha: body::Scalar,
+    inverse: u64,
+) -> body::Scalar {
+    let factor = math.scale(alpha, inverse);
+    let twice = math.mac(factor, math.sub(a, b), math.add(a, b));
+    math.scale(twice, 0x7fff_ffff_8000_0001)
+}
+
+fn whir_layer64<M: WhirField + WhirScale>(
+    math: &M,
+    row: &mut [body::Scalar; 64],
+    half: usize,
+    point: u64,
+) {
+    let mut i = 0;
+    while i < half {
+        let a = row[2 * i];
+        let b = row[2 * i + 1];
+        row[i] = math.add(a, math.scale(math.sub(b, a), point));
+        i += 1;
+    }
+}
+
+/// Evaluate the multilinear table at x, x², ..., x³² in six layers.
+pub fn whir_eval64<M: WhirField + WhirScale>(
+    math: &M,
+    mut row: [body::Scalar; 64],
+    mut point: u64,
+) -> body::Scalar {
+    let mut half = 32;
+    loop {
+        whir_layer64(math, &mut row, half, point);
+        if half == 1 {
+            return row[0];
+        }
+        point = math.square(point);
+        half /= 2;
+    }
+}
+
+/// Check the remaining scalar claim using the reconstructed weights.
+pub fn whir_dot64<M: WhirField>(
+    math: &M,
+    row: &[body::Scalar; 64],
+    weights: &[body::Scalar; 64],
+    claim: body::Scalar,
+) -> bool {
+    let mut sum = [0; 4];
+    let mut i = 0;
+    while i < 64 {
+        sum = math.mac(row[i], weights[i], sum);
+        i += 1;
+    }
+    whir_same(sum, claim)
+}
+
+/// Points in the bit-reversed Goldilocks domain and their reciprocals.
+pub trait WhirDomain {
+    fn point(&self, position: usize, bits: usize) -> Option<u64>;
+    fn inverse(&self, position: usize, bits: usize) -> Option<u64>;
+}
+
+fn whir_compare_one<M: WhirField + WhirScale + WhirDomain>(
+    math: &M,
+    poly: &[body::Scalar; 64],
+    alpha: body::Scalar,
+    position: usize,
+    pair: &[body::Scalar; 2],
+) -> bool {
+    if position >= 8192 {
+        return false;
+    }
+    let Some(inv) = math.inverse(2 * position, 14) else {
+        return false;
+    };
+    let Some(x) = math.point(position, 13) else {
+        return false;
+    };
+    let y = whir_pair(math, pair[0], pair[1], alpha, inv);
+    whir_same(y, whir_eval64(math, *poly, x))
+}
+
+// The opening check has already established equal lengths and sorted,
+// distinct positions in range. In particular a short block list fails
+// before any polynomial comparisons.
+fn whir_compare<M: WhirField + WhirScale + WhirDomain>(
+    math: &M,
+    proof: &body::Final,
+    alpha: body::Scalar,
+    ids: &Vec<usize>,
+) -> bool {
+    let mut i = 0;
+    while i < ids.len() {
+        if !whir_compare_one(math, &proof.poly, alpha, ids[i], &proof.opening.blocks[i]) {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+/// Authenticate the last opening, compare the folded symbols against
+/// the terminal polynomial and check the remaining weighted claim.
+pub fn whir_finish<D: ChallengeOracle + ForkOracle, M: WhirField + WhirScale + WhirDomain>(
+    domain: &D,
+    math: &M,
+    post: Vec<u8>,
+    root: &body::Hash,
+    proof: &body::Final,
+    alpha: body::Scalar,
+    weights: &[body::Scalar; 64],
+    claim: body::Scalar,
+) -> bool {
+    let Some(ids) = whir_open_last(domain, post, root, proof) else {
+        return false;
+    };
+    if !whir_compare(math, proof, alpha, &ids) {
+        return false;
+    }
+    whir_dot64(math, &proof.poly, weights, claim)
+}

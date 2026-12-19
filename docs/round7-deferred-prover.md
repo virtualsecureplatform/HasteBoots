@@ -15847,6 +15847,33 @@ the three exchanges and their Merkle checks. They exclude
 earlier batching and the terminal round. The allowance for
 padded traffic is a bound on 136 times the block count.
 
+#### Terminal verification and arithmetic
+
+`alignedFinish64` checks the Rust result of `whir_finish` against
+`WhirProofRounds.finish` on the same transcript, third root,
+terminal message, challenge, remaining weights and claim. This
+includes binding all 64 submitted coefficients, testing the
+nonce, authenticating WHE1 pairs, comparing at every distinct
+position and enforcing the weighted sum. The weights must
+represent the supplied Lean function on indices 0 through 63.
+This lemma does not reconstruct the weights itself.
+
+The base-field reciprocal uses the same shrinking and bit
+reversal as the forward point. `inverseWork` proves the result
+using the checked reciprocal of the top generator. The point
+test permits arbitrary submitted limbs. Each evaluation takes
+63 two-input folds and five base-field squarings. The loop
+examines at most 34 positions, including a failing test.
+The final dot product uses 64 multiply-adds.
+
+Including the preceding terminal quadratic, `terminalTotals`
+bounds the last stage by 352 oracle commands. Adding the three
+earlier stages gives `continuationTotals` with 7005 commands,
+2233178 input bytes before domain separation, 440064 reply
+bytes and 3177754 padded bytes. These are logical allowances
+at the registered stage sizes. They exclude pre-WHIR work
+and the prover's nonce search.
+
 #### Witness-derived comparison branches
 
 Use `gate::Comparisons::prove` for the registered pair. Supply the slot,

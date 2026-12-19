@@ -8,7 +8,7 @@ pub type Cell = [u64; 4];
 pub type Weights = [[Cell; 4]; 2];
 
 #[inline]
-fn lane_mac(acc: u64, x: u64, y: u64) -> u64 {
+pub(super) fn lane_mac(acc: u64, x: u64, y: u64) -> u64 {
     acc.add_reduce(x.mul_reduce(y, GoldilocksModulus), GoldilocksModulus)
 }
 
@@ -620,7 +620,7 @@ pub fn gate_sent(
     Some(acc)
 }
 
-fn gate_scale(x: Cell, factor: u64) -> Cell {
+pub(super) fn gate_scale(x: Cell, factor: u64) -> Cell {
     canonical_cell([
         lane_mac(0, x[0], factor),
         lane_mac(0, x[1], factor),

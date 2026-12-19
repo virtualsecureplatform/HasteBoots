@@ -1159,6 +1159,7 @@ fn prepared_from_one_job() {
         kernel::whir_draw::<_, 272, 34>(&verifier_oracle, before_final, nonce, 8191).unwrap();
     assert_eq!(child, post);
     assert_eq!(finished.ordered(), &ids);
+    let ids_for_comparison = ids;
     assert_eq!(trials, finished.trials());
     assert!((168..=378).contains(&trials));
     let (mut base, a, b, c) = finished.openings();
@@ -1217,6 +1218,7 @@ fn prepared_from_one_job() {
     use crate::v13::body::{Body, Fields};
     let saved_terminal = *poly;
     let saved_poly = finished.folded().0.to_vec();
+    let terminal_weights: [[u64; 4]; 64] = finished.folded().1.try_into().unwrap();
     let request = finished.into_request().unwrap();
     assert_eq!(request.output, output);
     let fields = request.proof;
@@ -1291,6 +1293,49 @@ fn prepared_from_one_job() {
     .unwrap();
     assert_eq!(last.reply.ordered, third_indices);
     assert_eq!(last.reply.post, final_start);
+    let open_last = |last: &crate::v13::body::Final| {
+        kernel::whir_open_last(&verifier_oracle, read.post.clone(), &third_root, last)
+    };
+    let mut distinct = ids_for_comparison.to_vec();
+    distinct.sort_unstable();
+    distinct.dedup();
+    assert_eq!(open_last(&p.last).unwrap(), distinct);
+    let finished_ok = |alpha, weights: &[[u64; 4]; 64], claim| {
+        kernel::whir_finish(
+            &verifier_oracle,
+            &math,
+            read.post.clone(),
+            &third_root,
+            &p.last,
+            alpha,
+            weights,
+            claim,
+        )
+    };
+    let alpha = read.alphas[0];
+    assert!(finished_ok(alpha, &terminal_weights, read.claim));
+    let mut bad = alpha;
+    bad[1] ^= 1;
+    assert!(!finished_ok(bad, &terminal_weights, read.claim));
+    bad = read.claim;
+    bad[3] ^= 1;
+    assert!(!finished_ok(alpha, &terminal_weights, bad));
+    let mut wrong_weights = terminal_weights;
+    wrong_weights[63][1] ^= 1;
+    assert!(!finished_ok(alpha, &wrong_weights, read.claim));
+    let mut altered = crate::v13::body::Final {
+        poly: p.last.poly,
+        nonce: p.last.nonce,
+        opening: c,
+    };
+    altered.opening.path.push([0; 64]);
+    assert!(open_last(&altered).is_none());
+    altered.opening.path.pop();
+    altered.opening.blocks[0][1][3] ^= 1;
+    assert!(open_last(&altered).is_none());
+    altered.opening.blocks[0][1][3] ^= 1;
+    altered.poly[18][3] ^= 1;
+    assert!(open_last(&altered).is_none());
     let batch_roots = [f.aux, f.gate_c];
     let encoded = body.batch_bytes(&batch_roots);
     let parsed = Body::from_batch_bytes(&encoded, &batch_roots, body.flags).unwrap();
@@ -2744,4 +2789,52 @@ fn quadratic_wire_and_retry_paths() {
     assert_eq!(second.claim, [0; 4]);
     assert_ne!(first.post, second.post);
     assert_ne!(first.alphas, second.alphas);
+}
+
+#[test]
+fn terminal_field_boundaries() {
+    use algebra::{AbstractExtensionField, GoldilocksExtension4 as K};
+
+    const P: u64 = 0xffff_ffff_0000_0001;
+    let math = crate::v13::gate::Arithmetic;
+    let ext = |x: [u64; 4]| K::from_base_fn(|i| F::new(x[i] % P));
+    let base = |x| ext([x, 0, 0, 0]);
+    let words = |x: K| std::array::from_fn(|i| x.as_base_slice()[i].value());
+    let edges = [0, 1, 2, 0xffff_ffff, P - 1, P, P + 1, u64::MAX];
+    let data = |i: usize| std::array::from_fn(|j| edges[(i + 3 * j) % edges.len()]);
+    let row = std::array::from_fn(|i| data(i ^ (i >> 3)));
+    let weights = std::array::from_fn(|i| data(i * i + i + 2));
+    let dot = row
+        .iter()
+        .zip(&weights)
+        .fold(base(0), |s, (&a, &b)| s + ext(a) * ext(b));
+    let mut claim = words(dot);
+    assert!(kernel::whir_dot64(&math, &row, &weights, claim));
+    claim[1] ^= 1;
+    assert!(!kernel::whir_dot64(&math, &row, &weights, claim));
+
+    for (j, point) in edges.into_iter().enumerate() {
+        // Evaluate from the full multilinear basis, independently of the in-place fold.
+        let mut x = base(point);
+        let mut basis = vec![base(1)];
+        for _ in 0..6 {
+            for i in 0..basis.len() {
+                let a = basis[i];
+                basis[i] = a * (base(1) - x);
+                basis.push(a * x);
+            }
+            x *= x;
+        }
+        let expected = basis
+            .iter()
+            .zip(row)
+            .fold(base(0), |a, (&w, c)| a + w * ext(c));
+        assert_eq!(kernel::whir_eval64(&math, row, point), words(expected));
+        for i in 0..8 {
+            let (a, b, alpha) = (data(i), data(i + 3), data(j + 2));
+            let folded = kernel::whir_pair(&math, a, b, alpha, point);
+            let slope = (ext(a) - ext(b)) * base(point);
+            assert_eq!(base(2) * ext(folded), ext(a) + ext(b) + ext(alpha) * slope);
+        }
+    }
 }
