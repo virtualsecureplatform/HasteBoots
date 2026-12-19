@@ -15756,6 +15756,22 @@ requires the stated public, backend and frame hypotheses and
 over the online oracle. The estimate is for a fixed instance.
 Adaptive selection needs the separate game accounting.
 
+#### Verifying the Merkle paths
+
+`whir_tree` walks strictly increasing in-range leaf positions,
+taking missing children from the supplied path. It hashes a
+level only after all its pairs are available. A short path
+can stop verification before the next level. Extra nodes and
+a different root both fail the terminal check.
+
+`checkTree` relates the translated loop to
+`WhirProofProgram.tree` under the online oracle specification
+and a valid nonempty position list at depth up to 31. The proof
+allows arbitrary digests and sibling lists. The receipt tracks
+each level and counts its parent hashes, each with a 134-byte
+message before domain separation. Tests cover all 255 nonempty
+subsets of eight leaves, including missing and trailing nodes.
+
 #### Witness-derived comparison branches
 
 Use `gate::Comparisons::prove` for the registered pair. Supply the slot,

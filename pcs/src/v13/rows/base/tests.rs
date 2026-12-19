@@ -2224,6 +2224,16 @@ fn check_opened<T>(
             (i, hash(&leaf))
         })
         .collect();
+    let mut oracle = Shake256::default();
+    oracle.update(domain);
+    let leaves = map.iter().map(|(&i, &hash)| (i, hash)).collect();
+    assert!(kernel::whir_tree(
+        &oracle,
+        &expected,
+        height,
+        leaves,
+        &path.to_vec()
+    ));
     for level in 1..=height {
         let parents: BTreeSet<_> = map.keys().map(|i| i / 2).collect();
         map = parents
@@ -2317,4 +2327,70 @@ fn compact_paths() {
         kernel::whir_unique(&[6, 1, 7, 3, 4, 6, 1, 0, 7, 5]),
         vec![0, 1, 3, 4, 5, 6, 7]
     );
+}
+
+// Check every subset against independently constructed levels. Incomplete
+// levels must not trigger any partial hash work.
+#[test]
+fn verifier_tree_reads() {
+    use std::cell::Cell;
+    use std::collections::BTreeSet;
+    struct Count(Cell<usize>);
+    impl kernel::ForkOracle for Count {
+        fn read64(&self, input: &[u8]) -> Hash {
+            assert_eq!(input.len(), 134);
+            self.0.set(self.0.get() + 1);
+            hash(input)
+        }
+        fn start(&self, _: &[u8]) {
+            panic!("authentication never starts a stream");
+        }
+    }
+    let mut layers = vec![(0u8..8).map(|b| [b; 64]).collect::<Vec<_>>()];
+    for lvl in 1..=3 {
+        let next = layers[lvl - 1]
+            .chunks_exact(2)
+            .enumerate()
+            .map(|(j, pair)| {
+                let mut msg = vec![1, lvl as u8];
+                msg.extend((j as u32).to_le_bytes());
+                msg.extend(pair[0]);
+                msg.extend(pair[1]);
+                hash(&msg)
+            })
+            .collect();
+        layers.push(next);
+    }
+    let root = layers[3][0];
+    for selected in 1..256 {
+        let mut wanted: BTreeSet<_> = (0..8).filter(|i| selected & (1 << i) != 0).collect();
+        let leaves: Vec<_> = wanted.iter().map(|&i| (i, layers[0][i])).collect();
+        let mut calls = 0;
+        let mut path = Vec::new();
+        let counter = Count(Cell::new(0));
+        let run = |proof: &Vec<_>, count: usize| {
+            counter.0.set(0);
+            let valid = kernel::whir_tree(&counter, &root, 3, leaves.clone(), proof);
+            assert_eq!(counter.0.get(), count);
+            valid
+        };
+        for level in &layers[..3] {
+            for &i in &wanted {
+                if !wanted.contains(&(i ^ 1)) {
+                    assert!(!run(&path, calls));
+                    path.push(level[i ^ 1]);
+                }
+            }
+            wanted = wanted.into_iter().map(|i| i / 2).collect();
+            calls += wanted.len();
+        }
+        assert!(run(&path, calls));
+        for i in 0..path.len() {
+            path[i][0] ^= 1;
+            assert!(!run(&path, calls));
+            path[i][0] ^= 1;
+        }
+        path.push([0; 64]);
+        assert!(!run(&path, calls));
+    }
 }

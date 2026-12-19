@@ -3269,3 +3269,89 @@ pub fn whir_fields(
     };
     body::Fields { prefix, body }
 }
+
+/// Pair the queried siblings before issuing any hash command for this level.
+/// Positions are strictly increasing and below 2^depth, with depth at most 32.
+fn whir_group(
+    level: &Vec<(usize, body::Hash)>,
+    path: &Vec<body::Hash>,
+    mut read: usize,
+) -> Option<(Vec<(usize, (body::Hash, body::Hash))>, usize)> {
+    let mut pairs = Vec::new();
+    let mut i = 0;
+    while i < level.len() {
+        let (x, digest) = level[i];
+        i += 1;
+        if x % 2 != 0 {
+            if read >= path.len() {
+                return None;
+            }
+            pairs.push((x / 2, (path[read], digest)));
+            read += 1;
+        } else if i < level.len() && level[i].0 == x + 1 {
+            pairs.push((x / 2, (digest, level[i].1)));
+            i += 1;
+        } else {
+            if read >= path.len() {
+                return None;
+            }
+            pairs.push((x / 2, (digest, path[read])));
+            read += 1;
+        }
+    }
+    Some((pairs, read))
+}
+
+fn whir_parent<D: ForkOracle>(
+    domain: &D,
+    height: u8,
+    index: usize,
+    children: &(body::Hash, body::Hash),
+) -> body::Hash {
+    let (tag, offset) = parent(height, index as u32);
+    let mut input = Vec::with_capacity(134);
+    input.extend_from_slice(&tag);
+    input.extend_from_slice(&offset);
+    input = emit_block(input, &children.0);
+    input = emit_block(input, &children.1);
+    domain.read64(&input)
+}
+
+fn whir_hash_level<D: ForkOracle>(
+    domain: &D,
+    height: u8,
+    pairs: &Vec<(usize, (body::Hash, body::Hash))>,
+) -> Vec<(usize, body::Hash)> {
+    let mut next = Vec::new();
+    let mut i = 0;
+    while i < pairs.len() {
+        let j = pairs[i].0;
+        let hash = whir_parent(domain, height, j, &pairs[i].1);
+        next.push((j, hash));
+        i += 1;
+    }
+    next
+}
+
+/// Consume every sibling exactly once. A malformed level fails before
+/// hashing any parent in that level. Leaf order comes from whir_unique.
+pub fn whir_tree<D: ForkOracle>(
+    domain: &D,
+    root: &body::Hash,
+    depth: usize,
+    mut leaves: Vec<(usize, body::Hash)>,
+    path: &Vec<body::Hash>,
+) -> bool {
+    let mut read = 0;
+    let mut height = 0;
+    while height < depth {
+        let (pairs, used) = match whir_group(&leaves, path, read) {
+            None => return false,
+            Some(p) => p,
+        };
+        read = used;
+        height += 1;
+        leaves = whir_hash_level(domain, height as u8, &pairs);
+    }
+    read == path.len() && leaves.len() == 1 && leaves[0].0 == 0 && replay_matches(root, leaves[0].1)
+}
