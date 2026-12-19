@@ -758,7 +758,7 @@ impl Segment<'_> {
 }
 
 mod registered;
-pub use registered::{Batched, Committed, GateProof, GateStart, Mixed, Opened, Shared};
+pub use registered::{Batched, Committed, FirstFold, GateProof, GateStart, Mixed, Opened, Shared};
 
 mod writer;
 pub use writer::{

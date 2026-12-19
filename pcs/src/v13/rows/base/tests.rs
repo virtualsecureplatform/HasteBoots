@@ -662,6 +662,53 @@ fn prepared_from_one_job() {
         dot += expected * ext(&batch.weights()[i]);
     }
     assert_eq!(ext(&mixed.sigma()), dot);
+    let mut coeff: Vec<_> = mixed.polynomial().iter().map(ext).collect();
+    let mut weights: Vec<_> = batch.weights().iter().map(ext).collect();
+    let coeff_ptr = mixed.polynomial().as_ptr();
+    let weight_ptr = batch.weights().as_ptr();
+    let folded = mixed.first_fold().unwrap();
+    for (j, (poly, &point)) in folded.checks().iter().zip(folded.points()).enumerate() {
+        // Compute all three coefficients independently of the running claim.
+        let mut expected = [ext(&[0; 4]); 3];
+        for (c, w) in coeff.chunks_exact(2).zip(weights.chunks_exact(2)) {
+            let (a, b) = (c[1] - c[0], w[1] - w[0]);
+            expected[0] += c[0] * w[0];
+            expected[1] += a * w[0] + b * c[0];
+            expected[2] += a * b;
+        }
+        assert_eq!(poly.map(|c| ext(&c)), expected);
+        let mut data = vec![0, j as u8];
+        for c in poly {
+            field(c, &mut data);
+        }
+        let label = b"WHIR sumcheck poly v1";
+        child.push(1);
+        child.extend((label.len() as u64).to_le_bytes());
+        child.extend(label);
+        child.extend((data.len() as u64).to_le_bytes());
+        child.extend(data);
+        child = draw(child, b"WHIR sumcheck alpha v1", point, &mut trials);
+        let z = ext(&point);
+        for row in [&mut coeff, &mut weights] {
+            for i in 0..row.len() / 2 {
+                row[i] = row[2 * i] + z * (row[2 * i + 1] - row[2 * i]);
+            }
+            row.truncate(row.len() / 2);
+        }
+    }
+    assert_eq!(child.len(), 44626);
+    assert_eq!(child, folded.transcript());
+    assert_eq!(trials, folded.trials());
+    assert!((116..=261).contains(&trials));
+    let (c, w) = folded.folded();
+    assert_eq!((c.as_ptr(), w.as_ptr()), (coeff_ptr, weight_ptr));
+    assert_eq!(c.iter().map(ext).collect::<Vec<_>>(), coeff);
+    assert_eq!(w.iter().map(ext).collect::<Vec<_>>(), weights);
+    let value = coeff
+        .iter()
+        .zip(&weights)
+        .fold(ext(&[0; 4]), |acc, (&a, &b)| acc + a * b);
+    assert_eq!(ext(&folded.claim()), value);
 }
 
 fn check_batched<'a, 'm>(

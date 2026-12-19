@@ -679,3 +679,114 @@ impl<'a, 'm> Mixed<'a, 'm> {
         self.sigma
     }
 }
+
+// These buffers no longer contain the original opening weights. Keep them
+// private to the continuation so a caller cannot reuse a stale matrix.
+struct SumCursor<'a, 'm> {
+    proof: Committed<'a, 'm>,
+    size: usize,
+    claim: Cell,
+}
+
+struct Quadratics<const N: usize> {
+    checks: [super::body::Polynomial; N],
+    points: [Cell; N],
+}
+
+impl SumCursor<'_, '_> {
+    fn check<const N: usize>(&mut self, round: u8) -> Option<Quadratics<N>> {
+        let batch = &mut self.proof.batch;
+        let (slot, salt) = batch.installed.recorded().prepared().registration();
+        let domain = Domain::Online(slot, salt).shake();
+        let stage = &mut batch.stage;
+        stage.post.try_reserve(1479 * N).ok()?;
+        let mut checks = [[[0; 4]; 3]; N];
+        let mut points = [[0; 4]; N];
+        for j in 0..N {
+            let half = self.size / 2;
+            let poly = fold::opening::quadratic(
+                batch.matrix.gate_out,
+                batch.matrix.aux_out,
+                half,
+                self.claim,
+            )?;
+            let (post, alpha, used) = kernel::quadratic_alpha(
+                &domain,
+                std::mem::take(&mut stage.post),
+                include_bytes!("../scalar.bin"),
+                9,
+                round,
+                j as u8,
+                &poly,
+            )?;
+            if !fold::opening::bind(batch.matrix.gate_out, half, alpha)
+                || !fold::opening::bind(batch.matrix.aux_out, half, alpha)
+            {
+                return None;
+            }
+            stage.post = post;
+            stage.trials = stage.trials.checked_add(used)?;
+            checks[j] = poly;
+            points[j] = alpha;
+            self.claim = fold::opening::evaluate(&poly, alpha);
+            self.size = half;
+        }
+        Some(Quadratics { checks, points })
+    }
+}
+
+/// Two initial sumcheck messages and the folded 8192-entry tables.
+pub struct FirstFold<'a, 'm> {
+    state: SumCursor<'a, 'm>,
+    initial: Quadratics<2>,
+}
+
+impl<'a, 'm> Mixed<'a, 'm> {
+    /// Prove and fold the first two variables. The polynomial for each
+    /// variable enters the transcript before its challenge is available.
+    pub fn first_fold(self) -> Option<FirstFold<'a, 'm>> {
+        let mut state = SumCursor {
+            proof: self.shared.committed,
+            size: 32768,
+            claim: self.sigma,
+        };
+        let initial = state.check::<2>(0)?;
+        Some(FirstFold { state, initial })
+    }
+}
+
+impl FirstFold<'_, '_> {
+    /// The two quadratics in increasing degree order.
+    pub fn checks(&self) -> &[super::body::Polynomial; 2] {
+        &self.initial.checks
+    }
+
+    /// Evaluation point in variable order.
+    pub fn points(&self) -> &[Cell; 2] {
+        &self.initial.points
+    }
+
+    /// Remaining polynomial and weights for the first WHIR commitment.
+    pub fn folded(&self) -> (&[Cell], &[Cell]) {
+        let matrix = &self.state.proof.batch.matrix;
+        (
+            &matrix.gate_out[..self.state.size],
+            &matrix.aux_out[..self.state.size],
+        )
+    }
+
+    /// Inner product after both variables have been bound.
+    pub fn claim(&self) -> Cell {
+        self.state.claim
+    }
+
+    /// Transcript after the second alpha draw.
+    pub fn transcript(&self) -> &[u8] {
+        &self.state.proof.batch.stage.post
+    }
+
+    /// Scalar trials in this fork, including rejections.
+    pub fn trials(&self) -> usize {
+        self.state.proof.batch.stage.trials
+    }
+}

@@ -2929,3 +2929,25 @@ pub fn registered_finish(roots: &[[u8; 64]; 4], gate_c: [u8; 64]) -> ForkFinish 
         gate_c,
     }
 }
+
+/// Absorb a WHIR quadratic and draw the scalar for this variable.
+/// The small round and variable ordinals each have one encoded byte.
+pub fn quadratic_alpha<S, D: LiveXof<S>>(
+    domain: &D,
+    mut post: Vec<u8>,
+    descriptor: &[u8; 1158],
+    fuel: usize,
+    round: u8,
+    variable: u8,
+    poly: &[[u64; 4]; 3],
+) -> Option<(Vec<u8>, [u64; 4], usize)> {
+    if round >= 4 || variable >= 3 {
+        return None;
+    }
+    let data = emit_block(Vec::new(), &[round, variable]);
+    let data = poly[0].write_stage(data);
+    let data = poly[1].write_stage(data);
+    let data = poly[2].write_stage(data);
+    post.extend_from_slice(&stage_frame(b"WHIR sumcheck poly v1", &data));
+    live_scalar(domain, post, descriptor, b"WHIR sumcheck alpha v1", fuel)
+}

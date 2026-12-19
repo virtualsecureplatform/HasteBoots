@@ -123,3 +123,51 @@ pub(crate) fn mix(
     }
     true
 }
+
+// The endpoints of the honest polynomial sum to the current claim.
+// Accumulate only the constant and quadratic terms over adjacent pairs.
+pub(crate) fn quadratic(
+    row: &[Cell; 32768],
+    weights: &[Cell; 32768],
+    half: usize,
+    claim: Cell,
+) -> Option<[Cell; 3]> {
+    if half > 16384 {
+        return None;
+    }
+    let mut c0 = [0; 4];
+    let mut c2 = [0; 4];
+    let mut i = 0;
+    while i < half {
+        let j = 2 * i;
+        let a = row[j];
+        let b = weights[j];
+        let da = super::gate_difference(row[j + 1], a);
+        let db = super::gate_difference(weights[j + 1], b);
+        c0 = gate_product(a, b, c0);
+        c2 = gate_product(da, db, c2);
+        i += 1;
+    }
+    let end = super::gate_difference(claim, c2);
+    let c1 = super::gate_difference(end, super::gate_add(c0, c0));
+    Some([c0, c1, c2])
+}
+
+// Advance a single active prefix after absorbing the message and drawing
+// alpha. Neither row nor weight needs a second allocation.
+pub(crate) fn bind(row: &mut [Cell; 32768], half: usize, alpha: Cell) -> bool {
+    if half > 16384 {
+        return false;
+    }
+    let mut i = 0;
+    while i < half {
+        let j = 2 * i;
+        row[i] = super::gate_line(row[j], row[j + 1], alpha);
+        i += 1;
+    }
+    true
+}
+
+pub(crate) fn evaluate(poly: &[Cell; 3], alpha: Cell) -> Cell {
+    gate_product(alpha, gate_product(alpha, poly[2], poly[1]), poly[0])
+}

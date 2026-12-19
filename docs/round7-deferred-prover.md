@@ -15486,6 +15486,34 @@ trial count. The full-size Rust test compares every coefficient to
 a five-term field calculation and the accumulated dot product to
 the initial claim. The ownership transfer remains source-checked.
 
+#### Fold two variables before the first extension commitment
+
+`Mixed::first_fold` consumes the two live tables. It sends the
+constant and quadratic coefficients and recovers the linear term
+as the current claim minus twice the constant and minus the
+quadratic coefficient. `registeredFirstFold` proves this message is
+the honest quadratic, assuming the successful eta receipt and
+the same issuance, guard and sampler premises as `registeredMix`.
+On success, the two polynomials, points, final claim, transcript
+and two 8192-entry prefixes agree with the WHIR state. Each point
+is drawn after the corresponding polynomial has been absorbed.
+The test uses a separate three-coefficient expansion.
+
+`QuadReceipt` gives the generator, verifier and direct writer
+executions. Both interactive runs have the same observations.
+`QuadRun` also covers exhaustion at any variable. `QuadLedger`
+records the executed loops and 98308 quartic products on success,
+including four Horner products. On exhaustion the count stops
+before folding the failing variable. The outer two-variable
+schedule and ownership of the buffers are checked at source level.
+
+With T scalar trials through these folds, the successful prefix
+uses 395016 + T commands and 25204096 + 8T output bytes. Input
+is at most 148876276 + 8T bytes, with at most 1493629 padded rate
+blocks. The trial count in this fork lies between 116 and 261.
+Including exhaustion, there are at most 400371 commands and
+25246936 output bytes.
+
 #### Witness-derived comparison branches
 
 Use `gate::Comparisons::prove` for the registered pair. Supply the slot,
