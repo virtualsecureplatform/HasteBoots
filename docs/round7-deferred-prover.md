@@ -15052,6 +15052,42 @@ is pinned separately from the extracted operations. The full-size
 job test recomputes both claims and independently replays all 3,183
 child bytes, the sampled coefficient and its trial count.
 
+#### Computing the gate column without a dense ledger
+
+`Installed::begin_gate` also computes the masked gate evaluation
+`y` and retains its sparse column for the cross openings. The generic
+`fold::gate_claim` remains available for row-by-row inputs. The
+registered path skips equations with empty gate terms and preserves
+their positions in the powers of the linear challenge z. It never
+allocates the 4,194,304 equation rows to compute this column.
+
+The two branches start at gate indices 0 and 1,170 and equation
+indices 0 and 262,144. For top slot i, let p be z raised to the
+branch's equation offset plus 3i + 1. The three equations weight
+the third product by p, the fourth by pz, and the fifth minus the
+first two by pz². The switching branch reaches its first power by
+18 squarings and one multiplication by z.
+
+Only the second equation of each inner layer reads gate products.
+For its absolute zero-based equation index E, slot i starts with
+z^(E+1) times the layer equality value times alpha^(2i). Its first
+two products use that coefficient and its third also includes
+alpha. The first equality point is the first fold challenge. Later
+points prepend the preceding layer's mu to its rho vector.
+
+`WhirNativeFractionLedger.columnEq` proves the column identity on
+arbitrary gate memory. The proof accounts for the empty gate terms
+of the public rows and the terminal lift masks. The balance block
+at word 6,976 contributes four terms. Rotation contributes 4,680
+and switching 1,820. `ledgerClaimExact` checks the extracted writes,
+the 6,504-term affine scan (26,016 base-word multiply-adds), and
+the canonical result including the blind at word 32,276. The job
+test compares every coefficient and the evaluation to a separate
+calculation using absolute indices at zero, one and the sampled z.
+
+This covers the gate-dependent part of the equation ledger. The
+auxiliary column for the cross openings is a separate calculation.
+
 #### Witness-derived comparison branches
 
 Use `gate::Comparisons::prove` for the registered pair. Supply the slot,

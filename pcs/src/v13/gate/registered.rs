@@ -11,12 +11,15 @@ pub struct GateStart<'a> {
     claims: [Cell; 2],
     post: Vec<u8>,
     lin: Cell,
+    y: Cell,
+    column: fold::SparseColumn,
     trials: usize,
 }
 
 impl<'a> Installed<'a> {
     /// Start the gate fork at cursor zero and sample the linear coefficient.
-    /// The replay prefix remains available for the final proof.
+    /// Form the first claim on the populated fourth row. The replay
+    /// prefix remains available for the final proof.
     pub fn begin_gate(self) -> Option<GateStart<'a>> {
         let record = self.recorded();
         let prepared = record.prepared();
@@ -43,6 +46,15 @@ impl<'a> Installed<'a> {
             &claims[0],
             &claims[1],
         )?;
+        let pair = prepared.comparisons();
+        let column = fold::ledger::column(
+            lin,
+            pair.rotation.first,
+            &pair.rotation.layers,
+            pair.switching.first,
+            &pair.switching.layers,
+        )?;
+        let (y, column) = fold::ledger::claim(self.rows()[3], column)?;
         Some(GateStart {
             installed: self,
             br,
@@ -50,6 +62,8 @@ impl<'a> Installed<'a> {
             claims,
             post,
             lin,
+            y,
+            column,
             trials,
         })
     }
@@ -74,6 +88,16 @@ impl<'a> GateStart<'a> {
     /// Linear coefficient used to combine the ledger equations.
     pub fn linear(&self) -> Cell {
         self.lin
+    }
+
+    /// Gate claim before the eleven equality challenges.
+    pub fn y(&self) -> Cell {
+        self.y
+    }
+
+    /// Gate coefficients including the final gate, before the blind.
+    pub fn gate_column(&self) -> &[(usize, Cell)] {
+        &self.column
     }
 
     /// Eight-byte trials used for this one scalar, including rejections.

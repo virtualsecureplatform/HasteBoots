@@ -445,6 +445,106 @@ fn prepared_from_one_job() {
     assert_eq!(value.words, gate.linear());
     assert_eq!(gate.transcript().len(), 3183);
     assert_eq!(gate.transcript(), value.input);
+    check_gate_ledger(&gate);
+}
+
+fn check_gate_ledger(gate: &crate::v13::gate::GateStart<'_>) {
+    use algebra::{AbstractExtensionField, GoldilocksExtension4 as K};
+    let as_k = |w: &[u64]| K::from_base_fn(|i| F::new(w[i]));
+    let zero = as_k(&[0; 4]);
+    let one = as_k(&[1, 0, 0, 0]);
+    let pair = gate.installed().recorded().prepared().comparisons();
+    let row = gate.installed().rows()[3];
+    let expected = |z: K| {
+        // Index directly by absolute equation ordinal and gate number.
+        let power = |mut x: K, mut n: usize| {
+            let mut y = one;
+            while n != 0 {
+                if n & 1 != 0 {
+                    y *= x;
+                }
+                x *= x;
+                n >>= 1;
+            }
+            y
+        };
+        let mut coeff = vec![zero; 1745];
+        coeff[1744] = one;
+        for (branch, equation, base, width) in [
+            (&pair.rotation, 0, 0, 18),
+            (&pair.switching, 1 << 18, 1170, 13),
+        ] {
+            for i in 0..width {
+                let e = equation + 3 * i + 1;
+                let term = power(z, e + 2);
+                let g = base + 5 * i;
+                coeff[g..g + 5].copy_from_slice(&[
+                    -term,
+                    -term,
+                    power(z, e),
+                    power(z, e + 1),
+                    term,
+                ]);
+            }
+            let mut point = vec![branch.first];
+            for (j, layer) in branch.layers.iter().enumerate() {
+                assert_eq!(layer.rho.len(), point.len());
+                let mut equality = one;
+                for (a, b) in point.iter().zip(&layer.rho) {
+                    let (a, b) = (as_k(a), as_k(b));
+                    equality *= a * b + (one - a) * (one - b);
+                }
+                let term = power(z, equation + 3 * width + 2 * j + 2) * equality;
+                for i in 0..width {
+                    let g = base + 5 * width + 3 * (j * width + i);
+                    let p = term * power(as_k(&layer.alpha), 2 * i);
+                    let q = term * power(as_k(&layer.alpha), 2 * i + 1);
+                    coeff[g..g + 3].copy_from_slice(&[p, p, q]);
+                }
+                point.clear();
+                point.push(layer.mu);
+                point.extend_from_slice(&layer.rho);
+            }
+        }
+        coeff
+    };
+    let column = |z| {
+        fold::ledger::column(
+            z,
+            pair.rotation.first,
+            &pair.rotation.layers,
+            pair.switching.first,
+            &pair.switching.layers,
+        )
+        .unwrap()
+    };
+    for z in [[0; 4], [1, 0, 0, 0], gate.linear()] {
+        let coeff = expected(as_k(&z));
+        let mut y = as_k(&row[32276..]);
+        for (i, w) in coeff.iter().enumerate() {
+            y += *w * as_k(&row[4 * i..]);
+        }
+        let (word, sparse) = fold::ledger::claim(row, column(z)).unwrap();
+        assert_eq!(as_k(&word), y);
+        assert_eq!(sparse.len(), 6504);
+        let mut seen = vec![false; 4 * 1745];
+        for &(i, v) in &sparse {
+            assert!(!seen[i]);
+            seen[i] = true;
+            let mut basis = [0; 4];
+            basis[i % 4] = 1;
+            assert_eq!(as_k(&v), coeff[i / 4] * as_k(&basis));
+        }
+        assert!(
+            seen.iter()
+                .enumerate()
+                .all(|(i, &v)| v == (i / 4 < 1625 || i / 4 == 1744))
+        );
+        if z == gate.linear() {
+            assert_eq!(gate.y(), word);
+            assert_eq!(gate.gate_column(), sparse);
+        }
+    }
 }
 
 #[test]
