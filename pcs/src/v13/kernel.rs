@@ -2280,3 +2280,25 @@ pub fn gkr_children(depth: usize, children: &Vec<[[u64; 4]; 4]>) -> Vec<u8> {
     let out = stage_length(Vec::new(), depth as u64);
     stage_frame(b"LogUp-GKR hvzk child evals v1", &children.write_stage(out))
 }
+
+/// One native terminal row before applying the source mask.
+pub struct TerminalSource {
+    /// Four lanes of the unmasked evaluation.
+    pub folded: [u64; 4],
+    /// Four consecutive words from the terminal mask region.
+    pub pads: [u64; 4],
+}
+
+impl StageWrite for TerminalSource {
+    fn write_stage(&self, out: Vec<u8>) -> Vec<u8> {
+        mask_lanes(self.folded, &self.pads).write_stage(out)
+    }
+}
+
+/// Native terminal rows use four canonical words in registry order.
+pub fn gkr_terminal(rows: &Vec<TerminalSource>) -> Vec<u8> {
+    stage_frame(
+        b"LogUp-GKR hvzk terminal sources v1",
+        &rows.write_stage(Vec::new()),
+    )
+}

@@ -275,15 +275,61 @@ impl BranchDraws {
     }
 }
 
-/// Registered branch layout. The number of request slots comes from the top.
+/// Native branch layout. The top must have the registered number of slots.
 #[derive(Clone, Copy)]
 pub struct GkrLayout {
     /// First word of the multiplicity vector in auxiliary memory.
-    pub offset: usize,
+    offset: usize,
     /// Total number of multiplicity words before the four blind words.
-    pub width: usize,
+    width: usize,
     /// Registered number of GKR layers.
-    pub layers: usize,
+    layers: usize,
+    /// Number of four-lane sources in the registered terminal bank.
+    sources: usize,
+    slots: usize,
+}
+
+impl GkrLayout {
+    /// Registered native blind rotation.
+    pub fn rotation() -> Self {
+        Self {
+            offset: 0,
+            width: kernel::rotation_width(),
+            layers: 20,
+            sources: 18,
+            slots: 18,
+        }
+    }
+
+    /// Registered native key switching.
+    pub fn switching() -> Self {
+        Self {
+            offset: 21504,
+            width: kernel::switching_width(),
+            layers: 10,
+            sources: 25,
+            slots: 13,
+        }
+    }
+
+    fn regions(self, slots: usize) -> Option<(usize, usize, std::ops::Range<usize>)> {
+        if slots != self.slots {
+            return None;
+        }
+        let offset = self.offset.checked_add(self.width)?.checked_add(4)?;
+        let n = self.layers;
+        let rounds = n.checked_mul(n.checked_add(1)?)? / 2;
+        let masks = rounds.checked_mul(12)?.checked_add(n.checked_mul(4)?)?;
+        let stride = n.checked_mul(28)?.checked_add(48)?;
+        let start = offset
+            .checked_add(masks)?
+            .checked_add(slots.checked_mul(stride)?)?;
+        let end = start.checked_add(self.sources.checked_mul(4)?)?;
+        if self.sources == 0 || end > 32264 {
+            return None;
+        }
+        Some((offset, rounds, start..end))
+    }
 }
 
 /// Online prover for a single lookup chain. Discard the writer on failure.
@@ -301,8 +347,8 @@ pub trait GkrWriter {
     fn children(&mut self) -> Option<Vec<[Cell; 4]>>;
     /// Fold the layer after committing the children.
     fn fold(&mut self, mu: Cell) -> Option<()>;
-    /// Only the terminal frame follows the final fold.
-    fn terminal(&mut self) -> Option<Vec<u8>>;
+    /// Unmasked folded evaluations in registry order after the final fold.
+    fn terminal(&mut self) -> Option<Vec<Cell>>;
 }
 
 struct LayerCursor {
@@ -337,6 +383,7 @@ impl BranchLayers {
     pub fn finish(
         self,
         layout: GkrLayout,
+        aux: &Auxiliary,
         writer: &mut impl GkrWriter,
     ) -> Option<RegisteredBranch> {
         let BranchDraws {
@@ -349,17 +396,8 @@ impl BranchLayers {
             ..
         } = self.draws;
         let slots = self.sums.len();
-        let offset = layout.offset.checked_add(layout.width)?.checked_add(4)?;
+        let (offset, rounds, region) = layout.regions(slots)?;
         let n = layout.layers;
-        let rounds = n.checked_mul(n.checked_add(1)?)? / 2;
-        let masks = rounds.checked_mul(12)?.checked_add(n.checked_mul(4)?)?;
-        if offset
-            .checked_add(masks)?
-            .checked_add(slots.checked_mul(28)?)?
-            > 32264
-        {
-            return None;
-        }
         let mut cursor = LayerCursor {
             post,
             trials,
@@ -397,7 +435,19 @@ impl BranchLayers {
             cursor.post.extend(kernel::gkr_children(depth, &children));
             writer.fold(cursor.draw(b"LogUp-GKR layer fold mu")?)?;
         }
-        let suffix = writer.terminal()?;
+        let values = writer.terminal()?;
+        if values.len() != layout.sources {
+            return None;
+        }
+        let rows = values
+            .into_iter()
+            .zip(aux[region].chunks_exact(4))
+            .map(|(folded, p)| kernel::TerminalSource {
+                folded,
+                pads: [p[0], p[1], p[2], p[3]],
+            })
+            .collect();
+        let suffix = kernel::gkr_terminal(&rows);
         cursor.trials.checked_add(fuel)?;
         cursor
             .post
@@ -716,6 +766,7 @@ mod tests {
         claim: Option<Cell>,
         poly: [Cell; 4],
         bad_sum: bool,
+        sources: usize,
     }
 
     impl ReplayLayers {
@@ -729,6 +780,7 @@ mod tests {
                 claim: None,
                 poly: [[0; 4]; 4],
                 bad_sum: false,
+                sources: 1,
             }
         }
         fn draw(&mut self, label: &[u8], value: Cell) {
@@ -810,10 +862,115 @@ mod tests {
             self.draw(b"LogUp-GKR layer fold mu", mu);
             Some(())
         }
-        fn terminal(&mut self) -> Option<Vec<u8>> {
-            let suffix = vec![19, 22, 29];
-            self.expected.extend(&suffix);
-            Some(suffix)
+        fn terminal(&mut self) -> Option<Vec<Cell>> {
+            let rows = (0..self.sources)
+                .map(|i| [i as u64, u64::MAX, 9, 18446744069414584320])
+                .collect::<Vec<_>>();
+            // Derive the mask address by walking the allocation, independently of regions.
+            let mut pos = self.offset + self.slots * 48;
+            for depth in 1..=self.depth {
+                pos += 4 + 12 * depth + 28 * self.slots;
+            }
+            let mut payload = Vec::new();
+            if rows.len() < 251 {
+                payload.push(rows.len() as u8);
+            } else {
+                payload.push(251);
+                payload.extend((rows.len() as u16).to_le_bytes());
+            }
+            for row in &rows {
+                payload.push(4);
+                for word in row {
+                    let value = (*word as u128 + pad(pos) as u128) % 18446744069414584321;
+                    payload.extend((value as u64).to_le_bytes());
+                    pos += 1;
+                }
+            }
+            let label = b"LogUp-GKR hvzk terminal sources v1";
+            self.expected.push(1);
+            self.expected.extend((label.len() as u64).to_le_bytes());
+            self.expected.extend(label);
+            self.expected.extend((payload.len() as u64).to_le_bytes());
+            self.expected.extend(payload);
+            Some(rows)
+        }
+    }
+
+    fn pad(pos: usize) -> u64 {
+        if pos % 4 == 0 {
+            u64::MAX - pos as u64
+        } else {
+            pos as u64 + 1
+        }
+    }
+
+    #[test]
+    fn terminal_mask_regions() {
+        assert_eq!(
+            GkrLayout::rotation().regions(18),
+            Some((1538, 210, 15082..15154))
+        );
+        assert_eq!(
+            GkrLayout::switching().regions(13),
+            Some((21763, 55, 26727..26827))
+        );
+        assert!(GkrLayout::rotation().regions(13).is_none());
+        assert!(GkrLayout::switching().regions(25).is_none());
+        let exact = GkrLayout {
+            slots: 0,
+            offset: 32256,
+            width: 0,
+            layers: 0,
+            sources: 1,
+        };
+        assert_eq!(exact.regions(0), Some((32260, 0, 32260..32264)));
+        assert!(GkrLayout { slots: 1, ..exact }.regions(1).is_none());
+        for sources in [0, 2, usize::MAX] {
+            assert!(GkrLayout { sources, ..exact }.regions(0).is_none());
+        }
+    }
+
+    #[test]
+    #[ignore = "replays each full native GKR transcript, run in release mode"]
+    fn native_terminal_replay() {
+        let aux: Box<Auxiliary> = (0..32768)
+            .map(pad)
+            .collect::<Vec<_>>()
+            .into_boxed_slice()
+            .try_into()
+            .unwrap();
+        for (layout, offset, slots, count, size) in [
+            (GkrLayout::rotation(), 1538, 18, 18, 646),
+            (GkrLayout::switching(), 21763, 13, 25, 877),
+        ] {
+            let top = LookupTop {
+                evals: vec![[[0; 4]; 4]; slots],
+                sums: vec![[0; 4]; slots],
+                dens: vec![[0; 4]; slots],
+                invs: vec![[0; 4]; slots],
+            };
+            let layers = draw_tables(7, [3; 32], vec![7, 9], &[], 16, 4)
+                .unwrap()
+                .begin_layers(slots, top)
+                .unwrap();
+            let mut writer = ReplayLayers::new(layers.inputs().0.to_vec(), 0, slots);
+            writer.sources = count;
+            writer.offset = offset;
+            let branch = layers.finish(layout, &aux, &mut writer).unwrap();
+            assert_eq!(writer.depth, layout.layers);
+            let at = writer.expected.len() - size;
+            assert_eq!(
+                &writer.expected[at + 9..at + 43],
+                b"LogUp-GKR hvzk terminal sources v1"
+            );
+            let post = check(
+                writer.expected,
+                b"LogUp-GKR hvzk committed mult batch delta",
+                branch.batch().delta,
+                &mut writer.trials,
+            );
+            assert_eq!(branch.trials, writer.trials);
+            assert_eq!(branch.post, post);
         }
     }
 
@@ -838,6 +995,12 @@ mod tests {
             dens: vec![[9; 4]; n],
             invs: vec![[11; 4]; n],
         };
+        let aux: Box<Auxiliary> = (0..32768)
+            .map(pad)
+            .collect::<Vec<_>>()
+            .into_boxed_slice()
+            .try_into()
+            .unwrap();
         for slots in [0, 1, 2, 250, 251, 256] {
             let first = draw();
             let mut expected = first.post.clone();
@@ -871,7 +1034,10 @@ mod tests {
             let layers = first.begin_layers(slots, data).unwrap();
             assert_eq!(layers.inputs().0, expected);
             let mut writer = ReplayLayers::new(expected, trials, slots);
+            writer.sources = slots.max(1);
             let layout = GkrLayout {
+                slots,
+                sources: writer.sources,
                 offset: 12,
                 width: 235,
                 layers: if slots == 0 {
@@ -882,7 +1048,7 @@ mod tests {
                     1
                 },
             };
-            let branch = layers.finish(layout, &mut writer).unwrap();
+            let branch = layers.finish(layout, &aux, &mut writer).unwrap();
             assert_eq!(writer.depth, layout.layers);
             let expected = writer.expected;
             trials = writer.trials;
@@ -916,15 +1082,22 @@ mod tests {
             assert!(draw().begin_layers(2, data).is_none());
         }
         let layout = GkrLayout {
+            slots: 1,
+            sources: 1,
             offset: 12,
             width: 235,
             layers: 2,
         };
+        let layers = draw().begin_layers(1, top(1)).unwrap();
+        let mut missing = ReplayLayers::new(layers.inputs().0.to_vec(), 0, 1);
+        missing.sources = 0;
+        assert!(layers.finish(layout, &aux, &mut missing).is_none());
+        assert_eq!(missing.depth, 2);
         for bad_sum in [false, true] {
             let layers = draw().begin_layers(1, top(1)).unwrap();
             let mut writer = ReplayLayers::new(layers.inputs().0.to_vec(), 0, bad_sum as usize);
             writer.bad_sum = bad_sum;
-            assert!(layers.finish(layout, &mut writer).is_none());
+            assert!(layers.finish(layout, &aux, &mut writer).is_none());
             assert_eq!(writer.depth, if bad_sum { 2 } else { 1 });
         }
         for bad in [
@@ -945,7 +1118,7 @@ mod tests {
                 draw()
                     .begin_layers(1, top(1))
                     .unwrap()
-                    .finish(bad, &mut ReplayLayers::new(vec![], 0, 1))
+                    .finish(bad, &aux, &mut ReplayLayers::new(vec![], 0, 1))
                     .is_none()
             );
         }
@@ -955,7 +1128,11 @@ mod tests {
             .unwrap();
         assert!(
             short
-                .finish(layout, &mut ReplayLayers::new(vec![], 0, 0))
+                .finish(
+                    GkrLayout { slots: 0, ..layout },
+                    &aux,
+                    &mut ReplayLayers::new(vec![], 0, 0)
+                )
                 .is_none()
         );
     }

@@ -14618,8 +14618,8 @@ bytes including the tag. L is at most nine.
 
 `BranchLayers::inputs` exposes the extended transcript and ordered
 challenge pairs. The table draws and running trial count are private.
-`BranchLayers::finish` accepts the registered layout and a `GkrWriter`.
-It runs the layer schedule below, appends the writer's terminal bytes
+`BranchLayers::finish` accepts a native layout, the auxiliary memory
+and a `GkrWriter`. It runs the layers, appends the masked terminal frame
 and draws delta using the original salt, slot and fuel. The delta
 request adds 1,378 transcript bytes on success. It consumes U word
 trials, U + 3 oracle commands and 8U + 64 output bytes. The returned
@@ -14636,11 +14636,12 @@ sampled delta for the registration.
 
 #### Registered lookup layers
 
-The layout supplies the multiplicity offset, width and layer count n.
-The mask frame records offset + width + 4. With R = n(n+1)/2 rounds
-and S slots, the end of the occupied region is the mask offset plus
-12R + 4n + 28S. Reject layouts past word 32,264, the start of the
-reserved tail. The caller must still match these inputs to the setup.
+Choose `GkrLayout::rotation()` or `GkrLayout::switching()` for the
+corresponding comparison tables. The mask frame records the
+multiplicity offset + width + 4. With n layers, R = n(n+1)/2 rounds
+and S request slots, the terminal masks begin at that address plus
+12R + 4n + (48 + 28n)S. The driver checks the slot count and rejects
+any region extending into the reserved tail starting at word 32,264.
 
 Draw the initial fold challenge, write the mask frame and draw the
 masking challenge even when n is zero. At depth d from 1 through n,
@@ -14649,7 +14650,7 @@ zero-based round before its coefficients. Starting with the second
 round, check that p(0) + p(1) equals the previous evaluation before
 drawing rho. The writer receives rho after the frame is absorbed.
 Write one row of four child evaluations per slot and then draw the
-layer fold challenge. The writer supplies the terminal bytes only
+layer fold challenge. The writer supplies the terminal evaluations
 after all layers finish. Discard the writer on failure.
 
 A successful schedule uses D = 2 + 2n + R scalar draws before delta.
@@ -14664,11 +14665,40 @@ successful Lean execution into its ordered frames and scalar draws.
 Under the stream specification and size bounds, `gkrWorkExact`
 realizes these draws with the extracted scalar kernel and proves the
 two accounting equalities above. This is a successful replay result.
-The outer Rust driver is pinned by a source check. A full refinement
-still needs the concrete writer, including the masked top and terminal
-bytes, and a proof of the driver and its failure paths. Connecting
-both child transcripts to the parent and verifying the native SHAKE
-adapter also remain open.
+The outer Rust driver is pinned by a source check.
+
+#### Native terminal mask and delta
+
+The writer returns one unmasked four-word evaluation per bank source.
+The driver checks the count, pairs each row with four successive
+auxiliary words and calls `kernel::gkr_terminal`. Each lane is the
+canonical Goldilocks sum of the folded value and its pad. The native
+registry uses increasing source indices without gaps. A row is byte
+4 followed by four little-endian words. For B sources the frame has
+51 + L(B) + 33B bytes, where L is the native ordinal length.
+
+| Layout | Slots | Layers | Sources | Auxiliary words (end excluded) | Frame bytes |
+| --- | ---: | ---: | ---: | --- | ---: |
+| Rotation | 18 | 20 | 18 | 15082..15154 | 646 |
+| Switching | 13 | 10 | 25 | 26727..26827 | 877 |
+
+`terminalStartExact` derives the start from the registered setup.
+`terminalNativeRegions` specializes it to the comparison tables and
+checks both frame sizes. `terminalFrameExact` and `terminalSendExact`
+prove the extracted mask and encoder agree with the native writer.
+`terminalSuffixExact` assumes the supplied folds and pads correspond
+to the table query and the registered memory. `terminalDeltaExact`
+joins a successful layer replay with this frame and the extracted
+delta draw. The successful path uses the accounting equations above
+with D + 1 draws, excluding the earlier table trials. A failed delta
+has command and output bounds for the same combined history.
+
+The release test `native_terminal_replay` replays both native layer
+schedules from synthetic top values and a test writer, with an
+independent terminal encoder and scalar request replay. A full
+refinement still needs the concrete writer for the top, cubics,
+children and unmasked folds, a proof of the outer driver including
+failure paths, parent transcript integration and the SHAKE adapter.
 
 #### Lookup expansion and batch inversion
 
