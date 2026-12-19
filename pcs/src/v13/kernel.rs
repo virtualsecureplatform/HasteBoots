@@ -2749,3 +2749,49 @@ pub fn installed<P, D>(
         None => None,
     }
 }
+
+/// Unfinalized SHAKE state. Restart always uses the same slot and salt.
+pub trait PrefixState {
+    fn reset_to(&mut self, domain: &Self);
+    fn extend(&mut self, bytes: &[u8]);
+}
+
+/// A hash state and its exact input, private to one proof phase.
+/// A saved state is never squeezed. Readers use independent snapshots.
+pub struct PrefixCache<S> {
+    pub saved: S,
+    pub input: Vec<u8>,
+    pub reused: usize,
+    pub blocks: usize,
+    pub compared: usize,
+}
+
+/// The saved length is usable only after comparing the entire prefix.
+fn retained_prefix(old: &[u8], pending: &[u8]) -> usize {
+    if old.len() > pending.len() {
+        return 0;
+    }
+    if pending.split_at(old.len()).0 == old {
+        old.len()
+    } else {
+        0
+    }
+}
+
+/// Call after reserving room for pending. Counts refer to the 42-byte
+/// online domain and exclude finalization, which still runs per request.
+pub fn cache_request<S: PrefixState>(domain: &S, cache: &mut PrefixCache<S>, pending: &[u8]) {
+    if cache.input.len() <= pending.len() {
+        cache.compared += cache.input.len();
+    }
+    let kept = retained_prefix(&cache.input, pending);
+    if kept == 0 {
+        cache.saved.reset_to(domain);
+        cache.input.resize(0, 0);
+    }
+    let suffix = pending.split_at(kept).1;
+    cache.input.extend_from_slice(suffix);
+    cache.saved.extend(suffix);
+    cache.reused += kept;
+    cache.blocks += (42 + kept) / 136;
+}

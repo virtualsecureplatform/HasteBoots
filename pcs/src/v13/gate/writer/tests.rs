@@ -543,15 +543,106 @@ fn registered_lookup_forks_match_frames_and_work() {
 // streams of each scalar. The recorder itself never performs this replay.
 #[derive(Default)]
 struct ReferenceRecord {
+    prior: Vec<u8>,
+    reused: usize,
+    compared: usize,
+    saved: usize,
     bytes: Vec<u8>,
     starts: usize,
     absorbed: usize,
     blocks: usize,
     trials: usize,
     scalars: usize,
+    windows: Vec<(usize, usize)>,
 }
 
 impl ReferenceRecord {
+    fn checkpoint(&mut self, input: &[u8]) {
+        if self.prior.len() <= input.len() {
+            self.compared += self.prior.len();
+        }
+        if input.starts_with(&self.prior) {
+            self.reused += self.prior.len();
+            self.saved += (42 + self.prior.len()) / 136;
+        }
+        self.prior.clear();
+        self.prior.extend_from_slice(input);
+    }
+
+    fn check_cache(&self, record: &ComparisonRecord) {
+        assert_eq!(record.reused_bytes(), self.reused);
+        assert_eq!(record.saved_blocks(), self.saved);
+        assert_eq!(record.compared_bytes(), self.compared);
+        assert!(self.reused <= self.compared && self.compared <= self.absorbed);
+        assert!(self.saved <= self.blocks);
+        eprintln!(
+            "SHAKE checkpoint reused {} bytes and {} blocks after comparing {} bytes",
+            self.reused, self.saved, self.compared
+        );
+    }
+
+    // Only run by the ignored full-size integration test. Use real
+    // transcript windows and alternate order. Cache timing includes
+    // maintaining the replay log. Timing never decides test success.
+    fn compare_readers(&self, left: &[u8], right: &[u8], split: usize) {
+        use crate::v13::{gate::Streams, kernel::LiveXof};
+        use std::{hint::black_box, time::Instant};
+
+        fn read(stream: &impl LiveXof<Streams>, calls: &[(&[u8], usize)]) -> Vec<u8> {
+            let mut bytes = Vec::with_capacity(calls.len() * 136);
+            for &(message, used) in calls {
+                let mut reader = stream.open(message, b"HasteBoots consumed field bytes v1");
+                for _ in 0..used / 8 {
+                    let word = stream.trial(&mut reader);
+                    stream.absorb(&mut reader, &word);
+                    bytes.extend(word);
+                }
+                bytes.extend(stream.digest(reader));
+            }
+            bytes
+        }
+        let calls: Vec<_> = self
+            .windows
+            .iter()
+            .enumerate()
+            .map(|(i, &(n, used))| {
+                let post = if i < split { left } else { right };
+                (&post[..n], used)
+            })
+            .collect();
+        let literal = Domain::Online(7, [3; 32]).shake();
+        let reference = read(&literal, &calls);
+        let mut fresh = Vec::new();
+        let mut saved = Vec::new();
+        for i in 0..5 {
+            for cached in [i % 2 == 0, i % 2 != 0] {
+                if cached {
+                    let start = Instant::now();
+                    let recording = Recording::reserve(7, [3; 32], reference.len()).unwrap();
+                    let observed = read(&recording, black_box(&calls));
+                    let log = recording.finish();
+                    saved.push(start.elapsed());
+                    assert_eq!(log.replies(), reference);
+                    assert_eq!(log.saved_blocks(), self.saved);
+                    assert_eq!(observed, reference);
+                } else {
+                    let start = Instant::now();
+                    let observed = read(&literal, black_box(&calls));
+                    fresh.push(start.elapsed());
+                    assert_eq!(observed, reference);
+                }
+            }
+        }
+        fresh.sort();
+        saved.sort();
+        eprintln!(
+            "{} scalar streams, median of five, fresh {:?}, cached with logging {:?}",
+            calls.len(),
+            fresh[2],
+            saved[2]
+        );
+    }
+
     fn request(&mut self, message: &[u8], len: usize) -> Vec<u8> {
         use sha3::digest::{ExtendableOutput, Update, XofReader};
         let mut shake = Domain::Online(7, [3; 32]).shake();
@@ -600,6 +691,8 @@ impl ReferenceRecord {
                     assert_eq!(size, 80);
                     let used = u128::from_le_bytes(msg[..16].try_into().unwrap());
                     assert!((32..=72).contains(&used) && used % 8 == 0);
+                    self.windows.push((pending, used as usize));
+                    self.checkpoint(&post[..pending]);
                     let words = self.request(&post[..pending], used as usize);
                     let mut accepted = 0;
                     for trial in words.chunks_exact(8) {
@@ -688,6 +781,9 @@ fn check_stages(branches: &Comparisons, veil: &crate::v13::veil::VeilJob) {
     assert_eq!(expected.absorbed, 29594929 + 8 * expected.trials);
     assert!(expected.blocks <= 218298);
     assert_eq!(stages.record.rate_blocks(), expected.blocks);
+    expected.check_cache(&stages.record);
+    expected.compare_readers(&stages.rotation.0, &stages.switching.0, 190);
+    assert!(expected.saved * 100 > expected.blocks * 97);
     assert_eq!(expected.bytes.len(), 14016 + 8 * expected.trials);
     assert!(expected.bytes.len() <= 29784);
     eprintln!(
@@ -712,6 +808,13 @@ fn check_record(branches: &Comparisons, roots: &ComparisonRoots) {
     assert_eq!(record.starts(), expected.starts);
     assert_eq!(record.absorbed(), expected.absorbed);
     assert_eq!(record.rate_blocks(), expected.blocks);
+    expected.check_cache(record);
+    expected.compare_readers(
+        &branches.rotation.registered.post,
+        &branches.switching.registered.post,
+        259,
+    );
+    assert!(expected.saved * 100 > expected.blocks * 97);
     assert_eq!(record.replies().len(), 22592 + 8 * expected.trials);
     assert!(record.replies().len() <= 47576);
     eprintln!(
@@ -989,4 +1092,57 @@ fn stage_rejections_and_exhaustion_match_replay() {
         assert!(remaining.is_empty());
         assert_eq!(debit, tape.commands);
     }
+}
+
+#[test]
+fn prefix_state_survives_resets_and_independent_readers() {
+    use kernel::LiveXof;
+    let tag = b"HasteBoots consumed field bytes v1";
+    let online = Domain::Online(7, [3; 32]).shake();
+    let other = Domain::Online(7, [4; 32]).shake();
+    let cached = Recording::reserve(7, [3; 32], 8192).unwrap();
+    let mut billing = ReferenceRecord::default();
+    let mut sequence = vec![vec![]];
+    for n in [1, 93, 94, 95, 95, 229, 230, 231, 4096, 4097, 4] {
+        sequence.push(vec![9; n]);
+    }
+    for i in [0, 1, 1024, 4096] {
+        let unchanged = vec![9; 4097];
+        let mut different = unchanged.clone();
+        different[i] ^= 1;
+        sequence.extend([unchanged, different]);
+    }
+    sequence.extend([vec![], vec![], vec![9; 4096]]);
+    let mut live = Vec::new();
+    for msg in &sequence {
+        billing.checkpoint(msg);
+        let a = cached.open(msg, tag);
+        let b = online.open(msg, tag);
+        let c = other.open(msg, tag);
+        live.push((msg, a, b, c));
+    }
+    // Every outstanding reader must still squeeze its own original input.
+    for (msg, mut a, mut b, mut c) in live {
+        let mut key = tag.to_vec();
+        let reference = billing.request(msg, 18 * 8);
+        for chunk in reference.chunks_exact(8) {
+            let word = cached.trial(&mut a);
+            assert_eq!(word, online.trial(&mut b));
+            assert_eq!(word, chunk);
+            assert_ne!(word, other.trial(&mut c));
+            cached.absorb(&mut a, &word);
+            online.absorb(&mut b, &word);
+            key.extend(word);
+        }
+        let receipt = cached.digest(a);
+        assert_eq!(receipt, online.digest(b));
+        assert_eq!(receipt.as_slice(), billing.request(&key, 64));
+    }
+    let tape = cached.finish();
+    billing.check_cache(&tape);
+    assert_eq!(tape.absorbed(), billing.absorbed);
+    assert_eq!(tape.rate_blocks(), billing.blocks);
+    assert_eq!(tape.replies(), billing.bytes);
+    assert_eq!(tape.starts(), billing.starts);
+    assert_eq!(tape.commands(), 21 * sequence.len());
 }

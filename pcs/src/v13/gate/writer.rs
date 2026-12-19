@@ -13,6 +13,10 @@ use crate::v13::{
     rows::StageTrace,
 };
 use rayon::prelude::*;
+use sha3::{
+    Shake256,
+    digest::{ExtendableOutput, Update},
+};
 
 pub use crate::v13::fold::chain::LayerProof;
 
@@ -32,39 +36,70 @@ static LOOKUP: kernel::LookupFrames = kernel::LookupFrames {
 
 /// Public oracle replies of either the comparison pair or the stage pair.
 /// The replay contains four roots, then the two tapes in that order.
-pub struct ComparisonRecord(kernel::ReplyTape);
+pub struct ComparisonRecord {
+    tape: kernel::ReplyTape,
+    reused: usize,
+    saved: usize,
+    compared: usize,
+}
 
 impl ComparisonRecord {
     /// Every seed, checkpoint, consumed word and receipt, including rejects.
     pub fn replies(&self) -> &[u8] {
-        &self.0.bytes
+        &self.tape.bytes
     }
 
     /// Number of start and output observations in the shared log.
     pub fn commands(&self) -> usize {
-        self.0.commands
+        self.tape.commands
     }
 
     /// Number of oracle starts. The comparison tape includes two empty field requests.
     pub fn starts(&self) -> usize {
-        self.0.starts
+        self.tape.starts
     }
 
-    /// Sum of request lengths before the slot and salt domain.
+    /// Sum of all logical request lengths, excluding the slot and salt domain.
     pub fn absorbed(&self) -> usize {
-        self.0.absorbed
+        self.tape.absorbed
     }
 
-    /// SHAKE256 input rate blocks including the domain and final padding.
+    /// Logical input rate blocks including the domain and final padding.
     pub fn rate_blocks(&self) -> usize {
-        self.0.blocks
+        self.tape.blocks
+    }
+
+    /// Previously absorbed input bytes reused on matching prefixes.
+    pub fn reused_bytes(&self) -> usize {
+        self.reused
+    }
+
+    /// Complete 136-byte input blocks already covered by saved hash states.
+    pub fn saved_blocks(&self) -> usize {
+        self.saved
+    }
+
+    /// Total length of slices passed to byte equality, including mismatches.
+    pub fn compared_bytes(&self) -> usize {
+        self.compared
+    }
+}
+
+impl kernel::PrefixState for Shake256 {
+    fn reset_to(&mut self, domain: &Self) {
+        self.clone_from(domain);
+    }
+
+    fn extend(&mut self, bytes: &[u8]) {
+        self.update(bytes);
     }
 }
 
 // Only the serial transcript callbacks touch the tape. Parallel tree
 // workers have no reference to the oracle or its answers.
 struct Recording {
-    domain: sha3::Shake256,
+    domain: Shake256,
+    cache: std::cell::RefCell<kernel::PrefixCache<Shake256>>,
     log: std::cell::RefCell<kernel::ReplyTape>,
 }
 
@@ -77,10 +112,29 @@ impl Recording {
     fn reserve(slot: u64, salt: Salt, capacity: usize) -> Option<Self> {
         let mut bytes = Vec::new();
         bytes.try_reserve_exact(capacity).ok()?;
+        let domain = Domain::Online(slot, salt).shake();
+        let cache = kernel::PrefixCache {
+            saved: domain.clone(),
+            input: Vec::new(),
+            reused: 0,
+            blocks: 0,
+            compared: 0,
+        };
         Some(Self {
-            domain: Domain::Online(slot, salt).shake(),
+            domain,
+            cache: std::cell::RefCell::new(cache),
             log: std::cell::RefCell::new(kernel::ReplyTape::new(bytes)),
         })
+    }
+
+    fn finish(self) -> ComparisonRecord {
+        let cache = self.cache.into_inner();
+        ComparisonRecord {
+            tape: self.log.into_inner(),
+            reused: cache.reused,
+            saved: cache.blocks,
+            compared: cache.compared,
+        }
     }
 }
 
@@ -102,7 +156,20 @@ impl kernel::ForkOracle for Recording {
 impl kernel::LiveXof<super::Streams> for Recording {
     fn open(&self, pending: &[u8], tag: &[u8; 34]) -> super::Streams {
         self.log.borrow_mut().request(pending.len());
-        self.domain.open(pending, tag)
+        let mut cache = self.cache.borrow_mut();
+        let extra = pending.len().saturating_sub(cache.input.len());
+        if cache.input.try_reserve(extra).is_err() {
+            // Caching is optional. No saved state has changed yet.
+            return self.domain.open(pending, tag);
+        }
+        kernel::cache_request(&self.domain, &mut cache, pending);
+        let mut receipt = self.domain.clone();
+        receipt.update(tag);
+        super::Streams {
+            reader: cache.saved.clone().finalize_xof(),
+            receipt,
+            receipt_len: tag.len(),
+        }
     }
 
     fn trial(&self, state: &mut super::Streams) -> [u8; 8] {
@@ -184,7 +251,7 @@ impl Comparisons {
         Some(StageSamples {
             rotation,
             switching,
-            record: ComparisonRecord(domain.log.into_inner()),
+            record: domain.finish(),
         })
     }
 
@@ -207,7 +274,7 @@ impl Comparisons {
         Some(Self {
             rotation,
             switching,
-            record: ComparisonRecord(domain.log.into_inner()),
+            record: domain.finish(),
         })
     }
 

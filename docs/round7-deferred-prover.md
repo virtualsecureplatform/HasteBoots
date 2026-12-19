@@ -14936,6 +14936,45 @@ registration digests, independently evaluates the output and
 accumulator, and checks all bytes against the general frame writer
 and reader.
 
+#### Reusing the online SHAKE256 prefix
+
+Each recording starts with an empty cache in the slot and salt domain.
+For scalar draws, the recorder compares the entire previous input
+with the beginning of the new input. On a match it absorbs only the
+suffix. A mismatch or a shorter request restarts from the same domain.
+If reservation fails, the direct reader leaves the cache unchanged.
+Each call finalizes a clone for its own reader. The independent receipt
+always starts with the domain and the consumption tag. Fork starts
+and receipt queries bypass this cache.
+
+The two tapes retain their full logical charges. `reused_bytes()`
+counts the matching prefix lengths, `compared_bytes()` counts the
+lengths submitted to slice equality, and `saved_blocks()` counts
+complete SHAKE256 input blocks reused. A match of k bytes saves
+floor((42 + k) / 136) blocks, with final padding paid on every draw.
+This accounting excludes the cost of comparisons, copies, cloning and
+squeezing. The comparison lengths give an upper bound on bytes tested.
+
+`cacheRequest` proves the extracted update and counter values from
+the reset and incremental absorption laws. `cacheStream` transfers
+the fresh reader specification to either path. `recordCacheReports`
+covers arbitrary selections of cached starts on both complete logs.
+The Rust glue, allocation decisions and SHAKE256 remain trusted.
+The ignored `native_writer_both_branches` test reconstructs each
+request independently, compares all answers and counters, and times
+the same scalar windows with and without caching. Timings are
+diagnostic. They exclude comparison tree construction and all other
+proof stages.
+
+In two standalone release runs of that test on this development
+host with `target-cpu=x86-64-v3`, the median of five passes over
+347 scalar comparison streams was 186–219 ms fresh and 4.2–4.3 ms
+cached with logging. The corresponding medians for 219 stage streams
+were 85–86 ms and 2.1–2.2 ms. The fixed transcript reused 476,554 of
+481,638 comparison input blocks and 214,933 of 217,955 stage input
+blocks. Timing depends on hardware and load. Neither the rate nor
+the speedup applies to the whole prover.
+
 #### Witness-derived comparison branches
 
 Use `gate::Comparisons::prove` for the registered pair. Supply the slot,
