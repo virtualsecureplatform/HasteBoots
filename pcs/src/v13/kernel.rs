@@ -3613,3 +3613,120 @@ pub fn whir_checks<S, D: LiveXof<S>, M: WhirField, const K: usize>(
         i += 1;
     }
 }
+
+/// Per-round verifier state. The ordered positions are kept for the shift.
+/// Only the Merkle opening is indexed by the sorted distinct positions.
+pub struct WhirRound<const K: usize, const T: usize> {
+    pub reply: WhirReply<T>,
+    pub alphas: [body::Scalar; K],
+    pub claim: body::Scalar,
+    pub check_trials: usize,
+    pub unique: Vec<usize>,
+}
+
+fn whir_phase<
+    S,
+    D: LiveXof<S> + ChallengeOracle + ForkOracle,
+    M: WhirField,
+    const K: usize,
+    const N: usize,
+    const T: usize,
+>(
+    domain: &D,
+    math: &M,
+    descriptor: &[u8; 1158],
+    round: u8,
+    stage: &body::Stage<K>,
+    post: Vec<u8>,
+    claim: body::Scalar,
+    mask: u64,
+) -> Option<WhirRound<K, T>> {
+    if round >= 3 {
+        return None;
+    }
+    let Some(verified) = whir_checks(domain, math, descriptor, round, &stage.checks, post, claim)
+    else {
+        return None;
+    };
+    let Some(reply) =
+        whir_exchange::<S, D, K, N, T>(domain, verified.post, descriptor, round + 1, stage, mask)
+    else {
+        return None;
+    };
+    let unique = whir_unique(&reply.ordered);
+    Some(WhirRound {
+        reply,
+        alphas: verified.alphas,
+        claim: verified.claim,
+        check_trials: verified.trials,
+        unique,
+    })
+}
+
+/// Verify the first shift, including all four base rows and the mask.
+pub fn whir_first<
+    S,
+    D: LiveXof<S> + ChallengeOracle + ForkOracle,
+    M: WhirField,
+    const N: usize,
+    const T: usize,
+>(
+    domain: &D,
+    math: &M,
+    descriptor: &[u8; 1158],
+    stage: &body::Stage<2>,
+    post: Vec<u8>,
+    claim: body::Scalar,
+    roots: &[[u8; 64]; 4],
+    mask_root: &body::Hash,
+    opening: &body::Base,
+) -> Option<WhirRound<2, T>> {
+    let Some(out) =
+        whir_phase::<S, D, M, 2, N, T>(domain, math, descriptor, 0, stage, post, claim, 32767)
+    else {
+        return None;
+    };
+    if !whir_base(domain, roots, mask_root, &out.unique, opening) {
+        return None;
+    }
+    Some(out)
+}
+
+/// Verify an intermediate shift against the preceding commitment.
+pub fn whir_later<
+    S,
+    D: LiveXof<S> + ChallengeOracle + ForkOracle,
+    M: WhirField,
+    const N: usize,
+    const T: usize,
+>(
+    domain: &D,
+    math: &M,
+    descriptor: &[u8; 1158],
+    round: u8,
+    stage: &body::Stage<3>,
+    post: Vec<u8>,
+    claim: body::Scalar,
+    mask: u64,
+    root: &body::Hash,
+    depth: usize,
+    opening: &body::Opening<8>,
+) -> Option<WhirRound<3, T>> {
+    let Some(out) =
+        whir_phase::<S, D, M, 3, N, T>(domain, math, descriptor, round, stage, post, claim, mask)
+    else {
+        return None;
+    };
+    if !whir_authenticate(
+        domain,
+        root,
+        depth,
+        round,
+        &out.unique,
+        &opening.blocks,
+        &opening.path,
+    ) {
+        return None;
+    }
+    Some(out)
+}

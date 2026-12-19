@@ -682,7 +682,7 @@ fn prepared_from_one_job() {
         descriptor,
         0,
         folded.checks(),
-        initial.0,
+        initial.0.clone(),
         initial.2,
     )
     .unwrap();
@@ -883,6 +883,7 @@ fn prepared_from_one_job() {
     let mut encoded = bincode::encode_to_vec(nonce, bincode::config::standard())
         .unwrap()
         .len();
+    let mut verifier_starts = Vec::new();
     for (round, stage, alphas, z, ordered, gamma, bits) in [
         (
             1u8,
@@ -921,6 +922,7 @@ fn prepared_from_one_job() {
             value,
         )
         .unwrap();
+        verifier_starts.push((child.clone(), value));
         let before_checks = trials;
         for (j, (poly, alpha)) in stage.checks.iter().zip(alphas).enumerate() {
             let mut expected = [ext(&[0; 4]); 3];
@@ -1073,6 +1075,7 @@ fn prepared_from_one_job() {
     let first_indices = expected;
     let (second_indices, third_indices) = (second.ordered, third.ordered);
     let (second_root, third_root) = (second.tree.root(), third.tree.root());
+    let final_start = child.clone();
     let final_claim = rounds.claim();
     let finished = rounds.finish().unwrap();
     let (poly, alpha) = finished.terminal();
@@ -1231,6 +1234,63 @@ fn prepared_from_one_job() {
     assert_eq!(body.proof.second_path.path, a.path);
     assert_eq!(body.proof.third_path.path, b.path);
     assert_eq!(body.proof.last.opening.path, c.path);
+
+    let p = &body.proof;
+    let first = |base: &crate::v13::body::Base| {
+        kernel::whir_first::<_, _, _, 848, 106>(
+            &verifier_oracle,
+            &math,
+            descriptor,
+            &p.initial,
+            initial.0.clone(),
+            initial.2,
+            &roots,
+            &mask_root,
+            base,
+        )
+    };
+    let first_out = first(&p.first_path).unwrap();
+    assert_eq!(first_out.reply.ordered.as_slice(), first_indices.as_slice());
+    assert_eq!(first_out.unique, ids);
+    assert_eq!(first_out.reply.post, verifier_starts[0].0);
+    base.mask_path.push([0; 64]);
+    assert!(first(&base).is_none());
+    let later = |root, path: &crate::v13::body::Opening<8>| {
+        kernel::whir_later::<_, _, _, 624, 78>(
+            &verifier_oracle,
+            &math,
+            descriptor,
+            1,
+            &p.second,
+            first_out.reply.post.clone(),
+            verifier_starts[0].1,
+            8191,
+            &root,
+            13,
+            path,
+        )
+    };
+    let middle = later(digest, &p.second_path).unwrap();
+    assert_eq!(middle.reply.ordered, second_indices);
+    assert_eq!(middle.reply.post, verifier_starts[1].0);
+    assert!(later(second_root, &p.second_path).is_none());
+    assert!(later(digest, &p.third_path).is_none());
+    let last = kernel::whir_later::<_, _, _, 376, 47>(
+        &verifier_oracle,
+        &math,
+        descriptor,
+        2,
+        &p.third,
+        middle.reply.post,
+        verifier_starts[1].1,
+        4095,
+        &second_root,
+        12,
+        &p.third_path,
+    )
+    .unwrap();
+    assert_eq!(last.reply.ordered, third_indices);
+    assert_eq!(last.reply.post, final_start);
     let batch_roots = [f.aux, f.gate_c];
     let encoded = body.batch_bytes(&batch_roots);
     let parsed = Body::from_batch_bytes(&encoded, &batch_roots, body.flags).unwrap();

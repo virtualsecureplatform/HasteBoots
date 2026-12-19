@@ -15828,6 +15828,25 @@ identifies all challenge words, the next claim and the full
 transcript, with 1479 bytes added per polynomial. `checksCap`
 bounds calls, input, output and padded traffic on either branch.
 
+#### Registered round verifier
+
+`whir_first` and `whir_later` bind the incoming scalar claim,
+quadratics, next root, out-of-domain evaluation, nonce, positions
+and gamma to the authenticated openings. `alignedFirst` assumes
+a prepared table and four base paths. `alignedLater` uses the
+preceding commitment and registered width and mask. Both
+correspond to `WhirProofLoop.roundProgram`, including failed
+checks. A response carries the original positions for the shift
+and a sorted distinct list for reading the opened leaves.
+
+`shiftCharges` adds the three round budgets at transcript lengths
+41668, 48538 and 56663. Together these allow at most 6653
+oracle commands, 1984505 input bytes before domain separation,
+418120 output bytes and 2882938 padded bytes. The bounds cover
+the three exchanges and their Merkle checks. They exclude
+earlier batching and the terminal round. The allowance for
+padded traffic is a bound on 136 times the block count.
+
 #### Witness-derived comparison branches
 
 Use `gate::Comparisons::prove` for the registered pair. Supply the slot,
