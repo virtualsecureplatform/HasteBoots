@@ -15788,6 +15788,30 @@ hashes, with equality to the full charge on success. The release
 test checks every root in a registered proof, changes blocks and
 path lengths, and checks separation of the extension rounds.
 
+#### Opening traffic and verifier challenges
+
+For the four registered query schedules,
+`WhirNativeFractionAuthTraffic.traffic` bounds the total cost
+of the eight opening checks. Even if every check is reached,
+the bounds are 6805 hashes, 949608 input bytes before online
+domain separation, 435520 output bytes and 13860 padded SHAKE
+rate blocks. Early rejection can reduce these costs.
+
+`whir_draw` checks the submitted nonce once, including when the
+nonce is outside the honest search range. Failure stops after the
+two seed commands and one hash. A passing nonce also triggers two
+commands for positions. `alignedExchange` checks the complete
+point, evaluation frame, nonce, positions and gamma in one shift
+exchange. For n prior bytes and m raw position bytes, the ceilings
+are 29 oracle commands, 4n + 7757 + m input bytes and 368 + m
+output bytes. The padded traffic bound is 4n + 8910 + 2m bytes.
+Positions retain multiplicity and order for the shift. Only the
+tree reads use the sorted unique list.
+
+The release test independently replays the three exchanges and
+last draw and checks all resulting positions and transcripts.
+A scripted oracle tests both branches at the largest wire nonce.
+
 #### Witness-derived comparison branches
 
 Use `gate::Comparisons::prove` for the registered pair. Supply the slot,

@@ -713,6 +713,10 @@ fn prepared_from_one_job() {
         .zip(&weights)
         .fold(ext(&[0; 4]), |acc, (&a, &b)| acc + a * b);
     assert_eq!(ext(&folded.claim()), value);
+    let mut verifier_oracle = Shake256::default();
+    verifier_oracle.update(&domain);
+    let before = (child.clone(), trials);
+    let checks = *folded.checks();
     let root = folded.commit();
     assert_eq!(root.folded().transcript(), child);
     check_extension(root.tree(), &domain, 1, &coeff);
@@ -759,6 +763,7 @@ fn prepared_from_one_job() {
     assert_eq!(child, evaluated.transcript());
     assert_eq!(trials, evaluated.trials());
     assert!((120..=270).contains(&trials));
+    let (z, ood) = (evaluated.point(), evaluated.value());
     let mined = evaluated.mine().unwrap();
     let seed = challenge_bytes(&mut child, &domain, b"WHIR PoW seed v1", 32);
     assert_eq!(seed, mined.seed());
@@ -800,6 +805,23 @@ fn prepared_from_one_job() {
             + bincode::encode_to_vec(nonce, bincode::config::standard())
                 .unwrap()
                 .len()
+    );
+    check_exchange::<2, 848, 106>(
+        &verifier_oracle,
+        before.0,
+        1,
+        &crate::v13::body::Stage {
+            checks,
+            next_root: digest,
+            ood,
+            nonce,
+        },
+        15,
+        z,
+        &expected,
+        reply.gamma(),
+        trials - before.1,
+        &child,
     );
     let gamma = ext(&reply.gamma());
     let mut power = gamma;
@@ -892,6 +914,7 @@ fn prepared_from_one_job() {
                 v.truncate(v.len() / 2);
             }
         }
+        let before = (child.clone(), trials);
         let dest = round + 1;
         if round == 1 {
             check_extension(&second.tree, &domain, 2, &coeff);
@@ -926,6 +949,33 @@ fn prepared_from_one_job() {
             .unwrap()
             .len();
         child = draw(child, b"WHIR shift gamma v1", gamma, &mut trials);
+        if round == 1 {
+            check_exchange::<3, 624, 78>(
+                &verifier_oracle,
+                before.0,
+                dest,
+                stage,
+                13,
+                z,
+                ordered,
+                gamma,
+                trials - before.1,
+                &child,
+            );
+        } else {
+            check_exchange::<3, 376, 47>(
+                &verifier_oracle,
+                before.0,
+                dest,
+                stage,
+                12,
+                z,
+                ordered,
+                gamma,
+                trials - before.1,
+                &child,
+            );
+        }
         assert_eq!(
             child.len(),
             encoded + if round == 1 { 56645 } else { 64513 }
@@ -1019,6 +1069,7 @@ fn prepared_from_one_job() {
     assert_eq!(expected[0] + a * (expected[1] + a * expected[2]), sigma);
     assert_eq!(ext(&finished.claim()), sigma);
     frame(&mut child, b"WHIR final poly v1", Some(64), c);
+    let before_final = child.clone();
     let seed = challenge_bytes(&mut child, &domain, b"WHIR PoW seed v1", 32);
     let mut pow = [domain.as_slice(), b"WHIR-POW-v2", &seed, &[0; 8]].concat();
     let nonce = finished.nonce();
@@ -1040,6 +1091,10 @@ fn prepared_from_one_job() {
         .len();
     assert_eq!(child.len(), 68636 + encoded);
     assert_eq!(child, finished.transcript());
+    let (post, ids) =
+        kernel::whir_draw::<_, 272, 34>(&verifier_oracle, before_final, nonce, 8191).unwrap();
+    assert_eq!(child, post);
+    assert_eq!(finished.ordered(), &ids);
     assert_eq!(trials, finished.trials());
     assert!((168..=378).contains(&trials));
     let (mut base, a, b, c) = finished.openings();
@@ -2461,5 +2516,71 @@ fn verifier_tree_reads() {
         }
         path.push([0; 64]);
         assert!(!run(&path, calls));
+    }
+}
+
+// Compare the verifier exchange with the prover and independent byte replay.
+fn check_exchange<const K: usize, const N: usize, const T: usize>(
+    oracle: &Shake256,
+    start: Vec<u8>,
+    dest: u8,
+    stage: &crate::v13::body::Stage<K>,
+    bits: u32,
+    point: [u64; 4],
+    ordered: &[usize],
+    gamma: [u64; 4],
+    trials: usize,
+    post: &[u8],
+) {
+    let out = kernel::whir_exchange::<_, _, K, N, T>(
+        oracle,
+        start,
+        include_bytes!("../../scalar.bin"),
+        dest,
+        stage,
+        (1 << bits) - 1,
+    )
+    .unwrap();
+    assert_eq!(out.point, point);
+    assert_eq!(out.ordered.as_slice(), ordered);
+    assert_eq!(out.gamma, gamma);
+    assert_eq!(out.trials, trials);
+    assert_eq!(out.post, post);
+}
+
+#[test]
+fn verifier_checks_one_nonce_before_drawing() {
+    use std::cell::RefCell;
+    struct Stream(bool, RefCell<Vec<usize>>);
+    impl kernel::ChallengeOracle for Stream {
+        fn bytes<const N: usize>(&self, _: &[u8]) -> [u8; N] {
+            self.1.borrow_mut().push(N);
+            [0x91; N]
+        }
+    }
+    impl kernel::ForkOracle for Stream {
+        fn read64(&self, input: &[u8]) -> Hash {
+            self.1.borrow_mut().push(64);
+            assert_eq!(&input[..11], b"WHIR-POW-v2");
+            assert_eq!(&input[11..43], &[0x91; 32]);
+            assert_eq!(&input[43..], &u64::MAX.to_le_bytes());
+            let mut d = [0; 64];
+            d[2] = if self.0 { 63 } else { 64 };
+            d
+        }
+        fn start(&self, _: &[u8]) {
+            panic!("one hash per nonce");
+        }
+    }
+    for pass in [false, true] {
+        let stream = Stream(pass, RefCell::new(Vec::new()));
+        let run = kernel::whir_draw::<_, 24, 3>(&stream, vec![7; 32], u64::MAX, 8191);
+        assert_eq!(run.is_some(), pass);
+        if let Some((_, ids)) = run {
+            assert_eq!(ids, [0x1191; 3]);
+            assert_eq!(stream.1.into_inner(), [32, 64, 24]);
+        } else {
+            assert_eq!(stream.1.into_inner(), [32, 64]);
+        }
     }
 }

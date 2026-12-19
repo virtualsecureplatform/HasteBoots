@@ -3472,3 +3472,68 @@ pub fn whir_base<D: ForkOracle>(
         &opening.mask_path,
     )
 }
+
+/// The verifier tests the submitted nonce once. The prover's search cap
+/// does not restrict the wire nonce. A bad nonce must stop before the draw.
+pub fn whir_draw<D: ChallengeOracle + ForkOracle, const N: usize, const T: usize>(
+    domain: &D,
+    post: Vec<u8>,
+    nonce: u64,
+    mask: u64,
+) -> Option<(Vec<u8>, [usize; T])> {
+    let (post, seed) = whir_seed(domain, post);
+    if !pow_valid(domain, &seed, nonce) {
+        return None;
+    }
+    let (post, bytes) = whir_queries::<D, N>(domain, post, nonce);
+    let Some(ordered) = whir_positions(&bytes, mask) else {
+        return None;
+    };
+    Some((post, ordered))
+}
+
+/// Verifier transcript, field challenges and all sampled positions.
+/// Repeated indices matter in the shift even when a leaf is opened once.
+pub struct WhirReply<const T: usize> {
+    pub post: Vec<u8>,
+    pub point: body::Scalar,
+    pub ordered: [usize; T],
+    pub gamma: body::Scalar,
+    pub trials: usize,
+}
+
+/// Run a registered shift exchange after the quadratic messages.
+pub fn whir_exchange<
+    S,
+    D: LiveXof<S> + ChallengeOracle + ForkOracle,
+    const K: usize,
+    const N: usize,
+    const T: usize,
+>(
+    domain: &D,
+    post: Vec<u8>,
+    descriptor: &[u8; 1158],
+    destination: u8,
+    stage: &body::Stage<K>,
+    mask: u64,
+) -> Option<WhirReply<T>> {
+    let Some((post, point, used)) =
+        whir_point(domain, post, descriptor, 9, destination, &stage.next_root)
+    else {
+        return None;
+    };
+    let post = whir_evaluation(post, destination, &stage.ood);
+    let Some((post, ordered)) = whir_draw::<D, N, T>(domain, post, stage.nonce, mask) else {
+        return None;
+    };
+    let Some((post, gamma, extra)) = whir_gamma(domain, post, descriptor, 9) else {
+        return None;
+    };
+    Some(WhirReply {
+        post,
+        point,
+        ordered,
+        gamma,
+        trials: used + extra,
+    })
+}

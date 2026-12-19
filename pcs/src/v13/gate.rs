@@ -80,7 +80,7 @@ pub struct Segment<'a> {
     trials: usize,
 }
 
-struct Streams {
+pub(super) struct Streams {
     reader: sha3::Shake256Reader,
     receipt: Shake256,
     receipt_len: usize,
