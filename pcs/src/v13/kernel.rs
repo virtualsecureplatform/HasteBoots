@@ -2688,6 +2688,39 @@ pub fn base_leaf(i: u64, values: &[u64; 4]) -> [[u8; 8]; 6] {
     ]
 }
 
+/// The private mask is a group of four base-field transforms. The
+/// group frame omits the standalone round number.
+#[inline]
+pub fn mask_header() -> ([u8; 4], [u8; 64]) {
+    (*b"WHG1", base_header().1)
+}
+
+/// Lane-major mask leaf, four coset evaluations per lane.
+#[inline]
+pub fn mask_leaf(i: u64, values: &[u64; 16]) -> [[u8; 8]; 18] {
+    let (location, count) = leaf_words(i, 16);
+    [
+        location,
+        count,
+        values[0].to_le_bytes(),
+        values[1].to_le_bytes(),
+        values[2].to_le_bytes(),
+        values[3].to_le_bytes(),
+        values[4].to_le_bytes(),
+        values[5].to_le_bytes(),
+        values[6].to_le_bytes(),
+        values[7].to_le_bytes(),
+        values[8].to_le_bytes(),
+        values[9].to_le_bytes(),
+        values[10].to_le_bytes(),
+        values[11].to_le_bytes(),
+        values[12].to_le_bytes(),
+        values[13].to_le_bytes(),
+        values[14].to_le_bytes(),
+        values[15].to_le_bytes(),
+    ]
+}
+
 /// Run the same challenge plan as scalar_chain in the online domain.
 /// Only reached with a fresh registered plan. Its 190 or 29 draws bound
 /// both the transcript growth and the total number of nine-word trials.

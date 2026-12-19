@@ -16,21 +16,28 @@ fn hash(data: &[u8]) -> Hash {
 }
 
 // Rebuild a path using independent framing and no prefix reuse.
-fn path(tree: &BaseTree, mut i: usize, slot: u64, salt: Salt) -> Hash {
+fn path<const N: usize>(
+    tree: &OpeningTree<[u64; N], 15>,
+    mut i: usize,
+    slot: u64,
+    salt: Salt,
+) -> Hash {
     let mut domain = vec![1];
     domain.extend(slot.to_le_bytes());
     domain.extend(salt);
     domain.push(1);
     let mut leaf = domain.clone();
-    leaf.extend(b"WHB1");
+    leaf.extend(if N == 4 { b"WHB1" } else { b"WHG1" });
     leaf.extend(kernel::base_header().1);
-    leaf.extend(0u32.to_le_bytes());
+    if N == 4 {
+        leaf.extend(0u32.to_le_bytes());
+    }
     leaf.extend((i as u64).to_le_bytes());
-    leaf.extend(4u64.to_le_bytes());
+    leaf.extend((N as u64).to_le_bytes());
     for x in tree.block(i).unwrap() {
         leaf.extend(x.to_le_bytes());
     }
-    assert_eq!(leaf.len(), 162);
+    assert_eq!(leaf.len(), if N == 4 { 162 } else { 254 });
     let mut current = hash(&leaf);
     for height in 0..15 {
         let sibling = tree.node(height, i ^ 1).unwrap();
@@ -75,6 +82,34 @@ fn standalone_whb1_closed_form() {
     assert_eq!(tree.node(15, 1), None);
     assert_eq!(tree.node(16, 0), None);
     assert_eq!(tree.node(usize::MAX, usize::MAX), None);
+}
+
+#[test]
+fn standalone_whg1_closed_form() {
+    let input: Box<[u64; 131072]> = (0..131072u64)
+        .map(|k| {
+            let (i, l) = (k / 4, k % 4);
+            3 + l + 5 * (i & 1) + (7 + l) * ((i >> 1) & 1) + (11 + 2 * l) * (i >> 14)
+        })
+        .collect::<Vec<_>>()
+        .into_boxed_slice()
+        .try_into()
+        .unwrap();
+    let tree = MaskTree::commit_mask(&Domain::Online(7, [3; 32]).shake(), &input);
+    // Generated independently by FormalProof4FHE/scripts/v13-base-vector.py.
+    let mask_expected = "cda2e3b60077a69afe349328aaefb17a91adca9efee4bbbdd7c132a9391c6db186da50814923f958b9d436bb8f6e3a7303615669bdf8ea708b56f2f878ff6b7a";
+    let actual: String = tree.root().iter().map(|b| format!("{b:02x}")).collect();
+    assert_eq!(actual, mask_expected);
+    for i in [0, 1, 2, 17, 4095, 16384, 32766, 32767] {
+        assert_eq!(tree.root(), path(&tree, i, 7, [3; 32]));
+    }
+    assert_ne!(tree.root(), path(&tree, 0, 8, [3; 32]));
+    assert_ne!(tree.root(), path(&tree, 0, 7, [2; 32]));
+    assert_eq!(tree.node(15, 0), Some(tree.root()));
+    assert_eq!(tree.block(32768), None);
+    assert_eq!(tree.node(0, 32768), None);
+    assert_eq!(tree.node(15, 1), None);
+    assert_eq!(tree.node(16, 0), None);
 }
 
 // Independent enumeration using the seven header fields, then four
@@ -596,6 +631,42 @@ fn check_batched(opened: crate::v13::gate::Opened<'_, '_>) {
     assert_eq!(claim, ext(&batched.mask_claim()));
     for (i, (w, want)) in batched.weights().iter().zip(values).enumerate() {
         assert_eq!(ext(w), want, "weight {i}");
+    }
+    let committed = batched.commit_mask();
+    let job = committed.batch().installed().recorded().prepared();
+    let (slot, salt) = job.registration();
+    let tree = committed.mask_tree();
+    // Evaluate a non-sparse random mask directly at each coset point.
+    let mut root = F::new(1753635133440165772);
+    for _ in 0..15 {
+        root *= root;
+    }
+    for i in [0usize, 713, 32767] {
+        assert_eq!(tree.root(), path(tree, i, slot, salt));
+        let block = tree.block(i).unwrap();
+        for j in 0..4 {
+            let mut point = F::new(1);
+            for bit in 0..17 {
+                point *= point;
+                if (4 * i + j) & (1 << bit) != 0 {
+                    point *= root;
+                }
+            }
+            for lane in 0..4 {
+                let mut v: Vec<_> = (0..32768)
+                    .map(|k| F::new(job.coins().final_mask(k).unwrap()[lane]))
+                    .collect();
+                let mut x = point;
+                while v.len() > 1 {
+                    for k in 0..v.len() / 2 {
+                        v[k] = v[2 * k] + x * (v[2 * k + 1] - v[2 * k]);
+                    }
+                    v.truncate(v.len() / 2);
+                    x *= x;
+                }
+                assert_eq!(v[0].value(), block[4 * lane + j]);
+            }
+        }
     }
 }
 

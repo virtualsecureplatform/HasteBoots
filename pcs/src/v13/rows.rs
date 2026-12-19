@@ -16,7 +16,7 @@ use sha3::{
 
 mod base;
 mod registered;
-pub use base::{BaseTree, Installed, Prepared, Recorded};
+pub use base::{BaseTree, Installed, MaskTree, Prepared, Recorded};
 pub use registered::{ProvingInput, RegisteredTrace};
 
 const N: usize = 1024;

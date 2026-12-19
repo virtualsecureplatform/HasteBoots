@@ -540,3 +540,35 @@ impl<'a> Batched<'a, '_> {
         self.mask
     }
 }
+
+/// A private mask commitment bound to the rows of this proof.
+pub struct Committed<'a, 'm> {
+    batch: Batched<'a, 'm>,
+    tree: crate::v13::rows::MaskTree,
+}
+
+impl<'a, 'm> Batched<'a, 'm> {
+    /// Transform each of the four base-field lanes and commit in WHG1
+    /// order under the original online domain.
+    pub fn commit_mask(self) -> Committed<'a, 'm> {
+        let job = self.installed.recorded().prepared();
+        let (slot, salt) = job.registration();
+        let tree = crate::v13::rows::MaskTree::commit_mask(
+            &Domain::Online(slot, salt).shake(),
+            job.coins().final_words(),
+        );
+        Committed { batch: self, tree }
+    }
+}
+
+impl<'a, 'm> Committed<'a, 'm> {
+    /// Matrix, challenge transcript and installed rows.
+    pub fn batch(&self) -> &Batched<'a, 'm> {
+        &self.batch
+    }
+
+    /// Mask leaves and authentication nodes for the queried indices.
+    pub fn mask_tree(&self) -> &crate::v13::rows::MaskTree {
+        &self.tree
+    }
+}

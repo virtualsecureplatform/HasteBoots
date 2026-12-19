@@ -20,10 +20,16 @@ const LEAVES: usize = 1 << DEPTH;
 
 /// A private codeword and its authentication nodes. Leaf indices follow the
 /// bit-reversed transform order. Only open the queries selected by the proof.
-pub struct BaseTree {
-    cells: Vec<[u64; 4]>,
+pub struct OpeningTree<T, const HEIGHT: usize> {
+    cells: Vec<T>,
     layers: Vec<Vec<Hash>>,
 }
+
+/// Four evaluations of one committed base row per leaf.
+pub type BaseTree = OpeningTree<[u64; 4], DEPTH>;
+
+/// The four mask lanes share a tree and a single authentication path.
+pub type MaskTree = OpeningTree<[u64; 16], DEPTH>;
 
 impl BaseTree {
     fn commit(domain: &Shake256, row: &Auxiliary) -> Self {
@@ -44,9 +50,42 @@ impl BaseTree {
             })
             .unzip();
         drop(symbols);
-        let mut layers = Vec::with_capacity(DEPTH + 1);
+        Self::assemble(domain, cells, leaves)
+    }
+}
+
+impl MaskTree {
+    pub(in crate::v13) fn commit_mask(domain: &Shake256, mask: &[u64; 131072]) -> Self {
+        let lanes: Vec<_> = (0..4usize)
+            .into_par_iter()
+            .map(|lane| {
+                let row = mask.chunks_exact(4).map(|x| F::new(x[lane])).collect();
+                encode(row, DEPTH as u32, 4)
+            })
+            .collect();
+        let (tag, ctx) = kernel::mask_header();
+        let mut prefix = domain.clone();
+        prefix.update(&tag);
+        prefix.update(&ctx);
+        let (cells, leaves) = (0..LEAVES)
+            .into_par_iter()
+            .map(|i| {
+                let block = std::array::from_fn(|j| lanes[j / 4][4 * i + j % 4].value());
+                let bytes = kernel::mask_leaf(i as u64, &block);
+                (block, digest(prefix.clone(), bytes.as_flattened()).0)
+            })
+            .unzip();
+        drop(lanes);
+        Self::assemble(domain, cells, leaves)
+    }
+}
+
+impl<T: Copy, const HEIGHT: usize> OpeningTree<T, HEIGHT> {
+    pub(in crate::v13) fn assemble(domain: &Shake256, cells: Vec<T>, leaves: Vec<Hash>) -> Self {
+        debug_assert_eq!(leaves.len(), 1 << HEIGHT);
+        let mut layers = Vec::with_capacity(HEIGHT + 1);
         layers.push(leaves);
-        for level in 1..=DEPTH {
+        for level in 1..=HEIGHT {
             let layer = layers[level - 1]
                 .par_chunks_exact(2)
                 .enumerate()
@@ -61,17 +100,17 @@ impl BaseTree {
                 .collect();
             layers.push(layer);
         }
-        debug_assert_eq!(cells.len(), LEAVES);
+        debug_assert_eq!(cells.len(), 1 << HEIGHT);
         Self { cells, layers }
     }
 
-    /// The standalone root needs no group binding hash.
+    /// The root digest before any per-row binding.
     pub fn root(&self) -> Hash {
-        self.layers[DEPTH][0]
+        self.layers[HEIGHT][0]
     }
 
-    /// Four canonical words at a registered leaf index.
-    pub fn block(&self, index: usize) -> Option<[u64; 4]> {
+    /// Canonical symbols at a registered leaf index.
+    pub fn block(&self, index: usize) -> Option<T> {
         self.cells.get(index).copied()
     }
 

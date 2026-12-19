@@ -15380,6 +15380,42 @@ still uses the original auxiliary buffer. The arithmetic loop is
 extracted. The Rust wrapper that transfers the two borrows is checked
 by source digest.
 
+#### Commit the quartic mask
+
+`Batched::commit_mask` reads the four strided lanes of stream 8. Each
+lane uses the same depth-15 transform as a standalone base row. The
+four transforms run independently. Leaf i stores four evaluations
+of each lane, with lane index first. A single path authenticates all
+16 words. The leaf prefix contains WHG1 and the 64-byte context. It
+omits the round number. The online slot and salt come from the same
+installed registration as the gate fork.
+
+`WhirNativeFractionMaskTransform.project` proves that lane projection
+commutes with evaluation at all base-field points. `maskCellsExact`
+specializes this to every point of the bit-reversed domain.
+`maskFrameExact` checks the extracted header and 18 little-endian
+words, including the leaf index and width. `maskTreeExact` identifies
+the root with `WhirHonestBase.maskRoot`. The four transforms cost at
+most 4456448 butterfly slots and 983040 coefficient differences.
+`MaskCommitment` accounts for 65535 hashes, 11337594 payload bytes,
+4194240 output bytes and 131070 padded rate blocks. Including the
+online headers gives 14090064 input bytes.
+
+`registeredMask` joins the tree to the successful beta state and the
+original stream. For T = n + t trials through beta, `PrefixPrice`
+gives 395007 + T commands, 25203904 + 8T received bytes, at most
+148747097 + 8T payload bytes and at most 1492671 padded blocks. These
+are logical costs, with the tree charged separately from the scalar
+transcript. The Rust driver computes the tree after beta. Lean's
+selector can compute the same tree before the draws in the shared
+world.
+
+A reference script computes WHB1 and WHG1 directly from sparse
+polynomials over the registered domain. The Rust tests compare both
+roots, reconstruct paths and evaluate a sampled mask directly at 12
+points. The transform adapter and parallel assembly remain reviewed
+source boundaries.
+
 #### Witness-derived comparison branches
 
 Use `gate::Comparisons::prove` for the registered pair. Supply the slot,
