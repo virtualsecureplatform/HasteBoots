@@ -1,0 +1,424 @@
+use super::*;
+use crate::v13::{fold, gate::draw_tables};
+use algebra::{AbstractExtensionField, Field, Goldilocks as F, GoldilocksExtension4 as K};
+use num_traits::{Inv, One, Zero};
+
+fn k(x: Cell) -> K {
+    K::from_base_fn(|i| F::new(x[i]))
+}
+
+fn scalar(x: u64) -> K {
+    K::from(F::new(x))
+}
+
+fn pad(aux: &Auxiliary, pos: usize) -> K {
+    k(aux[pos..pos + 4].try_into().unwrap())
+}
+
+fn unmask(aux: &Auxiliary, pos: usize, row: Row) -> [K; 4] {
+    std::array::from_fn(|i| k(row[i]) - pad(aux, pos + 4 * i))
+}
+
+fn horner(row: Row, x: K) -> K {
+    row.into_iter().rev().fold(K::zero(), |a, b| a * x + k(b))
+}
+
+fn eq(a: &[K], b: &[K]) -> K {
+    assert_eq!(a.len(), b.len());
+    a.iter().zip(b).fold(K::one(), |v, (&x, &y)| {
+        v * (x * y + (K::one() - x) * (K::one() - y))
+    })
+}
+
+fn mask(aux: &Auxiliary, pos: usize, point: &[K]) -> K {
+    let mut result = pad(aux, pos);
+    for (i, &x) in point.iter().enumerate() {
+        let mut y = x;
+        for j in 0..3 {
+            result += y * pad(aux, pos + 4 + 12 * i + 4 * j);
+            y *= x;
+        }
+    }
+    result
+}
+
+fn cross(rows: &[[K; 4]], alpha: K) -> K {
+    let mut sum = K::zero();
+    let mut w = K::one();
+    for &[a, b, c, d] in rows {
+        sum += w * (a * d + b * c);
+        w *= alpha;
+        sum += w * c * d;
+        w *= alpha;
+    }
+    sum
+}
+
+fn secret() -> Box<Auxiliary> {
+    (0..32768u64)
+        .map(|x| x.wrapping_mul(17476140700891758301))
+        .collect::<Vec<_>>()
+        .into_boxed_slice()
+        .try_into()
+        .unwrap()
+}
+
+struct Short;
+impl LookupTrace for Short {
+    fn delta(&self, _: usize, _: usize, _: usize) -> u64 {
+        unreachable!()
+    }
+    fn mask(&self, i: usize) -> u64 {
+        match i {
+            0 => 0,
+            1 => 0xffff_ffff_0000_0000,
+            2 => 0xffff_fffe_ffff_ffff,
+            _ => (i as u64).wrapping_mul(0x517c_c1b7_2722_0a95),
+        }
+    }
+}
+
+// Construct the full (duplicated) tree directly from the switching
+// comparison tuples. This reference does not use bins or suffix tables.
+fn reference(slot: usize, y: K, z: K, depth: usize) -> Vec<Vec<(K, K)>> {
+    let mut leaves = Vec::new();
+    for i in 0..2 << depth {
+        let word = Short.mask(i % (1 << depth));
+        let borrow = |l| {
+            let m = 1u64 << (5 * l);
+            scalar((word % m > 0xffff_ffff_0000_0000u64 % m) as u64)
+        };
+        let digit = scalar((word >> (5 * slot)) & 31);
+        let q = match slot {
+            0 => z + digit + y * borrow(1),
+            12 => z + digit + y * borrow(12),
+            _ => z + digit + y * borrow(slot) + y * y * borrow(slot + 1),
+        };
+        leaves.push((K::one(), q));
+    }
+    let mut levels = vec![leaves];
+    for i in 0..depth {
+        let parent = levels[i]
+            .chunks_exact(2)
+            .map(|r| {
+                let ((a, c), (b, d)) = (r[0], r[1]);
+                (a * d + b * c, c * d)
+            })
+            .collect();
+        levels.push(parent);
+    }
+    levels.reverse();
+    levels
+}
+
+fn halves(table: &[(K, K)], point: &[K]) -> [K; 4] {
+    let mut out = [K::zero(); 4];
+    for (i, row) in table.chunks_exact(2).enumerate() {
+        let mut w = K::one();
+        for (j, &x) in point.iter().enumerate() {
+            w *= if i & (1 << j) != 0 { x } else { K::one() - x };
+        }
+        for h in 0..2 {
+            out[h] += w * row[h].0;
+            out[2 + h] += w * row[h].1;
+        }
+    }
+    out
+}
+
+fn group(rotation: bool, slot: usize) -> usize {
+    if rotation {
+        match slot % 9 {
+            0..=3 => 0,
+            4..=7 => 1,
+            _ => 2,
+        }
+    } else {
+        match slot {
+            0 => 0,
+            1..=5 => 1,
+            6 => 2,
+            7..=11 => 3,
+            _ => 4,
+        }
+    }
+}
+
+#[test]
+fn writer_matches_direct_masked_suffix_sums() {
+    let aux = secret();
+    let depth = 5;
+    let layout = GkrLayout {
+        layers: depth,
+        ..GkrLayout::switching()
+    };
+    let tables: Vec<_> = (0..5)
+        .map(|i| kernel::comparison_table(false, i).unwrap())
+        .collect();
+    let views: Vec<_> = tables
+        .iter()
+        .map(|(start, rows)| LiveTable {
+            start: *start,
+            rows,
+        })
+        .collect();
+    let draws = draw_tables(7, [3; 32], vec![1, 2, 3], &views, 16, 4).unwrap();
+    let (mut writer, top) = Writer::new(layout, &aux, &Short, &draws.groups).unwrap();
+    let tables: Vec<_> = (0..13)
+        .map(|i| {
+            let (y, z) = draws.pairs[group(false, i)];
+            reference(i, k(y), k(z), depth)
+        })
+        .collect();
+    let mut base = layout.offset + layout.width + 4;
+    let start = base + (1..=depth).map(|d| 4 + 12 * d).sum::<usize>();
+    for (i, t) in tables.iter().enumerate() {
+        let r = halves(&t[0], &[]);
+        let off = start + 28 * i;
+        assert_eq!(unmask(&aux, off, top.evals[i]), r);
+        let den = r[2] * r[3];
+        assert_eq!(k(top.dens[i]) - pad(&aux, off + 20), den);
+        assert_eq!(k(top.invs[i]) - pad(&aux, off + 24), den.inv());
+        let sum = t[depth]
+            .iter()
+            .fold(K::zero(), |s, (p, q)| s + *p * q.inv());
+        assert_eq!(k(top.sums[i]) - pad(&aux, off + 16), sum);
+    }
+    let first = [0; 4];
+    let zk = [1, 7, 3, 19];
+    writer.start(first, zk).unwrap();
+    let mut left = vec![k(first)];
+    for d in 1..=depth {
+        let alpha = [3 * d as u64, 1, 5, 17];
+        writer.begin(d, alpha).unwrap();
+        let mut prefix = Vec::new();
+        for j in 0..d {
+            let row = writer.polynomial(j, None).unwrap();
+            for x in [K::zero(), K::one(), -K::one(), k([3, 7, 31, 13])] {
+                let mut sum = K::zero();
+                for bits in 0..(1 << (d - j - 1)) {
+                    let mut point = prefix.clone();
+                    point.push(x);
+                    point.extend((0..d - j - 1).map(|l| scalar((bits >> l) & 1)));
+                    let children: Vec<_> = tables.iter().map(|t| halves(&t[d], &point)).collect();
+                    sum += eq(&left, &point) * cross(&children, k(alpha))
+                        + k(zk) * mask(&aux, base, &point);
+                }
+                assert_eq!(horner(row, x), sum, "depth {d} round {j}");
+            }
+            let rho = if j == 1 {
+                ONE
+            } else {
+                [2, (j + d) as u64, 5, 7]
+            };
+            writer.bind(rho).unwrap();
+            prefix.push(k(rho));
+        }
+        let kids = writer.children().unwrap();
+        for (i, t) in tables.iter().enumerate() {
+            let pos = start + 48 * 13 + 28 * ((d - 1) * 13 + i);
+            assert_eq!(unmask(&aux, pos, kids[i]), halves(&t[d], &prefix));
+        }
+        let mu = [0, 1, d as u64, 9];
+        writer.fold(mu).unwrap();
+        left = vec![k(mu)];
+        left.extend(prefix);
+        base += 4 + 12 * d;
+    }
+}
+
+#[test]
+fn comparison_tables_and_fraction_guards() {
+    for (rotation, sizes) in [
+        (true, &[257, 256, 1021][..]),
+        (false, &[32, 64, 64, 64, 31][..]),
+    ] {
+        let mut off = 0;
+        for (i, &height) in sizes.iter().enumerate() {
+            let (start, rows) = kernel::comparison_table(rotation, i).unwrap();
+            assert_eq!((start, rows.len()), (off, height));
+            off += height;
+        }
+        assert!(kernel::comparison_table(rotation, sizes.len()).is_none());
+    }
+    assert!(kernel::fraction_bin(&Short, true, 18, 0).is_none());
+    assert!(kernel::fraction_bin(&Short, true, 0, 1048576).is_none());
+    assert!(kernel::fraction_bin(&Short, false, 13, 0).is_none());
+    assert!(kernel::fraction_bin(&Short, false, 0, 1024).is_none());
+    assert!(fractions::header(&secret(), 0, [[0; 4]; 4]).is_none());
+    let wrong = fold::LookupGroup::new(1, vec![ONE]).unwrap();
+    assert!(fractions::denominators(&[wrong], 1).is_none());
+    assert!(fractions::denominators(&[], 1).is_none());
+}
+
+fn terminal_columns(layout: GkrLayout, slot: usize, v: &[K], y: K, z: K) -> K {
+    if layout.layers == 20 {
+        let side = slot / 9;
+        let digit = &v[8 * side..8 * side + 8];
+        let flag = v[16 + side];
+        z + match slot % 9 {
+            i @ 0..=3 => digit[i] + y * flag,
+            i @ 4..=7 => digit[i],
+            _ => scalar(1020) - digit[4] - digit[5] - digit[6] - digit[7] + flag,
+        }
+    } else {
+        z + match slot {
+            0 => v[0] + y * v[13],
+            12 => v[12] + y * v[24],
+            _ => v[slot] + y * v[12 + slot] + y * y * v[13 + slot],
+        }
+    }
+}
+
+fn endpoints(layout: GkrLayout, trace: &StageTrace<'_>, aux: &Auxiliary, proof: NativeBranch) {
+    let NativeBranch {
+        registered: branch,
+        first,
+        zk,
+        layers,
+        stage: _,
+    } = proof;
+    let rotation = layout.layers == 20;
+    let (mut base, rounds, terminal) = layout.regions(layout.slots).unwrap();
+    let start = base + 12 * rounds + 4 * layout.layers;
+    let mut point = vec![k(first)];
+    let mut rows: Vec<_> = branch
+        .evals
+        .iter()
+        .enumerate()
+        .map(|(i, r)| unmask(aux, start + 28 * i, *r))
+        .collect();
+    let mut sums = vec![K::zero(); branch.pairs.len()];
+    for (i, &[p0, p1, q0, q1]) in rows.iter().enumerate() {
+        let pos = start + 28 * i;
+        let sum = k(branch.sums[i]) - pad(aux, pos + 16);
+        let den = k(branch.dens[i]) - pad(aux, pos + 20);
+        let inv = k(branch.invs[i]) - pad(aux, pos + 24);
+        assert_eq!(den, q0 * q1);
+        assert_eq!(den * inv, K::one());
+        assert_eq!(den * sum, p0 * q1 + p1 * q0);
+        sums[group(rotation, i)] += sum;
+    }
+    // The independently streamed histogram counts both physical copies.
+    let mut counts: Box<Auxiliary> = vec![0; 32768].into_boxed_slice().try_into().unwrap();
+    assert!(kernel::lookup_histogram(trace, rotation, &mut counts));
+    let bins = fractions::denominators(branch.batch().groups, layout.width).unwrap();
+    for (i, &sum) in sums.iter().enumerate() {
+        let (begin, entries) = kernel::comparison_table(rotation, i).unwrap();
+        let value = (begin..begin + entries.len())
+            .fold(K::zero(), |s, j| s + scalar(counts[j]) * k(bins[j]).inv());
+        assert_eq!(value, sum, "table {i}");
+    }
+    let mut offset = start + 48 * layout.slots;
+    assert_eq!(layers.len(), layout.layers);
+    for l in &layers {
+        let d = point.len();
+        assert_eq!(
+            (l.polys.len(), l.rho.len(), l.children.len()),
+            (d, d, layout.slots)
+        );
+        let alpha = k(l.alpha);
+        let mut claim = K::zero();
+        let mut weight = K::one();
+        for &[p, q, u, v] in &rows {
+            claim += weight * (p + point[0] * (q - p));
+            weight *= alpha;
+            claim += weight * (u + point[0] * (v - u));
+            weight *= alpha;
+        }
+        let mut total = scalar(1 << d) * pad(aux, base);
+        for j in 1..=3 * d {
+            total += scalar(1 << (d - 1)) * pad(aux, base + 4 * j);
+        }
+        claim += k(zk) * total;
+        let rho: Vec<_> = l.rho.iter().copied().map(k).collect();
+        for (j, &x) in rho.iter().enumerate() {
+            let p = l.polys[j];
+            assert_eq!(
+                claim,
+                horner(p, K::zero()) + horner(p, K::one()),
+                "d={d} i={j}"
+            );
+            claim = horner(p, x);
+        }
+        rows = l
+            .children
+            .iter()
+            .enumerate()
+            .map(|(i, r)| unmask(aux, offset + 28 * i, *r))
+            .collect();
+        assert_eq!(
+            claim,
+            eq(&point, &rho) * cross(&rows, alpha) + k(zk) * mask(aux, base, &rho)
+        );
+        point = vec![k(l.mu)];
+        point.extend(rho);
+        base += 4 + 12 * d;
+        offset += 28 * layout.slots;
+    }
+    assert_eq!((base, offset), (start, terminal.start));
+    let frame = branch.terminal_frame;
+    let pos = branch.post.len() - 1378 - frame.len();
+    assert_eq!(frame, branch.post[pos..pos + frame.len()]);
+    let values: Vec<_> = frame[frame.len() - 33 * layout.sources..]
+        .chunks_exact(33)
+        .enumerate()
+        .map(|(i, r)| {
+            assert_eq!(r[0], 4);
+            k(std::array::from_fn(|j| {
+                u64::from_le_bytes(r[1 + 8 * j..9 + 8 * j].try_into().unwrap())
+            })) - pad(aux, terminal.start + 4 * i)
+        })
+        .collect();
+    for (i, &[a, b, c, d]) in rows.iter().enumerate() {
+        let (y, z) = branch.pairs[group(rotation, i)];
+        assert_eq!(a + point[0] * (b - a), K::one());
+        assert_eq!(
+            c + point[0] * (d - c),
+            terminal_columns(layout, i, &values, k(y), k(z)),
+            "terminal slot {i}"
+        );
+    }
+}
+
+#[test]
+#[ignore = "full native comparison trees and terminal banks"]
+fn native_writer_both_branches() {
+    use crate::v13::{native, rows::PublicKey};
+    let empty = || [vec![F::new(0); 1024], vec![F::new(0); 1024]];
+    let mut blind = vec![empty(); 728 * 16];
+    for (i, row) in blind.iter_mut().enumerate() {
+        row[0][i % 1024] = F::new((i as u64 + 1) * 983);
+        row[1][(i + 37) % 1024] = F::new((i as u64 + 1) * 673);
+    }
+    let key = PublicKey::new(blind, vec![empty(); 13]).unwrap();
+    let pair = native::Pair::new(std::array::from_fn(|i| {
+        (i as u64 + 1).wrapping_mul(0x61c8_8646_80b5_83eb)
+    }))
+    .unwrap();
+    let trace = key.stage_trace(&pair);
+    let aux = secret();
+    for layout in [GkrLayout::switching(), GkrLayout::rotation()] {
+        assert!(
+            layout
+                .prove(7, [3; 32], vec![], &trace, &aux, 3, 4)
+                .is_none()
+        );
+        assert!(
+            layout
+                .prove(7, [3; 32], vec![], &trace, &aux, 16, 0)
+                .is_none()
+        );
+        let start = std::time::Instant::now();
+        let proof = layout
+            .prove(7, [3; 32], vec![1, 2, 3], &trace, &aux, 16, 4)
+            .unwrap();
+        eprintln!(
+            "{} layers, {} trials in {:?}",
+            layout.layers,
+            proof.registered.trials,
+            start.elapsed()
+        );
+        endpoints(layout, &trace, &aux, proof);
+    }
+}

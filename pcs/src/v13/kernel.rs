@@ -2392,3 +2392,107 @@ pub fn gkr_draw<S, D: LiveXof<S>>(
     }
     Some((post, x, trials + used))
 }
+
+/// Public rows in first-occurrence order for the native comparison tables.
+/// The switching thresholds are radix-32 digits of the modulus minus one.
+fn comparison_entry(rotation: bool, group: usize, j: u64) -> Vec<u64> {
+    let mut row = Vec::with_capacity(3);
+    if rotation {
+        if group == 0 {
+            if j < 256 {
+                row.push(j);
+                row.push(0);
+            } else {
+                row.push(0);
+                row.push(1);
+            }
+        } else if group == 1 {
+            row.push(j);
+        } else {
+            row.push(j + 1);
+        }
+    } else if group == 0 {
+        row.push(j);
+        row.push(if j > 0 { 1 } else { 0 });
+    } else {
+        let digit = j / 2;
+        let incoming = j % 2;
+        row.push(digit);
+        row.push(incoming);
+        if group < 4 {
+            let limit = if group == 1 {
+                0
+            } else if group == 2 {
+                28
+            } else {
+                31
+            };
+            row.push(if digit + incoming > limit { 1 } else { 0 });
+        }
+    }
+    row
+}
+
+fn comparison_rows(rotation: bool, group: usize, height: usize) -> Vec<Vec<u64>> {
+    let mut rows = Vec::with_capacity(height);
+    let mut j = 0;
+    while j < height {
+        rows.push(comparison_entry(rotation, group, j as u64));
+        j += 1;
+    }
+    rows
+}
+
+/// Only one copy of each distinct comparison table consumes challenges.
+pub fn comparison_table(rotation: bool, group: usize) -> Option<(usize, Vec<Vec<u64>>)> {
+    let (start, height) = if rotation {
+        if group == 0 {
+            (0, 257)
+        } else if group == 1 {
+            (257, 256)
+        } else if group == 2 {
+            (513, 1021)
+        } else {
+            return None;
+        }
+    } else if group == 0 {
+        (0, 32)
+    } else if group == 1 {
+        (32, 64)
+    } else if group == 2 {
+        (96, 64)
+    } else if group == 3 {
+        (160, 64)
+    } else if group == 4 {
+        (224, 31)
+    } else {
+        return None;
+    };
+    Some((start, comparison_rows(rotation, group, height)))
+}
+
+/// A native leaf uses the very same bin as the multiplicity histogram.
+/// Both halves of the full address space select this lower half.
+#[inline]
+pub fn fraction_bin<T: LookupTrace>(
+    trace: &T,
+    rotation: bool,
+    slot: usize,
+    i: usize,
+) -> Option<u16> {
+    if rotation {
+        if slot >= 18 || i >= 1048576 {
+            return None;
+        }
+        let x = if i < 745472 {
+            trace.delta(i / 1024, slot / 9, i % 1024)
+        } else {
+            0
+        };
+        rotation_address(x, slot % 9)
+    } else if i < 1024 {
+        switching_address(trace.mask(i), slot)
+    } else {
+        None
+    }
+}

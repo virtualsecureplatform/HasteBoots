@@ -247,7 +247,7 @@ pub use kernel::LookupTop;
 /// Branch state immediately after absorbing the registered top frame.
 pub struct BranchLayers {
     draws: BranchDraws,
-    sums: Vec<Cell>,
+    top: LookupTop,
 }
 
 /// Completed lookup branch, including the retained inputs to the gate.
@@ -256,6 +256,16 @@ pub struct RegisteredBranch {
     pub post: Vec<u8>,
     /// Eight-byte trials including the table, layer and delta draws.
     pub trials: usize,
+    /// Public table challenges, in first-occurrence order.
+    pub pairs: Vec<(Cell, Cell)>,
+    /// Masked root evaluations in request order.
+    pub evals: Vec<[Cell; 4]>,
+    /// Masked denominator products.
+    pub dens: Vec<Cell>,
+    /// Masked inverse witnesses.
+    pub invs: Vec<Cell>,
+    /// Absorbed terminal frame, including its tag and length prefixes.
+    pub terminal_frame: Vec<u8>,
     /// Masked sums in the order committed by the top frame.
     pub sums: Vec<Cell>,
     groups: Vec<fold::LookupGroup>,
@@ -268,10 +278,7 @@ impl BranchDraws {
         let bound = slots.checked_mul(231)?.checked_add(80)?;
         self.post.try_reserve_exact(bound).ok()?;
         self.post = kernel::lookup_top(self.post, slots, &top)?;
-        Some(BranchLayers {
-            draws: self,
-            sums: top.sums,
-        })
+        Some(BranchLayers { draws: self, top })
     }
 }
 
@@ -453,9 +460,9 @@ impl BranchLayers {
             post,
             groups,
             trials,
-            ..
+            pairs,
         } = self.draws;
-        let slots = self.sums.len();
+        let slots = self.top.sums.len();
         let (offset, rounds, region) = layout.regions(slots)?;
         let n = layout.layers;
         let mut cursor = LayerCursor {
@@ -502,7 +509,12 @@ impl BranchLayers {
             RegisteredBranch {
                 post,
                 trials,
-                sums: self.sums,
+                pairs,
+                evals: self.top.evals,
+                sums: self.top.sums,
+                dens: self.top.dens,
+                invs: self.top.invs,
+                terminal_frame: suffix,
                 groups,
                 delta,
             },
@@ -742,6 +754,9 @@ impl Segment<'_> {
         })
     }
 }
+
+mod writer;
+pub use writer::{LayerProof, NativeBranch};
 
 #[cfg(test)]
 mod tests {

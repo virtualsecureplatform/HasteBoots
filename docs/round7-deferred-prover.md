@@ -14742,6 +14742,59 @@ writer and cursor method results. They do not derive the concrete
 writer's messages from the witness or price its internal work.
 The Rust forwarding methods and request mapping are source-checked.
 
+#### Witness-derived comparison branches
+
+Use `GkrLayout::rotation().prove` and `GkrLayout::switching().prove`
+for the registered lookup transcripts. Each call takes a slot, the
+published salt, the child transcript prefix, the saved stage trace,
+that job's private auxiliary memory, scalar fuel and a table trial
+limit. Use fresh prover randomness for the job. Discard a failed
+job. `NativeBranch` retains the table draws, masked top fields,
+per-layer messages and draws, terminal frame, final transcript,
+trial count, delta and deferred opening. The caller still supplies the
+child prefix. This API covers one branch of a registered proof.
+
+The writer uses the three rotation tables and five switching tables
+in first-occurrence order. It looks up compressed denominators by
+histogram bin. Padded positions compare against zero and have
+numerator one. The highest bit of each source selects identical
+copies. The tree stores one copy with implicit unit numerators at
+the leaves. Intermediate rows store two numerators followed by two
+denominators. The writer keeps the high bit in the transcript, emits
+its polynomial and processes its challenge.
+
+For each round the writer evaluates a quadratic at zero and one
+and computes its leading coefficient. The same suffix weights
+apply to numerators and denominators. A reverse Horner pass combines
+the slots, then an affine equality factor gives the cubic. Blinding
+uses the evaluated prefix, the three current coefficients and half
+the sum of the remaining coefficients. This construction works at
+zero and one without dividing by a challenge. The writer parallelizes
+independent slots and keeps their registered order.
+
+`WhirNativeFractionMessages.written` proves equality of the four
+coefficients with the honest writer for a tree with repeated high
+bit. The extracted proofs cover bottom and interior tree construction,
+in-place folds, weighted sums in both layouts, and the repeated row.
+`fractionHeaderExact` checks the zero-product rejection and the
+masked header. `fractionTopExact` relates a successful array of headers
+to the registered top and proves nonzero leaf denominators.
+`fractionPolynomialExact` connects the slot summaries to the message.
+`fractionRhoMessage`, `fractionClaimExact` and `fractionMuMessage`
+check its frame, the running claim and the child frame.
+The service check extracts the arithmetic and loops from
+`fold/fractions.rs`. It pins the source of the Rayon driver in
+`gate/writer.rs` for review. That source check does not prove the
+parallel scheduler, allocation or the surrounding driver.
+
+Run the full-size witness test with
+`cargo test --release --locked --offline -p pcs --lib v13::gate::writer::tests::native_writer_both_branches -- --ignored --nocapture`.
+It checks both branches on a saved trace, including top sums against
+the independently accumulated histogram, layer endpoints, claim
+updates and terminal openings. Its reported branch times exclude
+trace construction. The smaller direct-sum test checks masked
+coefficients including zero and one challenges.
+
 #### Native terminal mask and delta
 
 The driver derives the scalar query directly from the final point.
@@ -14836,10 +14889,10 @@ has command and output bounds for the same combined history.
 The release test `native_terminal_replay` replays both native layer
 schedules from synthetic top values, a test writer and sparse rows.
 It computes scalar weights independently and checks both the terminal
-transcript and masked stage bytes. A full refinement still needs the
-concrete writer for the top, cubics and children, a proof of the
-outer driver including failure paths, parent transcript integration
-and the SHAKE adapter.
+transcript and masked stage bytes. The concrete writer above also exercises this
+terminal path. A full refinement still needs a proof of the outer
+driver including failure paths, parent transcript integration and
+the SHAKE adapter.
 
 #### Lookup expansion and batch inversion
 
