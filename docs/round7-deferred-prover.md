@@ -15618,6 +15618,24 @@ the honest prover's sampled responses. The release tests check
 all 45056 possible locations across the three domains, compare
 samples with direct evaluations and check out-of-range reads.
 
+#### In-place WHIR weight updates
+
+`FirstReply::shift` and the subsequent exchanges use the inactive
+part of the weights buffer for temporary powers. They add the OOD
+evaluation first and then each ordered response with a fresh power
+of gamma. The same powers update the running claim. A regression
+test keeps three identical positions and checks all three powers.
+
+`openingShiftExact` and `performShift` connect the extracted loops
+to the honest update. The following counts cover the shifts alone.
+Each scale multiplies four base-field lanes.
+
+| Remaining cells | Quartic products | Scales | Differences | Additions | Reads | Domain squares | Other domain products at most |
+| ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 8192 | 9688 | 868246 | 876437 | 876544 | 106 | 3392 | 1590 |
+| 1024 | 1891 | 79794 | 80817 | 80896 | 78 | 2496 | 1014 |
+| 128 | 510 | 5969 | 6096 | 6144 | 47 | 1504 | 564 |
+
 #### Witness-derived comparison branches
 
 Use `gate::Comparisons::prove` for the registered pair. Supply the slot,

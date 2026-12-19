@@ -247,3 +247,78 @@ pub(crate) fn response<const W: usize>(
     }
     Some((x, cells[position / W][position % W]))
 }
+
+// Only the out-of-domain point needs a quartic multiplication. Every
+// other point is in the base field, so use four independent lane products.
+#[inline]
+fn extend_weights(weights: &mut [Cell; 32768], width: usize, z: Cell, base: bool) {
+    let mut i = 0;
+    while i < width {
+        let at = 8192 + i;
+        let old = weights[at];
+        let high = if base {
+            super::gate_scale(old, z[0])
+        } else {
+            gate_product(old, z, [0; 4])
+        };
+        weights[at] = super::gate_difference(old, high);
+        weights[at + width] = high;
+        i += 1;
+    }
+}
+
+fn add_weights(weights: &mut [Cell; 32768], size: usize) {
+    let mut i = 0;
+    while i < size {
+        weights[i] = super::gate_add(weights[i], weights[8192 + i]);
+        i += 1;
+    }
+}
+
+// The active prefix has at most 8192 cells. Build the scaled Boolean
+// weights just beyond it, then add them to the active prefix in place.
+fn shift_one(weights: &mut [Cell; 32768], size: usize, power: Cell, mut point: Cell, base: bool) {
+    weights[8192] = power;
+    let mut width = 1;
+    while width < size {
+        extend_weights(weights, width, point, base);
+        width *= 2;
+        if width < size {
+            point = gate_product(point, point, [0; 4]);
+        }
+    }
+    add_weights(weights, size);
+}
+
+// Powers start at one for the out-of-domain answer. All draws contribute,
+// in order, even if the opening for their leaf will be sent only once.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn shift<const T: usize, const W: usize>(
+    weights: &mut [Cell; 32768],
+    size: usize,
+    mut claim: Cell,
+    gamma: Cell,
+    point: Cell,
+    evaluation: Cell,
+    cells: &[[Cell; W]],
+    bits: usize,
+    ordered: &[usize; T],
+) -> Option<Cell> {
+    if size > 8192 || size == 0 {
+        return None;
+    }
+    let mut power = gamma;
+    shift_one(weights, size, power, point, false);
+    claim = gate_product(power, evaluation, claim);
+    let mut i = 0;
+    while i < T {
+        let Some((x, y)) = response(cells, bits, ordered[i]) else {
+            return None;
+        };
+        power = gate_product(power, gamma, [0; 4]);
+        shift_one(weights, size, power, [x, 0, 0, 0], true);
+        claim = gate_product(power, y, claim);
+        i += 1;
+    }
+    Some(claim)
+}

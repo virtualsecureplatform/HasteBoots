@@ -800,6 +800,41 @@ fn prepared_from_one_job() {
                 .unwrap()
                 .len()
     );
+    let gamma = ext(&reply.gamma());
+    let mut power = gamma;
+    for (w, v) in weights.iter_mut().zip(basis) {
+        *w += gamma * v;
+    }
+    for &pos in &expected {
+        power *= gamma;
+        let mut point = domain_point(pos, 15);
+        let mut powers = Vec::new();
+        for _ in 0..13 {
+            powers.push(point);
+            point *= point;
+        }
+        let mut weights_at_point = vec![F::new(1)];
+        for z in powers.into_iter().rev() {
+            weights_at_point = weights_at_point
+                .into_iter()
+                .flat_map(|v| [v * (F::new(1) - z), v * z])
+                .collect();
+        }
+        for (w, v) in weights.iter_mut().zip(weights_at_point) {
+            *w += power * v;
+        }
+    }
+    let shifted = reply.shift().unwrap();
+    assert_eq!(shifted.transcript(), child);
+    let (c, w) = shifted.folded();
+    assert_eq!((c.as_ptr(), w.as_ptr()), (coeff_ptr, weight_ptr));
+    assert_eq!(c.iter().map(ext).collect::<Vec<_>>(), coeff);
+    assert_eq!(w.iter().map(ext).collect::<Vec<_>>(), weights);
+    let sigma = coeff
+        .iter()
+        .zip(&weights)
+        .fold(ext(&[0; 4]), |acc, (&a, &b)| acc + a * b);
+    assert_eq!(ext(&shifted.claim()), sigma);
 }
 
 fn positions(
@@ -1854,4 +1889,44 @@ fn nested_domain_symbols() {
     assert!(fold::opening::response(&row, 33, 0).is_none());
     assert!(fold::opening::response::<8>(&[], 15, 0).is_none());
     assert!(fold::opening::response::<0>(&[], 12, 1).is_none());
+}
+
+#[test]
+fn repeated_shift_powers() {
+    let mut weights: Box<[[u64; 4]; 32768]> =
+        vec![[0; 4]; 32768].into_boxed_slice().try_into().unwrap();
+    let base = |x| [x, 0, 0, 0];
+    let cells = [[base(7), base(11)]];
+    // At position zero the domain point is one. Each repeated draw
+    // contributes a separate power. The OOD point zero hits the low cell.
+    let claim = fold::opening::shift(
+        &mut weights,
+        2,
+        base(5),
+        base(3),
+        base(0),
+        base(2),
+        &cells,
+        1,
+        &[0, 0, 0],
+    );
+    assert_eq!(weights[0], base(3));
+    assert_eq!(weights[1], base(9 + 27 + 81));
+    assert_eq!(claim, Some(base(5 + 3 * 2 + (9 + 27 + 81) * 7)));
+    for size in [0, 8193] {
+        assert!(
+            fold::opening::shift(
+                &mut weights,
+                size,
+                base(0),
+                base(1),
+                base(1),
+                base(1),
+                &cells,
+                1,
+                &[0],
+            )
+            .is_none()
+        );
+    }
 }

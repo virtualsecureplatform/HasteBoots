@@ -84,6 +84,10 @@ impl MaskTree {
 pub type ExtensionTree<const W: usize, const H: usize> = OpeningTree<[[u64; 4]; W], H>;
 
 impl<const W: usize, const H: usize> ExtensionTree<W, H> {
+    pub(in crate::v13) fn symbols(&self) -> &[[[u64; 4]; W]] {
+        &self.cells
+    }
+
     pub(in crate::v13) fn response(&self, bits: usize, position: usize) -> Option<(u64, [u64; 4])> {
         fold::opening::response(&self.cells, bits, position)
     }

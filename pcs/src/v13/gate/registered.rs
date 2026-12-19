@@ -1052,3 +1052,66 @@ impl FirstReply<'_, '_> {
             .response(15, *self.draw.ordered.get(i)?)
     }
 }
+
+impl SumCursor<'_, '_> {
+    fn shift<const T: usize, const W: usize, const H: usize>(
+        &mut self,
+        tree: &ExtensionTree<W, H>,
+        bits: usize,
+        point: &Point,
+        draw: &Draw<T>,
+    ) -> Option<()> {
+        self.claim = fold::opening::shift(
+            self.proof.batch.matrix.aux_out,
+            self.size,
+            self.claim,
+            draw.gamma,
+            point.z,
+            point.value,
+            tree.symbols(),
+            bits,
+            &draw.ordered,
+        )?;
+        Some(())
+    }
+}
+
+/// The first exchange with the new evaluations incorporated into the claim.
+pub struct FirstShift<'a, 'm> {
+    reply: FirstReply<'a, 'm>,
+}
+
+impl<'a, 'm> FirstReply<'a, 'm> {
+    /// Fold in the out-of-domain claim and all 106 ordered samples.
+    pub fn shift(mut self) -> Option<FirstShift<'a, 'm>> {
+        let evaluation = &mut self.previous.evaluation;
+        evaluation.root.folded.state.shift(
+            &evaluation.root.tree,
+            15,
+            &evaluation.point,
+            &self.draw,
+        )?;
+        Some(FirstShift { reply: self })
+    }
+}
+
+impl FirstShift<'_, '_> {
+    fn cursor(&self) -> &SumCursor<'_, '_> {
+        &self.reply.previous.evaluation.root.folded.state
+    }
+
+    /// Remaining polynomial and accumulated weights.
+    pub fn folded(&self) -> (&[Cell], &[Cell]) {
+        self.reply.previous.evaluation.folded()
+    }
+
+    /// Updated inner product, ready for round one.
+    pub fn claim(&self) -> Cell {
+        self.cursor().claim
+    }
+
+    /// The shift itself consumes no additional transcript bytes.
+    pub fn transcript(&self) -> &[u8] {
+        self.reply.transcript()
+    }
+}
