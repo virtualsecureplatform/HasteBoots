@@ -385,16 +385,17 @@ struct LayerCursor {
 }
 
 impl LayerCursor {
-    fn draw(&mut self, label: &[u8]) -> Option<Cell> {
-        let (post, x, used) = kernel::live_scalar(
+    fn draw(&mut self, request: kernel::GkrRequest) -> Option<Cell> {
+        let (post, x, total) = kernel::gkr_draw(
             &self.domain,
             std::mem::take(&mut self.post),
             include_bytes!("scalar.bin"),
-            label,
+            request,
             self.fuel,
+            self.trials,
         )?;
         self.post = post;
-        self.trials = self.trials.checked_add(used)?;
+        self.trials = total;
         Some(x)
     }
 }
@@ -408,7 +409,7 @@ struct OnlineLayers<'a, W> {
 
 impl<W: GkrWriter> fold::LayerSource for OnlineLayers<'_, W> {
     fn alpha(&mut self, depth: usize) -> Option<Cell> {
-        let x = self.cursor.draw(b"LogUp-GKR layer batch alpha")?;
+        let x = self.cursor.draw(kernel::GkrRequest::Alpha)?;
         self.writer.begin(depth, x)?;
         self.claim = None;
         Some(x)
@@ -422,8 +423,7 @@ impl<W: GkrWriter> fold::LayerSource for OnlineLayers<'_, W> {
                 return None;
             }
         }
-        self.cursor.post.extend(kernel::gkr_poly(depth, round, &p));
-        let x = self.cursor.draw(b"LogUp-GKR sumcheck rho")?;
+        let x = self.cursor.draw(kernel::GkrRequest::Rho(depth, round, p))?;
         self.claim = Some(fold::gate_next(&p, x));
         self.writer.bind(x)?;
         Some(x)
@@ -434,10 +434,7 @@ impl<W: GkrWriter> fold::LayerSource for OnlineLayers<'_, W> {
         if children.len() != self.slots {
             return None;
         }
-        self.cursor
-            .post
-            .extend(kernel::gkr_children(depth, &children));
-        let x = self.cursor.draw(b"LogUp-GKR layer fold mu")?;
+        let x = self.cursor.draw(kernel::GkrRequest::Mu(depth, children))?;
         self.writer.fold(x)?;
         Some(x)
     }
@@ -492,9 +489,8 @@ impl BranchLayers {
         let draws = 2 + 2 * n + rounds;
         let growth = draws * 1360 + 62 + rounds * 193 + n * (64 + 132 * slots);
         cursor.post.try_reserve_exact(growth).ok()?;
-        let first = cursor.draw(b"LogUp-GKR layer fold mu")?;
-        cursor.post.extend(kernel::gkr_masks(offset));
-        let zk = cursor.draw(b"LogUp-GKR HyperPlonk ZK mask rho")?;
+        let first = cursor.draw(kernel::GkrRequest::First)?;
+        let zk = cursor.draw(kernel::GkrRequest::Mask(offset))?;
         writer.start(first, zk)?;
         let (last_mu, last_rho) = fold::collect_layers(
             &mut OnlineLayers {
@@ -992,6 +988,58 @@ mod tests {
         } else {
             pos as u64 + 1
         }
+    }
+
+    #[test]
+    fn gkr_cursor_charges_rejections_and_checks_overflow() {
+        use std::cell::Cell as Counter;
+        #[derive(Default)]
+        struct Tape {
+            reads: Counter<usize>,
+            absorbed: Counter<usize>,
+            digests: Counter<usize>,
+        }
+        impl kernel::LiveXof<()> for Tape {
+            fn open(&self, _: &[u8], _: &[u8; 34]) {}
+            fn trial(&self, _: &mut ()) -> [u8; 8] {
+                let i = self.reads.get();
+                self.reads.set(i + 1);
+                if i == 0 {
+                    [255; 8]
+                } else {
+                    (i as u64).to_le_bytes()
+                }
+            }
+            fn absorb(&self, _: &mut (), _: &[u8; 8]) {
+                self.absorbed.set(self.absorbed.get() + 1);
+            }
+            fn digest(&self, _: ()) -> [u8; 64] {
+                self.digests.set(self.digests.get() + 1);
+                [0; 64]
+            }
+        }
+        let draw = |fuel, trials| {
+            let tape = Tape::default();
+            let result = kernel::gkr_draw(
+                &tape,
+                vec![1, 2],
+                include_bytes!("scalar.bin"),
+                kernel::GkrRequest::Rho(2, 1, [[0; 4]; 4]),
+                fuel,
+                trials,
+            );
+            assert_eq!(tape.reads.get(), fuel.min(5));
+            assert_eq!(tape.absorbed.get(), tape.reads.get());
+            assert_eq!(tape.digests.get(), usize::from(fuel >= 5));
+            result
+        };
+        for fuel in 0..5 {
+            assert!(draw(fuel, 7).is_none());
+        }
+        let (_, x, total) = draw(8, usize::MAX - 5).unwrap();
+        assert_eq!(x, [1, 2, 3, 4]);
+        assert_eq!(total, usize::MAX);
+        assert!(draw(8, usize::MAX - 4).is_none());
     }
 
     #[test]

@@ -14671,6 +14671,26 @@ final rho sequence followed by mu in that same event list.
 `retainedUnique` proves a suffix of the native length determines
 both the rho slice and mu uniquely.
 
+`kernel::gkr_draw` accepts one of five request types. First and Alpha
+draw directly. Mask, Rho and Mu first append the encoded offset,
+cubic or child vector respectively. `gkrPendingExact` matches the
+frame and scalar label to the registered message, given the wire
+data and sufficient room. `cursorFromRun` links a successful registered
+draw to the updated Rust transcript, challenge and cumulative trial
+counter under the stream specification and size bounds.
+
+`gkrDrawExact` accounts for a single cursor request even when it
+returns `None`. For n word trials the stream input after domain
+selection is the length of the transcript including any new frame,
+plus the label length, 1,233 bytes and 8n bytes. On exhaustion,
+n equals fuel, the oracle log has n + 1 commands and output is 8n
+bytes. A completed draw has n + 3 commands and 8n + 64 output bytes.
+`cursorTotalExact` checks the cumulative counter against the actual
+number of trials. Overflow discards the result after the digest and
+still incurs the full completed-draw cost. The Rust cursor test
+forces a rejected word, all earlier exhaustion points, exact fit
+and overflow by one trial.
+
 The extracted `fold::collect_layers` drives both loops through
 `LayerSource`. Its callbacks receive one-based depths and zero-based
 rounds. `LayerCalls` specifies the callback results and state changes.
@@ -14748,8 +14768,9 @@ four-word row. These counts describe the extracted operations.
 They exclude allocation, compiler optimizations and machine costs.
 A source check pins the `OnlineLayers` adapter and outer driver.
 The remaining obligations include deriving `LayerCalls` from the
-concrete writer and cursor, accounting for work inside failed callbacks,
-and verifying the handoff from the query to both masked outputs.
+concrete writer and cursor, composing single-draw costs with work
+before and after failed writer calls, and verifying the handoff from
+the query to both masked outputs.
 
 The driver checks the count, pairs each row with four successive
 auxiliary words and calls `kernel::gkr_terminal`. Each lane is the

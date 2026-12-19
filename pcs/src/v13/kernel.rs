@@ -2321,3 +2321,74 @@ pub fn terminal_rows(
     }
     rows
 }
+
+/// A registered online GKR draw with its immediately preceding message.
+pub enum GkrRequest {
+    /// Initial fold, before the mask offset.
+    First,
+    /// The absolute mask offset.
+    Mask(usize),
+    /// Start the next layer.
+    Alpha,
+    /// Depth, round and cubic coefficients.
+    Rho(usize, usize, [[u64; 4]; 4]),
+    /// Depth and ordered child evaluations.
+    Mu(usize, Vec<[[u64; 4]; 4]>),
+}
+
+fn gkr_scalar<S, D: LiveXof<S>>(
+    domain: &D,
+    mut input: Vec<u8>,
+    descriptor: &[u8; 1158],
+    request: GkrRequest,
+    fuel: usize,
+) -> Option<(Vec<u8>, [u64; 4], usize)> {
+    match request {
+        GkrRequest::First => {
+            live_scalar(domain, input, descriptor, b"LogUp-GKR layer fold mu", fuel)
+        }
+        GkrRequest::Mask(offset) => {
+            input.extend_from_slice(&gkr_masks(offset));
+            live_scalar(
+                domain,
+                input,
+                descriptor,
+                b"LogUp-GKR HyperPlonk ZK mask rho",
+                fuel,
+            )
+        }
+        GkrRequest::Alpha => live_scalar(
+            domain,
+            input,
+            descriptor,
+            b"LogUp-GKR layer batch alpha",
+            fuel,
+        ),
+        GkrRequest::Rho(depth, round, p) => {
+            input.extend_from_slice(&gkr_poly(depth, round, &p));
+            live_scalar(domain, input, descriptor, b"LogUp-GKR sumcheck rho", fuel)
+        }
+        GkrRequest::Mu(depth, children) => {
+            input.extend_from_slice(&gkr_children(depth, &children));
+            live_scalar(domain, input, descriptor, b"LogUp-GKR layer fold mu", fuel)
+        }
+    }
+}
+
+/// Append the registered frame and charge every trial before returning the cursor.
+pub fn gkr_draw<S, D: LiveXof<S>>(
+    domain: &D,
+    input: Vec<u8>,
+    descriptor: &[u8; 1158],
+    request: GkrRequest,
+    fuel: usize,
+    trials: usize,
+) -> Option<(Vec<u8>, [u64; 4], usize)> {
+    let Some((post, x, used)) = gkr_scalar(domain, input, descriptor, request, fuel) else {
+        return None;
+    };
+    if used > usize::MAX - trials {
+        return None;
+    }
+    Some((post, x, trials + used))
+}
