@@ -169,6 +169,10 @@ pub struct Registered<T> {
 }
 
 impl<T> Registered<T> {
+    pub(super) fn tables(&self) -> &T {
+        &self.tables
+    }
+
     /// Supply trusted unslotted tree roots computed in the key domain.
     pub fn new(tables: T, contexts: Contexts, blind: Digest512, switch: Digest512) -> Self {
         let key = Domain::Key.shake();

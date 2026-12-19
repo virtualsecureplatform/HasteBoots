@@ -170,7 +170,10 @@ impl<'a> Prepared<'a> {
     /// All variable PBS fields come from the original saved evaluation.
     pub fn record(self, packet: &Packet) -> Option<Recorded<'a>> {
         let output = ClaimedOutput::new(self.trace.trace.output())?;
-        let acc = std::array::from_fn(|i| self.trace.accumulator[i / 1024][i % 1024].value());
+        let acc = std::array::from_fn(|i| {
+            let (half, pos) = kernel::switch_position(i);
+            self.trace.accumulator[half][pos].value()
+        });
         let mut prior = packet.public_frames(self.trace.pair, &output, &acc)?;
         let stages = self.stages()?;
         let comparisons = self.comparisons.record.replies();

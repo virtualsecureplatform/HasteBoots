@@ -15,7 +15,9 @@ use sha3::{
 };
 
 mod base;
+mod registered;
 pub use base::{BaseTree, Prepared, Recorded};
+pub use registered::{ProvingInput, RegisteredTrace};
 
 const N: usize = 1024;
 const D: usize = 728;
@@ -1066,12 +1068,31 @@ mod tests {
         assert_eq!(saved.output(), expected);
         drop(saved);
         let backend = key.register(TestVerifier);
-        use crate::v13::{Backend, native::Submission};
-        let p = <Registered<_> as Backend<Pair, Packet, Submission<()>>>::packet(
-            &backend,
-            Domain::Setup(3, [4; 32]),
-            &pair,
-        );
+        use crate::v13::{Command, Response, Service, native::Submission};
+        use rand::{SeedableRng, rngs::StdRng};
+        // The cross-language registration vector uses exactly this public salt.
+        struct FixtureSalt;
+        impl rand::CryptoRng for FixtureSalt {}
+        impl rand::RngCore for FixtureSalt {
+            fn next_u32(&mut self) -> u32 {
+                unreachable!()
+            }
+            fn next_u64(&mut self) -> u64 {
+                unreachable!()
+            }
+            fn fill_bytes(&mut self, buf: &mut [u8]) {
+                assert_eq!(buf.len(), 32);
+                buf.fill(4);
+            }
+        }
+        let mut service = Service::new(backend, FixtureSalt, 4, 4);
+        assert!(service.proving_input(3).is_none());
+        let Some(Response::Issued(salt, p)) =
+            service.execute::<Submission<()>>(3, Command::Register(pair))
+        else {
+            panic!("expected the registration packet");
+        };
+        assert_eq!(salt, [4; 32]);
         assert_eq!(p.plan[..16], p.rotation[..16]);
         assert_ne!(p.plan[0], p.plan[1]);
         assert_ne!(p.switch[0], p.switching[0]);
@@ -1097,6 +1118,38 @@ mod tests {
                 "e1b804da6bdb373f48d1e46ff81a2ae026cb9efe3dadb42aff7d79ca209a9728"
             )
         );
+
+        let input = Pair::new(words).unwrap();
+        let output = crate::v13::native::ClaimedOutput::new(expected).unwrap();
+        let pre = p.public_frames(&input, &output, &acc).unwrap();
+        assert_eq!(service.remaining(), 2);
+        assert!(service.proving_input(0).is_none());
+        assert!(service.proving_input(4).is_none());
+        let duplicate = Pair::new([0; 1458]).unwrap();
+        assert!(matches!(
+            service.execute::<Submission<()>>(3, Command::Register(duplicate)),
+            Some(Response::Invalid)
+        ));
+        assert_eq!(service.remaining(), 0);
+        let trace = service.proving_input(3).unwrap().evaluate();
+        let mut prover = StdRng::from_seed([65; 32]);
+        let attempt = |rng: &mut StdRng| {
+            let job = trace.record(rng).unwrap();
+            assert_eq!(job.prepared().registration(), (3, salt));
+            assert_eq!(job.output().words(), &expected);
+            assert!(job.prefix().starts_with(&pre));
+            let (_, roots) = kernel::open_replay(job.prefix(), &pre).unwrap();
+            assert_eq!(job.prepared().roots(), roots);
+            roots[0]
+        };
+        assert_ne!(attempt(&mut prover), attempt(&mut prover));
+        assert_eq!(service.remaining(), 0);
+        assert!(
+            service
+                .execute::<Submission<()>>(0, Command::Register(input))
+                .is_none()
+        );
+        assert!(service.proving_input(3).is_none());
     }
     struct TestVerifier;
     impl Verifier<()> for TestVerifier {

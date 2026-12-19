@@ -14868,13 +14868,22 @@ totals. Run the ignored tests explicitly for these large jobs.
 
 #### Writing and reopening the registered prefix
 
-`Prepared::record` consumes the prepared job and returns a
-`Recorded` value. Supply the registration packet for this key and
-slot. The saved evaluation borrows the input pair and keeps both
-1,024-word halves of the accumulator used for extraction. The
-public output and all 2,048 accumulator words come from that same
-evaluation. The packet supplies the registered roots. The caller
-still has to match this packet to the key, slot and salt.
+For local proof generation, call `Service::proving_input(index)` on
+a live service with a native key. The view borrows the key, pair
+and packet from the same installed entry and carries its slot and
+salt. Empty or invalid indices and a stopped service yield `None`.
+Call `evaluate()` once on the view, then `record(&mut prover_rng)`
+on the resulting trace for each attempt. Always use fresh prover
+randomness independent of the service RNG. These helpers operate on
+published registration data and charge no verifier credits. They
+are outside the remote command interface.
+
+The saved evaluation borrows the input pair and keeps both 1,024-word
+halves of the accumulator used for extraction. The public output and
+all 2,048 accumulator words come from that same evaluation. Clients
+using the lower-level `Prepared::record` supply the matching packet
+themselves. It consumes the prepared job and returns a `Recorded`
+value.
 
 The first 39,437 bytes encode the public frames. The remaining
 payload has four 64-byte roots followed by the comparison and
@@ -14907,6 +14916,15 @@ selected by the native sender. `preparedRecord` and `registeredRecord`
 connect the successful Lean runs to the extracted writer, reader,
 the exact pair of decoded logs, and the header used by the gate fork.
 The latter takes a 39,437-byte public entry for the same statement.
+`allPublicValues` and `publicRecordExact` derive its fields from the
+packed input, output, accumulator, registered packet and fixed profile.
+The fixture check compares the fixed bytes with Lean's encoders.
+`recordOnSlot` specializes this to a successful registration with the
+trusted setup and a well-formed pair. The pads used in the new proof
+can differ from the registration pads. The tests in `full_registration`
+exercise two fresh jobs after a duplicate registration and check the
+published packet and service budget.
+
 The proofs use the stream and fork specifications. Allocation, the
 Rust hash implementation and the callback scheduling remain outside
 these byte and cost proofs.

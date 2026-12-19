@@ -2734,3 +2734,18 @@ pub fn append_record(
     }
     Some(out)
 }
+
+/// Borrow the public entry installed by dispatch, with its online domain.
+/// The registry and the service allowance stay unchanged.
+pub fn installed<P, D>(
+    slots: &[Option<(P, Salt, D)>],
+    index: usize,
+) -> Option<(u64, &(P, Salt, D))> {
+    if index >= slots.len() {
+        return None;
+    }
+    match &slots[index] {
+        Some(entry) => Some((index as u64, entry)),
+        None => None,
+    }
+}
