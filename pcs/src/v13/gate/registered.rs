@@ -1381,3 +1381,47 @@ impl FinalRound<'_, '_> {
         Some(crate::v13::native::RegisteredRequest { output, proof })
     }
 }
+
+/// Borrow the exact public projections of a replayed job. Keep the
+/// registered table order and omit the two trailing receipt sequences.
+impl Installed<'_> {
+    pub(crate) fn public_circuit<'a>(
+        &'a self,
+        br: &'a [Cell; 1534],
+        ks: &'a [Cell; 255],
+        constants: &'a [(usize, Cell)],
+    ) -> Option<fold::ledger::PublicCircuit<'a>> {
+        use fold::ledger::{PublicCircuit, PublicSide};
+        let job = self.recorded();
+        let pair = job.prepared().comparisons();
+        let l = &pair.rotation;
+        let r = &pair.switching;
+        let left = PublicSide {
+            first: l.first,
+            zk: l.zk,
+            delta: l.registered.delta,
+            layers: &l.layers,
+            pairs: &l.registered.pairs,
+            sources: job.rotation_sources(),
+            draws: job.stages().rotation.1.get(..188)?,
+        };
+        let right = PublicSide {
+            first: r.first,
+            zk: r.zk,
+            delta: r.registered.delta,
+            layers: &r.layers,
+            pairs: &r.registered.pairs,
+            sources: job.switching_sources(),
+            draws: job.stages().switching.1.get(..27)?,
+        };
+        Some(PublicCircuit {
+            gates: self.gates(),
+            constants,
+            angles: self.ledger_angles(),
+            left,
+            right,
+            br,
+            ks,
+        })
+    }
+}

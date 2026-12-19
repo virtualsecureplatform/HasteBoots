@@ -668,46 +668,25 @@ fn prepared_from_one_job() {
     {
         // This pass isolates both public columns and the two factor
         // constants. Test the independent indexed ledger separately.
-        use fold::ledger::{PublicSide, public_columns};
-        let job = proof.installed().recorded();
-        let pair = job.prepared().comparisons();
-        let l = &pair.rotation;
-        let r = &pair.switching;
-        let left = PublicSide {
-            first: l.first,
-            zk: l.zk,
-            delta: l.registered.batch().delta,
-            layers: &l.layers,
-            pairs: &l.registered.pairs,
-            sources: job.rotation_sources(),
-            draws: &job.stages().rotation.1[..188],
-        };
-        let right = PublicSide {
-            first: r.first,
-            zk: r.zk,
-            delta: r.registered.batch().delta,
-            layers: &r.layers,
-            pairs: &r.registered.pairs,
-            sources: job.switching_sources(),
-            draws: &job.stages().switching.1[..27],
-        };
         let (br, ks) = proof.lookup_weights();
         let (mut ua, mut ug) = (big(), big());
-        let c = public_columns(
-            proof.linear(),
-            &proof.challenges().2,
-            proof.root(),
-            proof.installed().gates(),
-            &[],
-            &proof.installed().ledger_angles(),
-            &left,
-            &right,
-            br,
-            ks,
-            &mut ua,
-            &mut ug,
-        )
-        .unwrap();
+        let src = proof.installed().public_circuit(br, ks, &[]).unwrap();
+        // Only lin, z and the folding challenge are inputs to the
+        // builder. Leave the later receipt and counters empty.
+        let (r, rho, z) = *proof.challenges();
+        let data = kernel::WhirBatch {
+            post: Vec::new(),
+            lin: proof.linear(),
+            fold: proof.root(),
+            beta: [0; 4],
+            r,
+            rho,
+            z,
+            initial: [0; 4],
+            terminal: [0; 4],
+            trials: 0,
+        };
+        let c = kernel::WhirColumns::columns(&src, &data, &mut ua, &mut ug).unwrap();
         assert_eq!(c, [[0; 4], checked[1], checked[2]]);
         assert_eq!(&ua[..], &ca[..]);
         assert_eq!(&ug[..], &cg[..]);

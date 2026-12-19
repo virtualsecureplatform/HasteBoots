@@ -16184,6 +16184,25 @@ both factor constants against the prover-side calculation.
 That comparison isolates the indexed constant with an empty
 source. The sparse constant test covers nonempty sources.
 
+#### Verification of generated response bodies
+
+`alignedOpenBody` derives the builder inputs from a registered
+opening and ledger, then relates every response body to the
+Lean check for that parent. `generatedLayout` and
+`generatedWire` link the serialized fields and registered
+multiplicities to the generated wire. `checkedBody` proves
+the extracted response returns a successful report for
+the very fields of a successful submission. It uses the
+decoded circuit's indexed constant source. The same oracle
+world supplies the prover and verifier. The response charge
+covers the verifier after the recorded parent.
+
+The borrowed circuit view keeps the original branch order
+and uses the registered stage prefixes. Its short columns
+and indexed equations are decoder inputs. Checking an
+untrusted header and reconstructing the parent are separate
+from this response check.
+
 #### Witness-derived comparison branches
 
 Use `gate::Comparisons::prove` for the registered pair. Supply the slot,
