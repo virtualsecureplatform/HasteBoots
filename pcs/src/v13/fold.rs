@@ -967,6 +967,25 @@ fn append_block(out: &mut SparseColumn, offset: usize, weight: Cell) {
     }
 }
 
+// The linear parts are handled in factor_columns. Accumulate the two
+// public constants under the same equality table in circuit order.
+pub(crate) fn factor_constants(gates: &[Gate], weights: &[Cell; 2048]) -> Option<(Cell, Cell)> {
+    if gates.len() > 2048 {
+        return None;
+    }
+    let mut a = [0; 4];
+    let mut b = [0; 4];
+    let mut i = 0;
+    while i < gates.len() {
+        let gate = &gates[i];
+        let w = weights[i];
+        a = super::veil::gate_product(w, gate.a.constant, a);
+        b = super::veil::gate_product(w, gate.b.constant, b);
+        i += 1;
+    }
+    Some((a, b))
+}
+
 /// Reuse the final equality table for the linear parts of both factors
 /// and the additive mask. Public constants belong to the claims.
 pub(super) fn factor_columns(

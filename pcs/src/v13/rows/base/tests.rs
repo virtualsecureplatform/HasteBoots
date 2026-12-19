@@ -646,6 +646,10 @@ fn prepared_from_one_job() {
             a = crate::v13::veil::gate_product(w, gate.a.constant, a);
             b = crate::v13::veil::gate_product(w, gate.b.constant, b);
         }
+        assert_eq!(
+            fold::factor_constants(proof.installed().gates(), proof.terminal_weights()),
+            Some((a, b))
+        );
         [fold::gate_difference([0; 4], first), a, b]
     };
     let draws = [proof.linear(), proof.root()];

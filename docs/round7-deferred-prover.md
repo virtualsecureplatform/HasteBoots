@@ -16130,6 +16130,15 @@ vectors must be the public multiplicity weights. The test uses an
 independent copy of the columns to exercise the whole response,
 including failure with bad weights, cross entries, masks and paths.
 
+#### Gate constants for the response
+
+The verifier reuses the 2,048 equality weights for both gate
+factors. `factorConstants` proves a single pass over the
+installed gates in index order and `factorTotal` gives the two
+finite sums in the terminal rule. For 1,745 gates this costs
+3,490 extension-field multiply-adds, independent of the
+sparsity of the two factors.
+
 #### Witness-derived comparison branches
 
 Use `gate::Comparisons::prove` for the registered pair. Supply the slot,
