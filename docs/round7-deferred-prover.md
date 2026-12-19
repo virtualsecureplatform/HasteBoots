@@ -15229,6 +15229,29 @@ lift and stage mask equations. The two Rust helpers that pass
 the registered inputs and retain these outputs are source-guarded.
 The arithmetic and the loops run through extraction.
 
+#### Terminal coefficients at the registered source indices
+
+`GateProof::terminal_column` starts at the powers 95 and 262204.
+It compares each repeated source to its first occurrence, emitting
+two opposite scalar coefficients per lane and advancing the power
+four times. `AliasPath` accounts for one outer visit per source and
+one inner visit per alias equation. The outputs of both loops are
+the starting powers for the remaining terminal checks.
+
+The final layer contributes four masked child blocks per slot.
+The numerator's prefix and each denominator's additive challenge are
+constant in the auxiliary memory. The denominator also contributes
+the source blocks from the requested tuple or affine column.
+`TermWork` counts 424 rotation and 356 switching words after the
+aliases. It checks the final challenge reads, all four-word writes
+and the absolute equation positions.
+
+`senderTerm` derives the two source schemas from the installed
+package. Replacing each masked bank value preserves the coefficient
+on its pad. `TermAnswer.ledger` holds for arbitrary linear draws and
+auxiliary memory. The lift equations and the two final stage mask
+checks remain in `stageRest`.
+
 #### Witness-derived comparison branches
 
 Use `gate::Comparisons::prove` for the registered pair. Supply the slot,

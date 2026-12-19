@@ -434,3 +434,136 @@ pub(crate) fn multiplicities(
     mult_weights(&mut out, 21504, q, ks);
     Some(out)
 }
+
+// Every duplicate consumes four scalar equations before the per-slot
+// terminal checks. Its source is the first equal digest in this bank.
+fn alias_lanes(out: &mut SparseColumn, a: usize, b: usize, z: Cell, mut p: Cell) -> Cell {
+    let mut j = 0;
+    while j < 4 {
+        out.push((a + j, gate_difference([0; 4], p)));
+        out.push((b + j, p));
+        p = times(p, z);
+        j += 1;
+    }
+    p
+}
+
+fn alias_rows<const N: usize>(
+    out: &mut SparseColumn,
+    sources: &[usize; N],
+    base: usize,
+    z: Cell,
+    mut p: Cell,
+) -> Cell {
+    let mut i = 0;
+    while i < N {
+        let j = sources[i];
+        if j != i {
+            p = alias_lanes(out, base + 4 * i, base + 4 * j, z, p);
+        }
+        i += 1;
+    }
+    p
+}
+
+fn alias_columns(
+    z: Cell,
+    rotation: &[usize; 18],
+    switching: &[usize; 25],
+) -> (SparseColumn, Cell, Cell) {
+    // At most 43 groups of eight words, 31 groups of 16 child words
+    // and (34 + 37) groups of four source words.
+    let mut out = Vec::with_capacity(1124);
+    let p = alias_rows(&mut out, rotation, 15082, z, power(z, 95));
+    let q = alias_rows(&mut out, switching, 26727, z, power(z, 262204));
+    (out, p, q)
+}
+
+// A source is a four-lane extension value. The affine constant in the
+// ninth rotation column contributes no auxiliary coefficient.
+fn rotation_terms(out: &mut SparseColumn, i: usize, y: Cell, p: Cell) {
+    let side = i / 9;
+    let j = i % 9;
+    let off = 15082 + 32 * side;
+    let flag = 15146 + 4 * side;
+    if j < 8 {
+        append_block(out, off + 4 * j, p);
+        if j < 4 {
+            append_block(out, flag, times(p, y));
+        }
+    } else {
+        let neg = gate_difference([0; 4], p);
+        append_block(out, off + 16, neg);
+        append_block(out, off + 20, neg);
+        append_block(out, off + 24, neg);
+        append_block(out, off + 28, neg);
+        append_block(out, flag, p);
+    }
+}
+
+fn switching_terms(out: &mut SparseColumn, i: usize, y: Cell, p: Cell) {
+    let off = 26727 + 4 * i;
+    let q = times(p, y);
+    append_block(out, off, p);
+    if i == 0 {
+        append_block(out, 26779, q);
+    } else {
+        append_block(out, off + 48, q);
+        if i != 12 {
+            append_block(out, off + 52, times(q, y));
+        }
+    }
+}
+
+fn terminal_fold(out: &mut SparseColumn, off: usize, lo: Cell, mu: Cell, p: Cell, q: Cell) {
+    let a = gate_difference([0; 4], p);
+    let b = gate_difference([0; 4], q);
+    append_block(out, off, times(a, lo));
+    append_block(out, off + 4, times(a, mu));
+    append_block(out, off + 8, times(b, lo));
+    append_block(out, off + 12, times(b, mu));
+}
+
+fn terminal_slots(
+    out: &mut SparseColumn,
+    layout: (bool, usize, usize),
+    draws: &[(Cell, Cell)],
+    mu: Cell,
+    z: Cell,
+    mut p: Cell,
+) {
+    let lo = gate_difference([1, 0, 0, 0], mu);
+    let mut i = 0;
+    while i < layout.1 {
+        let q = times(p, z);
+        terminal_fold(out, layout.2 + 28 * i, lo, mu, p, q);
+        let y = draws[mult_group(layout.0, i)].0;
+        if layout.0 {
+            rotation_terms(out, i, y, q);
+        } else {
+            switching_terms(out, i, y, q);
+        }
+        p = times(q, z);
+        i += 1;
+    }
+}
+
+/// Terminal equations use the final fold coordinate and the table
+/// challenges retained by each branch.
+pub(crate) fn terminals(
+    z: Cell,
+    rotation: &[usize; 18],
+    switching: &[usize; 25],
+    br: &[(Cell, Cell)],
+    ks: &[(Cell, Cell)],
+    left: &[LayerProof],
+    right: &[LayerProof],
+) -> Option<SparseColumn> {
+    if br.len() != 3 || ks.len() != 5 || left.len() != 20 || right.len() != 10 {
+        return None;
+    }
+    let (mut out, p, q) = alias_columns(z, rotation, switching);
+    terminal_slots(&mut out, (true, 18, 14578), br, left[19].mu, z, p);
+    terminal_slots(&mut out, (false, 13, 26363), ks, right[9].mu, z, q);
+    Some(out)
+}

@@ -279,6 +279,21 @@ impl<'a> GateProof<'a> {
         )
     }
 
+    /// Alias, numerator and denominator terms for the two final GKR layers.
+    pub fn terminal_column(&self) -> Option<fold::SparseColumn> {
+        let job = self.installed.recorded();
+        let pair = job.prepared().comparisons();
+        fold::ledger::terminals(
+            self.lin,
+            &job.rotation_sources().0,
+            &job.switching_sources().0,
+            &pair.rotation.registered.pairs,
+            &pair.switching.registered.pairs,
+            &pair.rotation.layers,
+            &pair.switching.layers,
+        )
+    }
+
     /// Contribution of all public PBS rows to the first auxiliary block.
     pub fn pbs_coefficient(&self) -> Option<Cell> {
         fold::ledger::pbs(self.lin, &self.installed.ledger_angles())

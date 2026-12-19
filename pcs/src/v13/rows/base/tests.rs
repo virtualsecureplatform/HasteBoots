@@ -514,6 +514,7 @@ fn prepared_from_one_job() {
     assert!((100..=225).contains(&trials));
     check_gate_rounds(&proof);
     check_aux_gkr(&proof);
+    check_terminal(&proof);
     assert_eq!(proof.multiplicity_column().unwrap().len(), 1921);
     {
         use algebra::{AbstractExtensionField, GoldilocksExtension4 as K};
@@ -743,6 +744,128 @@ fn multiplicity_shifts() {
     }
     assert!(run([7; 4], usize::MAX, 0).is_none());
     assert!(run([7; 4], 0, 101).is_none());
+}
+
+// Recover the coefficients by evaluating each lane of the registered
+// terminal equations. Change only the source identities to exercise
+// both the empty and the longest possible alias prefix.
+fn check_terminal(proof: &crate::v13::gate::GateProof<'_>) {
+    use algebra::{AbstractExtensionField, GoldilocksExtension4 as K};
+    let field = |w: &[u64; 4]| K::from_base_fn(|i| F::new(w[i]));
+    let zero = field(&[0; 4]);
+    let one = field(&[1, 0, 0, 0]);
+    let pair = proof.installed().recorded().prepared().comparisons();
+    let br = &pair.rotation;
+    let ks = &pair.switching;
+    let run = |z, l: &[usize; 18], r: &[usize; 25], draws: &[_], layers: &[_]| {
+        fold::ledger::terminals(z, l, r, draws, &ks.registered.pairs, &br.layers, layers)
+    };
+    for (raw, period) in [
+        ([0; 4], 3),
+        ([1, 0, 0, 0], 1),
+        ([33, 14, 7, 4], 1),
+        ([12, 6, 0, 14], 5),
+        (proof.linear(), 25),
+    ] {
+        let z = field(&raw);
+        let roots = |i: usize| [(i % period) as u8; 64];
+        let (l, lc) = kernel::root_layout(&std::array::from_fn(roots));
+        let (r, rc) = kernel::root_layout(&std::array::from_fn(roots));
+        let out = run(raw, &l, &r, &br.registered.pairs, &ks.layers).unwrap();
+        assert_eq!(out.len(), 780 + 2 * (lc + rc));
+        if period == 25 {
+            assert_eq!(out, proof.terminal_column().unwrap());
+        }
+        let mut want = vec![zero; 32264];
+        for (side, start, width, depth, base, keys, tags) in [
+            (
+                br,
+                0,
+                18,
+                20,
+                15082,
+                18,
+                &[0, 0, 0, 0, 1, 1, 1, 1, 2, 0, 0, 0, 0, 1, 1, 1, 1, 2][..],
+            ),
+            (
+                ks,
+                1 << 18,
+                13,
+                10,
+                26727,
+                25,
+                &[0, 1, 1, 1, 1, 1, 2, 3, 3, 3, 3, 3, 4][..],
+            ),
+        ] {
+            let mut p = (0..start + 3 * width + 2 * depth + 1).fold(one, |x, _| x * z);
+            for i in 0..keys {
+                let first = (0..=i).find(|&j| roots(i) == roots(j)).unwrap();
+                if first != i {
+                    for k in 0..4 {
+                        want[base + 4 * i + k] -= p;
+                        want[base + 4 * first + k] += p;
+                        p *= z;
+                    }
+                }
+            }
+            let mu = field(&side.layers[depth - 1].mu);
+            let mut pad = |off: usize, w: K| {
+                for j in 0..4 {
+                    let mut unit = [0; 4];
+                    unit[j] = 1;
+                    want[off + j] += w * field(&unit);
+                }
+            };
+            for (i, &g) in tags.iter().enumerate() {
+                let prev = base - 28 * (width - i);
+                for bit in 0..2 {
+                    pad(prev + 8 * bit, -p * (one - mu));
+                    pad(prev + 8 * bit + 4, -p * mu);
+                    if bit == 0 {
+                        p *= z;
+                    }
+                }
+                let y = field(&side.registered.pairs[g].0);
+                let mut source = |pos: usize, scale| pad(base + 4 * pos, p * scale);
+                if depth == 20 {
+                    let shift = 8 * (i / 9);
+                    match i % 9 {
+                        j @ 0..=3 => {
+                            source(shift + j, one);
+                            source(16 + i / 9, y);
+                        }
+                        j @ 4..=7 => source(shift + j, one),
+                        _ => {
+                            for j in 4..8 {
+                                source(shift + j, -one);
+                            }
+                            source(16 + i / 9, one);
+                        }
+                    }
+                } else {
+                    source(i, one);
+                    match i {
+                        0 => source(13, y),
+                        12 => source(24, y),
+                        _ => {
+                            source(12 + i, y);
+                            source(13 + i, y * y);
+                        }
+                    }
+                }
+                p *= z;
+            }
+        }
+        let mut got = vec![zero; 32264];
+        for (i, w) in out {
+            got[i] += field(&w);
+        }
+        for (i, (v, w)) in got.iter().zip(&want).enumerate() {
+            assert_eq!(v, w, "terminal coefficient {i} with period {period}");
+        }
+        assert!(run(raw, &l, &r, &br.registered.pairs[..2], &ks.layers).is_none());
+        assert!(run(raw, &l, &r, &br.registered.pairs, &ks.layers[..9]).is_none());
+    }
 }
 
 #[test]
