@@ -665,6 +665,53 @@ fn prepared_from_one_job() {
     )
     .unwrap();
     assert_eq!(checked, expected_constants);
+    {
+        // This pass isolates both public columns and the two factor
+        // constants. Test the independent indexed ledger separately.
+        use fold::ledger::{PublicSide, public_columns};
+        let job = proof.installed().recorded();
+        let pair = job.prepared().comparisons();
+        let l = &pair.rotation;
+        let r = &pair.switching;
+        let left = PublicSide {
+            first: l.first,
+            zk: l.zk,
+            delta: l.registered.batch().delta,
+            layers: &l.layers,
+            pairs: &l.registered.pairs,
+            sources: job.rotation_sources(),
+            draws: &job.stages().rotation.1[..188],
+        };
+        let right = PublicSide {
+            first: r.first,
+            zk: r.zk,
+            delta: r.registered.batch().delta,
+            layers: &r.layers,
+            pairs: &r.registered.pairs,
+            sources: job.switching_sources(),
+            draws: &job.stages().switching.1[..27],
+        };
+        let (br, ks) = proof.lookup_weights();
+        let (mut ua, mut ug) = (big(), big());
+        let c = public_columns(
+            proof.linear(),
+            &proof.challenges().2,
+            proof.root(),
+            proof.installed().gates(),
+            &[],
+            &proof.installed().ledger_angles(),
+            &left,
+            &right,
+            br,
+            ks,
+            &mut ua,
+            &mut ug,
+        )
+        .unwrap();
+        assert_eq!(c, [[0; 4], checked[1], checked[2]]);
+        assert_eq!(&ua[..], &ca[..]);
+        assert_eq!(&ug[..], &cg[..]);
+    }
     let draws = [proof.linear(), proof.root()];
     let opened = proof
         .open(crate::v13::gate::Matrix {

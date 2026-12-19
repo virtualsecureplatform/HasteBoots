@@ -138,6 +138,30 @@ impl kernel::WhirMatrix for Arithmetic {
     }
 }
 
+impl kernel::WhirColumns for fold::ledger::PublicCircuit<'_> {
+    fn columns(
+        &self,
+        x: &kernel::WhirBatch,
+        aux: &mut [Cell; 32768],
+        gate: &mut [Cell; 32768],
+    ) -> Option<[Cell; 3]> {
+        fold::ledger::public_columns(
+            x.lin,
+            &x.z,
+            x.fold,
+            self.gates,
+            self.constants,
+            &self.angles,
+            &self.left,
+            &self.right,
+            self.br,
+            self.ks,
+            aux,
+            gate,
+        )
+    }
+}
+
 impl kernel::ChallengeOracle for Shake256 {
     fn bytes<const N: usize>(&self, input: &[u8]) -> [u8; N] {
         let mut state = self.clone();

@@ -16168,6 +16168,22 @@ constants of the decoded circuit, independent of the linear
 challenge. Submitted equation constants would require a separate
 proof of their binding to that circuit.
 
+#### Registered circuit reconstruction
+
+`public_columns` reconstructs both long columns from the
+rotation and switching comparison stages, source indices,
+short multiplicity columns, ciphertext angles and gate list.
+The verifier reads 188 and 27 challenge vectors from the
+respective stage prefixes. No opening column comes from the
+proof body. `reconstructedColumns` discharges the builder
+contract from `RegisteredCircuit`, including its indexed
+equation constants.
+
+The full-size comparison checks all 65,536 output cells and
+both factor constants against the prover-side calculation.
+That comparison isolates the indexed constant with an empty
+source. The sparse constant test covers nonempty sources.
+
 #### Witness-derived comparison branches
 
 Use `gate::Comparisons::prove` for the registered pair. Supply the slot,

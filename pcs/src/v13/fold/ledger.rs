@@ -760,3 +760,94 @@ pub(crate) fn public_constant(z: Cell, terms: &[(usize, Cell)]) -> Option<Cell> 
     }
     Some(acc)
 }
+
+// Read-only projections of the two replayed comparison branches.
+// Draws stop at the registered mask prefix, before the later receipts.
+pub(crate) struct PublicSide<'a, const N: usize> {
+    pub first: Cell,
+    pub zk: Cell,
+    pub delta: Cell,
+    pub layers: &'a [LayerProof],
+    pub pairs: &'a [(Cell, Cell)],
+    pub sources: &'a ([usize; N], usize),
+    pub draws: &'a [Vec<u64>],
+}
+
+pub(crate) fn public_aux(
+    lin: Cell,
+    angles: &[usize; 728],
+    l: &PublicSide<'_, 18>,
+    r: &PublicSide<'_, 25>,
+    br: &[Cell; 1534],
+    ks: &[Cell; 255],
+) -> Option<SparseColumn> {
+    let Some(aux) = aux_comparisons(lin, l.first, l.zk, l.layers, r.first, r.zk, r.layers) else {
+        return None;
+    };
+    let Some(w) = pbs(lin, angles) else {
+        return None;
+    };
+    let Some(m) = multiplicities(lin, br, ks, l.delta, r.delta, l.sources.1, r.sources.1) else {
+        return None;
+    };
+    let Some(t) = terminals(
+        lin,
+        &l.sources.0,
+        &r.sources.0,
+        l.pairs,
+        r.pairs,
+        l.layers,
+        r.layers,
+    ) else {
+        return None;
+    };
+    let Some(g) = stage_masks(lin, l.draws, r.draws) else {
+        return None;
+    };
+    let Some(q) = lifts(lin, l.sources, r.sources, l.layers) else {
+        return None;
+    };
+    Some(complete(aux, w, &m, &t, &g, &q))
+}
+
+/// Recompute the two public columns and all three constants.
+/// Inputs come from the registered decoder and replay, never an
+/// unchecked proof field.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn public_columns(
+    lin: Cell,
+    z: &[Cell; 11],
+    root: Cell,
+    gates: &[super::Gate],
+    constants: &[(usize, Cell)],
+    angles: &[usize; 728],
+    l: &PublicSide<'_, 18>,
+    r: &PublicSide<'_, 25>,
+    br: &[Cell; 1534],
+    ks: &[Cell; 255],
+    aux: &mut [Cell; 32768],
+    gate: &mut [Cell; 32768],
+) -> Option<[Cell; 3]> {
+    let Some(c) = public_constant(lin, constants) else {
+        return None;
+    };
+    let Some(a) = public_aux(lin, angles, l, r, br, ks) else {
+        return None;
+    };
+    let Some(g) = column(lin, l.first, l.layers, r.first, r.layers) else {
+        return None;
+    };
+    super::response_columns(gates, z, root, c, a, g, aux, gate)
+}
+
+/// Typed output of the registered circuit decoder, borrowed only for
+/// this response. The constants are indexed before lin is sampled.
+pub(crate) struct PublicCircuit<'a> {
+    pub gates: &'a [super::Gate],
+    pub constants: &'a [(usize, Cell)],
+    pub angles: [usize; 728],
+    pub left: PublicSide<'a, 18>,
+    pub right: PublicSide<'a, 25>,
+    pub br: &'a [Cell; 1534],
+    pub ks: &'a [Cell; 255],
+}
