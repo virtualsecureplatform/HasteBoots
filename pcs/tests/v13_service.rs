@@ -1651,3 +1651,28 @@ fn lookup_table_matches_forward_power_sums() {
     assert!(!lookup_weights(&lookup_terms(&[bad], unit), &mut out));
     assert_eq!(out, [z]);
 }
+
+#[test]
+fn lookup_shift_selection_stops_at_first_usable_draw() {
+    use pcs::v13::fold::{LookupGroup, lookup_terms};
+    let p = 0xffff_ffff_0000_0001_u64;
+    let word = |x| [x, 0, 0, 0];
+    let rows = [vec![p - 1], vec![], vec![0, p - 1]];
+    let y = word(2);
+    let draws = [[p; 4], word(1), word(2), word(p + 3), word(5)];
+    for n in 0..4 {
+        assert!(LookupGroup::select(7, &rows, y, &draws[..n]).is_none());
+    }
+    for n in 4..=5 {
+        let (used, shift, group) = LookupGroup::select(7, &rows, y, &draws[..n]).unwrap();
+        assert_eq!((used, shift), (4, word(3)));
+        let terms = lookup_terms(&[group], word(1));
+        assert_eq!(
+            terms.iter().map(|t| t.denominator).collect::<Vec<_>>(),
+            [word(2), word(3), word(1)]
+        );
+    }
+    let (used, shift, _) = LookupGroup::select(0, &[], y, &draws).unwrap();
+    assert_eq!((used, shift), (2, word(1)));
+    assert!(LookupGroup::select(usize::MAX, &rows, y, &draws).is_none());
+}

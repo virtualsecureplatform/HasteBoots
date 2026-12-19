@@ -14514,27 +14514,46 @@ weights are selected. The theorem takes arbitrary weight vectors.
 Build `gate::LookupColumns` from two `gate::LookupBatch` values with
 scratch for 1,534 rotation and 255 switching quartic cells. Each batch
 supplies the lookup challenge and ordered groups. Construct each group
-with `fold::LookupGroup::from_table` from its start, ordered rows, row
-challenge y and selected shift z. The constructor rejects a start plus
-row count that overflows usize. The lower-level `new` constructor takes
-precomputed denominators.
+with `fold::LookupGroup::select` from its start, ordered rows, row
+challenge y and a bounded slice of candidate shifts. It returns the
+number of consumed draws, the canonical shift and the computed group.
+Advance the draw cursor by that count. If no candidate works, abort.
+A start plus row count that overflows usize also fails. The lower-level
+`from_table` and `new` constructors take a supplied shift or precomputed
+denominators respectively.
 
 For a row of width w, reverse Horner evaluation starts at zero and
 performs w multiply-adds, then adds z with a final multiply-add by one.
 This gives z + sum(row[i] × y^i), including z for an empty row. The
 entire table uses C + R calls to `gate_product` for C entries across R
 rows and stores R quartic denominators. There are no oracle calls during
-this computation. A zero denominator causes the later batch to fail.
+this computation. The selector uses one additional quartic multiply-add
+per draw to canonicalize the shift. It skips compression for a zero shift.
+For every nonzero shift, it computes the whole table and scans the
+denominators through the first zero or the end. The first successful
+table is reused for expansion. The lower-level batch inversion still
+checks for a zero product.
 
 `lookupDenominatorExact` connects the reverse loop to the forward
 `WhirLookupWeights.row` specification. `lookupTableExact` counts both
-loops and checks construction and overflow. `tablesBuiltExact` gives
-the per-group executions in registration order. `tableGroupsExact`
-uses the first acceptable shift in the supplied draw list to prove
-the denominators are nonzero. It also establishes the input relation
-for the expansion below. These results assume the draws and their
-selection, the table contents and the group ordering. They do not
-establish that the transcript generated those inputs.
+loops and checks construction and overflow. `shiftScanExact` counts the
+denominators read for a candidate. `lookupSelectExact` verifies
+the first acceptable shift against `WhirLookupWeights.accepts`,
+including the consumed prefix length and exhaustion. `tablesBuiltExact`
+gives the per-group executions in registration order. `tableGroupsExact`
+establishes that the resulting denominators are nonzero and match the
+inputs for expansion. The successful stage requires an acceptable draw
+in each supplied slice.
+
+For a successful `WhirLookupRetry.retry`, `retryReadsExact` reconstructs
+the consumed list of shifts, including the rejected ones, from scalar
+reads with the same world, successive transcript prefixes and exact
+observation log. `retrySelectExact` proves that the canonical encoding of
+those reads makes the extracted selector return the registered shift
+and table while consuming the entire reconstructed slice. The Rust
+caller still supplies the slices, table contents and group ordering.
+Producing these slices online from the native transcript, including
+scalar sampling failure, remains outside this correspondence.
 
 `fold::lookup_terms` expands the groups in order, advancing the challenge
 power once per group even for an empty table. Row i uses position start + i.
@@ -14951,7 +14970,7 @@ checks the Rust forwarding calls at the source boundary. The proofs
 assume successful allocation, matching profile constants and the shared
 oracle contracts. The caller supplies the registered circuit with unweighted
 equations, completed auxiliary and multiplicity rows, parent prefix,
-finish fields, registered tables, selected shifts and lookup challenges.
+finish fields, registered tables, candidate shift slices and lookup challenges.
 Their construction, the concrete SHAKE adapter and the remaining WHIR
 opening phases are outside these theorems.
 

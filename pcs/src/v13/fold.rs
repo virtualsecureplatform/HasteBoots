@@ -1130,3 +1130,50 @@ impl LookupGroup {
         Self::new(start, denominators)
     }
 }
+
+fn lookup_valid(denominators: &[Cell]) -> bool {
+    let mut i = 0;
+    while i < denominators.len() {
+        let d = denominators[i];
+        if (d[0] | d[1] | d[2] | d[3]) == 0 {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+fn lookup_try(start: usize, rows: &[Vec<u64>], y: Cell, draw: Cell) -> Option<(Cell, LookupGroup)> {
+    let z = super::veil::gate_product([1, 0, 0, 0], draw, [0; 4]);
+    if (z[0] | z[1] | z[2] | z[3]) == 0 {
+        return None;
+    }
+    let Some(group) = LookupGroup::from_table(start, rows, y, z) else {
+        return None;
+    };
+    if !lookup_valid(&group.denominators) {
+        return None;
+    }
+    Some((z, group))
+}
+
+impl LookupGroup {
+    /// Try shifts in order. Return the consumed prefix length, canonical
+    /// shift and its table, or None if the draw budget is exhausted.
+    pub fn select(
+        start: usize,
+        rows: &[Vec<u64>],
+        y: Cell,
+        draws: &[Cell],
+    ) -> Option<(usize, Cell, Self)> {
+        let mut i = 0;
+        while i < draws.len() {
+            let candidate = lookup_try(start, rows, y, draws[i]);
+            i += 1;
+            if let Some((z, group)) = candidate {
+                return Some((i, z, group));
+            }
+        }
+        None
+    }
+}

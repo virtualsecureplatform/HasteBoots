@@ -454,12 +454,19 @@ mod tests {
         switching[254] = 31;
         let mut br = [[0; 4]; 1534];
         let mut ks = [[0; 4]; 255];
+        let draws = [[0; 4], unit, unit];
+        let (used, shift, rotation_group) =
+            fold::LookupGroup::select(1533, &[vec![0, 0]], unit, &draws).unwrap();
+        assert_eq!((used, shift), (2, unit));
+        let (more, shift, switching_group) =
+            fold::LookupGroup::select(254, &[vec![]], unit, &draws[used..]).unwrap();
+        assert_eq!((used + more, shift), (draws.len(), unit));
         let rotation_batch = LookupBatch {
-            groups: &[fold::LookupGroup::from_table(1533, &[vec![0, 0]], unit, unit).unwrap()],
+            groups: &[rotation_group],
             delta: [1, 2, 3, 4],
         };
         let switching_batch = LookupBatch {
-            groups: &[fold::LookupGroup::from_table(254, &[vec![]], unit, unit).unwrap()],
+            groups: &[switching_group],
             delta: [7, 5, 6, 2],
         };
         assert!(LookupColumns::build(rotation_batch, rotation_batch, &mut br, &mut ks).is_none());
