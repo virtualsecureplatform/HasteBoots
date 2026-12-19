@@ -715,6 +715,49 @@ fn prepared_from_one_job() {
     let root = folded.commit();
     assert_eq!(root.folded().transcript(), child);
     check_extension(root.tree(), &domain, 1, &coeff);
+    let digest = root.tree().root();
+    let label = b"WHIR round root v1";
+    child.push(1);
+    child.extend((label.len() as u64).to_le_bytes());
+    child.extend(label);
+    child.extend(65u64.to_le_bytes());
+    child.push(1);
+    child.extend(digest);
+    let evaluated = root.evaluate().unwrap();
+    assert_eq!(evaluated.tree().root(), digest);
+    child = draw(child, b"WHIR ood point v1", evaluated.point(), &mut trials);
+    let (c, w) = evaluated.folded();
+    assert_eq!((c.as_ptr(), w.as_ptr()), (coeff_ptr, weight_ptr));
+    assert_eq!(c.iter().map(ext).collect::<Vec<_>>(), coeff);
+    assert_eq!(w.iter().map(ext).collect::<Vec<_>>(), weights);
+    // Direct Boolean basis dot product, independent of the folding order.
+    let one = ext(&[1, 0, 0, 0]);
+    let mut point = ext(&evaluated.point());
+    let mut basis = vec![one];
+    for _ in 0..13 {
+        let len = basis.len();
+        for i in 0..len {
+            let t = basis[i] * point;
+            basis.push(t);
+            basis[i] -= t;
+        }
+        point *= point;
+    }
+    let want = coeff
+        .iter()
+        .zip(&basis)
+        .fold(ext(&[0; 4]), |acc, (&x, &v)| acc + x * v);
+    assert_eq!(ext(&evaluated.value()), want);
+    frame(
+        &mut child,
+        b"WHIR ood eval v1",
+        Some(1),
+        &[evaluated.value()],
+    );
+    assert_eq!(child.len(), 46123);
+    assert_eq!(child, evaluated.transcript());
+    assert_eq!(trials, evaluated.trials());
+    assert!((120..=270).contains(&trials));
 }
 
 fn check_extension<const W: usize, const H: usize>(

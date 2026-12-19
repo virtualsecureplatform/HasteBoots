@@ -2968,3 +2968,27 @@ pub fn extension_word(value: &[u64; 4]) -> [[u8; 8]; 5] {
         value[3].to_le_bytes(),
     ]
 }
+
+/// Use the same one-based destination round as the extension header.
+pub fn whir_point<S, D: LiveXof<S>>(
+    domain: &D,
+    mut post: Vec<u8>,
+    descriptor: &[u8; 1158],
+    fuel: usize,
+    destination: u8,
+    root: &[u8; 64],
+) -> Option<(Vec<u8>, [u64; 4], usize)> {
+    if destination == 0 || destination > 3 {
+        return None;
+    }
+    let data = emit_block(emit_block(Vec::new(), &[destination]), root);
+    post.extend_from_slice(&stage_frame(b"WHIR round root v1", &data));
+    live_scalar(domain, post, descriptor, b"WHIR ood point v1", fuel)
+}
+
+/// Bind the scalar evaluation before starting the query proof of work.
+pub fn whir_evaluation(mut post: Vec<u8>, destination: u8, value: &[u64; 4]) -> Vec<u8> {
+    let data = value.write_stage(emit_block(Vec::new(), &[destination]));
+    post.extend_from_slice(&stage_frame(b"WHIR ood eval v1", &data));
+    post
+}

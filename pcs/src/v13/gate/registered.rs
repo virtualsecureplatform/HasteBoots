@@ -826,3 +826,76 @@ impl<'a, 'm> FirstRoot<'a, 'm> {
         &self.folded
     }
 }
+
+struct Point {
+    z: Cell,
+    value: Cell,
+}
+
+impl SumCursor<'_, '_> {
+    fn evaluate(&mut self, destination: u8, root: &[u8; 64]) -> Option<Point> {
+        let batch = &mut self.proof.batch;
+        let (slot, salt) = batch.installed.recorded().prepared().registration();
+        let domain = Domain::Online(slot, salt).shake();
+        let stage = &mut batch.stage;
+        stage.post.try_reserve(1497).ok()?;
+        let (post, z, used) = kernel::whir_point(
+            &domain,
+            std::mem::take(&mut stage.post),
+            include_bytes!("../scalar.bin"),
+            9,
+            destination,
+            root,
+        )?;
+        let value = fold::opening::ood(batch.matrix.gate_out, self.size, z)?;
+        stage.post = kernel::whir_evaluation(post, destination, &value);
+        stage.trials = stage.trials.checked_add(used)?;
+        Some(Point { z, value })
+    }
+}
+
+/// First out-of-domain point and its evaluation, before nonce selection.
+pub struct FirstEvaluation<'a, 'm> {
+    root: FirstRoot<'a, 'm>,
+    point: Point,
+}
+
+impl<'a, 'm> FirstRoot<'a, 'm> {
+    /// Draw the first out-of-domain point and bind its evaluation.
+    pub fn evaluate(mut self) -> Option<FirstEvaluation<'a, 'm>> {
+        let point = self.folded.state.evaluate(1, &self.tree.root())?;
+        Some(FirstEvaluation { root: self, point })
+    }
+}
+
+impl<'a, 'm> FirstEvaluation<'a, 'm> {
+    /// Private codeword retained for the next stage.
+    pub fn tree(&self) -> &ExtensionTree<8, 13> {
+        &self.root.tree
+    }
+
+    /// The active polynomial and weights remain available for the shift.
+    pub fn folded(&self) -> (&[Cell], &[Cell]) {
+        self.root.folded.folded()
+    }
+
+    /// Transcript including the evaluation.
+    pub fn transcript(&self) -> &[u8] {
+        self.root.folded.transcript()
+    }
+
+    /// Fork scalar trials through the first evaluation point.
+    pub fn trials(&self) -> usize {
+        self.root.folded.trials()
+    }
+
+    /// Challenge used to evaluate the folded polynomial.
+    pub fn point(&self) -> Cell {
+        self.point.z
+    }
+
+    /// Claimed value absorbed before query selection.
+    pub fn value(&self) -> Cell {
+        self.point.value
+    }
+}

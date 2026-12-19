@@ -15539,6 +15539,27 @@ include the domain, padding and output. Through the first tree,
 the successful prefix uses 411399 + T commands and 26252608 + 8T
 output bytes with the same trial count T as at the end of the fold.
 
+#### Evaluate the first folded row
+
+`FirstRoot::evaluate` absorbs the first WHE1 root before drawing
+the out-of-domain point. `registeredPoint` checks the resulting
+draw, evaluation, state and transcript from the successful fold
+and commitment receipts. The evaluation uses the Boolean basis
+at successive squares of the point. `OodSteps` covers the 8191
+line interpolations and 12 challenge squarings. The active 8192
+coefficients stay intact. All temporary writes use the inactive
+region starting at offset 8192. The test checks the value by an
+independent basis dot product and checks the two buffer addresses.
+
+`PointPath` also handles scalar retry exhaustion. On success
+the prefix through the evaluation has 46123 transcript bytes.
+With T total scalar trials it uses 411402 + T commands,
+26252672 + 8T output bytes, at most 153362182 + 8T input
+bytes and at most 1543120 padded rate blocks. The trial count
+in the current fork lies between 120 and 270. The inclusive
+bounds, covering exhaustion, are 416766 commands and 26295584
+output bytes.
+
 #### Witness-derived comparison branches
 
 Use `gate::Comparisons::prove` for the registered pair. Supply the slot,

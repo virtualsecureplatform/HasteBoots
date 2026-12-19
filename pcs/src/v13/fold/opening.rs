@@ -171,3 +171,35 @@ pub(crate) fn bind(row: &mut [Cell; 32768], half: usize, alpha: Cell) -> bool {
 pub(crate) fn evaluate(poly: &[Cell; 3], alpha: Cell) -> Cell {
     gate_product(alpha, gate_product(alpha, poly[2], poly[1]), poly[0])
 }
+
+// Reserve the inactive part of the matrix for the OOD folds. The active
+// coefficients remain live for the shift and the following sumchecks.
+fn ood_layer(row: &mut [Cell; 32768], src: usize, half: usize, point: Cell) {
+    let mut i = 0;
+    while i < half {
+        let j = src + 2 * i;
+        row[8192 + i] = super::gate_line(row[j], row[j + 1], point);
+        i += 1;
+    }
+}
+
+// Evaluate the multilinear row at (z, z^2, z^4, ...).
+pub(crate) fn ood(row: &mut [Cell; 32768], mut size: usize, mut point: Cell) -> Option<Cell> {
+    if size > 8192 {
+        return None;
+    }
+    let mut src = 0;
+    while size > 1 {
+        if size % 2 != 0 {
+            return None;
+        }
+        size /= 2;
+        ood_layer(row, src, size, point);
+        if size == 1 {
+            return Some(row[8192]);
+        }
+        src = 8192;
+        point = gate_product(point, point, [0; 4]);
+    }
+    None
+}
