@@ -410,42 +410,154 @@ fn prepared_from_one_job() {
         kernel::{Collector, PhaseMachine, PhaseQuery, ReplayStep},
         replay,
     };
-    let tag = b"AuxZkBatch gamma_lin v1";
-    let mut requests = replay::scalar_request(child.clone(), tag, 9).unwrap();
-    let mut reader = replay::scalar_replay(child, tag.to_vec(), 9).unwrap();
-    let mut trials = 0;
-    while let Some((pending, q)) = requests.next() {
-        let bytes = match q {
-            PhaseQuery::Start(_) => Vec::new(),
-            PhaseQuery::Read(msg, offset, n) => {
-                if n == 8 {
-                    trials += 1;
+    let draw = |child: Vec<u8>, tag: &[u8], expected: [u64; 4], trials: &mut usize| {
+        let mut requests = replay::scalar_request(child.clone(), tag, 9).unwrap();
+        let mut reader = replay::scalar_replay(child, tag.to_vec(), 9).unwrap();
+        while let Some((pending, q)) = requests.next() {
+            let bytes = match q {
+                PhaseQuery::Start(_) => Vec::new(),
+                PhaseQuery::Read(msg, offset, n) => {
+                    if n == 8 {
+                        *trials += 1;
+                    }
+                    let mut state = Shake256::default();
+                    state.update(&domain);
+                    state.update(&msg);
+                    let mut bytes = vec![0; offset + n];
+                    state.finalize_xof().read(&mut bytes);
+                    bytes.split_off(offset)
                 }
-                let mut state = Shake256::default();
-                state.update(&domain);
-                state.update(&msg);
-                let mut bytes = vec![0; offset + n];
-                state.finalize_xof().read(&mut bytes);
-                bytes.split_off(offset)
-            }
-            PhaseQuery::Hash(_) => panic!("unexpected hash"),
+                PhaseQuery::Hash(_) => panic!("unexpected hash"),
+            };
+            let ReplayStep::Need(next, n) = reader.step() else {
+                panic!("early end")
+            };
+            assert_eq!(n, bytes.len());
+            requests = pending.resume(&bytes);
+            reader = next.resume(bytes);
+        }
+        let ReplayStep::Done(Some(value)) = reader.step() else {
+            panic!("missing scalar")
         };
-        let ReplayStep::Need(next, n) = reader.step() else {
-            panic!("early end")
-        };
-        assert_eq!(n, bytes.len());
-        requests = pending.resume(&bytes);
-        reader = next.resume(bytes);
-    }
-    let ReplayStep::Done(Some(value)) = reader.step() else {
-        panic!("missing scalar")
+        assert_eq!(value.words, expected);
+        value.input
     };
+    let mut trials = 0;
+    child = draw(
+        child,
+        b"AuxZkBatch gamma_lin v1",
+        gate.linear(),
+        &mut trials,
+    );
     assert_eq!(gate.trials(), trials);
     assert!((4..=9).contains(&trials));
-    assert_eq!(value.words, gate.linear());
-    assert_eq!(gate.transcript().len(), 3183);
-    assert_eq!(gate.transcript(), value.input);
+    assert_eq!(child.len(), 3183);
+    assert_eq!(gate.transcript(), child);
     check_gate_ledger(&gate);
+
+    let mut table: Box<fold::GateTable> = vec![[[u64::MAX; 4]; 4]; 2048]
+        .into_boxed_slice()
+        .try_into()
+        .unwrap();
+    let y = gate.y();
+    let proof = gate.prove(&mut table).unwrap();
+    let body = proof.proof();
+    let (r, rho, z) = proof.challenges();
+    assert_eq!(body.y, y);
+    let frame = |input: &mut Vec<u8>, tag: &[u8], j: Option<u8>, values: &[[u64; 4]]| {
+        input.push(1);
+        input.extend((tag.len() as u64).to_le_bytes());
+        input.extend(tag);
+        input.extend(((33 * values.len() + j.is_some() as usize) as u64).to_le_bytes());
+        input.extend(j);
+        for v in values {
+            input.push(4);
+            for c in v {
+                input.extend(c.to_le_bytes());
+            }
+        }
+    };
+    frame(&mut child, b"AuxZkBatch y_lin_gate v1", None, &[body.y]);
+    for &point in r {
+        child = draw(child, b"AuxZkBatch gate zerocheck r", point, &mut trials);
+    }
+    child = draw(child, b"AuxZkBatch gate zerocheck rho", *rho, &mut trials);
+    assert_ne!(*rho, [0; 4]);
+    for (j, poly) in body.polys.iter().enumerate() {
+        frame(
+            &mut child,
+            b"AuxZkBatch gate sc poly v1",
+            Some(j as u8),
+            poly,
+        );
+        child = draw(child, b"AuxZkBatch gate sc z", z[j], &mut trials);
+    }
+    frame(&mut child, b"AuxZkBatch gate terminal v1", None, &body.sent);
+    assert_eq!(child.len(), 36269);
+    child = draw(
+        child,
+        b"AuxZkBatch root fold gamma v1",
+        proof.root(),
+        &mut trials,
+    );
+    assert_eq!(child.len(), 37623);
+    assert_eq!(proof.transcript(), child);
+    assert_eq!(proof.trials(), trials);
+    assert!((100..=225).contains(&trials));
+    check_gate_rounds(&proof);
+}
+
+fn check_gate_rounds(proof: &crate::v13::gate::GateProof<'_>) {
+    use algebra::{AbstractExtensionField, GoldilocksExtension4 as K};
+    let ext = |words: &[u64]| K::from_base_fn(|i| F::new(words[i]));
+    let zero = ext(&[0; 4]);
+    let one = ext(&[1, 0, 0, 0]);
+    let [aux, _, _, row] = proof.installed().rows();
+    let (r, rho, z) = proof.challenges();
+    let rho = ext(rho);
+    let blind = |i| ext(&aux[28000 + 4 * i..]);
+    let mut total = blind(0);
+    for i in 0..34 {
+        total += blind(i);
+    }
+    let mut claim = total * rho * ext(&[1024, 0, 0, 0]);
+    let mut mask = blind(0);
+    let mut eq = one;
+    for (i, poly) in proof.proof().polys.iter().enumerate() {
+        let [a, b, c, d] = poly.map(|v| ext(&v));
+        assert_eq!(claim, a + (a + b + c + d));
+        let x = ext(&z[i]);
+        claim = ((d * x + c) * x + b) * x + a;
+        mask += x * (blind(1 + 3 * i) + x * (blind(2 + 3 * i) + x * blind(3 + 3 * i)));
+        let u = ext(&r[i]);
+        eq *= u * x + (one - u) * (one - x);
+    }
+    let affine = |e: &GateExpr| {
+        e.terms.iter().fold(ext(&e.constant), |acc, (i, c)| {
+            acc + ext(c) * ext(&[aux[*i], 0, 0, 0])
+        })
+    };
+    let mut expected = [zero; 4];
+    for (i, words) in proof.terminal_weights().iter().enumerate() {
+        let mut weight = one;
+        for (j, v) in z.iter().enumerate() {
+            weight *= if i & (1 << j) == 0 {
+                one - ext(v)
+            } else {
+                ext(v)
+            };
+        }
+        assert_eq!(ext(words), weight);
+        if let Some(g) = proof.installed().gates().get(i) {
+            expected[0] += weight * affine(&g.a);
+            expected[1] += weight * affine(&g.b);
+            expected[3] += weight * ext(&aux[g.offset..]);
+        }
+        expected[2] += weight * ext(&row[4 * i..]);
+    }
+    assert_eq!(proof.proof().sent.map(|v| ext(&v)), expected);
+    let [a, b, c, d] = expected;
+    assert_eq!(claim, eq * (a * b - (c - d)) + rho * mask);
 }
 
 fn check_gate_ledger(gate: &crate::v13::gate::GateStart<'_>) {

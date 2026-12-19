@@ -110,3 +110,197 @@ impl<'a> GateStart<'a> {
         &self.post
     }
 }
+
+/// Inputs shared by both gate APIs once the claim and row are fixed.
+pub(super) struct Rounds<'a> {
+    pub(super) aux: &'a fold::Auxiliary,
+    pub(super) gates: &'a [fold::Gate],
+    pub(super) row: &'a fold::Auxiliary,
+    pub(super) gm: usize,
+    pub(super) fuel: usize,
+    pub(super) pre: Vec<u8>,
+    pub(super) y: Cell,
+    pub(super) first: usize,
+}
+
+pub(super) struct Completed {
+    pub(super) proof: super::body::Gate,
+    pub(super) root: Cell,
+    pub(super) post: Vec<u8>,
+    pub(super) challenges: ([Cell; 11], Cell, [Cell; 11]),
+    pub(super) trials: usize,
+}
+
+impl Rounds<'_> {
+    pub(super) fn run(
+        self,
+        domain: &super::Shake256,
+        table: &mut fold::GateTable,
+        weights: &mut [Cell; 2048],
+    ) -> Option<Completed> {
+        let Self {
+            aux,
+            gates,
+            row,
+            gm,
+            fuel,
+            pre,
+            y,
+            first,
+        } = self;
+        let descriptor = include_bytes!("../scalar.bin");
+        let kernel::GateSeeds {
+            input,
+            point: r,
+            rho,
+            trials,
+        } = kernel::gate_seeds(domain, pre, descriptor, fuel, &y)?;
+        let claim = fold::gate_initial(aux, gm, rho)?;
+        fold::gate_weights(&r, weights);
+        if !fold::gate_start(aux, gates, weights, table) {
+            return None;
+        }
+        let mut engine = super::Engine {
+            aux,
+            gates,
+            row,
+            gm,
+            rho,
+            weights,
+            table,
+        };
+        let kernel::GateTrace {
+            post,
+            polys,
+            z,
+            sent,
+            trials,
+        } = kernel::gate_rounds(domain, descriptor, fuel, &mut engine, input, claim, trials)?;
+        let trials = first.checked_add(trials)?;
+        let (post, root, used) = kernel::gate_fold(domain, post, descriptor, fuel)?;
+        if post.len() != 1716 + SEGMENT_BYTES {
+            return None;
+        }
+        Some(Completed {
+            proof: super::body::Gate { y, polys, sent },
+            root,
+            post,
+            challenges: (r, rho, z),
+            trials: trials.checked_add(used)?,
+        })
+    }
+}
+
+/// Eleven masked rounds and the root folding receipt for one registered job.
+/// The terminal equality table and the short columns are reused by the openings.
+pub struct GateProof<'a> {
+    installed: Installed<'a>,
+    br: Box<[Cell; 1534]>,
+    ks: Box<[Cell; 255]>,
+    claims: [Cell; 2],
+    lin: Cell,
+    column: fold::SparseColumn,
+    weights: Box<[Cell; 2048]>,
+    completed: Completed,
+}
+
+impl<'a> GateStart<'a> {
+    /// Consume the linear draw. The caller may reuse the scratch table
+    /// for the next job. Its contents are private on success and failure.
+    pub fn prove(self, table: &mut fold::GateTable) -> Option<GateProof<'a>> {
+        let Self {
+            installed,
+            br,
+            ks,
+            claims,
+            post,
+            lin,
+            y,
+            column,
+            trials,
+        } = self;
+        let (slot, salt) = installed.recorded().prepared().registration();
+        let domain = Domain::Online(slot, salt).shake();
+        let [aux, _, _, row] = installed.rows();
+        let mut weights: Box<[Cell; 2048]> =
+            vec![[0; 4]; 2048].into_boxed_slice().try_into().ok()?;
+        let completed = Rounds {
+            aux,
+            gates: installed.gates(),
+            row,
+            gm: 28000,
+            fuel: 9,
+            pre: post,
+            y,
+            first: trials,
+        }
+        .run(&domain, table, &mut weights)?;
+        Some(GateProof {
+            installed,
+            br,
+            ks,
+            claims,
+            lin,
+            column,
+            weights,
+            completed,
+        })
+    }
+}
+
+impl<'a> GateProof<'a> {
+    /// The job retains both the initial replay header and the response trees.
+    pub fn installed(&self) -> &Installed<'a> {
+        &self.installed
+    }
+
+    /// Rotation and switching columns, in lookup order.
+    pub fn lookup_weights(&self) -> (&[Cell; 1534], &[Cell; 255]) {
+        (&self.br, &self.ks)
+    }
+
+    /// The two masked multiplicity claims.
+    pub fn claims(&self) -> [Cell; 2] {
+        self.claims
+    }
+
+    /// The equation batching coefficient.
+    pub fn linear(&self) -> Cell {
+        self.lin
+    }
+
+    /// Coefficients of the gate ledger before the blind.
+    pub fn gate_column(&self) -> &[(usize, Cell)] {
+        &self.column
+    }
+
+    /// Equality weights at the eleven sumcheck challenges.
+    pub fn terminal_weights(&self) -> &[Cell; 2048] {
+        &self.weights
+    }
+
+    /// Equality point, masking scalar and sumcheck challenges.
+    pub fn challenges(&self) -> &([Cell; 11], Cell, [Cell; 11]) {
+        &self.completed.challenges
+    }
+
+    /// Initial claim, eleven cubics and four terminal openings.
+    pub fn proof(&self) -> &super::body::Gate {
+        &self.completed.proof
+    }
+
+    /// Coefficient for folding the columns, drawn after the terminal frame.
+    pub fn root(&self) -> Cell {
+        self.completed.root
+    }
+
+    /// Child transcript through the root folding receipt.
+    pub fn transcript(&self) -> &[u8] {
+        &self.completed.post
+    }
+
+    /// Eight-byte trials from the linear draw through the root fold.
+    pub fn trials(&self) -> usize {
+        self.completed.trials
+    }
+}

@@ -631,7 +631,6 @@ pub fn prove<'a>(
     prior.try_reserve_exact(578).ok()?;
     let domain = Domain::Online(slot, salt).shake();
     let mut pre = kernel::fork_child(&domain, prior, finish, &FORK);
-    let end = 1716 + SEGMENT_BYTES;
     pre.try_reserve_exact(SEGMENT_BYTES + 1783).ok()?;
     let Circuit {
         aux,
@@ -653,50 +652,27 @@ pub fn prove<'a>(
         &claims[1],
     )?;
     let y = fold::gate_claim(aux, gates, equations, lin, row)?;
-    let kernel::GateSeeds {
-        input,
-        point: r,
-        rho,
-        trials,
-    } = kernel::gate_seeds(&domain, pre, include_bytes!("scalar.bin"), fuel, &y)?;
-    let claim = fold::gate_initial(aux, gm, rho)?;
     let mut weights = [[0; 4]; 2048];
-    fold::gate_weights(&r, &mut weights);
-    if !fold::gate_start(aux, gates, &weights, table) {
-        return None;
-    }
-    let mut engine = Engine {
+    let registered::Completed {
+        proof,
+        root,
+        post,
+        challenges,
+        trials,
+    } = registered::Rounds {
         aux,
         gates,
         row,
         gm,
-        rho,
-        weights: &mut weights,
-        table,
-    };
-    let kernel::GateTrace {
-        post,
-        polys,
-        z,
-        sent,
-        trials,
-    } = kernel::gate_rounds(
-        &domain,
-        include_bytes!("scalar.bin"),
         fuel,
-        &mut engine,
-        input,
-        claim,
-        trials,
-    )?;
-    let trials = first.checked_add(trials)?;
-    let (post, root, used) = kernel::gate_fold(&domain, post, include_bytes!("scalar.bin"), fuel)?;
-    if post.len() != end {
-        return None;
+        pre,
+        y,
+        first,
     }
+    .run(&domain, table, &mut weights)?;
     let factors = fold::factor_columns(gates, &weights)?;
     let product = fold::product_column(&weights);
-    let masks = fold::sumcheck_columns(gm, &z)?;
+    let masks = fold::sumcheck_columns(gm, &challenges.2)?;
     let ledgers = fold::ledger_columns(gates, equations, auxiliary, lin)?;
     Some(Segment {
         rows: [aux, rotation, switching, row],
@@ -711,10 +687,10 @@ pub fn prove<'a>(
         fuel,
         root,
         lin,
-        proof: body::Gate { y, polys, sent },
+        proof,
         post,
-        challenges: (r, rho, z),
-        trials: trials.checked_add(used)?,
+        challenges,
+        trials,
     })
 }
 
@@ -782,7 +758,7 @@ impl Segment<'_> {
 }
 
 mod registered;
-pub use registered::GateStart;
+pub use registered::{GateProof, GateStart};
 
 mod writer;
 pub use writer::{

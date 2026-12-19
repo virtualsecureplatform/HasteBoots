@@ -15088,6 +15088,54 @@ calculation using absolute indices at zero, one and the sampled z.
 This covers the gate-dependent part of the equation ledger. The
 auxiliary column for the cross openings is a separate calculation.
 
+#### Eleven rounds and the root fold
+
+Call `GateStart::prove` with a reusable `fold::GateTable`. It consumes
+the start state and runs the same `Rounds::run` used by `gate::prove`.
+The table remains private scratch. A successful `GateProof` holds the
+installed job, the two short columns and claims, the linear challenge,
+the sparse gate column, the proof fields and terminal equality weights.
+The final root challenge and its receipt belong to this same job.
+A failed draw or a zero masking scalar consumes the start state.
+
+`registeredGate` extends `registeredLinear` to this point.
+`SenderGate.success` carries the generator run and the gate verifier
+prefix with the same returned values and observation log. It retains
+the exact eleven challenge points on each side of the masking scalar,
+the nonzero scalar itself, the decoded proof and all 2,048 weights for
+the terminal point. The proof checks the extracted scalar, product,
+round and fold functions. The driver that moves buffers between them
+remains source-pinned. In particular this theorem ends before the
+twelve cross openings.
+
+| Child boundary | Bytes |
+| --- | ---: |
+| After the linear challenge | 3,183 |
+| After the gate claim and eleven initial draws | 18,107 |
+| After the masking scalar | 19,461 |
+| After eleven cubics and their draws | 36,093 |
+| After the four terminal values | 36,269 |
+| After the root folding challenge | 37,623 |
+
+Let t count the comparison and stage trials and D count all 25 child
+draws' eight-byte trials, including rejections. On success D is
+between 100 and 225. The child alone uses D + 75 commands, 50 stream
+starts, 496,884 + 8D logical input bytes and 1,600 + 8D answer bytes.
+`GateCharge` covers the cumulative work from the initial commitments.
+
+| Quantity | Successful root draw |
+| --- | ---: |
+| Commands | 329,469 + t + D |
+| Answer bytes | 21,009,600 + 8(t + D) |
+| Logical input bytes | at most 137,370,184 + 8(t + D) |
+| Padded input blocks | at most 1,361,308 |
+
+The cumulative caps of 334,788 commands and 21,052,152 answer bytes
+also hold on bounded failure. These counts describe logical oracle
+traffic. They exclude allocator and scheduling costs. The full-size
+test replays every child draw and independently evaluates each cubic,
+the terminal checks and the equality table.
+
 #### Witness-derived comparison branches
 
 Use `gate::Comparisons::prove` for the registered pair. Supply the slot,
