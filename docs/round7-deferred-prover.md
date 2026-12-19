@@ -15772,6 +15772,22 @@ each level and counts its parent hashes, each with a 134-byte
 message before domain separation. Tests cover all 255 nonempty
 subsets of eight leaves, including missing and trailing nodes.
 
+#### Verifying base and extension leaves
+
+`checkBase` covers the four singleton commitments and the mask
+under the prepared four-path table. `baseShort` covers rejection
+of a different path count. The four row lengths are checked before
+any cost is incurred for hashes. The verifier reaches the mask
+length check only after four successful paths. `checkExtension`
+handles all three extension openings using their actual WHE1
+round tags and block widths.
+
+The theorems allow arbitrary submitted blocks, roots and paths.
+They use the sorted query positions and charge only visited
+hashes, with equality to the full charge on success. The release
+test checks every root in a registered proof, changes blocks and
+path lengths, and checks separation of the extension rounds.
+
 #### Witness-derived comparison branches
 
 Use `gate::Comparisons::prove` for the registered pair. Supply the slot,

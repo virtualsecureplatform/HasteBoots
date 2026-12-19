@@ -1042,7 +1042,32 @@ fn prepared_from_one_job() {
     assert_eq!(child, finished.transcript());
     assert_eq!(trials, finished.trials());
     assert!((168..=378).contains(&trials));
-    let (base, a, b, c) = finished.openings();
+    let (mut base, a, b, c) = finished.openings();
+    let mut hasher = Shake256::default();
+    hasher.update(&domain);
+    let roots = [f.aux, f.rotation, f.switching, f.gate_c];
+    let mut ids = first_indices.to_vec();
+    ids.sort_unstable();
+    ids.dedup();
+    let valid = |proof: &crate::v13::body::Base| {
+        kernel::whir_base(&hasher, &roots, &mask_root, &ids, proof)
+    };
+    assert!(valid(&base));
+    for row in 0..4 {
+        base.rows[row][0][3] ^= 1;
+        assert!(!valid(&base));
+        base.rows[row][0][3] ^= 1;
+        let item = base.rows[row].pop().unwrap();
+        assert!(!valid(&base));
+        base.rows[row].push(item);
+    }
+    base.masks[0][15] ^= 1;
+    assert!(!valid(&base));
+    base.masks[0][15] ^= 1;
+    base.paths.push(Vec::new());
+    assert!(!valid(&base));
+    base.paths.pop();
+    assert!(valid(&base));
     assert_eq!(base.paths.len(), 4);
     for (j, root) in [f.aux, f.rotation, f.switching, f.gate_c]
         .into_iter()
@@ -2277,6 +2302,50 @@ fn opened_extension<const W: usize>(
     proof: &crate::v13::body::Opening<W>,
     expected: Hash,
 ) {
+    let mut hasher = Shake256::default();
+    hasher.update(domain);
+    let mut ids = indices.to_vec();
+    ids.sort_unstable();
+    ids.dedup();
+    assert!(kernel::whir_authenticate(
+        &hasher,
+        &expected,
+        height,
+        round as u8,
+        &ids,
+        &proof.blocks,
+        &proof.path
+    ));
+    assert!(!kernel::whir_authenticate(
+        &hasher,
+        &expected,
+        height,
+        (round + 1) as u8,
+        &ids,
+        &proof.blocks,
+        &proof.path
+    ));
+    let mut other = proof.blocks.clone();
+    other[0][W - 1][3] ^= 1;
+    assert!(!kernel::whir_authenticate(
+        &hasher,
+        &expected,
+        height,
+        round as u8,
+        &ids,
+        &other,
+        &proof.path
+    ));
+    other.pop();
+    assert!(!kernel::whir_authenticate(
+        &hasher,
+        &expected,
+        height,
+        round as u8,
+        &ids,
+        &other,
+        &proof.path
+    ));
     check_opened(
         domain,
         indices,

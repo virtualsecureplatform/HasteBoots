@@ -3355,3 +3355,120 @@ pub fn whir_tree<D: ForkOracle>(
     }
     read == path.len() && leaves.len() == 1 && leaves[0].0 == 0 && replay_matches(root, leaves[0].1)
 }
+
+/// The branch format is selected by the verifier's statically typed
+/// opening. The location always comes from the transcript.
+pub trait WhirLeaf {
+    fn frame(&self, round: u8, index: u64) -> Vec<u8>;
+}
+
+impl<const N: usize> WhirLeaf for [u64; N] {
+    fn frame(&self, _: u8, index: u64) -> Vec<u8> {
+        let mut bytes = Vec::with_capacity(212);
+        if N == 4 {
+            let (tag, ctx, round) = base_header();
+            bytes = emit_block(bytes, &tag);
+            bytes = emit_block(bytes, &ctx);
+            bytes = emit_block(bytes, &round);
+        } else {
+            let (tag, ctx) = mask_header();
+            bytes = emit_block(bytes, &tag);
+            bytes = emit_block(bytes, &ctx);
+        }
+        let (pos, len) = leaf_words(index, N as u64);
+        bytes = emit_block(bytes, &pos);
+        bytes = emit_block(bytes, &len);
+        emit_words(bytes, self, 0, N)
+    }
+}
+
+impl<const N: usize> WhirLeaf for [[u64; 4]; N] {
+    fn frame(&self, round: u8, index: u64) -> Vec<u8> {
+        let (tag, ctx, id) = extension_header(round);
+        let mut bytes = Vec::with_capacity(408);
+        bytes = emit_block(bytes, &tag);
+        bytes = emit_block(bytes, &ctx);
+        bytes = emit_block(bytes, &id);
+        let (pos, len) = leaf_words(index, N as u64);
+        bytes = emit_block(bytes, &pos);
+        bytes = emit_block(bytes, &len);
+        let mut i = 0;
+        while i < N {
+            bytes = emit_block(bytes, &4u64.to_le_bytes());
+            bytes = emit_words(bytes, &self[i], 0, 4);
+            i += 1;
+        }
+        bytes
+    }
+}
+
+// One hash per distinct position. Call after checking the block count.
+fn whir_leaves<D: ForkOracle, T: WhirLeaf>(
+    domain: &D,
+    round: u8,
+    unique: &Vec<usize>,
+    blocks: &Vec<T>,
+) -> Vec<(usize, body::Hash)> {
+    let mut leaves = Vec::with_capacity(unique.len());
+    let mut i = 0;
+    while i < unique.len() {
+        let index = unique[i];
+        let msg = blocks[i].frame(round, index as u64);
+        leaves.push((index, domain.read64(&msg)));
+        i += 1;
+    }
+    leaves
+}
+
+/// Only use with the sorted distinct positions derived from the live
+/// query bytes. The verifier fixes the height and round for each tree.
+pub fn whir_authenticate<D: ForkOracle, T: WhirLeaf>(
+    domain: &D,
+    root: &body::Hash,
+    depth: usize,
+    round: u8,
+    unique: &Vec<usize>,
+    blocks: &Vec<T>,
+    path: &Vec<body::Hash>,
+) -> bool {
+    if blocks.len() != unique.len() {
+        return false;
+    }
+    let leaves = whir_leaves(domain, round, unique, blocks);
+    whir_tree(domain, root, depth, leaves, path)
+}
+
+/// The registered wire has four singleton rows followed by the WHG1 mask.
+pub fn whir_base<D: ForkOracle>(
+    domain: &D,
+    roots: &[[u8; 64]; 4],
+    mask: &body::Hash,
+    unique: &Vec<usize>,
+    opening: &body::Base,
+) -> bool {
+    if opening.paths.len() != 4
+        || opening.rows[0].len() != unique.len()
+        || opening.rows[1].len() != unique.len()
+        || opening.rows[2].len() != unique.len()
+        || opening.rows[3].len() != unique.len()
+    {
+        return false;
+    }
+    let mut r = 0;
+    while r < 4 {
+        let leaves = whir_leaves(domain, 0, unique, &opening.rows[r]);
+        if !whir_tree(domain, &roots[r], 15, leaves, &opening.paths[r]) {
+            return false;
+        }
+        r += 1;
+    }
+    whir_authenticate(
+        domain,
+        mask,
+        15,
+        0,
+        unique,
+        &opening.masks,
+        &opening.mask_path,
+    )
+}
