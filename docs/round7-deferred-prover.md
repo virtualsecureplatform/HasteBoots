@@ -14665,8 +14665,12 @@ encoders to the registered frames. `gkrExecutionPath` decomposes a
 successful Lean execution into its ordered frames and scalar draws.
 Under the stream specification and size bounds, `gkrWorkExact`
 realizes these draws with the extracted scalar kernel and proves the
-two accounting equalities above. This is a successful replay result.
-The outer Rust driver is pinned by a source check.
+two accounting equalities above. Both paths retain the label and
+quartic value of every draw in order. `gkrLastExact` locates the
+final rho sequence followed by mu in that same event list.
+`retainedUnique` proves a suffix of the native length determines
+both the rho slice and mu uniquely. This is a successful replay
+result. A source check pins the outer Rust driver.
 
 #### Native terminal mask and delta
 
@@ -14687,7 +14691,15 @@ These are source counts. The stream proofs count 12,189,696 cell reads
 and 12,189,510 reductions for rotation, 12,800 and 12,775 for switching.
 
 `terminalQueryExact` identifies the extracted pairs with the scalar
-query prefix. Both stream theorems expose the folded lanes alongside
+query prefix. `finalQueryExact` covers the extracted vector builder,
+including one initial matrix pair and one iteration for each remaining
+pair. Rotation runs 15 iterations after the initial pair. Switching
+runs eight. `retainedRotationQuery` and `retainedSwitchingQuery`
+derive the registered stage queries from the retained draws. The
+rotation call also returns the two high coordinates used by the
+terminal interpolation, read from that same slice.
+
+Both stream theorems expose the folded lanes alongside
 the masked stage. `routedBankExact` splits a routed table at the
 physical row boundary. `rotationBankExact` and `switchingBankExact`
 specialize this to the native depths given the matching query prefix
@@ -14715,8 +14727,9 @@ iterations, each reading three four-word rows and applying three
 interpolations. Switching runs 25 iterations, each copying one
 four-word row. These counts describe the extracted operations.
 They exclude allocation, compiler optimizations and machine costs.
-The outer driver still needs a proof that it supplies the registered
-challenges and bank query from the same GKR execution.
+The remaining driver obligation is to verify the actual Rust
+collection of final-layer draws and the handoff between these kernels,
+including failures.
 
 The driver checks the count, pairs each row with four successive
 auxiliary words and calls `kernel::gkr_terminal`. Each lane is the
@@ -14740,9 +14753,11 @@ loop iterations followed by one exit check, with 72 auxiliary reads
 for rotation and 100 for switching. `terminalInputsExact` derives
 the folded row and pad conditions for `terminalSuffixExact` given
 the evaluation vector, registered start, region bound and memory
-correspondence. `terminalDeltaExact` includes the row builder and
-joins a successful layer replay with this frame and the extracted
-delta draw. The successful path uses the accounting equations above
+correspondence. The terminal callback uses `replayChain` to install
+the actual layer result in the chain before computing the suffix.
+`terminalDeltaExact` requires the evaluations for that updated chain
+and includes its ordered draw events, the row builder, terminal frame
+and extracted delta draw. The successful path uses the accounting equations above
 with D + 1 draws, excluding the earlier table trials. A failed delta
 has command and output bounds for the same combined history.
 

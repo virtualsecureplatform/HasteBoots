@@ -1276,3 +1276,25 @@ pub(super) fn rotation_values(bank: &[u64; 744], x: Cell, y: Cell) -> Vec<Cell> 
 pub(super) fn switching_values(bank: &[u64; 100]) -> Vec<Cell> {
     bank_values(bank, false, [0; 4], [0; 4])
 }
+
+// The caller selects a native branch by the final layer's challenge count.
+fn final_query(mu: Cell, rho: &[Cell], depth: usize) -> Vec<Weights> {
+    let columns = terminal_columns(mu, rho[0]);
+    let basis = terminal_basis();
+    let mut query = Vec::with_capacity(depth);
+    query.push(terminal_pair(&columns, rho[1]));
+    let mut i = 2;
+    while i <= depth {
+        query.push(terminal_pair(&basis, rho[i]));
+        i += 1;
+    }
+    query
+}
+
+pub(super) fn rotation_query(mu: Cell, rho: &[Cell]) -> (Vec<Weights>, Cell, Cell) {
+    (final_query(mu, rho, 16), rho[17], rho[18])
+}
+
+pub(super) fn switching_query(mu: Cell, rho: &[Cell]) -> Vec<Weights> {
+    final_query(mu, rho, 9)
+}

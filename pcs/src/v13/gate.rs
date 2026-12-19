@@ -356,32 +356,24 @@ fn terminal_bank<S: fold::StageRead>(
     mu: Cell,
     rho: &[Cell],
 ) -> Option<(Vec<Cell>, kernel::StagePlan)> {
-    let depth = match rho.len() {
-        20 => 16,
-        10 => 9,
-        _ => return None,
-    };
-    let columns = fold::terminal_columns(mu, rho[0]);
-    let basis = fold::terminal_basis();
-    let mut query = Vec::with_capacity(depth);
-    query.push(fold::terminal_pair(&columns, rho[1]));
-    for &z in &rho[2..=depth] {
-        query.push(fold::terminal_pair(&basis, z));
-    }
-    if depth == 16 {
+    if rho.len() == 20 {
+        let (query, x, y) = fold::rotation_query(mu, rho);
         let bank = fold::rotation_bank(trace, &query)?;
-        let values = fold::rotation_values(&bank, rho[17], rho[18]);
+        let values = fold::rotation_values(&bank, x, y);
         Some((
             values,
             kernel::masked_rotation_stage(bank, &fold::rotation_pads(aux)),
         ))
-    } else {
+    } else if rho.len() == 10 {
+        let query = fold::switching_query(mu, rho);
         let bank = fold::switching_bank(trace, &query)?;
         let values = fold::switching_values(&bank);
         Some((
             values,
             kernel::masked_switching_stage(bank, &fold::switching_pads(aux)),
         ))
+    } else {
+        None
     }
 }
 
