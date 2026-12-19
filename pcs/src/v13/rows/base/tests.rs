@@ -652,6 +652,19 @@ fn prepared_from_one_job() {
         );
         [fold::gate_difference([0; 4], first), a, b]
     };
+    let (mut ca, mut cg) = (big(), big());
+    let checked = fold::response_columns(
+        proof.installed().gates(),
+        &proof.challenges().2,
+        proof.root(),
+        expected_constants[0],
+        proof.auxiliary_column().unwrap(),
+        proof.gate_column().to_vec(),
+        &mut ca,
+        &mut cg,
+    )
+    .unwrap();
+    assert_eq!(checked, expected_constants);
     let draws = [proof.linear(), proof.root()];
     let opened = proof
         .open(crate::v13::gate::Matrix {
@@ -701,13 +714,13 @@ fn prepared_from_one_job() {
         }
     }
     let mut saved = Saved {
-        a: big(),
-        g: big(),
-        c: expected_constants,
+        a: ca,
+        g: cg,
+        c: checked,
     };
     let (a, g) = opened.folded();
-    saved.a.copy_from_slice(a);
-    saved.g.copy_from_slice(g);
+    assert_eq!(saved.a.as_slice(), a);
+    assert_eq!(saved.g.as_slice(), g);
     let (l, r) = opened.lookup_weights();
     let (short_br, short_ks) = (*l, *r);
     let committed = check_batched(opened);

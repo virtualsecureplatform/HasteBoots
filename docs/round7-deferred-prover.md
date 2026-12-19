@@ -16139,6 +16139,18 @@ finite sums in the terminal rule. For 1,745 gates this costs
 3,490 extension-field multiply-adds, independent of the
 sparsity of the two factors.
 
+#### Deriving long columns for arbitrary submissions
+
+`publicColumns` uses the submitted sumcheck challenges, the
+installed gates and the linear ledger to build the two long
+columns. The proof covers all 2,047 equality updates, the gate
+constants, and the sparse column paths including duplicates.
+`sameGateParts` proves that the factor and mask terms depend
+only on the evaluation point. The computation therefore applies
+to arbitrary submitted cubic coefficients, independent of
+honest generation. The full-size test compares both resulting
+vectors with the prover and then reuses them for the response.
+
 #### Witness-derived comparison branches
 
 Use `gate::Comparisons::prove` for the registered pair. Supply the slot,

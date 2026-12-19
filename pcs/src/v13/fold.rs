@@ -1053,6 +1053,45 @@ pub(super) fn sumcheck_columns(gm: usize, z: &[Cell; 11]) -> Option<(SparseColum
     Some((eval, sum))
 }
 
+// Derive the response columns and constants from the public ledger.
+// No factor evaluation from the proof appears in either column.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn response_columns(
+    gates: &[Gate],
+    z: &[Cell; 11],
+    root: Cell,
+    ledger: Cell,
+    aux_ledger: SparseColumn,
+    gate_ledger: SparseColumn,
+    aux: &mut [Cell; 32768],
+    gate: &mut [Cell; 32768],
+) -> Option<[Cell; 3]> {
+    let mut weights = [[0; 4]; 2048];
+    gate_weights(z, &mut weights);
+    let Some((a, b)) = factor_constants(gates, &weights) else {
+        return None;
+    };
+    let Some((left, right, mask)) = factor_columns(gates, &weights) else {
+        return None;
+    };
+    let product = product_column(&weights);
+    let Some((eval, sum)) = sumcheck_columns(28000, z) else {
+        return None;
+    };
+    if !fold_columns(
+        &[aux_ledger, left, right, mask, eval, sum],
+        root,
+        false,
+        aux,
+    ) {
+        return None;
+    }
+    if !fold_columns(&[gate_ledger, product], root, true, gate) {
+        return None;
+    }
+    Some([ledger, a, b])
+}
+
 /// The last gate fixes both balancing blocks. Share each power of the
 /// linear challenge across the two sides, even for empty equations.
 pub(super) fn ledger_columns(
