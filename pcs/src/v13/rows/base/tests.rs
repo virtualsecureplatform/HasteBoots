@@ -560,6 +560,43 @@ fn prepared_from_one_job() {
     assert_eq!(stage.post, child);
     assert_eq!(stage.trials, trials);
     assert!((104..=234).contains(&trials));
+    check_batched(opened);
+}
+
+fn check_batched(opened: crate::v13::gate::Opened<'_, '_>) {
+    use algebra::{AbstractExtensionField, GoldilocksExtension4 as K};
+    let ext = |w: &[u64]| K::from_base_fn(|j| F::new(w[j]));
+    let (a, g) = opened.folded();
+    let (br, ks) = opened.lookup_weights();
+    let beta = ext(&opened.stage().batching[2]);
+    let coins = opened.installed().recorded().prepared().coins();
+    let unit = |k| K::from_base_fn(|j| F::new((k == j) as u64));
+    let zero = ext(&[0; 4]);
+    let mut values = vec![zero; 32768];
+    let mut claim = zero;
+    for (i, value) in values.iter_mut().enumerate() {
+        let short = |col: &[[u64; 4]], blind: usize| {
+            if let Some(cell) = col.get(i) {
+                ext(cell)
+            } else if i < col.len() + 4 {
+                unit(i - col.len())
+            } else if (blind..blind + 4).contains(&i) {
+                unit(i - blind)
+            } else {
+                zero
+            }
+        };
+        *value =
+            ext(&a[i]) + beta * (short(br, 32268) + beta * (short(ks, 32272) + beta * ext(&g[i])));
+        claim += ext(&coins.final_mask(i).unwrap()) * *value;
+    }
+    let ptr = a.as_ptr();
+    let batched = opened.batch().unwrap();
+    assert_eq!(ptr, batched.weights().as_ptr());
+    assert_eq!(claim, ext(&batched.mask_claim()));
+    for (i, (w, want)) in batched.weights().iter().zip(values).enumerate() {
+        assert_eq!(ext(w), want, "weight {i}");
+    }
 }
 
 // Direct matrix multiplication with explicit base-field pads and blinds.

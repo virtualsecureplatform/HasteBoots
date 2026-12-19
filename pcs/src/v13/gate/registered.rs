@@ -397,8 +397,8 @@ pub struct Opened<'a, 'm> {
     stage: super::Stage,
     br: Box<[Cell; 1534]>,
     ks: Box<[Cell; 255]>,
-    aux: &'m [Cell; 32768],
-    gate: &'m [Cell; 32768],
+    aux: &'m mut [Cell; 32768],
+    gate: &'m mut [Cell; 32768],
 }
 
 impl<'a> GateProof<'a> {
@@ -475,5 +475,68 @@ impl<'a> Opened<'a, '_> {
     /// Rotation and switching prefixes. Each uses its own pad and blind.
     pub fn lookup_weights(&self) -> (&[Cell; 1534], &[Cell; 255]) {
         (&self.br, &self.ks)
+    }
+}
+
+/// The beta-weighted column and mask claim. Both output buffers stay
+/// private to this proof until the opening protocol releases them.
+pub struct Batched<'a, 'm> {
+    installed: Installed<'a>,
+    stage: super::Stage,
+    matrix: super::Matrix<'m>,
+    mask: Cell,
+}
+
+impl<'a, 'm> Opened<'a, 'm> {
+    /// Consume both short columns and replace the first folded column
+    /// with the weighted sum. Stream the mask from the original coins.
+    pub fn batch(self) -> Option<Batched<'a, 'm>> {
+        let Self {
+            installed,
+            stage,
+            br,
+            ks,
+            aux,
+            gate,
+        } = self;
+        let mask = fold::opening::batch(
+            stage.batching[2],
+            aux,
+            &br,
+            &ks,
+            gate,
+            installed.recorded().prepared().coins().final_words(),
+        )?;
+        Some(Batched {
+            installed,
+            stage,
+            matrix: super::Matrix {
+                aux_out: aux,
+                gate_out: gate,
+            },
+            mask,
+        })
+    }
+}
+
+impl<'a> Batched<'a, '_> {
+    /// The installed job including the private mask coefficients.
+    pub fn installed(&self) -> &Installed<'a> {
+        &self.installed
+    }
+
+    /// Transcript and stage challenges used in the opening.
+    pub fn stage(&self) -> &super::Stage {
+        &self.stage
+    }
+
+    /// All four opening vectors combined in ascending powers of beta.
+    pub fn weights(&self) -> &[Cell; 32768] {
+        self.matrix.aux_out
+    }
+
+    /// Inner product of the private mask and the combined vector.
+    pub fn mask_claim(&self) -> Cell {
+        self.mask
     }
 }

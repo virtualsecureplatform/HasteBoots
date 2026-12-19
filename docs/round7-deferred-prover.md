@@ -15354,6 +15354,32 @@ from the framed cross terms. The script checks the outer Rust call
 sequence by source digest and extracts the arithmetic and transcript
 kernels. Lean models the enclosing Rust control flow and buffer choices.
 
+#### Combine the opening vectors in place
+
+`Opened::batch` consumes the four columns after beta has been drawn.
+It replaces the first column with the sum of the columns weighted by
+1, beta, beta squared and beta cubed. For the two short columns it
+visits the histogram prefix, its four pad coordinates and the independent
+blind block. No dense expansion of those columns is needed. The same
+pass reads stream 8 of the installed coins and accumulates the quartic
+inner product of the mask with the combined vector. It leaves the
+fourth buffer available as scratch.
+
+`registeredBatch` takes a successful `OpenEvidence` into `BatchReceipt`.
+Its two runs retain the root and beta observations in order.
+`batchFrame` identifies the resulting cells with `WhirInstanceFrame.weights`
+and the encoded inner product with `WhirHonestInitial.maskClaim`.
+`BatchCharge` proves the loop and its short-column branches. The count
+of 67343 quartic multiply-adds includes two powers, 32768 fourth-column
+terms, 32768 mask terms and 1805 short-column terms. This step adds no
+public transcript queries.
+
+The full-size test independently computes the complete vector and
+inner product using field operations. It also checks that the output
+still uses the original auxiliary buffer. The arithmetic loop is
+extracted. The Rust wrapper that transfers the two borrows is checked
+by source digest.
+
 #### Witness-derived comparison branches
 
 Use `gate::Comparisons::prove` for the registered pair. Supply the slot,

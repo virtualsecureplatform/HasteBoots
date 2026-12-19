@@ -1523,3 +1523,4 @@ pub(crate) mod chain;
 pub(crate) mod fractions;
 pub(crate) mod installed;
 pub(crate) mod ledger;
+pub(crate) mod opening;

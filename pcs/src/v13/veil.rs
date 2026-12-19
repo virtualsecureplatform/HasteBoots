@@ -101,6 +101,10 @@ impl ProofCoins {
         })
     }
 
+    pub(in crate::v13) fn final_words(&self) -> &[u64; 131072] {
+        &self.final_mask
+    }
+
     /// Return the final mask in the same coordinate order as the stage masks.
     pub fn final_mask(&self, index: usize) -> Option<fold::Cell> {
         fold::mask_coefficient(&self.final_mask, index)
