@@ -5,7 +5,7 @@ use super::{F, StageTrace, digest, encode};
 use crate::v13::{
     Domain, Salt,
     body::{Descriptor, Hash},
-    fold::{self, Auxiliary, Gate},
+    fold::{self, Auxiliary},
     gate::{ComparisonRoots, Comparisons},
     kernel,
     veil::ProofCoins,
@@ -82,11 +82,10 @@ impl BaseTree {
 
 /// Private prover state retained for the later gate and WHIR rounds.
 /// A fresh call samples all nine streams. No root or challenge is supplied
-/// by the caller. The caller still supplies the compiled registered gates.
+/// by the caller. The fourth tree uses the fixed initial template.
 pub struct Prepared<'a> {
     coins: ProofCoins,
     trace: &'a StageTrace<'a>,
-    gates: &'a [Gate],
     rows: [Box<Auxiliary>; 3],
     trees: [BaseTree; 4],
     comparisons: Comparisons,
@@ -101,12 +100,8 @@ impl<'a> StageTrace<'a> {
         &'a self,
         slot: u64,
         salt: Salt,
-        gates: &'a [Gate],
         rng: &mut R,
     ) -> Option<Prepared<'a>> {
-        if !kernel::base_shape(gates.len()) {
-            return None;
-        }
         let coins = ProofCoins::sample(rng)?;
         let aux = &coins.stages.veil.auxiliary;
         let domain = Domain::Online(slot, salt).shake();
@@ -115,7 +110,7 @@ impl<'a> StageTrace<'a> {
         fold::balance_lookup(aux, &mut rotation, true);
         fold::balance_lookup(aux, &mut switching, false);
         let mut gate: Box<Auxiliary> = vec![0; 32768].into_boxed_slice().try_into().ok()?;
-        if !fold::gate_row(aux, gates, &mut gate) {
+        if !fold::initial_gate_row(aux, &mut gate) {
             return None;
         }
         let rows = [rotation, switching, gate];
@@ -129,7 +124,6 @@ impl<'a> StageTrace<'a> {
         Some(Prepared {
             coins,
             trace: self,
-            gates,
             rows,
             trees: [upfront, br, ks, products],
             comparisons,
@@ -187,11 +181,6 @@ impl<'a> Prepared<'a> {
     /// The same saved rows used for the two GKR branches.
     pub fn trace(&self) -> &'a StageTrace<'a> {
         self.trace
-    }
-
-    /// The gate list used for the fourth commitment.
-    pub fn gates(&self) -> &'a [Gate] {
-        self.gates
     }
 }
 

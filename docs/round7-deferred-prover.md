@@ -14744,8 +14744,8 @@ The Rust forwarding methods and request mapping are source-checked.
 
 #### Four initial standalone trees
 
-Use `StageTrace::prepare` with the registered slot, published salt,
-compiled 1,745-entry initial gate list and a cryptographic RNG. It
+Use `StageTrace::prepare` with the registered slot, published salt
+and a cryptographic RNG. It derives the initial gate layout internally,
 samples one nine-stream job and keeps the full codewords, nodes,
 corrected rows and comparisons in `rows::Prepared`. Only the requested
 openings belong in the public proof. Keep the prover state private
@@ -14757,7 +14757,25 @@ rotation, the pad at word 1,534 is subtracted from the auxiliary
 pad at 1,534 and written at 32,268. In switching, the pad at 255
 is subtracted from the auxiliary pad at 21,759 and written at
 32,272. `balanceLookupExact` proves both corrections, including
-the unchanged entries. The fourth row has its own gate correction.
+the unchanged entries.
+
+The fourth row uses the **initial** template. The subsequent installed
+gate commitment has its own challenge-dependent contents. For this
+first tree, `initial_gate_row` writes 1,745 cells into a zeroed row.
+It evaluates each of the first 1,625 products directly from three
+four-word pad addresses. The final 120 cells copy their additive pads.
+The last one copies words 6,976 through 6,979. In `balance_gate` those
+four entries cancel the matching auxiliary words, so words 32,276
+through 32,279 receive the negatives of auxiliary words 32,264
+through 32,267.
+
+| Initial gate indices | Source | Pad bases |
+| --- | --- | --- |
+| 0–89 | Rotation top, five per slot | 4,138 and 4,642 |
+| 90–1,169 | Rotation inner, three per slot and layer | 5,002 |
+| 1,170–1,234 | Switching top, five per slot | 22,463 and 22,827 |
+| 1,235–1,624 | Switching inner, three per slot and layer | 23,087 |
+| 1,625–1,744 | Unused | Four times the gate index |
 
 The trees commit to the auxiliary, rotation, switching and initial
 gate rows, in that order. Each uses a 15-variable Boolean input,
@@ -14767,12 +14785,15 @@ round zero. The index and count precede four canonical evaluations.
 The online slot and salt apply to both leaves and parents. Each
 descriptor is a singleton and uses its tree root directly.
 
-`basePrepared` connects the same 728-round capture, initial commitments,
-branch runs and recorded replies to the registered starting program
-and successful checked producer. It requires a representation of the
-compiled gate list. The proof covers the extracted header, leaf,
-histogram, correction and product operations, with the row transform
-and tree reduction models. The outer Rust schedule and SHAKE256
+`initialPrepared` connects the same 728-round capture, initial
+commitments, branch runs and recorded replies to the registered
+starting program and successful checked producer. It constructs
+the expanded circuit internally for `basePrepared`. The layout
+proof covers every gate in the registered Lean template.
+`initialProductLoop` and `initialProductsExact` verify the compact
+Rust evaluator, preservation of the zero tail and the final correction.
+The proof also covers the extracted header, leaf and histogram
+operations, with the row transform and tree reduction models. The outer Rust schedule and SHAKE256
 adapter are pinned for source review. Allocation and Rayon are outside
 the extraction.
 
@@ -14797,8 +14818,10 @@ work and WHIR openings are separate.
 `scripts/v13-base-vector.py` in FormalProof4FHE computes a reference
 root by direct polynomial evaluation and SHAKE256. The service check
 compares that vector with the Rust test. The full-size
-`v13::rows::base::tests::prepared_from_one_job` test uses synthetic
-gate expressions and checks all four retained rows and paths.
+`v13::rows::base::tests::prepared_from_one_job` test checks all four
+retained rows and paths. `initial_commitment_matches_expanded_template`
+also compares all 32,768 words of the compact and expanded circuits
+on random inputs and field boundary values.
 
 #### Witness-derived comparison branches
 

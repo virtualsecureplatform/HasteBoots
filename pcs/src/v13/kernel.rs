@@ -2646,8 +2646,3 @@ pub fn base_leaf(i: u64, values: &[u64; 4]) -> [[u8; 8]; 6] {
         values[3].to_le_bytes(),
     ]
 }
-
-/// There are 1,744 regular gate positions and a final correction position.
-pub fn base_shape(count: usize) -> bool {
-    count == 1745
-}

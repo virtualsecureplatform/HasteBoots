@@ -1,5 +1,9 @@
 use super::*;
-use crate::v13::{fold::GateExpr, native::Pair, rows::PublicKey};
+use crate::v13::{
+    fold::{Gate, GateExpr},
+    native::Pair,
+    rows::PublicKey,
+};
 use rand::{SeedableRng, rngs::StdRng};
 use sha3::digest::{ExtendableOutput, XofReader};
 
@@ -71,10 +75,96 @@ fn standalone_whb1_closed_form() {
     assert_eq!(tree.node(15, 1), None);
     assert_eq!(tree.node(16, 0), None);
     assert_eq!(tree.node(usize::MAX, usize::MAX), None);
-    for count in [0, 1744, 1746, usize::MAX] {
-        assert!(!kernel::base_shape(count));
+}
+
+// Independent enumeration using the seven header fields, then four
+// child fields and three products at every inner node.
+fn initial_gates() -> Vec<Gate> {
+    fn operand(pos: usize) -> GateExpr {
+        let terms = (0..4)
+            .map(|j| {
+                let mut coefficient = [0; 4];
+                coefficient[j] = 0xffff_ffff_0000_0000;
+                (pos + j, coefficient)
+            })
+            .collect();
+        GateExpr {
+            constant: [0; 4],
+            terms,
+        }
     }
-    assert!(kernel::base_shape(1745));
+    let mut gates = Vec::new();
+    for (off, width, slots, layers) in [(0, 1534, 18, 20), (21504, 255, 13, 10)] {
+        let masks: usize = (1..=layers).map(|depth| 4 * (1 + 3 * depth)).sum();
+        let mut header = off + width + 4 + masks;
+        let mut next = header + 28 * slots;
+        for _ in 0..slots {
+            for (a, b) in [(0, 3), (1, 2), (2, 3), (5, 6), (4, 5)] {
+                gates.push(Gate {
+                    a: operand(header + 4 * a),
+                    b: operand(header + 4 * b),
+                    offset: next,
+                });
+                next += 4;
+            }
+            header += 28;
+        }
+        for _ in 0..layers {
+            for _ in 0..slots {
+                let base = next;
+                next += 16;
+                for (a, b) in [(0, 3), (1, 2), (2, 3)] {
+                    gates.push(Gate {
+                        a: operand(base + 4 * a),
+                        b: operand(base + 4 * b),
+                        offset: next,
+                    });
+                    next += 4;
+                }
+            }
+        }
+    }
+    assert_eq!(gates.len(), 1625);
+    while gates.len() < 1745 {
+        let zero = || GateExpr {
+            constant: [0; 4],
+            terms: vec![],
+        };
+        gates.push(Gate {
+            a: zero(),
+            b: zero(),
+            offset: 4 * gates.len(),
+        });
+    }
+    gates
+}
+
+#[test]
+fn initial_commitment_matches_expanded_template() {
+    use rand::Rng;
+    let mut rng = StdRng::seed_from_u64(1297);
+    let gates = initial_gates();
+    for edge in [false, true] {
+        let mut aux: Box<Auxiliary> = vec![0; 32768].into_boxed_slice().try_into().unwrap();
+        for (i, x) in aux.iter_mut().enumerate() {
+            *x = if edge {
+                [0, 1, 0xffff_ffff_0000_0000, 0xffff_ffff][i % 4]
+            } else {
+                rng.random_range(0..0xffff_ffff_0000_0001)
+            };
+        }
+        let mut expanded: Box<Auxiliary> = vec![1; 32768].into_boxed_slice().try_into().unwrap();
+        let mut compact: Box<Auxiliary> = vec![0; 32768].into_boxed_slice().try_into().unwrap();
+        assert!(fold::gate_row(&aux, &gates, &mut expanded));
+        assert!(fold::initial_gate_row(&aux, &mut compact));
+        for (i, (a, b)) in expanded.iter().zip(compact.iter()).enumerate() {
+            assert_eq!(a, b, "initial gate word {i}");
+        }
+        assert_eq!(&compact[6500..6980], &aux[6500..6980]);
+        for i in 0..4 {
+            assert_eq!(compact[32276 + i], (-F::new(aux[32264 + i])).value());
+        }
+    }
 }
 
 #[test]
@@ -85,25 +175,8 @@ fn prepared_from_one_job() {
     let pair = Pair::new(std::array::from_fn(|i| i as u64 * 13579)).unwrap();
     let trace = key.stage_trace(&pair);
     let mut rng = StdRng::seed_from_u64(397);
-    // Exercise the layout with fixed synthetic gate expressions.
-    let expr = |j| GateExpr {
-        constant: [1, 2, 3, 4],
-        terms: vec![(j, [0, 1, 2, 3])],
-    };
-    let gates: Vec<_> = (0..1745)
-        .map(|i| Gate {
-            a: expr(i),
-            b: expr(i + 17),
-            offset: 4 * i,
-        })
-        .collect();
-    assert!(
-        trace
-            .prepare(7, [3; 32], &gates[..1744], &mut rng)
-            .is_none()
-    );
     let start = std::time::Instant::now();
-    let job = trace.prepare(7, [3; 32], &gates, &mut rng).unwrap();
+    let job = trace.prepare(7, [3; 32], &mut rng).unwrap();
     eprintln!("committed comparisons in {:?}", start.elapsed());
     assert_eq!(job.registration(), (7, [3; 32]));
     assert!(std::ptr::eq(job.trace(), &trace));
@@ -129,7 +202,11 @@ fn prepared_from_one_job() {
         }
     }
     let mut product: Box<Auxiliary> = vec![0; 32768].into_boxed_slice().try_into().unwrap();
-    assert!(fold::gate_row(job.rows()[0], job.gates(), &mut product));
+    assert!(fold::gate_row(
+        job.rows()[0],
+        &initial_gates(),
+        &mut product
+    ));
     assert_eq!(job.rows()[3], &*product);
     let branches = job.comparisons();
     assert_eq!(branches.record.starts(), 702);

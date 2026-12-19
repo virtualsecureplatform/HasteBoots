@@ -515,6 +515,75 @@ fn gate_pad(row: &Auxiliary, off: usize) -> Cell {
     [row[off], row[off + 1], row[off + 2], row[off + 3]]
 }
 
+// The initial commitment uses the blank comparison messages. Each
+// nonempty gate multiplies two negated pads, so their signs cancel.
+#[inline]
+fn initial_top(first: usize, masks: usize, slot: usize, j: usize) -> (usize, usize, usize) {
+    let x = first + 28 * slot;
+    let l = if j == 3 { 5 } else { j };
+    let r = if j == 1 {
+        2
+    } else if j < 3 {
+        3
+    } else if j == 3 {
+        6
+    } else {
+        5
+    };
+    (x + 4 * l, x + 4 * r, masks + 20 * slot + 4 * j)
+}
+
+#[inline]
+fn initial_inner(first: usize, row: usize, j: usize) -> (usize, usize, usize) {
+    let x = first + 28 * row;
+    let r = if j == 1 { 2 } else { 3 };
+    (x + 4 * j, x + 4 * r, x + 16 + 4 * j)
+}
+
+#[inline]
+fn initial_addresses(i: usize) -> Option<(usize, usize, usize)> {
+    if i < 90 {
+        Some(initial_top(4138, 4642, i / 5, i % 5))
+    } else if i < 1170 {
+        let k = i - 90;
+        Some(initial_inner(5002, k / 3, k % 3))
+    } else if i < 1235 {
+        let k = i - 1170;
+        Some(initial_top(22463, 22827, k / 5, k % 5))
+    } else if i < 1625 {
+        let k = i - 1235;
+        Some(initial_inner(23087, k / 3, k % 3))
+    } else {
+        None
+    }
+}
+
+#[inline]
+fn initial_cell(aux: &Auxiliary, i: usize) -> Cell {
+    match initial_addresses(i) {
+        Some((l, r, out)) => {
+            super::veil::gate_product(gate_pad(aux, l), gate_pad(aux, r), gate_pad(aux, out))
+        }
+        None => gate_pad(aux, 4 * i),
+    }
+}
+
+/// Fourth standalone commitment only. The caller provides a zeroed row.
+/// The 120 unused gates copy their additive pads. The final correction
+/// cancels the last such pad and the auxiliary blind.
+pub(super) fn initial_gate_row(aux: &Auxiliary, out: &mut Auxiliary) -> bool {
+    let mut i = 0;
+    while i < 1745 {
+        let cell = initial_cell(aux, i);
+        out[4 * i] = cell[0];
+        out[4 * i + 1] = cell[1];
+        out[4 * i + 2] = cell[2];
+        out[4 * i + 3] = cell[3];
+        i += 1;
+    }
+    balance_gate(aux, out, 6976, 1744)
+}
+
 /// Compute the four terminal gate openings from the same circuit and
 /// balanced row as gate_claim. Supply the table filled by gate_weights.
 pub fn gate_sent(
