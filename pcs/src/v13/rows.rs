@@ -1143,6 +1143,24 @@ mod tests {
             roots[0]
         };
         assert_ne!(attempt(&mut prover), attempt(&mut prover));
+        let clock = std::time::Instant::now();
+        let generated = trace.prove(&mut prover).expect("registered proof");
+        let fields = generated.proof;
+        eprintln!(
+            "registered proof generated in {:?}, {} bytes",
+            clock.elapsed(),
+            fields.encoded_len()
+        );
+        assert_eq!(generated.output.words(), &expected);
+        let (_, roots) = kernel::open_replay(&fields.prefix, &pre).unwrap();
+        for (desc, root) in fields.body.groups.iter().zip(&roots[..3]) {
+            assert_eq!(desc.tree, *root);
+            assert_eq!((desc.slot, desc.count), (0, 1));
+        }
+        let wire = fields.to_bytes().unwrap();
+        assert_eq!(wire.len(), fields.encoded_len());
+        let request = crate::v13::native::PlanRequest::from_plan(expected, (), &wire).unwrap();
+        assert_eq!(request.proof.fields.to_bytes().unwrap(), wire);
         assert_eq!(service.remaining(), 0);
         assert!(
             service

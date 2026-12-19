@@ -15691,6 +15691,26 @@ on missing nodes are 870, 518, 299 and 268 per tree, or 5435
 hashes across the eight openings. Tests cover all subsets of an
 eight-leaf tree and reconstruct every root in a full-size run.
 
+#### Registered prover output
+
+After registration, `Service::proving_input(index).evaluate()`
+prepares the trace. Calling `prove` on it with a cryptographic
+random source produces an optional registered request. The
+result contains the output claim and the fixed-profile
+`body::Fields`. The final assembly moves the retained public
+frames into the prefix. The proof includes the terminal polynomial
+and all eight openings. The release test compares the emitted
+fields with an independent assembly of the transcript and checks
+a fresh run through the service.
+
+`registeredProof` connects the translated final stages to
+`WhirHonestChain.build` on a successful mining run with the
+stated backend and input hypotheses. `WrittenPost.unique` fixes
+the decoded proof. The prefix and body represent the fields
+projection of a Lean request. The registered case, auxiliary
+memory and table proofs in the full request require separate
+correspondence.
+
 #### Witness-derived comparison branches
 
 Use `gate::Comparisons::prove` for the registered pair. Supply the slot,

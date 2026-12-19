@@ -422,7 +422,7 @@ fn prepared_from_one_job() {
     let digest = |input: &[u8]| hash(&[domain.as_slice(), input].concat());
 
     // Independent framing of the registered parent and its detached child.
-    let mut key = public;
+    let mut key = public.clone();
     let tag = b"HasteBoots AuxZkBatch finish v1";
     key.push(1);
     key.extend((tag.len() as u64).to_le_bytes());
@@ -1070,6 +1070,42 @@ fn prepared_from_one_job() {
     opened_extension(&domain, &second_indices, 13, 1, &a, digest);
     opened_extension(&domain, &third_indices, 12, 2, &b, second_root);
     opened_extension(&domain, finished.ordered(), 13, 3, &c, third_root);
+    use crate::v13::body::{Body, Fields};
+    let saved_terminal = *poly;
+    let saved_poly = finished.folded().0.to_vec();
+    let request = finished.into_request().unwrap();
+    assert_eq!(request.output, output);
+    let fields = request.proof;
+    assert_eq!(fields.prefix, public);
+    let body = &fields.body;
+    assert_eq!(body.flags, 0);
+    assert_eq!(body.root, mask_root);
+    assert_eq!(body.proof.initial.next_root, digest);
+    assert_eq!(body.proof.second.next_root, second_root);
+    assert_eq!(body.proof.third.next_root, third_root);
+    assert_eq!(body.proof.terminal, saved_terminal);
+    assert_eq!(body.proof.last.poly.as_slice(), saved_poly);
+    assert_eq!(body.proof.last.nonce, nonce);
+    assert_eq!(body.proof.first_path.mask_path, base.mask_path);
+    assert_eq!(body.proof.second_path.path, a.path);
+    assert_eq!(body.proof.third_path.path, b.path);
+    assert_eq!(body.proof.last.opening.path, c.path);
+    let batch_roots = [f.aux, f.gate_c];
+    let encoded = body.batch_bytes(&batch_roots);
+    let parsed = Body::from_batch_bytes(&encoded, &batch_roots, body.flags).unwrap();
+    assert_eq!(parsed.to_bytes(), body.to_bytes());
+    let bytes = fields.to_bytes().unwrap();
+    assert_eq!(bytes.len(), fields.encoded_len());
+    assert_eq!(
+        Fields::from_bytes(&bytes).unwrap().to_bytes().unwrap(),
+        bytes
+    );
+    eprintln!(
+        "registered fields {} bytes, batch {} bytes, prior {} bytes",
+        bytes.len(),
+        encoded.len(),
+        fields.prefix.len()
+    );
 }
 
 fn positions(

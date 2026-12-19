@@ -1155,12 +1155,7 @@ impl SumCursor<'_, '_> {
         let draw = self.draw::<T, N>(mined.nonce, (1u64 << bits) - 1)?;
         self.shift(&tree, bits, &point, &draw)?;
         Some(MiddleRound {
-            stage: super::body::Stage {
-                checks: q.checks,
-                next_root,
-                ood: point.value,
-                nonce: mined.nonce,
-            },
+            stage: kernel::whir_stage(q.checks, next_root, point.value, mined.nonce),
             alphas: q.points,
             point: point.z,
             ordered: draw.ordered,
@@ -1336,5 +1331,53 @@ impl FinalRound<'_, '_> {
             extension_opening(&self.rounds.second.tree, &self.rounds.third.ordered),
             extension_opening(&self.rounds.third.tree, &self.ordered),
         )
+    }
+}
+
+impl FinalRound<'_, '_> {
+    /// Emit only the registered public statement and proof fields. Move the
+    /// prior frames from the original job, before the private gate fork.
+    pub fn into_request(
+        self,
+    ) -> Option<crate::v13::native::RegisteredRequest<super::body::Fields>> {
+        let (first_path, second_path, third_path, opening) = self.openings();
+        let poly = self.folded().0.try_into().ok()?;
+        let ShiftedRounds {
+            first,
+            second,
+            third,
+        } = self.rounds;
+        let first = first.reply.previous;
+        let first_root = first.evaluation.root;
+        let initial = kernel::whir_stage(
+            first_root.folded.initial.checks,
+            first_root.tree.root(),
+            first.evaluation.point.value,
+            first.mined.nonce,
+        );
+        let committed = first_root.folded.state.proof;
+        let root = committed.tree.root();
+        let batch = committed.batch;
+        let groups = batch.installed.descriptors();
+        let (output, prefix) = batch.installed.into_public();
+        let proof = kernel::whir_fields(
+            prefix,
+            batch.stage.proof,
+            batch.stage.cross,
+            groups,
+            root,
+            batch.mask,
+            initial,
+            second.stage,
+            third.stage,
+            self.terminal,
+            first_path,
+            second_path,
+            third_path,
+            poly,
+            self.nonce,
+            opening,
+        );
+        Some(crate::v13::native::RegisteredRequest { output, proof })
     }
 }

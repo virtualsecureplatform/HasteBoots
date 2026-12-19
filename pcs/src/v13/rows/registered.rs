@@ -59,3 +59,33 @@ impl RegisteredTrace<'_> {
             .record(self.packet)
     }
 }
+
+impl RegisteredTrace<'_> {
+    /// Make one proof attempt with fresh private tapes and the original
+    /// registration. On sampler or mining exhaustion no request is returned.
+    pub fn prove<R: rand::CryptoRng>(
+        &self,
+        rng: &mut R,
+    ) -> Option<crate::v13::native::RegisteredRequest<crate::v13::body::Fields>> {
+        use crate::v13::{fold, gate::Matrix};
+
+        let start = self.record(rng)?.install()?.begin_gate()?;
+        let mut table: Box<fold::GateTable> =
+            vec![[[0; 4]; 4]; 2048].into_boxed_slice().try_into().ok()?;
+        let gates = start.prove(&mut table)?;
+        drop(table);
+        let column = || -> Option<Box<[fold::Cell; 32768]>> {
+            vec![[0; 4]; 32768].into_boxed_slice().try_into().ok()
+        };
+        let mut gate_out = column()?;
+        let mut aux_out = column()?;
+        let matrix = Matrix {
+            gate_out: &mut gate_out,
+            aux_out: &mut aux_out,
+        };
+        let committed = gates.open(matrix)?.batch()?.commit_mask();
+        let folded = committed.sample_eta()?.mix()?.first_fold()?;
+        let first = folded.commit().evaluate()?.mine()?.draw()?.shift()?;
+        first.remaining_shifts()?.finish()?.into_request()
+    }
+}

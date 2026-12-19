@@ -401,6 +401,12 @@ impl<'a> Recorded<'a> {
 }
 
 impl<'a> Installed<'a> {
+    /// Move the checked output and the original prior frames into the wire
+    /// request. The retained witness and private tapes are dropped here.
+    pub(in crate::v13) fn into_public(self) -> (ClaimedOutput, Vec<u8>) {
+        (self.recorded.output, self.recorded.prefix)
+    }
+
     /// The original record, including the initial fourth tree.
     pub fn recorded(&self) -> &Recorded<'a> {
         &self.recorded

@@ -3206,3 +3206,66 @@ pub fn whir_nodes(layers: &Vec<Vec<body::Hash>>, path: &Vec<Vec<usize>>) -> Vec<
     }
     out
 }
+
+/// Physical WHIR messages use the same fields at all three shifted stages.
+pub fn whir_stage<const N: usize>(
+    checks: [body::Polynomial; N],
+    next_root: body::Hash,
+    ood: body::Scalar,
+    nonce: u64,
+) -> body::Stage<N> {
+    body::Stage {
+        checks,
+        next_root,
+        ood,
+        nonce,
+    }
+}
+
+/// Close the fixed-profile proof. Every generated limb has the canonical
+/// spelling, so all sixteen alternate-representation bits are clear.
+#[allow(clippy::too_many_arguments)]
+pub fn whir_fields(
+    prefix: Vec<u8>,
+    gates: body::Gate,
+    cross: [body::Scalar; 12],
+    groups: [body::Descriptor; 4],
+    root: body::Hash,
+    mask: body::Scalar,
+    initial: body::Stage<2>,
+    second: body::Stage<3>,
+    third: body::Stage<3>,
+    terminal: body::Polynomial,
+    first_path: body::Base,
+    second_path: body::Opening<8>,
+    third_path: body::Opening<8>,
+    poly: [body::Scalar; 64],
+    nonce: u64,
+    opening: body::Opening<2>,
+) -> body::Fields {
+    let last = body::Final {
+        poly,
+        nonce,
+        opening,
+    };
+    let proof = body::Proof {
+        initial,
+        second,
+        third,
+        terminal,
+        first_path,
+        second_path,
+        third_path,
+        last,
+    };
+    let body = body::Body {
+        gates,
+        cross,
+        groups,
+        flags: 0,
+        root,
+        mask,
+        proof,
+    };
+    body::Fields { prefix, body }
+}
