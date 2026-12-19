@@ -569,6 +569,35 @@ fn replay_matches<const N: usize>(bytes: &[u8], expected: [u8; N]) -> bool {
     true
 }
 
+// Keep the first occurrence in the registered order. The roots are public.
+fn first_root<const N: usize>(bank: &[[u8; 64]; N], i: usize) -> usize {
+    let mut j = 0;
+    while j < i {
+        if replay_matches(&bank[j], bank[i]) {
+            return j;
+        }
+        j += 1;
+    }
+    i
+}
+
+/// Each repeated root contributes four alias checks before the
+/// multiplicity equation. Only representatives get lift equations.
+pub(crate) fn root_layout<const N: usize>(bank: &[[u8; 64]; N]) -> ([usize; N], usize) {
+    let mut roots = [0; N];
+    let mut alias_rows = 0;
+    let mut i = 0;
+    while i < N {
+        let rep = first_root(bank, i);
+        roots[i] = rep;
+        if rep != i {
+            alias_rows += 4;
+        }
+        i += 1;
+    }
+    (roots, alias_rows)
+}
+
 fn replay_header(bytes: &[u8], count: usize) -> bool {
     let fixed = *b"\x01\x1c\0\0\0\0\0\0\0HasteBoots v13 lookup replay";
     if !replay_matches(bytes, fixed) {

@@ -264,6 +264,21 @@ impl<'a> GateProof<'a> {
         )
     }
 
+    /// Both equations relating the short diagonals and the masked sums.
+    pub fn multiplicity_column(&self) -> Option<fold::SparseColumn> {
+        let job = self.installed.recorded();
+        let pair = job.prepared().comparisons();
+        fold::ledger::multiplicities(
+            self.lin,
+            &self.br,
+            &self.ks,
+            pair.rotation.registered.delta,
+            pair.switching.registered.delta,
+            job.rotation_sources().1,
+            job.switching_sources().1,
+        )
+    }
+
     /// Contribution of all public PBS rows to the first auxiliary block.
     pub fn pbs_coefficient(&self) -> Option<Cell> {
         fold::ledger::pbs(self.lin, &self.installed.ledger_angles())

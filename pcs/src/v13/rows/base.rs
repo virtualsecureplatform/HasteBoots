@@ -186,6 +186,8 @@ impl<'a> Prepared<'a> {
             stages,
             output,
             prefix,
+            rotation: kernel::root_layout(&packet.rotation.map(|d| d.0)),
+            switching: kernel::root_layout(&packet.switching.map(|d| d.0)),
         })
     }
 
@@ -222,9 +224,20 @@ pub struct Recorded<'a> {
     stages: StageSamples,
     output: ClaimedOutput,
     prefix: Vec<u8>,
+    rotation: ([usize; 18], usize),
+    switching: ([usize; 25], usize),
 }
 
 impl<'a> Recorded<'a> {
+    /// First source for each registered digest and the number of alias rows.
+    pub(crate) fn rotation_sources(&self) -> &([usize; 18], usize) {
+        &self.rotation
+    }
+
+    pub(crate) fn switching_sources(&self) -> &([usize; 25], usize) {
+        &self.switching
+    }
+
     /// The complete public prefix used before the gate fork.
     pub fn prefix(&self) -> &[u8] {
         &self.prefix

@@ -226,6 +226,14 @@ fn prepared_from_one_job() {
     let output = ClaimedOutput::new(words).unwrap();
     let mut public = packet.public_frames(&pair, &output, &acc).unwrap();
     let recorded = job.record(&packet).unwrap();
+    assert_eq!(
+        recorded.rotation_sources(),
+        &(std::array::from_fn(|i| i), 0)
+    );
+    assert_eq!(
+        recorded.switching_sources(),
+        &(std::array::from_fn(|i| i), 0)
+    );
     let stages = recorded.stages();
     assert_eq!(recorded.output(), &output);
     assert_eq!(recorded.prepared().roots(), roots);
@@ -506,6 +514,7 @@ fn prepared_from_one_job() {
     assert!((100..=225).contains(&trials));
     check_gate_rounds(&proof);
     check_aux_gkr(&proof);
+    assert_eq!(proof.multiplicity_column().unwrap().len(), 1921);
     {
         use algebra::{AbstractExtensionField, GoldilocksExtension4 as K};
         let v = proof.pbs_coefficient().unwrap();
@@ -662,6 +671,78 @@ fn pbs_direct(raw: [u64; 4], angles: &[usize; 728]) -> algebra::GoldilocksExtens
         p *= z;
     }
     coeff - p
+}
+
+#[test]
+fn first_source_by_digest() {
+    for period in [1, 2, 5, 13, 25] {
+        let roots: [[u8; 64]; 25] = std::array::from_fn(|i| {
+            let mut h = [0; 64];
+            // Distinct only in the last byte to force the entire comparison.
+            h[63] = (i % period) as u8;
+            h
+        });
+        let (indices, count) = kernel::root_layout(&roots);
+        assert_eq!(count, 4 * (25 - period));
+        assert_eq!(indices, std::array::from_fn(|i| i % period));
+    }
+    let roots = [[4; 64], [3; 64], [4; 64], [4; 64], [1; 64], [3; 64]];
+    assert_eq!(kernel::root_layout(&roots), ([0, 1, 0, 0, 4, 1], 12));
+}
+
+#[test]
+fn multiplicity_shifts() {
+    use algebra::{AbstractExtensionField, GoldilocksExtension4 as K};
+    let ext = |a: &[u64; 4]| K::from_base_fn(|j| F::new(a[j]));
+    let one = ext(&[1, 0, 0, 0]);
+    let power = |x: K, n| (0..n).fold(one, |p, _| p * x);
+    let left = std::array::from_fn(|i| [1, i as u64, 73, (i + 1) as u64]);
+    let right = std::array::from_fn(|i| [0, 13, (i + 1) as u64, 0]);
+    let dl = [5, 13, 6, 4];
+    let dr = [1, 37, 9, 0];
+    let run = |z, l, r| fold::ledger::multiplicities(z, &left, &right, dl, dr, l, r);
+    let br = [1, 1, 1, 1, 2, 2, 2, 2, 3, 1, 1, 1, 1, 2, 2, 2, 2, 3];
+    let ks = [1, 2, 2, 2, 2, 2, 3, 4, 4, 4, 4, 4, 5];
+    for (z, l, r) in [
+        ([0; 4], 0, 0),
+        ([1, 0, 0, 0], 68, 96),
+        ([11, 19, 109, 0], 8, 24),
+        ([7, 0, 18, 23], 68, 96),
+    ] {
+        let actual = run(z, l, r).unwrap();
+        assert_eq!(actual.len(), 1921);
+        let mut expected = Vec::new();
+        for (first, start, exponent, delta, tags, words) in [
+            (4138, 0, 131 + l, dl, &br[..], &left[..]),
+            (22463, 21504, 262230 + r, dr, &ks[..], &right[..]),
+        ] {
+            let p = power(ext(&z), exponent);
+            let basis = |j: usize| {
+                let mut u = [0; 4];
+                u[j] = 1;
+                ext(&u)
+            };
+            for (i, &tag) in tags.iter().enumerate() {
+                for j in 0..4 {
+                    expected.push((
+                        first + 28 * i + 16 + j,
+                        -p * power(ext(&delta), tag) * basis(j),
+                    ));
+                }
+            }
+            for (i, w) in words.iter().enumerate() {
+                expected.push((start + i, p * ext(w)));
+            }
+            for j in 0..4 {
+                expected.push((start + words.len() + j, p * basis(j)));
+            }
+        }
+        for ((i, w), (j, v)) in expected.iter().zip(&actual) {
+            assert_eq!((*i, *w), (*j, ext(v)));
+        }
+    }
+    assert!(run([7; 4], usize::MAX, 0).is_none());
+    assert!(run([7; 4], 0, 101).is_none());
 }
 
 #[test]

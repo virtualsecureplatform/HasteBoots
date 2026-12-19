@@ -358,3 +358,79 @@ pub(crate) fn aux_comparisons(
     }
     Some(out)
 }
+
+// Request repetitions reuse the power of their first distinct table.
+fn mult_group(rot: bool, i: usize) -> usize {
+    if rot {
+        let k = i % 9;
+        if k < 4 {
+            0
+        } else if k < 8 {
+            1
+        } else {
+            2
+        }
+    } else if i == 0 {
+        0
+    } else if i < 6 {
+        1
+    } else if i == 6 {
+        2
+    } else if i < 12 {
+        3
+    } else {
+        4
+    }
+}
+
+fn mult_sums(out: &mut SparseColumn, rot: bool, first: usize, slots: usize, p: Cell, delta: Cell) {
+    let a = times(gate_difference([0; 4], p), delta);
+    let b = times(a, delta);
+    let c = times(b, delta);
+    let d = times(c, delta);
+    let weights = [a, b, c, d, times(d, delta)];
+    let mut i = 0;
+    while i < slots {
+        let g = mult_group(rot, i);
+        append_block(out, first + 28 * i + 16, weights[g]);
+        i += 1;
+    }
+}
+
+fn mult_weights<const N: usize>(
+    out: &mut SparseColumn,
+    start: usize,
+    p: Cell,
+    weights: &[Cell; N],
+) {
+    let mut i = 0;
+    while i < N {
+        out.push((start + i, times(p, weights[i])));
+        i += 1;
+    }
+    append_block(out, start + N, p);
+}
+
+/// Reuse the two short diagonals. Aliased sources shift the equation
+/// number by four per duplicate, without changing the table order.
+pub(crate) fn multiplicities(
+    z: Cell,
+    br: &[Cell; 1534],
+    ks: &[Cell; 255],
+    rot_delta: Cell,
+    switch_delta: Cell,
+    left_alias: usize,
+    right_alias: usize,
+) -> Option<SparseColumn> {
+    if left_alias > 72 || right_alias > 100 {
+        return None;
+    }
+    let mut out = Vec::with_capacity(1921);
+    let p = power(z, 131 + left_alias);
+    mult_sums(&mut out, true, 4138, 18, p, rot_delta);
+    mult_weights(&mut out, 0, p, br);
+    let q = power(z, 262230 + right_alias);
+    mult_sums(&mut out, false, 22463, 13, q, switch_delta);
+    mult_weights(&mut out, 21504, q, ks);
+    Some(out)
+}

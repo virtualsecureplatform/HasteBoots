@@ -15204,6 +15204,31 @@ with a separate computation from the endpoint equations. It checks
 four challenges including zero and one. These counts apply to logical
 loop iterations and writes, excluding allocation and scheduling.
 
+#### Source identities and multiplicity terms
+
+`kernel::root_layout` scans each bank in registration order and
+returns the first index having each digest. A repeated digest adds
+four alias equations. `SourceLayout` proves the first-match result,
+the row count and the search lengths for arbitrary digest patterns.
+`SourcePair` bounds the two banks by 153 and 300 digest comparisons.
+The recorded job retains both maps.
+
+`GateProof::multiplicity_column` uses those counts to select the powers
+at exponents `131 + left_alias` and `262230 + right_alias`.
+`MultiWork` checks exactly 8 and 19 exponentiation steps. The group
+indices come from Lean’s registration order. Each side builds five
+successive powers of its delta times the negated equation weight.
+It emits one four-lane block per slot, then reuses the original
+1534 or 255 short weights and emits a final four-lane block.
+The two sides write 1610 and 311 words.
+
+`senderMulti` specializes these checks to the same branch executions
+as `senderAux`. `MultiAnswer.ledger` holds at every linear challenge
+and every auxiliary memory. Its remaining terms are the terminal,
+lift and stage mask equations. The two Rust helpers that pass
+the registered inputs and retain these outputs are source-guarded.
+The arithmetic and the loops run through extraction.
+
 #### Witness-derived comparison branches
 
 Use `gate::Comparisons::prove` for the registered pair. Supply the slot,
