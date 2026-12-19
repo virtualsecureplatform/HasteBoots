@@ -1811,6 +1811,32 @@ fn prepared_from_one_job() {
     assert!(open_last(&altered).is_none());
     let batch_roots = [f.aux, f.gate_c];
     let encoded = body.batch_bytes(&batch_roots);
+    // Compare the entire history, without accepting a shorter prefix
+    // or an extra frame, and include every submitted output limb.
+    {
+        let mut provided = *output.words();
+        let mut probe = Fields {
+            prefix: public.clone(),
+            body: Body::from_batch_bytes(&encoded, &batch_roots, body.flags).unwrap(),
+        };
+        let matches =
+            |p: &[u64; 729], q: &Fields| kernel::whir_matches(output.words(), &public, p, q);
+        assert!(matches(&provided, &probe));
+        for i in 0..729 {
+            provided[i] ^= 1;
+            assert!(!matches(&provided, &probe));
+            provided[i] ^= 1;
+        }
+        for i in [0, 39436, 39437, public.len() - 1] {
+            probe.prefix[i] ^= 1;
+            assert!(!matches(&provided, &probe));
+            probe.prefix[i] ^= 1;
+        }
+        probe.prefix.push(0);
+        assert!(!matches(&provided, &probe));
+        probe.prefix.truncate(public.len() - 1);
+        assert!(!matches(&provided, &probe));
+    }
     let parsed = Body::from_batch_bytes(&encoded, &batch_roots, body.flags).unwrap();
     assert_eq!(parsed.to_bytes(), body.to_bytes());
     let ordered_roots = kernel::whir_roots(&f);

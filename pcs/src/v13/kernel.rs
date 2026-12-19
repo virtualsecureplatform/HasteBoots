@@ -4981,3 +4981,31 @@ pub fn whir_respond<
         domain, math, descriptor, f, x, b, &roots, left, right, br, ks, source, aux, gate,
     )
 }
+
+// The retained decoder is tied to one output and one ordered parent
+// history. Reject a mismatch before allocating any opening scratch.
+fn whir_output(expected: &[u64; 729], provided: &[u64; 729]) -> bool {
+    let mut i = 0;
+    while i < 729 {
+        if expected[i] != provided[i] {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+pub fn whir_matches(
+    expected: &[u64; 729],
+    prior: &[u8],
+    provided: &[u64; 729],
+    fields: &body::Fields,
+) -> bool {
+    if fields.prefix.len() != prior.len() {
+        return false;
+    }
+    if !whir_output(expected, provided) {
+        return false;
+    }
+    same_prefix(&fields.prefix, prior)
+}

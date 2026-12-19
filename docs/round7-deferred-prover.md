@@ -16228,6 +16228,16 @@ The service supplies the auxiliary row and balanced gate row.
 Neither row is a wire field, and the public constant index
 is never read by this builder.
 
+#### Binding a response to retained state
+
+`whirMatchesExact` checks the entire expected output and
+recorded prefix before starting a response. It compares all
+729 output words and requires equality of lengths as well as
+byte equality. A proper prefix cannot select this decoder.
+The comparison reads at most 729 words and 117,143 bytes
+for a registered record. It makes no oracle requests.
+This is a match against a specific installed job.
+
 #### Witness-derived comparison branches
 
 Use `gate::Comparisons::prove` for the registered pair. Supply the slot,
