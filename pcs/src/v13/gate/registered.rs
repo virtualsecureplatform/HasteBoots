@@ -1040,3 +1040,15 @@ impl FirstReply<'_, '_> {
         self.previous.evaluation.trials()
     }
 }
+
+impl FirstReply<'_, '_> {
+    /// Return the base-field point and the folded evaluation for draw i.
+    /// Draws retain their order and multiplicity even when leaves coincide.
+    pub fn response(&self, i: usize) -> Option<(u64, Cell)> {
+        self.previous
+            .evaluation
+            .root
+            .tree
+            .response(15, *self.draw.ordered.get(i)?)
+    }
+}

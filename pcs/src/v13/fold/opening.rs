@@ -203,3 +203,47 @@ pub(crate) fn ood(row: &mut [Cell; 32768], mut size: usize, mut point: Cell) -> 
     }
     None
 }
+
+// Read the position in low-bit-first order. Squaring before the next
+// bit computes the bit-reversed exponent without a 64-bit shift.
+fn coset_point(mut position: usize, bits: usize) -> Option<u64> {
+    if bits > 32 {
+        return None;
+    }
+    let mut root = 1753635133440165772;
+    let mut n = bits;
+    while n < 32 {
+        root = super::lane_mac(0, root, root);
+        n += 1;
+    }
+    let mut value = 1;
+    let mut i = bits;
+    while i > 0 {
+        value = super::lane_mac(0, value, value);
+        if position % 2 != 0 {
+            value = super::lane_mac(0, value, root);
+        }
+        position /= 2;
+        i -= 1;
+    }
+    if position != 0 {
+        return None;
+    }
+    Some(super::canonical_cell([value, 0, 0, 0])[0])
+}
+
+// The smaller domain occupies the start of the next bit-reversed
+// transform. A draw is one symbol, not a whole leaf of that tree.
+pub(crate) fn response<const W: usize>(
+    cells: &[[Cell; W]],
+    bits: usize,
+    position: usize,
+) -> Option<(u64, Cell)> {
+    let Some(x) = coset_point(position, bits) else {
+        return None;
+    };
+    if W == 0 || position / W >= cells.len() {
+        return None;
+    }
+    Some((x, cells[position / W][position % W]))
+}

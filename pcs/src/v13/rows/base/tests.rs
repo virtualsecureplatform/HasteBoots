@@ -774,6 +774,21 @@ fn prepared_from_one_job() {
     let expected = positions(&mut child, &domain, nonce, 15, 106);
     let reply = mined.draw().unwrap();
     assert_eq!(reply.ordered().as_slice(), expected);
+    for (i, &pos) in expected.iter().enumerate() {
+        let (x, y) = reply.response(i).unwrap();
+        let mut point = domain_point(pos, 15);
+        assert_eq!(x, point.value());
+        let mut v = coeff.clone();
+        while v.len() > 1 {
+            for j in 0..v.len() / 2 {
+                v[j] = v[2 * j] + (v[2 * j + 1] - v[2 * j]) * point;
+            }
+            point *= point;
+            v.truncate(v.len() / 2);
+        }
+        assert_eq!(ext(&y), v[0]);
+    }
+    assert!(reply.response(expected.len()).is_none());
     child = draw(child, b"WHIR shift gamma v1", reply.gamma(), &mut trials);
     assert_eq!(child, reply.transcript());
     assert_eq!(trials, reply.trials());
@@ -1807,4 +1822,36 @@ fn direct_record_agrees_at_split_boundary() {
     for n in [39436, 39438] {
         assert!(kernel::append_record(vec![0; n], &roots, &[], &[]).is_none());
     }
+}
+
+fn domain_point(i: usize, bits: u32) -> F {
+    let mut point = F::new(1);
+    let mut root = F::new(1753635133440165772);
+    let mut exp = (i.reverse_bits() >> (usize::BITS - bits)) << (32 - bits);
+    while exp != 0 {
+        if exp & 1 == 1 {
+            point *= root;
+        }
+        root *= root;
+        exp >>= 1;
+    }
+    point
+}
+
+#[test]
+fn nested_domain_symbols() {
+    let row: Vec<_> = (0..4096u64)
+        .map(|i| std::array::from_fn::<_, 8, _>(|j| [8 * i + j as u64, 0, 0, 0]))
+        .collect();
+    for bits in [12, 13, 15] {
+        for i in 0..1 << bits {
+            let (x, y) = fold::opening::response(&row, bits, i).unwrap();
+            assert_eq!(x, domain_point(i, bits as u32).value());
+            assert_eq!(y[0], i as u64);
+        }
+        assert!(fold::opening::response(&row, bits, 1 << bits).is_none());
+    }
+    assert!(fold::opening::response(&row, 33, 0).is_none());
+    assert!(fold::opening::response::<8>(&[], 15, 0).is_none());
+    assert!(fold::opening::response::<0>(&[], 12, 1).is_none());
 }

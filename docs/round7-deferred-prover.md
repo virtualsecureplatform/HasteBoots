@@ -15602,6 +15602,22 @@ padded rate blocks. The fork now has 48529 + ell bytes and has used
 124 to 279 field trials. The command and output caps through this
 step are 70409230 and 4505813272.
 
+#### Answering ordered queries from the next codeword
+
+The new commitment already contains each value needed by the
+following shift. In the registered bit-reversed ordering, the
+smaller domain occupies an initial segment of the larger one.
+`FirstReply::response` uses the ordered location as a flat cell
+index and reads the retained quartic value. A point calculation
+takes 32 base-field squarings and at most b further base-field
+products for a b-bit location.
+
+`registeredResponses` uses the proved domain inclusion, the WHE1
+retained symbols and the exact fold to identify these reads with
+the honest prover's sampled responses. The release tests check
+all 45056 possible locations across the three domains, compare
+samples with direct evaluations and check out-of-range reads.
+
 #### Witness-derived comparison branches
 
 Use `gate::Comparisons::prove` for the registered pair. Supply the slot,

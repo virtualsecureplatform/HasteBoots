@@ -84,6 +84,10 @@ impl MaskTree {
 pub type ExtensionTree<const W: usize, const H: usize> = OpeningTree<[[u64; 4]; W], H>;
 
 impl<const W: usize, const H: usize> ExtensionTree<W, H> {
+    pub(in crate::v13) fn response(&self, bits: usize, position: usize) -> Option<(u64, [u64; 4])> {
+        fold::opening::response(&self.cells, bits, position)
+    }
+
     pub(in crate::v13) fn commit_extension(domain: &Shake256, round: u8, row: &[[u64; 4]]) -> Self {
         let leaves = 1usize << H;
         // Evaluate over a base-field coset. The four transforms are
