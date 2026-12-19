@@ -16266,6 +16266,32 @@ decoder and checking the preceding table proofs. The Rust
 driver is pinned by the source check. The component calls
 are extracted and their composition is modeled in Lean.
 
+#### Optional local check before release
+
+`RegisteredTrace::prove_checked` uses the ordinary proof
+attempt and checks the resulting request against the still
+installed job. No check failure yields a request.
+`FinalRound::into_checked_request` exposes the same option
+when stepping through the prover manually. Both preserve the
+registered wire format. Ordinary `prove` moves the public
+header without this extra copy or verification.
+
+`registeredRoundTrip` connects the honest proof selected by
+the registered game, the request fields and output, their
+size and prover charge, the full Lean plan check and the
+installed response check. `CertifiedReceipt` retains the same
+job for both calls. `ResponseEvidence.emit` proves that a
+successful local check returns the original output and fields.
+`ResponseEvidence.valid` covers any accepted response for that
+job, including equality of the output and the entire prefix.
+
+This theorem uses the registered preparation and valid-slot
+conditions, the stream and fork contracts, and the FFT and
+PBS models of `registeredProver`. The Lean plan still includes
+the setup and table material outside these Rust fields.
+The local check is optional. It lends no private data to the
+recipient and does not replace the full plan check.
+
 #### Witness-derived comparison branches
 
 Use `gate::Comparisons::prove` for the registered pair. Supply the slot,

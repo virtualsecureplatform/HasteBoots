@@ -1144,6 +1144,8 @@ mod tests {
         };
         assert_ne!(attempt(&mut prover), attempt(&mut prover));
         let clock = std::time::Instant::now();
+        // Use identical tapes only for this deterministic equivalence test.
+        let mut replay = prover.clone();
         let generated = trace.prove(&mut prover).expect("registered proof");
         let fields = generated.proof;
         eprintln!(
@@ -1159,6 +1161,13 @@ mod tests {
         }
         let wire = fields.to_bytes().unwrap();
         assert_eq!(wire.len(), fields.encoded_len());
+        let checked = trace.prove_checked(&mut replay).expect("checked response");
+        assert_eq!(checked.output, generated.output);
+        assert_eq!(checked.proof.to_bytes().unwrap(), wire);
+        assert_eq!(
+            rand::RngCore::next_u64(&mut replay),
+            rand::RngCore::next_u64(&mut prover)
+        );
         let request = crate::v13::native::PlanRequest::from_plan(expected, (), &wire).unwrap();
         assert_eq!(request.proof.fields.to_bytes().unwrap(), wire);
         assert_eq!(service.remaining(), 0);

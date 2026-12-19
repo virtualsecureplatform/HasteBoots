@@ -1340,6 +1340,21 @@ impl FinalRound<'_, '_> {
     pub fn into_request(
         self,
     ) -> Option<crate::v13::native::RegisteredRequest<super::body::Fields>> {
+        self.emit(false)
+    }
+
+    /// Check the emitted response locally before dropping the installed rows.
+    /// A failed check produces no request. No private row is serialized.
+    pub fn into_checked_request(
+        self,
+    ) -> Option<crate::v13::native::RegisteredRequest<super::body::Fields>> {
+        self.emit(true)
+    }
+
+    fn emit(
+        self,
+        check: bool,
+    ) -> Option<crate::v13::native::RegisteredRequest<super::body::Fields>> {
         let (first_path, second_path, third_path, opening) = self.openings();
         let poly = self.folded().0.try_into().ok()?;
         let ShiftedRounds {
@@ -1359,7 +1374,17 @@ impl FinalRound<'_, '_> {
         let root = committed.tree.root();
         let batch = committed.batch;
         let groups = batch.installed.descriptors();
-        let (output, prefix) = batch.installed.into_public();
+        let (output, prefix, decoder) = if check {
+            let record = batch.installed.recorded();
+            (
+                record.output().clone(),
+                record.prefix().to_vec(),
+                Some(batch.installed),
+            )
+        } else {
+            let (output, prefix) = batch.installed.into_public();
+            (output, prefix, None)
+        };
         let proof = kernel::whir_fields(
             prefix,
             batch.stage.proof,
@@ -1378,7 +1403,11 @@ impl FinalRound<'_, '_> {
             self.nonce,
             opening,
         );
-        Some(crate::v13::native::RegisteredRequest { output, proof })
+        let request = crate::v13::native::RegisteredRequest { output, proof };
+        if let Some(job) = decoder {
+            job.verify_response(&request)?;
+        }
+        Some(request)
     }
 }
 

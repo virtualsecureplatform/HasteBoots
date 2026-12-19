@@ -67,6 +67,24 @@ impl RegisteredTrace<'_> {
         &self,
         rng: &mut R,
     ) -> Option<crate::v13::native::RegisteredRequest<crate::v13::body::Fields>> {
+        self.attempt(rng, false)
+    }
+
+    /// Make one attempt and check the response against the retained job
+    /// before releasing the registered request. Uses the same wire format
+    /// and draws the same number of random words as `prove`.
+    pub fn prove_checked<R: rand::CryptoRng>(
+        &self,
+        rng: &mut R,
+    ) -> Option<crate::v13::native::RegisteredRequest<crate::v13::body::Fields>> {
+        self.attempt(rng, true)
+    }
+
+    fn attempt<R: rand::CryptoRng>(
+        &self,
+        rng: &mut R,
+        check: bool,
+    ) -> Option<crate::v13::native::RegisteredRequest<crate::v13::body::Fields>> {
         use crate::v13::{fold, gate::Matrix};
 
         let start = self.record(rng)?.install()?.begin_gate()?;
@@ -86,6 +104,11 @@ impl RegisteredTrace<'_> {
         let committed = gates.open(matrix)?.batch()?.commit_mask();
         let folded = committed.sample_eta()?.mix()?.first_fold()?;
         let first = folded.commit().evaluate()?.mine()?.draw()?.shift()?;
-        first.remaining_shifts()?.finish()?.into_request()
+        let final_round = first.remaining_shifts()?.finish()?;
+        if check {
+            final_round.into_checked_request()
+        } else {
+            final_round.into_request()
+        }
     }
 }
