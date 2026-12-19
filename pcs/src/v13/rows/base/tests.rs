@@ -618,6 +618,7 @@ fn prepared_from_one_job() {
         field(claim, &mut payload);
     }
     assert_eq!(payload.len(), 721);
+    let mask_root = committed.mask_tree().root();
     let mut hidden = committed.mask_tree().root().to_vec();
     field(&batch.mask_claim(), &mut hidden);
     assert_eq!(hidden.len(), 97);
@@ -973,6 +974,9 @@ fn prepared_from_one_job() {
         .zip(&weights)
         .fold(ext(&[0; 4]), |acc, (&a, &b)| acc + a * b);
     assert_eq!(ext(&rounds.claim()), sigma);
+    let first_indices = expected;
+    let (second_indices, third_indices) = (second.ordered, third.ordered);
+    let (second_root, third_root) = (second.tree.root(), third.tree.root());
     let finished = rounds.finish().unwrap();
     let (poly, alpha) = finished.terminal();
     let mut expected = [ext(&[0; 4]); 3];
@@ -1038,6 +1042,34 @@ fn prepared_from_one_job() {
     assert_eq!(child, finished.transcript());
     assert_eq!(trials, finished.trials());
     assert!((168..=378).contains(&trials));
+    let (base, a, b, c) = finished.openings();
+    assert_eq!(base.paths.len(), 4);
+    for (j, root) in [f.aux, f.rotation, f.switching, f.gate_c]
+        .into_iter()
+        .enumerate()
+    {
+        check_opened(
+            &domain,
+            &first_indices,
+            15,
+            &base.rows[j],
+            &base.paths[j],
+            root,
+            raw_leaf,
+        );
+    }
+    check_opened(
+        &domain,
+        &first_indices,
+        15,
+        &base.masks,
+        &base.mask_path,
+        mask_root,
+        raw_leaf,
+    );
+    opened_extension(&domain, &second_indices, 13, 1, &a, digest);
+    opened_extension(&domain, &third_indices, 12, 2, &b, second_root);
+    opened_extension(&domain, finished.ordered(), 13, 3, &c, third_root);
 }
 
 fn positions(
@@ -2132,4 +2164,121 @@ fn repeated_shift_powers() {
             .is_none()
         );
     }
+}
+
+fn check_opened<T>(
+    domain: &[u8],
+    indices: &[usize],
+    height: usize,
+    blocks: &[T],
+    path: &[Hash],
+    expected: Hash,
+    encode: impl Fn(&mut Vec<u8>, usize, &T),
+) {
+    use std::collections::{BTreeMap, BTreeSet};
+    let mut proof = path.iter();
+    let slots: BTreeSet<_> = indices.iter().copied().collect();
+    assert_eq!(blocks.len(), slots.len());
+    let mut map: BTreeMap<usize, Hash> = slots
+        .into_iter()
+        .zip(blocks)
+        .map(|(i, block)| {
+            let mut leaf = domain.to_vec();
+            encode(&mut leaf, i, block);
+            (i, hash(&leaf))
+        })
+        .collect();
+    for level in 1..=height {
+        let parents: BTreeSet<_> = map.keys().map(|i| i / 2).collect();
+        map = parents
+            .into_iter()
+            .map(|p| {
+                let mut msg = domain.to_vec();
+                msg.extend([1, level as u8]);
+                msg.extend((p as u32).to_le_bytes());
+                for i in [2 * p, 2 * p + 1] {
+                    msg.extend(
+                        map.get(&i)
+                            .unwrap_or_else(|| proof.next().expect("missing sibling")),
+                    );
+                }
+                (p, hash(&msg))
+            })
+            .collect();
+    }
+    assert!(proof.next().is_none());
+    assert_eq!(map, BTreeMap::from([(0, expected)]));
+}
+
+fn raw_leaf<const N: usize>(msg: &mut Vec<u8>, i: usize, cells: &[u64; N]) {
+    msg.extend(if N == 4 { b"WHB1" } else { b"WHG1" });
+    msg.extend(kernel::base_header().1);
+    if N == 4 {
+        msg.extend(0u32.to_le_bytes());
+    }
+    msg.extend((i as u64).to_le_bytes());
+    msg.extend((N as u64).to_le_bytes());
+    for x in cells {
+        msg.extend(x.to_le_bytes());
+    }
+}
+
+fn opened_extension<const W: usize>(
+    domain: &[u8],
+    indices: &[usize],
+    height: usize,
+    round: u32,
+    proof: &crate::v13::body::Opening<W>,
+    expected: Hash,
+) {
+    check_opened(
+        domain,
+        indices,
+        height,
+        &proof.blocks,
+        &proof.path,
+        expected,
+        |msg, i, block| {
+            msg.extend(b"WHE1");
+            msg.extend(kernel::base_header().1);
+            msg.extend(round.to_le_bytes());
+            msg.extend((i as u64).to_le_bytes());
+            msg.extend((W as u64).to_le_bytes());
+            for cell in block {
+                msg.extend(4u64.to_le_bytes());
+                for x in cell {
+                    msg.extend(x.to_le_bytes());
+                }
+            }
+        },
+    );
+}
+
+#[test]
+fn compact_paths() {
+    use std::collections::BTreeSet;
+    for selected in 1..256 {
+        let wanted: BTreeSet<_> = (0..8).filter(|i| selected & (1 << i) != 0).collect();
+        let mut draws = wanted.iter().rev().cycle().copied();
+        let ordered = std::array::from_fn::<_, 16, _>(|_| draws.next().unwrap());
+        let unique = kernel::whir_unique(&ordered);
+        assert_eq!(unique, wanted.iter().copied().collect::<Vec<_>>());
+        let mut current = wanted;
+        let plan = kernel::whir_path(unique, 3);
+        assert_eq!(plan.len(), 3);
+        for siblings in plan {
+            let missing = current
+                .iter()
+                .map(|&i| i ^ 1)
+                .filter(|i| !current.contains(i))
+                .collect::<Vec<_>>();
+            assert_eq!(siblings, missing);
+            current = current.into_iter().map(|i| i / 2).collect();
+        }
+        assert_eq!(current, BTreeSet::from([0]));
+    }
+    assert_eq!(
+        kernel::whir_unique(&[6, 1, 7, 3, 4, 6, 1, 0, 7, 5]),
+        vec![0, 1, 3, 4, 5, 6, 7]
+    );
 }

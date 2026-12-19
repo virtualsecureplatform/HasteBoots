@@ -161,6 +161,19 @@ impl<T: Copy, const HEIGHT: usize> OpeningTree<T, HEIGHT> {
         self.cells.get(index).copied()
     }
 
+    /// Select the published symbols and the corresponding sibling nodes.
+    /// The private caller derives both lists from the same registered draws.
+    pub(in crate::v13) fn opening(
+        &self,
+        indices: &Vec<usize>,
+        schedule: &Vec<Vec<usize>>,
+    ) -> (Vec<T>, Vec<Hash>) {
+        (
+            kernel::whir_gather(&self.cells, indices, Vec::new()),
+            kernel::whir_nodes(&self.layers, schedule),
+        )
+    }
+
     /// Authentication node at a zero-based height above the leaves.
     pub fn node(&self, height: usize, index: usize) -> Option<Hash> {
         self.layers.get(height)?.get(index).copied()

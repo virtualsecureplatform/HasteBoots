@@ -3120,3 +3120,89 @@ pub fn whir_final(mut post: Vec<u8>, coefficients: &[[u64; 4]; 64]) -> Vec<u8> {
     post.extend_from_slice(&stage_frame(b"WHIR final poly v1", &data));
     post
 }
+
+/// Maintain a strictly increasing list. At most 106 draws are inserted.
+/// Carry the displaced element to the right without allocating another list.
+fn whir_insert(mut values: Vec<usize>, mut x: usize) -> Vec<usize> {
+    let mut i = 0;
+    while i < values.len() {
+        let y = values[i];
+        if x == y {
+            return values;
+        }
+        if x < y {
+            values[i] = x;
+            x = y;
+        }
+        i += 1;
+    }
+    values.push(x);
+    values
+}
+
+/// Canonical leaf order for an opening. Algebraic checks retain the original
+/// ordered draws including all repetitions.
+pub fn whir_unique<const T: usize>(ordered: &[usize; T]) -> Vec<usize> {
+    let mut values = Vec::new();
+    let mut i = 0;
+    while i < T {
+        values = whir_insert(values, ordered[i]);
+        i += 1;
+    }
+    values
+}
+
+/// One level of a compact multiproof. Adjacent requested children use one
+/// parent and need no sibling from the proof.
+pub fn whir_layer(indices: &Vec<usize>) -> (Vec<usize>, Vec<usize>) {
+    let mut parents = Vec::new();
+    let mut missing = Vec::new();
+    let mut i = 0;
+    while i < indices.len() {
+        let x = indices[i];
+        i += 1;
+        parents.push(x / 2);
+        if x % 2 != 0 {
+            missing.push(x - 1);
+        } else if i < indices.len() && indices[i] == x + 1 {
+            i += 1;
+        } else {
+            missing.push(x + 1);
+        }
+    }
+    (parents, missing)
+}
+
+/// Compute once for all trees that share an opening list.
+pub fn whir_path(mut indices: Vec<usize>, depth: usize) -> Vec<Vec<usize>> {
+    let mut path = Vec::new();
+    let mut i = 0;
+    while i < depth {
+        let (next, missing) = whir_layer(&indices);
+        path.push(missing);
+        indices = next;
+        i += 1;
+    }
+    path
+}
+
+/// Read an ordered slice of a retained codeword or a tree layer.
+pub fn whir_gather<T: Copy>(data: &Vec<T>, indices: &Vec<usize>, mut out: Vec<T>) -> Vec<T> {
+    let mut i = 0;
+    while i < indices.len() {
+        out.push(data[indices[i]]);
+        i += 1;
+    }
+    out
+}
+
+/// Read the compact multiproof in bottom-up layer order.
+pub fn whir_nodes(layers: &Vec<Vec<body::Hash>>, path: &Vec<Vec<usize>>) -> Vec<body::Hash> {
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i < path.len() {
+        out = whir_gather(&layers[i], &path[i], out);
+        i += 1;
+    }
+    out
+}

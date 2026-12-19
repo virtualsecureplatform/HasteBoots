@@ -1291,3 +1291,50 @@ impl FinalRound<'_, '_> {
         self.rounds.trials()
     }
 }
+
+fn extension_opening<const W: usize, const H: usize, const T: usize>(
+    tree: &ExtensionTree<W, H>,
+    ordered: &[usize; T],
+) -> super::body::Opening<W> {
+    let indices = kernel::whir_unique(ordered);
+    let plan = kernel::whir_path(indices.clone(), H);
+    let (blocks, path) = tree.opening(&indices, &plan);
+    super::body::Opening { blocks, path }
+}
+
+impl FinalRound<'_, '_> {
+    /// Open just the selected leaves. The first five trees share a schedule,
+    /// including the installed fourth row and the independent mask tree.
+    pub fn openings(
+        &self,
+    ) -> (
+        super::body::Base,
+        super::body::Opening<8>,
+        super::body::Opening<8>,
+        super::body::Opening<2>,
+    ) {
+        let first = &self.rounds.first.reply;
+        let initial = &first.previous.evaluation.root;
+        let committed = &initial.folded.state.proof;
+        let indices = kernel::whir_unique(&first.draw.ordered);
+        let plan = kernel::whir_path(indices.clone(), 15);
+        let mut paths = Vec::with_capacity(4);
+        let rows = committed.batch.installed.trees().map(|tree| {
+            let (values, path) = tree.opening(&indices, &plan);
+            paths.push(path);
+            values
+        });
+        let (masks, mask_path) = committed.tree.opening(&indices, &plan);
+        (
+            super::body::Base {
+                rows,
+                masks,
+                paths,
+                mask_path,
+            },
+            extension_opening(&initial.tree, &self.rounds.second.ordered),
+            extension_opening(&self.rounds.second.tree, &self.rounds.third.ordered),
+            extension_opening(&self.rounds.third.tree, &self.ordered),
+        )
+    }
+}

@@ -15674,6 +15674,23 @@ worst permitted search lengths. The release test checks the folded
 polynomial and independently reproduces the terminal frame, nonce,
 query list and cursor.
 
+#### Eight openings from the retained trees
+
+`FinalRound::openings` sorts and deduplicates four query lists.
+The four row commitments and the mask share the first schedule.
+For each level the prover visits indices in increasing order,
+pairs queried siblings and fetches only the missing siblings.
+It reads the existing tree levels directly.
+
+`openingOrder` and `nodesExact` connect these schedules and
+reads to the honest openings, including the ordering of path
+hashes. For t queries the insertion loops have at most t(t−1)/2
+continuing steps plus t terminal steps. The four schedules visit
+at most 975, 595, 345 and 301 parents. Their respective bounds
+on missing nodes are 870, 518, 299 and 268 per tree, or 5435
+hashes across the eight openings. Tests cover all subsets of an
+eight-leaf tree and reconstruct every root in a full-size run.
+
 #### Witness-derived comparison branches
 
 Use `gate::Comparisons::prove` for the registered pair. Supply the slot,
