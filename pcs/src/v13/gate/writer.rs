@@ -3,7 +3,8 @@
 
 use super::{Auxiliary, Cell, GkrLayout, LiveTable, LookupTop, RegisteredBranch};
 use crate::v13::{
-    Salt,
+    Domain, Salt,
+    body::Hash,
     fold::{
         chain::{Tree, Workers, Writer},
         fractions::{self, Row, Samples},
@@ -14,6 +15,77 @@ use crate::v13::{
 use rayon::prelude::*;
 
 pub use crate::v13::fold::chain::LayerProof;
+
+static LOOKUP: kernel::LookupFrames = kernel::LookupFrames {
+    upfront: *include_bytes!("../lookup_aux.bin"),
+    commitment: *include_bytes!("../lookup_mult.bin"),
+    counts: *include_bytes!("../lookup_empty.bin"),
+    fork: kernel::ForkParts {
+        ask: *include_bytes!("../lookup_ask.bin"),
+        reply: *include_bytes!("../reply.bin"),
+        checkpoint: *include_bytes!("../checkpoint.bin"),
+        child: *include_bytes!("../lookup_child.bin"),
+        identity: *include_bytes!("../identity.bin"),
+        receipt: *include_bytes!("../receipt.bin"),
+    },
+};
+
+/// Commitments available before the comparison challenges. The caller
+/// must derive all three from this job's private rows in the online domain.
+pub struct ComparisonRoots {
+    /// Upfront auxiliary mask commitment.
+    pub aux: Hash,
+    /// Blind rotation multiplicity commitment.
+    pub rotation: Hash,
+    /// Key switching multiplicity commitment.
+    pub switching: Hash,
+}
+
+/// The two comparison transcripts for one registration.
+pub struct Comparisons {
+    /// First branch, including the opening of the 18-source bank.
+    pub rotation: NativeBranch,
+    /// Second branch, including the opening of the 25-source bank.
+    pub switching: NativeBranch,
+}
+
+impl Comparisons {
+    /// Derive both children and prove the comparisons with the registered
+    /// budgets, in transcript order. Discard the whole job on failure.
+    pub fn prove(
+        slot: u64,
+        salt: Salt,
+        roots: &ComparisonRoots,
+        trace: &StageTrace<'_>,
+        aux: &Auxiliary,
+    ) -> Option<Self> {
+        let domain = Domain::Online(slot, salt).shake();
+        let prove = |layout: GkrLayout, mult: &Hash| {
+            let pre = kernel::lookup_child(&domain, &roots.aux, mult, &LOOKUP);
+            layout.prove(slot, salt, pre, trace, aux, 9, 1)
+        };
+        let rotation = prove(GkrLayout::rotation(), &roots.rotation)?;
+        let switching = prove(GkrLayout::switching(), &roots.switching)?;
+        Some(Self {
+            rotation,
+            switching,
+        })
+    }
+
+    /// Expand both sets of challenges for the gate, preserving group order.
+    pub fn columns<'a>(
+        &self,
+        br: &'a mut [Cell; 1534],
+        ks: &'a mut [Cell; 255],
+    ) -> Option<super::LookupColumns<'a>> {
+        super::LookupColumns::build(
+            self.rotation.registered.batch(),
+            self.switching.registered.batch(),
+            br,
+            ks,
+        )
+    }
+}
 
 /// Public messages and derived challenges for one registered branch.
 /// No unmasked fraction, trace row or private pad is returned.

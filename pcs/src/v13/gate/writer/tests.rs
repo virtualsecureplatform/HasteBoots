@@ -432,6 +432,113 @@ fn endpoints(layout: GkrLayout, trace: &StageTrace<'_>, aux: &Auxiliary, proof: 
     }
 }
 
+fn comparison_roots() -> ComparisonRoots {
+    ComparisonRoots {
+        aux: std::array::from_fn(|i| i as u8),
+        rotation: [12; 64],
+        switching: [13; 64],
+    }
+}
+
+// Build the input directly from the registered labels, without the five
+// lookup fixtures or the fork helper. Gate and lookup share the 213-byte
+// protocol, application and trusted profile prefix.
+fn lookup_reference(aux: &Hash, mult: &Hash) -> (Vec<u8>, Vec<Vec<u8>>) {
+    use sha3::{
+        Shake256,
+        digest::{ExtendableOutput, Update, XofReader},
+    };
+    fn frame(out: &mut Vec<u8>, kind: u8, label: &[u8], msg: &[u8]) {
+        out.push(kind);
+        out.extend((label.len() as u64).to_le_bytes());
+        out.extend(label);
+        out.extend((msg.len() as u64).to_le_bytes());
+        out.extend(msg);
+    }
+    let read = |input: &[u8]| {
+        let mut hash = Shake256::default();
+        hash.update(&[1]);
+        hash.update(&7u64.to_le_bytes());
+        hash.update(&[3; 32]);
+        hash.update(&[1]);
+        hash.update(input);
+        let mut value = [0; 64];
+        hash.finalize_xof().read(&mut value);
+        value
+    };
+    let label = b"classical extension lookup child v1";
+    let context = b"packed extension tuple lookup";
+    let mut key = vec![];
+    let mut root = vec![15];
+    root.extend(aux);
+    frame(
+        &mut key,
+        1,
+        b"HasteBoots Protocol-14 HVZK aux_mask root v1",
+        &root,
+    );
+    frame(
+        &mut key,
+        1,
+        b"committed-rhs zk gkr mult commitment v1",
+        mult,
+    );
+    frame(&mut key, 1, b"extension lookup multiplicities", &[0]);
+    assert_eq!(key.len(), 295);
+    frame(&mut key, 6, label, context);
+    frame(&mut key, 2, b"classical child seed", &64u64.to_le_bytes());
+    let seed = read(&key);
+    let mut check = key.clone();
+    frame(&mut check, 3, b"classical child seed", &seed);
+    frame(&mut check, 8, b"parent checkpoint", &[]);
+    let mut child = super::super::FORK.child[..213].to_vec();
+    frame(&mut child, 1, b"child label", label);
+    frame(&mut child, 1, b"child context", context);
+    frame(&mut child, 1, b"parent seed", &seed);
+    child.extend(super::super::FORK.identity);
+    let tag = b"HasteBoots consumed field bytes v1";
+    let messages = vec![key, check, child.clone(), tag.to_vec()];
+    let mut receipt = vec![0; 16];
+    receipt.extend(read(tag));
+    frame(&mut child, 5, b"typed extension identity", &receipt);
+    (child, messages)
+}
+
+#[test]
+fn registered_lookup_forks_match_frames_and_work() {
+    use std::cell::RefCell;
+    struct Recorder(RefCell<Vec<Vec<u8>>>);
+    impl kernel::ForkOracle for Recorder {
+        fn read64(&self, input: &[u8]) -> Hash {
+            self.start(input);
+            kernel::ForkOracle::read64(&Domain::Online(7, [3; 32]).shake(), input)
+        }
+        fn start(&self, input: &[u8]) {
+            self.0.borrow_mut().push(input.to_vec());
+        }
+    }
+    let roots = comparison_roots();
+    for mult in [&roots.rotation, &roots.switching] {
+        let tape = Recorder(Default::default());
+        let (expected, log) = lookup_reference(&roots.aux, mult);
+        let child = kernel::lookup_child(&tape, &roots.aux, mult, &LOOKUP);
+        assert_eq!(child, expected);
+        assert_eq!(child.len(), 1730);
+        assert_eq!(tape.0.into_inner(), log);
+        assert_eq!(log.iter().map(Vec::len).sum::<usize>(), 2620);
+        for domain in [
+            Domain::Online(8, [3; 32]),
+            Domain::Online(7, [4; 32]),
+            Domain::Setup(7, [3; 32]),
+        ] {
+            assert_ne!(
+                kernel::lookup_child(&domain.shake(), &roots.aux, mult, &LOOKUP),
+                child
+            );
+        }
+    }
+}
+
 #[test]
 #[ignore = "full native comparison trees and terminal banks"]
 fn native_writer_both_branches() {
@@ -460,16 +567,48 @@ fn native_writer_both_branches() {
                 .prove(7, [3; 32], vec![], &trace, &aux, 16, 0)
                 .is_none()
         );
-        let start = std::time::Instant::now();
-        let proof = layout
-            .prove(7, [3; 32], vec![1, 2, 3], &trace, &aux, 16, 4)
-            .unwrap();
-        eprintln!(
-            "{} layers, {} trials in {:?}",
-            layout.layers,
-            proof.registered.trials,
-            start.elapsed()
-        );
+    }
+    let roots = comparison_roots();
+    let start = std::time::Instant::now();
+    let branches = Comparisons::prove(7, [3; 32], &roots, &trace, &aux).unwrap();
+    eprintln!("registered pair in {:?}", start.elapsed());
+    let mut br = [[0; 4]; 1534];
+    let mut ks = [[0; 4]; 255];
+    branches.columns(&mut br, &mut ks).unwrap();
+    for (layout, proof, mult, column) in [
+        (
+            GkrLayout::rotation(),
+            branches.rotation,
+            &roots.rotation,
+            br.as_slice(),
+        ),
+        (
+            GkrLayout::switching(),
+            branches.switching,
+            &roots.switching,
+            ks.as_slice(),
+        ),
+    ] {
+        let (pre, _) = lookup_reference(&roots.aux, mult);
+        assert!(proof.registered.post.starts_with(&pre));
+        let mut w = k(proof.registered.delta);
+        let mut i = 0;
+        for (g, &(y, z)) in proof.registered.pairs.iter().enumerate() {
+            let (start, rows) = kernel::comparison_table(layout.layers == 20, g).unwrap();
+            assert_eq!(i, start);
+            for row in rows {
+                let mut den = k(z);
+                let mut pow = K::one();
+                for word in row {
+                    den += pow * scalar(word);
+                    pow *= k(y);
+                }
+                assert_eq!(k(column[i]), w * den.inv());
+                i += 1;
+            }
+            w *= k(proof.registered.delta);
+        }
+        assert_eq!(i, column.len());
         endpoints(layout, &trace, &aux, proof);
     }
 }

@@ -2054,13 +2054,42 @@ pub trait ForkOracle {
     fn start(&self, input: &[u8]);
 }
 
-pub struct ForkFrames {
-    pub ask: [u8; 112],
+pub struct ForkParts<const A: usize, const C: usize> {
+    pub ask: [u8; A],
     pub reply: [u8; 37],
     pub checkpoint: [u8; 34],
-    pub child: [u8; 349],
+    pub child: [u8; C],
     pub identity: [u8; 1182],
     pub receipt: [u8; 57],
+}
+
+pub type ForkFrames = ForkParts<112, 349>;
+
+/// Fixed frames of a registered comparison branch, split around the
+/// auxiliary and multiplicity roots and the child seed.
+pub struct LookupFrames {
+    pub upfront: [u8; 62],
+    pub commitment: [u8; 56],
+    pub counts: [u8; 49],
+    pub fork: ForkParts<126, 363>,
+}
+
+fn lookup_parent(aux: &[u8; 64], mult: &[u8; 64], frames: &LookupFrames) -> Vec<u8> {
+    let out = emit_block(Vec::new(), &frames.upfront);
+    let out = emit_block(out, aux);
+    let out = emit_block(out, &frames.commitment);
+    let out = emit_block(out, mult);
+    emit_block(out, &frames.counts)
+}
+
+pub fn lookup_child<D: ForkOracle>(
+    domain: &D,
+    aux: &[u8; 64],
+    mult: &[u8; 64],
+    frames: &LookupFrames,
+) -> Vec<u8> {
+    let parent = lookup_parent(aux, mult, frames);
+    detached_child(domain, parent, &frames.fork)
 }
 
 /// Detached child of the registered classical parent. The gate verifier
@@ -2073,6 +2102,14 @@ pub fn fork_child<D: ForkOracle>(
     frames: &ForkFrames,
 ) -> Vec<u8> {
     let parent = fork_finish(prior, finish);
+    detached_child(domain, parent, frames)
+}
+
+fn detached_child<D: ForkOracle, const A: usize, const C: usize>(
+    domain: &D,
+    parent: Vec<u8>,
+    frames: &ForkParts<A, C>,
+) -> Vec<u8> {
     let key = emit_block(parent, &frames.ask);
     let seed = domain.read64(&key);
     let answered = emit_block(emit_block(key, &frames.reply), &seed);

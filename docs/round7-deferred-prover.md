@@ -14744,15 +14744,28 @@ The Rust forwarding methods and request mapping are source-checked.
 
 #### Witness-derived comparison branches
 
-Use `GkrLayout::rotation().prove` and `GkrLayout::switching().prove`
-for the registered lookup transcripts. Each call takes a slot, the
-published salt, the child transcript prefix, the saved stage trace,
-that job's private auxiliary memory, scalar fuel and a table trial
-limit. Use fresh prover randomness for the job. Discard a failed
-job. `NativeBranch` retains the table draws, masked top fields,
-per-layer messages and draws, terminal frame, final transcript,
-trial count, delta and deferred opening. The caller still supplies the
-child prefix. This API covers one branch of a registered proof.
+Use `gate::Comparisons::prove` for the registered pair. Supply the slot,
+published salt, three `ComparisonRoots`, the saved stage trace and
+stream zero of this job's private auxiliary memory. The caller must
+derive the three commitments from that same job. The two branches
+share the first commitment. Each branch includes its own multiplicity
+commitment. The fixed setup uses 15, empty gaps, nine word trials per
+scalar and one shift attempt per table. Use fresh prover randomness
+and discard the entire job on failure.
+
+`lookup_child` builds each 295-byte parent. It performs the seed
+and checkpoint queries, starts the zero-count field request, reads
+the empty receipt digest and returns the 1,730-byte child. Five
+constant sections come from the Lean fixture. `fractionChild` proves
+the exact input and the seven observations, including 192 output
+bytes and 2,620 absorbed bytes before domain separation.
+
+`NativeBranch` retains the table draws, masked top fields, per-layer
+messages and draws, terminal frame, final transcript, trial count,
+delta and deferred opening. `Comparisons::columns` derives the two
+short columns from those groups and deltas. The lower-level
+`GkrLayout::prove` API accepts a caller-supplied child and budgets
+for a single branch.
 
 The writer uses the three rotation tables and five switching tables
 in first-occurrence order. It looks up compressed denominators by
@@ -14782,17 +14795,32 @@ to the registered top and proves nonzero leaf denominators.
 `fractionPolynomialExact` connects the slot summaries to the message.
 `fractionRhoMessage`, `fractionClaimExact` and `fractionMuMessage`
 check its frame, the running claim and the child frame.
+
+`fractionComparisons` uses the registered masked recipe with one
+728-round capture and a shared oracle world. It derives both children,
+the two writer runs, terminal reads, deltas and the 1,534-entry and
+255-entry columns from a successful Lean producer execution. It
+discharges buffer and trial bounds at both native layouts. The two
+branches draw 259 and 88 scalars respectively. With T attempted
+eight-byte words, including rejects, the total is 1,055 + T
+observations and 22,592 + 8T output bytes. T is at most 3,123.
+`fractionGuardReplay` also proves the exact debit for local replay
+of the checked branch program. The upper bound of 4,178 observations
+excludes the initial commitments and the later stage sampler.
+
 The service check extracts the arithmetic and loops from
-`fold/fractions.rs`. It pins the source of the Rayon driver in
-`gate/writer.rs` for review. That source check does not prove the
-parallel scheduler, allocation or the surrounding driver.
+`fold/fractions.rs`, `fold/chain.rs` and the transcript kernel.
+The Lean proof connects the callback steps and their index order.
+The Rayon adapter in `gate/writer.rs` is pinned for source review.
+The actual scheduler, allocation, SHAKE implementation and outer
+Rust control flow remain outside the extraction.
 
 Run the full-size witness test with
 `cargo test --release --locked --offline -p pcs --lib v13::gate::writer::tests::native_writer_both_branches -- --ignored --nocapture`.
 It checks both branches on a saved trace, including top sums against
 the independently accumulated histogram, layer endpoints, claim
-updates and terminal openings. Its reported branch times exclude
-trace construction. The smaller direct-sum test checks masked
+updates, terminal openings and every weight against direct inversion.
+Its reported pair time excludes trace construction and weight checks. The smaller direct-sum test checks masked
 coefficients including zero and one challenges.
 
 #### Native terminal mask and delta
@@ -14890,9 +14918,9 @@ The release test `native_terminal_replay` replays both native layer
 schedules from synthetic top values, a test writer and sparse rows.
 It computes scalar weights independently and checks both the terminal
 transcript and masked stage bytes. The concrete writer above also exercises this
-terminal path. A full refinement still needs a proof of the outer
-driver including failure paths, parent transcript integration and
-the SHAKE adapter.
+terminal path starting from the registered comparison commitments.
+The full Rust driver, including failure propagation and the SHAKE
+adapter, still needs a separate refinement.
 
 #### Lookup expansion and batch inversion
 
