@@ -380,3 +380,23 @@ pub(crate) fn gate_diagonal(
     let tail = weighted(fold, b, sent[3], eval, sum);
     gate_product(fold, gate_product(fold, tail, a), first)
 }
+
+// Verifier counterpart of batch. It receives public columns and
+// consumes the auxiliary buffer. Neither mask nor witness is read.
+pub(crate) fn public_weights(
+    beta: Cell,
+    aux: &mut [Cell; 32768],
+    br: &[Cell; 1534],
+    ks: &[Cell; 255],
+    gate: &[Cell; 32768],
+) {
+    let square = gate_product(beta, beta, [0; 4]);
+    let cube = gate_product(square, beta, [0; 4]);
+    let mut i = 0;
+    while i < 32768 {
+        let a = gate_product(cube, gate[i], aux[i]);
+        let b = add_short(a, beta, br, 32268, i);
+        aux[i] = add_short(b, square, ks, 32272, i);
+        i += 1;
+    }
+}

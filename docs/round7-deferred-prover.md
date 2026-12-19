@@ -16076,6 +16076,18 @@ This is the installed profile used by the registered prover.
 The more general Lean checker can also represent shared trees.
 The Rust backend rejects such descriptors before verification.
 
+#### Public reconstruction of the batched weights
+
+The verifier combines the two long public columns and the
+two short lookup columns in the auxiliary buffer. It does
+one pass over 32,768 cells without the prover's mask or rows.
+`publicWeights` accounts for every iteration of the extracted
+loop. `verifyWeightData` relates the result to
+`WhirInstanceFrame.weights` for arbitrary gate and auxiliary
+columns, including both sets of blind positions in each lookup
+column. The full-size test compares every limb with the
+separately evaluated prover batch.
+
 #### Witness-derived comparison branches
 
 Use `gate::Comparisons::prove` for the registered pair. Supply the slot,

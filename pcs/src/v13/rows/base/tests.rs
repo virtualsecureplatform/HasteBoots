@@ -1974,8 +1974,12 @@ fn check_batched<'a, 'm>(
             ext(&a[i]) + beta * (short(br, 32268) + beta * (short(ks, 32272) + beta * ext(&g[i])));
         claim += ext(&coins.final_mask(i).unwrap()) * *value;
     }
+    let mut public: Box<[[u64; 4]; 32768]> =
+        a.as_slice().to_vec().into_boxed_slice().try_into().unwrap();
+    fold::opening::public_weights(opened.stage().batching[2], &mut public, br, ks, g);
     let ptr = a.as_ptr();
     let batched = opened.batch().unwrap();
+    assert_eq!(&*public, batched.weights());
     assert_eq!(ptr, batched.weights().as_ptr());
     assert_eq!(claim, ext(&batched.mask_claim()));
     for (row, claim) in batched
