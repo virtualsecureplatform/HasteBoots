@@ -16203,6 +16203,20 @@ and indexed equations are decoder inputs. Checking an
 untrusted header and reconstructing the parent are separate
 from this response check.
 
+#### Retained rows and the public constant
+
+A service holding a valid registered auxiliary row and its
+balanced gate row can evaluate the same public constant without
+materializing a list of equation constants. At the linear challenge
+it evaluates the two sparse columns on those rows, adds their
+independent blind blocks and negates the sum.
+`retainedConstantExact` proves this identity, returns the columns
+unchanged and records the scan of the auxiliary terms. The gate
+scan is charged by `LedgerResult`. This calculation depends on
+the registered row equations and uses neither a submitted claim
+nor a submitted evaluation. It is only for a decoder that already
+has these valid rows.
+
 #### Witness-derived comparison branches
 
 Use `gate::Comparisons::prove` for the registered pair. Supply the slot,

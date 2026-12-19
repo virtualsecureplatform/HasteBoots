@@ -851,3 +851,27 @@ pub(crate) struct PublicCircuit<'a> {
     pub br: &'a [Cell; 1534],
     pub ks: &'a [Cell; 255],
 }
+
+/// A decoder that retained the valid registered rows can evaluate the
+/// weighted public constant from the two balanced ledger evaluations.
+/// Both evaluations use the decoded rows. No submitted y or cross term
+/// is used, even when a claim or an opening is malformed.
+pub(crate) fn retained_constant(
+    aux: &Auxiliary,
+    gate: &Auxiliary,
+    a: SparseColumn,
+    g: SparseColumn,
+) -> Option<(Cell, SparseColumn, SparseColumn)> {
+    let expr = GateExpr {
+        constant: gate_pad(aux, 32264),
+        terms: a,
+    };
+    let Some(x) = gate_affine(aux, &expr) else {
+        return None;
+    };
+    let Some((y, terms)) = claim(gate, g) else {
+        return None;
+    };
+    let c = gate_difference(gate_difference([0; 4], x), y);
+    Some((c, expr.terms, terms))
+}

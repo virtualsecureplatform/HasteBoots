@@ -666,6 +666,20 @@ fn prepared_from_one_job() {
     .unwrap();
     assert_eq!(checked, expected_constants);
     {
+        let [aux, _, _, gate] = proof.installed().rows();
+        let aux_terms = proof.auxiliary_column().unwrap();
+        let gate_terms = proof.gate_column().to_vec();
+        let (c, a, g) =
+            fold::ledger::retained_constant(aux, gate, aux_terms.clone(), gate_terms.clone())
+                .unwrap();
+        assert_eq!(c, expected_constants[0]);
+        assert_eq!(a, aux_terms);
+        assert_eq!(g, gate_terms);
+        let out_of_bounds = || vec![(32768, [1, 0, 0, 0])];
+        assert!(fold::ledger::retained_constant(aux, gate, out_of_bounds(), Vec::new()).is_none());
+        assert!(fold::ledger::retained_constant(aux, gate, Vec::new(), out_of_bounds()).is_none());
+    }
+    {
         // This pass isolates both public columns and the two factor
         // constants. Test the independent indexed ledger separately.
         let (br, ks) = proof.lookup_weights();
