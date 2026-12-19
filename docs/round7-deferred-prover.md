@@ -15736,6 +15736,26 @@ lies between 2432 and 5472.
 These counts exclude registration, PBS evaluation, sampling
 random pads, side proofs and local memory or arithmetic costs.
 
+#### Exact packet and size in the registered game
+
+`registeredProver` takes the very request returned by
+`WhirConcreteV13Protocol.prove` for a valid registration.
+`ExactRequest` pairs its extracted fields with the PBS output
+claim, restores the same typed request, and checks the Lean
+verifier through the extracted stream interpreter. The remaining
+allowance plus the charge equals 110580000000000 commands.
+The interpreter here consumes the model's verification program.
+A native verifier must also construct the checks for that program.
+
+`PayloadCost` bounds the fields encoding at 100140 to 532009
+bytes, excluding the output and other typed inputs. At most
+409184 bytes are variable opening data. The correspondence
+requires the stated public, backend and frame hypotheses and
+`ProverReady`. For a fixed valid setup, pair, pads and tape family,
+`proverReadyBound` bounds failure of this last event by 2⁻¹²⁸
+over the online oracle. The estimate is for a fixed instance.
+Adaptive selection needs the separate game accounting.
+
 #### Witness-derived comparison branches
 
 Use `gate::Comparisons::prove` for the registered pair. Supply the slot,
