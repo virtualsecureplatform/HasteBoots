@@ -15927,6 +15927,20 @@ appears in `continuationTotals`. The registered test now feeds
 each computed claim into the following round and checks it
 against the prover's independent intermediate state.
 
+#### Compacting the initial public weights
+
+`combinedAlphas` assembles the nine challenges in the registered
+2, 3, 3, 1 order. `compactExact` performs nine in-place binds on
+the initial 32,768-cell public weight vector. `CompactBill`
+counts exactly 32,704 updates on this path. The active prefix
+agrees with `WhirFinalWeights.compact` at every final index.
+`readWeights64` copies exactly the first 64 entries, independently
+of the stale contents beyond them.
+
+The Rust test evaluates the 512-term multilinear basis against
+every segment independently, then overwrites the entire inactive
+tail before checking the copy.
+
 #### Witness-derived comparison branches
 
 Use `gate::Comparisons::prove` for the registered pair. Supply the slot,

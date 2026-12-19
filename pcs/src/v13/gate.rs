@@ -72,6 +72,18 @@ impl kernel::WhirMix for Arithmetic {
     }
 }
 
+impl kernel::WhirWeights for Arithmetic {
+    #[inline]
+    fn bind(&self, weights: &mut [Cell; 32768], half: usize, alpha: Cell) -> bool {
+        fold::opening::bind(weights, half, alpha)
+    }
+
+    #[inline]
+    fn add64(&self, weights: &mut [Cell; 32768], power: Cell, point: Cell, base: bool) {
+        fold::opening::shift_one(weights, 64, power, point, base)
+    }
+}
+
 impl kernel::ChallengeOracle for Shake256 {
     fn bytes<const N: usize>(&self, input: &[u8]) -> [u8; N] {
         let mut state = self.clone();

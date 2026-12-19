@@ -286,7 +286,13 @@ fn add_weights(weights: &mut [Cell; 32768], size: usize) {
 
 // The active prefix has at most 8192 cells. Build the scaled Boolean
 // weights just beyond it, then add them to the active prefix in place.
-fn shift_one(weights: &mut [Cell; 32768], size: usize, power: Cell, mut point: Cell, base: bool) {
+pub(crate) fn shift_one(
+    weights: &mut [Cell; 32768],
+    size: usize,
+    power: Cell,
+    mut point: Cell,
+    base: bool,
+) {
     weights[8192] = power;
     let mut width = 1;
     while width < size {

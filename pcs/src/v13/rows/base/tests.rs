@@ -2958,3 +2958,59 @@ fn shifted_claim_keeps_duplicate_draws_in_order() {
     values.pop();
     assert_eq!(run(&round, &values), None);
 }
+
+#[test]
+fn compact_public_weights_in_challenge_order() {
+    use algebra::{AbstractExtensionField, GoldilocksExtension4 as K};
+
+    const P: u64 = 0xffff_ffff_0000_0001;
+    let math = crate::v13::gate::Arithmetic;
+    let ext = |x: [u64; 4]| K::from_base_fn(|i| F::new(x[i] % P));
+    let words = |x: K| std::array::from_fn(|i| x.as_base_slice()[i].value());
+    let data = |i: usize| {
+        [
+            i as u64,
+            P - 1 - i as u64,
+            2 * i as u64 + 1,
+            (i ^ 83) as u64,
+        ]
+    };
+    let all = kernel::whir_alphas(
+        &[data(0), data(1)],
+        &[data(2), data(3), data(4)],
+        &[data(5), data(6), data(7)],
+        data(8),
+    );
+    assert_eq!(all, std::array::from_fn(data));
+    let mut input: Box<[[u64; 4]; 32768]> = (0..32768)
+        .map(|j| data(83 * j + j * j))
+        .collect::<Vec<_>>()
+        .into_boxed_slice()
+        .try_into()
+        .unwrap();
+    // Explicit multilinear basis for each disjoint 512-element segment.
+    let one = ext([1, 0, 0, 0]);
+    let mut basis = vec![one];
+    for alpha in all {
+        let x = ext(alpha);
+        for j in 0..basis.len() {
+            let y = basis[j];
+            basis[j] = y * (one - x);
+            basis.push(y * x);
+        }
+    }
+    let expected: Vec<_> = input
+        .chunks_exact(512)
+        .map(|segment| {
+            words(
+                segment
+                    .iter()
+                    .zip(&basis)
+                    .fold(ext([0; 4]), |a, (&x, &y)| a + ext(x) * y),
+            )
+        })
+        .collect();
+    assert!(kernel::whir_compact(&math, &mut input, &all));
+    input[64..].fill([u64::MAX; 4]);
+    assert_eq!(kernel::whir_weights64(&input).as_slice(), expected);
+}

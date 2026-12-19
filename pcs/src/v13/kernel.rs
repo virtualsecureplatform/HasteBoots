@@ -4112,3 +4112,53 @@ pub fn whir_later_claim<M: WhirField + WhirScale + WhirDomain, const T: usize>(
     }
     whir_shift_claim(math, round, evaluation, &values)
 }
+
+/// The prover and verifier share the in-place weight operations.
+pub trait WhirWeights {
+    fn bind(&self, weights: &mut [body::Scalar; 32768], half: usize, alpha: body::Scalar) -> bool;
+    fn add64(
+        &self,
+        weights: &mut [body::Scalar; 32768],
+        power: body::Scalar,
+        point: body::Scalar,
+        base: bool,
+    );
+}
+
+pub fn whir_alphas(
+    x: &[body::Scalar; 2],
+    y: &[body::Scalar; 3],
+    z: &[body::Scalar; 3],
+    last: body::Scalar,
+) -> [body::Scalar; 9] {
+    [x[0], x[1], y[0], y[1], y[2], z[0], z[1], z[2], last]
+}
+
+/// Fold only the original public weights. The three shifts can be
+/// applied separately once the active prefix has shrunk to 64 cells.
+pub fn whir_compact<M: WhirWeights>(
+    math: &M,
+    weights: &mut [body::Scalar; 32768],
+    challenges: &[body::Scalar; 9],
+) -> bool {
+    let mut size = 32768;
+    let mut i = 0;
+    while i < 9 {
+        size /= 2;
+        if !math.bind(weights, size, challenges[i]) {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+pub fn whir_weights64(weights: &[body::Scalar; 32768]) -> [body::Scalar; 64] {
+    let mut out = [[0; 4]; 64];
+    let mut i = 0;
+    while i < 64 {
+        out[i] = weights[i];
+        i += 1;
+    }
+    out
+}
