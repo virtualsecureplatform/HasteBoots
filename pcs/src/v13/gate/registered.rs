@@ -388,3 +388,92 @@ impl<'a> GateProof<'a> {
         self.completed.trials
     }
 }
+
+/// The four registered rows and their folded opening vectors at the
+/// stage batching challenge. Keep both long columns borrowed until the
+/// continuation finishes, so callers cannot substitute another matrix.
+pub struct Opened<'a, 'm> {
+    installed: Installed<'a>,
+    stage: super::Stage,
+    br: Box<[Cell; 1534]>,
+    ks: Box<[Cell; 255]>,
+    aux: &'m [Cell; 32768],
+    gate: &'m [Cell; 32768],
+}
+
+impl<'a> GateProof<'a> {
+    /// Reuse the terminal equality weights and both short lookup vectors.
+    /// Bind all twelve cross terms in the online child before drawing beta.
+    /// Scratch can be reused after failure or when the opening is dropped.
+    pub fn open<'m>(self, m: super::Matrix<'m>) -> Option<Opened<'a, 'm>> {
+        let ledger = self.auxiliary_column()?;
+        let Self {
+            installed,
+            br,
+            ks,
+            claims,
+            lin,
+            column,
+            weights,
+            completed,
+        } = self;
+        let Completed {
+            proof,
+            root,
+            post,
+            challenges,
+            trials,
+        } = completed;
+        let (slot, salt) = installed.recorded().prepared().registration();
+        let segment = super::Segment {
+            rows: installed.rows(),
+            br: &br,
+            ks: &ks,
+            claims,
+            ledgers: (ledger, column),
+            factors: fold::factor_columns(installed.gates(), &weights)?,
+            product: fold::product_column(&weights),
+            masks: fold::sumcheck_columns(28000, &challenges.2)?,
+            domain: Domain::Online(slot, salt).shake(),
+            fuel: 9,
+            root,
+            lin,
+            proof,
+            post,
+            challenges,
+            trials,
+        };
+        let super::Matrix { aux_out, gate_out } = m;
+        let stage = segment.open(super::Matrix { aux_out, gate_out })?;
+        Some(Opened {
+            installed,
+            stage,
+            br,
+            ks,
+            aux: aux_out,
+            gate: gate_out,
+        })
+    }
+}
+
+impl<'a> Opened<'a, '_> {
+    /// The job that fixed all four commitments and the public statement.
+    pub fn installed(&self) -> &Installed<'a> {
+        &self.installed
+    }
+
+    /// The gate frames, cross terms and transcript through the beta receipt.
+    pub fn stage(&self) -> &super::Stage {
+        &self.stage
+    }
+
+    /// Auxiliary and gate vectors, including the two blind blocks.
+    pub fn folded(&self) -> (&[Cell; 32768], &[Cell; 32768]) {
+        (self.aux, self.gate)
+    }
+
+    /// Rotation and switching prefixes. Each uses its own pad and blind.
+    pub fn lookup_weights(&self) -> (&[Cell; 1534], &[Cell; 255]) {
+        (&self.br, &self.ks)
+    }
+}

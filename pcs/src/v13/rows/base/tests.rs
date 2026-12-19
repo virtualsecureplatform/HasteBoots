@@ -527,6 +527,69 @@ fn prepared_from_one_job() {
             pbs_direct(proof.linear(), &proof.installed().ledger_angles())
         );
     }
+    let big = || -> Box<[[u64; 4]; 32768]> {
+        vec![[u64::MAX; 4]; 32768]
+            .into_boxed_slice()
+            .try_into()
+            .unwrap()
+    };
+    let (mut aux_out, mut gate_out) = (big(), big());
+    let draws = [proof.linear(), proof.root()];
+    let opened = proof
+        .open(crate::v13::gate::Matrix {
+            aux_out: &mut aux_out,
+            gate_out: &mut gate_out,
+        })
+        .unwrap();
+    let stage = opened.stage();
+    assert_eq!(stage.batching[..2], draws);
+    check_cross(&opened);
+    frame(
+        &mut child,
+        b"AuxZkBatch cross evals v1",
+        Some(12),
+        &stage.cross,
+    );
+    child = draw(
+        child,
+        b"AuxZkBatch stage beta v1",
+        stage.batching[2],
+        &mut trials,
+    );
+    assert_eq!(child.len(), 39406);
+    assert_eq!(stage.post, child);
+    assert_eq!(stage.trials, trials);
+    assert!((104..=234).contains(&trials));
+}
+
+// Direct matrix multiplication with explicit base-field pads and blinds.
+fn check_cross(opened: &crate::v13::gate::Opened<'_, '_>) {
+    use algebra::{AbstractExtensionField, GoldilocksExtension4 as K};
+    let ext = |w: &[u64]| K::from_base_fn(|j| F::new(w[j]));
+    let (aux, gate) = opened.folded();
+    let (br, ks) = opened.lookup_weights();
+    let rows = opened.installed().rows();
+    let columns: [&[[u64; 4]]; 4] = [aux, br, ks, gate];
+    let mut k = 0;
+    for (i, row) in rows.into_iter().enumerate() {
+        for (j, col) in columns.into_iter().enumerate() {
+            let mut value = ext(&[0; 4]);
+            for (&x, w) in row.iter().zip(col) {
+                value += ext(w) * F::new(x);
+            }
+            if j == 1 || j == 2 {
+                value += ext(&row[col.len()..]) + ext(&row[32264 + 4 * j..]);
+                if i == j {
+                    assert_eq!(value, ext(&opened.stage().claims[j - 1]));
+                }
+            }
+            if i != j {
+                assert_eq!(value, ext(&opened.stage().cross[k]), "row {i} col {j}");
+                k += 1;
+            }
+        }
+    }
+    assert_eq!(k, 12);
 }
 
 // Compute the coefficient at every auxiliary word from the original

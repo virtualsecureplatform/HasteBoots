@@ -15318,6 +15318,42 @@ the sum of the coefficients at each index, including repeated indices.
 Consequently the compact columns can replace the first columns of
 the registered matrix while preserving both installed blind blocks.
 
+#### Registered matrix opening through beta
+
+`GateProof::open` takes two reusable 32768-element scratch columns.
+It borrows the four installed rows and the short vectors. The result
+keeps those columns attached to the installed job. The prover folds the
+six auxiliary columns and two gate columns in ascending powers of the
+root challenge. The twelve off-diagonal products occur in row order,
+skipping the diagonal. Their vector length is part of the hashed frame.
+The draw after that frame uses the online registration domain and
+nine trials of fuel. The child transcript then contains 39406 bytes.
+
+`registeredOpen` packages the prefix, generated messages and charges
+in `OpenEvidence`. `SixPaths` counts 1745 gates, 13000 factor terms,
+6980 mask entries, 2048 product blocks, two four-term pads and eleven
+mask iterations. The terminal equality table is reused. `CompactFolds`
+counts `42065 - 2*u` auxiliary terms and 14696 gate terms, where `u`
+is the rotation alias row count. `MatrixWork` gives three dot products
+per column in addition to the two earlier diagonal claims.
+
+From the standalone roots through the beta draw, `OpenCharge` bounds
+both successful and exhausted executions by 334800 commands and 21052288
+output bytes. On success let `n` be the comparison and stage trial
+count and `t` the trial count from the linear draw through beta.
+The latter is in 104 through 234 inclusive. Total commands are
+`329472 + n + t`, output bytes are `21009664 + 8*(n+t)`, logical
+input bytes are at most `137409503 + 8*(n+t)`, and the padded rate
+block bound is 1361601. These counts apply to the successful recorded
+prefix and the subsequent gate and opening calls. They exclude private
+sampling, registration and the rest of WHIR.
+
+The full-size Rust test independently multiplies the four rows and
+columns, checks both earlier short claims and reproduces the beta draw
+from the framed cross terms. The script checks the outer Rust call
+sequence by source digest and extracts the arithmetic and transcript
+kernels. Lean models the enclosing Rust control flow and buffer choices.
+
 #### Witness-derived comparison branches
 
 Use `gate::Comparisons::prove` for the registered pair. Supply the slot,

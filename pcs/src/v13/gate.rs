@@ -758,7 +758,7 @@ impl Segment<'_> {
 }
 
 mod registered;
-pub use registered::{GateProof, GateStart};
+pub use registered::{GateProof, GateStart, Opened};
 
 mod writer;
 pub use writer::{
