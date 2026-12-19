@@ -249,6 +249,21 @@ impl<'a> GateStart<'a> {
 }
 
 impl<'a> GateProof<'a> {
+    /// Auxiliary terms from the top checks and both GKR layer chains.
+    /// This excludes the multiplicity, terminal, lift, mask and PBS rows.
+    pub fn comparison_column(&self) -> Option<fold::SparseColumn> {
+        let pair = self.installed.recorded().prepared().comparisons();
+        fold::ledger::aux_comparisons(
+            self.lin,
+            pair.rotation.first,
+            pair.rotation.zk,
+            &pair.rotation.layers,
+            pair.switching.first,
+            pair.switching.zk,
+            &pair.switching.layers,
+        )
+    }
+
     /// Contribution of all public PBS rows to the first auxiliary block.
     pub fn pbs_coefficient(&self) -> Option<Cell> {
         fold::ledger::pbs(self.lin, &self.installed.ledger_angles())

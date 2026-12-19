@@ -218,3 +218,143 @@ pub(crate) fn pbs(z: Cell, angles: &[usize; 728]) -> Option<Cell> {
         gate_product(step, acc, first),
     )))
 }
+
+// Auxiliary coordinates of the same comparison equations as column().
+// The top denominator has a positive pad, each product a negative pad.
+fn aux_top(out: &mut SparseColumn, first: usize, slots: usize, z: Cell, mut p: Cell) -> Cell {
+    let masks = first + 28 * slots;
+    let mut i = 0;
+    while i < slots {
+        let q = times(p, z);
+        let r = times(q, z);
+        let off = masks + 20 * i;
+        append_block(out, first + 28 * i + 20, p);
+        append_block(out, off + 8, gate_difference([0; 4], p));
+        append_block(out, off + 12, gate_difference([0; 4], q));
+        append_block(out, off + 16, gate_difference([0; 4], r));
+        append_block(out, off, r);
+        append_block(out, off + 4, r);
+        p = times(r, z);
+        i += 1;
+    }
+    p
+}
+
+// The two end points use the same row weights. Emit both sets of
+// coefficients together to avoid a second pass over the powers of alpha.
+fn aux_pairs(
+    out: &mut SparseColumn,
+    addresses: (usize, usize),
+    slots: usize,
+    alpha: Cell,
+    p: Cell,
+    w: Cell,
+    t: Cell,
+) {
+    let mut x = gate_difference([0; 4], p);
+    let lo = gate_difference([1, 0, 0, 0], w);
+    let mut i = 0;
+    while i < slots {
+        let a = addresses.0 + 28 * i;
+        let b = addresses.1 + 28 * i;
+        let y = times(x, alpha);
+        append_block(out, a, times(x, lo));
+        append_block(out, a + 4, times(x, w));
+        append_block(out, a + 8, times(y, lo));
+        append_block(out, a + 12, times(y, w));
+        let cross = times(x, t);
+        append_block(out, b + 16, cross);
+        append_block(out, b + 20, cross);
+        append_block(out, b + 24, times(y, t));
+        x = times(y, alpha);
+        i += 1;
+    }
+}
+
+fn aux_blinds(
+    out: &mut SparseColumn,
+    base: usize,
+    rho: &[Cell],
+    scale: Cell,
+    z: Cell,
+    lo: Cell,
+) -> usize {
+    let v = gate_add(gate_add(lo, lo), z);
+    append_block(out, base, times(scale, v));
+    let mut i = 0;
+    while i < rho.len() {
+        let x = rho[i];
+        let y = times(x, x);
+        let off = base + 4 + 12 * i;
+        append_block(out, off, times(scale, gate_product(z, x, lo)));
+        append_block(out, off + 4, times(scale, gate_product(z, y, lo)));
+        append_block(out, off + 8, times(scale, gate_product(z, times(y, x), lo)));
+        i += 1;
+    }
+    base + 4 + 12 * i
+}
+
+fn aux_branch(
+    out: &mut SparseColumn,
+    shape: (usize, usize, usize),
+    z: Cell,
+    start: Cell,
+    first: Cell,
+    zk: Cell,
+    layers: &[LayerProof],
+) -> bool {
+    let (top, slots, masks) = shape;
+    let mut p = aux_top(out, top, slots, z, start);
+    let mut prev = top;
+    let mut fold = first;
+    let mut off = masks;
+    let mut lo = [1, 0, 0, 0];
+    let step = times(z, z);
+    let mut j = 0;
+    while j < layers.len() {
+        let Some(eq) = equality(first, layers, j) else {
+            return false;
+        };
+        let layer = &layers[j];
+        let next = top + 48 * slots + 28 * (j * slots);
+        aux_pairs(out, (prev, next), slots, layer.alpha, p, fold, times(z, eq));
+        off = aux_blinds(out, off, &layer.rho, times(p, zk), z, lo);
+        p = times(p, step);
+        prev = next;
+        fold = layer.mu;
+        lo = gate_add(lo, lo);
+        j += 1;
+    }
+    true
+}
+
+/// Both GKR patches, with four coordinates per auxiliary block.
+pub(crate) fn aux_comparisons(
+    z: Cell,
+    br: Cell,
+    br_zk: Cell,
+    rotation: &[LayerProof],
+    ks: Cell,
+    ks_zk: Cell,
+    switching: &[LayerProof],
+) -> Option<SparseColumn> {
+    if rotation.len() != 20 || switching.len() != 10 {
+        return None;
+    }
+    let mut out = Vec::with_capacity(17764);
+    if !aux_branch(&mut out, (4138, 18, 1538), z, z, br, br_zk, rotation) {
+        return None;
+    }
+    if !aux_branch(
+        &mut out,
+        (22463, 13, 21763),
+        z,
+        switching_start(z),
+        ks,
+        ks_zk,
+        switching,
+    ) {
+        return None;
+    }
+    Some(out)
+}

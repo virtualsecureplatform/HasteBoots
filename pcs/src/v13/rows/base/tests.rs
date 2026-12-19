@@ -505,6 +505,7 @@ fn prepared_from_one_job() {
     assert_eq!(proof.trials(), trials);
     assert!((100..=225).contains(&trials));
     check_gate_rounds(&proof);
+    check_aux_gkr(&proof);
     {
         use algebra::{AbstractExtensionField, GoldilocksExtension4 as K};
         let v = proof.pbs_coefficient().unwrap();
@@ -513,6 +514,119 @@ fn prepared_from_one_job() {
             pbs_direct(proof.linear(), &proof.installed().ledger_angles())
         );
     }
+}
+
+// Compute the coefficient at every auxiliary word from the original
+// end point equations and absolute indices. Use no sparse layout helpers.
+fn check_aux_gkr(proof: &crate::v13::gate::GateProof<'_>) {
+    use algebra::{AbstractExtensionField, GoldilocksExtension4 as K};
+    let field = |w: &[u64]| K::from_base_fn(|i| F::new(w[i]));
+    let zero = field(&[0; 4]);
+    let one = field(&[1, 0, 0, 0]);
+    let pow = |mut x: K, mut n: usize| {
+        let mut p = one;
+        while n != 0 {
+            if n & 1 != 0 {
+                p *= x;
+            }
+            x *= x;
+            n >>= 1;
+        }
+        p
+    };
+    let pair = proof.installed().recorded().prepared().comparisons();
+    let br = &pair.rotation;
+    let ks = &pair.switching;
+    let run = |raw, rot: &[_]| {
+        fold::ledger::aux_comparisons(raw, br.first, br.zk, rot, ks.first, ks.zk, &ks.layers)
+    };
+    for raw in [[0; 4], [1, 0, 0, 0], [3, 9, 7, 4], proof.linear()] {
+        let z = field(&raw);
+        let mut want = vec![zero; 32264];
+        let mut pad = |off: usize, w: K| {
+            for j in 0..4 {
+                let mut unit = [0; 4];
+                unit[j] = 1;
+                want[off + j] += w * field(&unit);
+            }
+        };
+        for (side, eq, width, top, prod, inner, mask) in [
+            (br, 0, 18, 4138, 4642, 5002, 1538),
+            (ks, 1 << 18, 13, 22463, 22827, 23087, 21763),
+        ] {
+            for i in 0..width {
+                let e = eq + 3 * i + 1;
+                pad(top + 28 * i + 20, pow(z, e));
+                for (u, w) in [
+                    pow(z, e + 2),
+                    pow(z, e + 2),
+                    -pow(z, e),
+                    -pow(z, e + 1),
+                    -pow(z, e + 2),
+                ]
+                .into_iter()
+                .enumerate()
+                {
+                    pad(prod + 20 * i + 4 * u, w);
+                }
+            }
+            let mut coords = vec![side.first];
+            for (j, layer) in side.layers.iter().enumerate() {
+                let a = pow(z, eq + 3 * width + 2 * j + 1);
+                let b = pow(z, eq + 3 * width + 2 * j + 2);
+                let mut equality = one;
+                for (u, v) in coords.iter().zip(&layer.rho) {
+                    let (x, y) = (field(u), field(v));
+                    equality *= x * y + (one - x) * (one - y);
+                }
+                let prev = if j == 0 {
+                    top
+                } else {
+                    inner + 28 * (j - 1) * width
+                };
+                let mu = field(&coords[0]);
+                for i in 0..width {
+                    let p = pow(field(&layer.alpha), 2 * i);
+                    let q = pow(field(&layer.alpha), 2 * i + 1);
+                    for (u, w) in [p * (one - mu), p * mu, q * (one - mu), q * mu]
+                        .into_iter()
+                        .enumerate()
+                    {
+                        pad(prev + 28 * i + 4 * u, -a * w);
+                    }
+                    for (u, w) in [p, p, q].into_iter().enumerate() {
+                        pad(inner + 28 * (j * width + i) + 16 + 4 * u, -b * equality * w);
+                    }
+                }
+                for u in 0..(1 + 3 * (j + 1)) {
+                    let start = pow(one + one, if u == 0 { j + 1 } else { j });
+                    let end = if u == 0 {
+                        one
+                    } else {
+                        pow(field(&layer.rho[(u - 1) / 3]), (u - 1) % 3 + 1)
+                    };
+                    pad(
+                        mask + 4 * j + 6 * j * (j + 1) + 4 * u,
+                        field(&side.zk) * (a * start + b * end),
+                    );
+                }
+                coords.clear();
+                coords.push(layer.mu);
+                coords.extend_from_slice(&layer.rho);
+            }
+        }
+        let words = run(raw, &br.layers).unwrap();
+        assert_eq!(words.len(), 17764);
+        let mut got = vec![zero; want.len()];
+        for (i, w) in &words {
+            got[*i] += field(w);
+        }
+        assert_eq!(got, want);
+        if raw == proof.linear() {
+            assert_eq!(words, proof.comparison_column().unwrap());
+        }
+    }
+    assert!(run([1; 4], &br.layers[1..]).is_none());
 }
 
 fn pbs_direct(raw: [u64; 4], angles: &[usize; 728]) -> algebra::GoldilocksExtension4 {

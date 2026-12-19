@@ -15171,6 +15171,39 @@ covers one component of the auxiliary column. The owner method is
 checked by its source digest. Allocation, scheduling and the machine
 code remain outside the loop proof.
 
+#### Auxiliary terms of the comparison equations
+
+`GateProof::comparison_column` consumes the saved challenges from the
+two comparison branches. It emits the coefficients for a negative pad
+on every product and a positive pad for the top denominator. Each
+layer uses the previous fold point for its parent, and the equality
+evaluation for its children. The two endpoints use the same row
+powers of alpha, so one pass emits both. Each mask coefficient combines
+its start and end weights before expanding into four basis coordinates.
+
+| Branch | Top blocks | Parent and child blocks | Mask blocks | Words |
+| --- | ---: | ---: | ---: | ---: |
+| Rotation | 108 | 2,520 | 650 | 13,112 |
+| Switching | 78 | 910 | 175 | 4,652 |
+
+`senderAux` uses precisely the registered package selected by the
+successful branch run. Its `AuxAnswer.ledger` splits the full
+auxiliary linear form into this sparse column, the compact PBS block,
+the two multiplicity equations, and the terminal, lift and final mask
+checks. The identity holds on any auxiliary memory. The stage checker
+filters zero terms before insertion. The proof shows that filtering
+preserves evaluation and that every write lands at an empty position.
+
+`AuxTrace` keeps a path for each of the 30 layer transitions. This
+includes 490 paired row iterations, 265 iterations writing triples of
+mask coefficients, and each equality-product loop where present.
+`AuxWork` also records the top iterations, the 18 squarings for the
+gap before switching and all 17,764 writes. The full-size Rust test
+sums the emitted terms by index and compares every usable coordinate
+with a separate computation from the endpoint equations. It checks
+four challenges including zero and one. These counts apply to logical
+loop iterations and writes, excluding allocation and scheduling.
+
 #### Witness-derived comparison branches
 
 Use `gate::Comparisons::prove` for the registered pair. Supply the slot,
