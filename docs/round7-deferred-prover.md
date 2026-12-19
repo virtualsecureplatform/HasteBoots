@@ -15976,6 +15976,17 @@ registered test times both schedules on the same initial
 weights, alternates their order, and compares all 64 outputs
 of each run with the prover.
 
+#### Carrying verified rounds forward
+
+`alignedStart` and `alignedAdvance` integrate the endpoint,
+challenge, opening and claim checks. The verifier only indexes
+a submitted opening after authenticating it. On acceptance,
+`StepRead` supplies the next transcript, the updated claim,
+the exact challenges, saved points and the counts of trials
+and distinct openings. The test chains all three stages using
+one moved transcript buffer and the preceding output claim,
+then compares them to the independent prover state.
+
 #### Witness-derived comparison branches
 
 Use `gate::Comparisons::prove` for the registered pair. Supply the slot,

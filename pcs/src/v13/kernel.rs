@@ -4260,3 +4260,115 @@ pub fn whir_rebuild<M: WhirField + WhirScale + WhirWeights + WhirDomain>(
     }
     Some(whir_weights64(weights))
 }
+
+/// Data retained across rounds for the terminal weight check. The sorted
+/// paths and the old transcript buffer are no longer needed here.
+pub struct WhirCarry<const K: usize, const T: usize> {
+    pub alphas: [body::Scalar; K],
+    pub saved: WhirSaved<T>,
+    pub checks: usize,
+    pub exchange: usize,
+    pub distinct: usize,
+}
+
+pub struct WhirStep<const K: usize, const T: usize> {
+    pub post: Vec<u8>,
+    pub claim: body::Scalar,
+    pub carry: WhirCarry<K, T>,
+}
+
+fn whir_step<const K: usize, const T: usize>(
+    round: WhirRound<K, T>,
+    claim: body::Scalar,
+) -> WhirStep<K, T> {
+    let carry = WhirCarry {
+        alphas: round.alphas,
+        saved: whir_save(&round.reply),
+        checks: round.check_trials,
+        exchange: round.reply.trials,
+        distinct: round.unique.len(),
+    };
+    WhirStep {
+        post: round.reply.post,
+        claim,
+        carry,
+    }
+}
+
+#[inline]
+fn whir_start_claim<M: WhirField + WhirScale + WhirDomain + WhirMix>(
+    math: &M,
+    verified: Option<WhirRound<2, 106>>,
+    eta: body::Scalar,
+    proof: &body::Proof,
+) -> Option<WhirStep<2, 106>> {
+    let Some(round) = verified else {
+        return None;
+    };
+    let Some(next) = whir_base_claim(math, &round, eta, proof.initial.ood, &proof.first_path)
+    else {
+        return None;
+    };
+    Some(whir_step(round, next))
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn whir_start<
+    S,
+    D: LiveXof<S> + ChallengeOracle + ForkOracle,
+    M: WhirField + WhirScale + WhirDomain + WhirMix,
+>(
+    domain: &D,
+    math: &M,
+    descriptor: &[u8; 1158],
+    post: Vec<u8>,
+    claim: body::Scalar,
+    roots: &[body::Hash; 4],
+    mask_root: &body::Hash,
+    eta: body::Scalar,
+    proof: &body::Proof,
+) -> Option<WhirStep<2, 106>> {
+    let verified = whir_first::<S, D, M, 848, 106>(
+        domain,
+        math,
+        descriptor,
+        &proof.initial,
+        post,
+        claim,
+        roots,
+        mask_root,
+        &proof.first_path,
+    );
+    whir_start_claim(math, verified, eta, proof)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn whir_advance<
+    S,
+    D: LiveXof<S> + ChallengeOracle + ForkOracle,
+    M: WhirField + WhirScale + WhirDomain,
+    const N: usize,
+    const T: usize,
+>(
+    domain: &D,
+    math: &M,
+    descriptor: &[u8; 1158],
+    r: u8,
+    stage: &body::Stage<3>,
+    post: Vec<u8>,
+    claim: body::Scalar,
+    mask: u64,
+    root: &body::Hash,
+    bits: usize,
+    opening: &body::Opening<8>,
+) -> Option<WhirStep<3, T>> {
+    let Some(round) = whir_later::<S, D, M, N, T>(
+        domain, math, descriptor, r, stage, post, claim, mask, root, bits, opening,
+    ) else {
+        return None;
+    };
+    let Some(next) = whir_later_claim(math, &round, bits, stage.ood, opening) else {
+        return None;
+    };
+    Some(whir_step(round, next))
+}

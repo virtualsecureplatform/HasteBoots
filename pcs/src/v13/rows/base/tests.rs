@@ -1315,6 +1315,60 @@ fn prepared_from_one_job() {
     let last_claim =
         kernel::whir_later_claim(&math, &last, 12, p.third.ood, &p.third_path).unwrap();
     assert_eq!(last_claim, final_claim);
+    let started = kernel::whir_start(
+        &verifier_oracle,
+        &math,
+        descriptor,
+        initial.0.clone(),
+        initial.2,
+        &roots,
+        &mask_root,
+        verify_eta,
+        p,
+    )
+    .unwrap();
+    assert_eq!(started.claim, base_claim);
+    assert_eq!(started.post, first_out.reply.post);
+    assert_eq!(started.carry.distinct, ids.len());
+    assert_eq!(started.carry.alphas, first_out.alphas);
+    assert_eq!(started.carry.checks, first_out.check_trials);
+    assert_eq!(started.carry.exchange, first_out.reply.trials);
+    let continued = kernel::whir_advance::<_, _, _, 624, 78>(
+        &verifier_oracle,
+        &math,
+        descriptor,
+        1,
+        &p.second,
+        started.post,
+        started.claim,
+        8191,
+        &p.initial.next_root,
+        13,
+        &p.second_path,
+    )
+    .unwrap();
+    assert_eq!(continued.claim, second_claim);
+    assert_eq!(continued.post, verifier_starts[1].0);
+    assert_eq!(continued.carry.distinct, middle.unique.len());
+    assert_eq!(continued.carry.alphas, middle.alphas);
+    let advanced = kernel::whir_advance::<_, _, _, 376, 47>(
+        &verifier_oracle,
+        &math,
+        descriptor,
+        2,
+        &p.third,
+        continued.post,
+        continued.claim,
+        4095,
+        &p.second.next_root,
+        12,
+        &p.third_path,
+    )
+    .unwrap();
+    assert_eq!(advanced.claim, final_claim);
+    assert_eq!(advanced.post, final_start);
+    assert_eq!(advanced.carry.distinct, last.unique.len());
+    assert_eq!(advanced.carry.alphas, last.alphas);
     let powers = kernel::whir_powers(&math, verify_eta);
     for (&pos, expected) in first_indices.iter().zip(&responses[0]) {
         let slot = first_out.unique.binary_search(&pos).unwrap();
