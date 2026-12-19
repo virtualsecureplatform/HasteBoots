@@ -1575,6 +1575,89 @@ fn prepared_from_one_job() {
     let encoded = body.batch_bytes(&batch_roots);
     let parsed = Body::from_batch_bytes(&encoded, &batch_roots, body.flags).unwrap();
     assert_eq!(parsed.to_bytes(), body.to_bytes());
+    let mut verify =
+        |post, claim, eta, roots: &[_; 4], mask, proof: &crate::v13::body::Proof, bad_weight| {
+            deferred_weights.copy_from_slice(&original[..]);
+            if bad_weight {
+                deferred_weights[0][0] ^= 1;
+            }
+            kernel::whir_verify(
+                &verifier_oracle,
+                &math,
+                descriptor,
+                post,
+                claim,
+                roots,
+                &mask,
+                eta,
+                proof,
+                &mut deferred_weights,
+            )
+        };
+    let mut whole = |proof: &crate::v13::body::Proof| {
+        verify(
+            initial.0.clone(),
+            initial.2,
+            verify_eta,
+            &roots,
+            mask_root,
+            proof,
+            false,
+        )
+    };
+    let now = std::time::Instant::now();
+    let all_stats = whole(p).unwrap();
+    eprintln!("WHIR continuation {:?}", now.elapsed());
+    assert_eq!(stats.checks, all_stats.checks);
+    assert_eq!(stats.exchange, all_stats.exchange);
+    assert_eq!(stats.distinct, all_stats.distinct);
+    let mut changed = Body::from_batch_bytes(&encoded, &batch_roots, body.flags)
+        .unwrap()
+        .proof;
+    assert!(whole(&changed).is_some());
+    changed.last.opening.path.push([0; 64]);
+    assert!(whole(&changed).is_none());
+    changed.last.opening.path.pop();
+    changed.third_path.blocks[0][4][3] ^= 1;
+    assert!(whole(&changed).is_none());
+    changed.third_path.blocks[0][4][3] ^= 1;
+    changed.second.ood[1] ^= 1;
+    assert!(whole(&changed).is_none());
+    let mut wrong_claim = initial.2;
+    wrong_claim[0] ^= 1;
+    let mut wrong_eta = verify_eta;
+    wrong_eta[0] ^= 1;
+    let mut wrong_roots = roots;
+    wrong_roots[3][0] ^= 1;
+    let mut wrong_mask = mask_root;
+    wrong_mask[0] ^= 1;
+    let mut wrong_post = initial.0.clone();
+    wrong_post.push(0);
+    for (post, claim, eta, commitments, mask, bad_weight) in [
+        (
+            &initial.0,
+            wrong_claim,
+            verify_eta,
+            &roots,
+            mask_root,
+            false,
+        ),
+        (&initial.0, initial.2, wrong_eta, &roots, mask_root, false),
+        (
+            &initial.0,
+            initial.2,
+            verify_eta,
+            &wrong_roots,
+            mask_root,
+            false,
+        ),
+        (&initial.0, initial.2, verify_eta, &roots, wrong_mask, false),
+        (&wrong_post, initial.2, verify_eta, &roots, mask_root, false),
+        (&initial.0, initial.2, verify_eta, &roots, mask_root, true),
+    ] {
+        assert!(verify(post.clone(), claim, eta, commitments, mask, p, bad_weight).is_none());
+    }
+
     let bytes = fields.to_bytes().unwrap();
     assert_eq!(bytes.len(), fields.encoded_len());
     assert_eq!(

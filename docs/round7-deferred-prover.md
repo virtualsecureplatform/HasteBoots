@@ -15998,6 +15998,19 @@ sumcheck trial counts and three exchange trial counts. The
 scratch array is consumed by the verifier. Its contents on
 rejection are immaterial to the verdict.
 
+#### One continuation verifier
+
+`whir_verify` consumes the public state after eta and a decoded
+proof. Under `PreparedContinuation`, the fixed profile, oracle
+interfaces and initial state equations, `alignedContinuation`
+proves agreement with `WhirContinuation.program` on every branch.
+`verifiedContinuation` hides the trace for the outer check.
+The same 7005-command bound applies even to a rejected proof.
+Rust tests exercise the serialized round trip and changes to the
+claim, transcript, eta, roots, weights, stages and openings.
+Validation of the earlier transcript and preparation of the table
+are separate obligations.
+
 #### Witness-derived comparison branches
 
 Use `gate::Comparisons::prove` for the registered pair. Supply the slot,

@@ -4436,3 +4436,103 @@ pub fn whir_close<
         distinct: [first.distinct, second.distinct, third.distinct],
     })
 }
+
+fn whir_second<
+    S,
+    D: LiveXof<S> + ChallengeOracle + ForkOracle,
+    M: WhirField + WhirScale + WhirDomain,
+>(
+    domain: &D,
+    math: &M,
+    descriptor: &[u8; 1158],
+    post: Vec<u8>,
+    claim: body::Scalar,
+    proof: &body::Proof,
+) -> Option<WhirStep<3, 78>> {
+    whir_advance::<S, D, M, 624, 78>(
+        domain,
+        math,
+        descriptor,
+        1,
+        &proof.second,
+        post,
+        claim,
+        8191,
+        &proof.initial.next_root,
+        13,
+        &proof.second_path,
+    )
+}
+
+fn whir_third<
+    S,
+    D: LiveXof<S> + ChallengeOracle + ForkOracle,
+    M: WhirField + WhirScale + WhirDomain,
+>(
+    domain: &D,
+    math: &M,
+    descriptor: &[u8; 1158],
+    post: Vec<u8>,
+    claim: body::Scalar,
+    proof: &body::Proof,
+) -> Option<WhirStep<3, 47>> {
+    whir_advance::<S, D, M, 376, 47>(
+        domain,
+        math,
+        descriptor,
+        2,
+        &proof.third,
+        post,
+        claim,
+        4095,
+        &proof.second.next_root,
+        12,
+        &proof.third_path,
+    )
+}
+
+/// Check the entire registered WHIR continuation after eta. The caller
+/// derives the initial public state and checks the four-path table.
+/// Weights are consumed as scratch even when the proof is rejected.
+#[allow(clippy::too_many_arguments)]
+pub fn whir_verify<
+    S,
+    D: LiveXof<S> + ChallengeOracle + ForkOracle,
+    M: WhirField + WhirScale + WhirDomain + WhirMix + WhirWeights,
+>(
+    domain: &D,
+    math: &M,
+    descriptor: &[u8; 1158],
+    post: Vec<u8>,
+    claim: body::Scalar,
+    roots: &[body::Hash; 4],
+    mask_root: &body::Hash,
+    eta: body::Scalar,
+    proof: &body::Proof,
+    weights: &mut [body::Scalar; 32768],
+) -> Option<WhirCounts> {
+    let Some(first) = whir_start(
+        domain, math, descriptor, post, claim, roots, mask_root, eta, proof,
+    ) else {
+        return None;
+    };
+    let Some(second) = whir_second(domain, math, descriptor, first.post, first.claim, proof) else {
+        return None;
+    };
+    let Some(third) = whir_third(domain, math, descriptor, second.post, second.claim, proof) else {
+        return None;
+    };
+    let Some(last) = whir_last(domain, math, descriptor, third.post, third.claim, proof) else {
+        return None;
+    };
+    whir_close(
+        domain,
+        math,
+        proof,
+        weights,
+        &first.carry,
+        &second.carry,
+        &third.carry,
+        last,
+    )
+}
