@@ -2992,3 +2992,69 @@ pub fn whir_evaluation(mut post: Vec<u8>, destination: u8, value: &[u64; 4]) -> 
     post.extend_from_slice(&stage_frame(b"WHIR ood eval v1", &data));
     post
 }
+
+/// Fixed-size output of a framed challenge in the current online domain.
+pub trait ChallengeOracle {
+    fn bytes<const N: usize>(&self, input: &[u8]) -> [u8; N];
+}
+
+/// Transcript absorb for a known-size field. Keep the previous requests
+/// in the same buffer so the new question extends its history.
+fn whir_absorb<const L: usize, const N: usize>(
+    post: Vec<u8>,
+    kind: u8,
+    label: &[u8; L],
+    data: &[u8; N],
+) -> Vec<u8> {
+    let post = emit_block(post, &[kind]);
+    let post = emit_block(post, &(L as u64).to_le_bytes());
+    let post = emit_block(post, label);
+    let post = emit_block(post, &(N as u64).to_le_bytes());
+    emit_block(post, data)
+}
+
+fn whir_bytes<D: ChallengeOracle, const L: usize, const N: usize>(
+    domain: &D,
+    post: Vec<u8>,
+    label: &[u8; L],
+) -> (Vec<u8>, [u8; N]) {
+    let pending = whir_absorb(post, 2, label, &(N as u64).to_le_bytes());
+    let bytes = domain.bytes::<N>(&pending);
+    (whir_absorb(pending, 3, label, &bytes), bytes)
+}
+
+pub fn whir_seed<D: ChallengeOracle>(domain: &D, post: Vec<u8>) -> (Vec<u8>, [u8; 32]) {
+    whir_bytes(domain, post, b"WHIR PoW seed v1")
+}
+
+// One stack block, no per-trial allocation. The 11-byte prefix, 32 seed
+// bytes and eight little-endian nonce bytes have no intervening lengths.
+#[inline]
+fn pow_frame(seed: &[u8; 32], id: u64) -> [u8; 51] {
+    let n = id.to_le_bytes();
+    [
+        b'W', b'H', b'I', b'R', b'-', b'P', b'O', b'W', b'-', b'v', b'2', seed[0], seed[1],
+        seed[2], seed[3], seed[4], seed[5], seed[6], seed[7], seed[8], seed[9], seed[10], seed[11],
+        seed[12], seed[13], seed[14], seed[15], seed[16], seed[17], seed[18], seed[19], seed[20],
+        seed[21], seed[22], seed[23], seed[24], seed[25], seed[26], seed[27], seed[28], seed[29],
+        seed[30], seed[31], n[0], n[1], n[2], n[3], n[4], n[5], n[6], n[7],
+    ]
+}
+
+#[inline]
+pub fn pow_valid<D: ForkOracle>(domain: &D, seed: &[u8; 32], id: u64) -> bool {
+    let digest = domain.read64(&pow_frame(seed, id));
+    digest[0] == 0 && digest[1] == 0 && digest[2] < 64
+}
+
+/// Stop at the first passing nonce. A verifier makes just one test.
+pub fn whir_mine<D: ForkOracle>(domain: &D, seed: &[u8; 32], limit: u64) -> Option<u64> {
+    let mut id = 0;
+    while id < limit {
+        if pow_valid(domain, seed, id) {
+            return Some(id);
+        }
+        id += 1;
+    }
+    None
+}

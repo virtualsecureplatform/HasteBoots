@@ -15560,6 +15560,30 @@ in the current fork lies between 120 and 270. The inclusive
 bounds, covering exhaustion, are 416766 commands and 26295584
 output bytes.
 
+#### Bounded nonce search after the evaluation
+
+`FirstEvaluation::mine` requests 32 bytes from the registered
+transcript and scans the 267 batches of 2^18 candidates in order.
+The seed request and answer bring the transcript to 46229 bytes.
+The nonce tests are independent queries against the same online
+domain and leave this transcript alone. `registeredMine` covers
+the seed request, the extracted search and the successful nonce
+test used by the verifier. The byte oracle and hash interface
+must implement the specified shared world.
+
+For n tests and T total scalar trials the prefix costs
+411404 + n + T commands and 26252704 + 64n + 8T output bytes,
+at most 153408346 + 51n + 8T input bytes and at most
+1543460 + n padded rate blocks. `PowRun.outcome` identifies
+n with nonce + 1 on success. The test recomputes each hash
+from the domain, label, seed and little-endian candidate.
+
+If all 69992448 tests fail, the native prover returns no proof.
+Lean's total winner function defaults to zero in that case.
+The exhaustion theorem shows that the good-mining event fails,
+so this default is never needed in the correspondence on that
+event. Exhaustion is included in the work bounds.
+
 #### Witness-derived comparison branches
 
 Use `gate::Comparisons::prove` for the registered pair. Supply the slot,

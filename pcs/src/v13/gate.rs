@@ -22,6 +22,16 @@ static FORK: kernel::ForkFrames = kernel::ForkFrames {
     receipt: *include_bytes!("receipt.bin"),
 };
 
+impl kernel::ChallengeOracle for Shake256 {
+    fn bytes<const N: usize>(&self, input: &[u8]) -> [u8; N] {
+        let mut state = self.clone();
+        state.update(input);
+        let mut out = [0; N];
+        state.finalize_xof().read(&mut out);
+        out
+    }
+}
+
 impl kernel::ForkOracle for Shake256 {
     fn read64(&self, input: &[u8]) -> [u8; 64] {
         let mut state = self.clone();
@@ -759,8 +769,8 @@ impl Segment<'_> {
 
 mod registered;
 pub use registered::{
-    Batched, Committed, FirstEvaluation, FirstFold, FirstRoot, GateProof, GateStart, Mixed, Opened,
-    Shared,
+    Batched, Committed, FirstEvaluation, FirstFold, FirstNonce, FirstRoot, GateProof, GateStart,
+    Mixed, Opened, Shared,
 };
 
 mod writer;

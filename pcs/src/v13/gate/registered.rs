@@ -899,3 +899,60 @@ impl<'a, 'm> FirstEvaluation<'a, 'm> {
         self.point.value
     }
 }
+
+// 267 batches of the registered 18-bit search. This is shared by
+// the three shifted rounds and the final polynomial.
+const SEARCH_LIMIT: u64 = 267 * (1 << 18);
+
+struct Mined {
+    seed: [u8; 32],
+    nonce: u64,
+}
+
+impl SumCursor<'_, '_> {
+    fn mine(&mut self) -> Option<Mined> {
+        let batch = &mut self.proof.batch;
+        let (slot, salt) = batch.installed.recorded().prepared().registration();
+        let domain = Domain::Online(slot, salt).shake();
+        let post = &mut batch.stage.post;
+        post.try_reserve(106).ok()?;
+        let (next, seed) = kernel::whir_seed(&domain, std::mem::take(post));
+        *post = next;
+        let nonce = kernel::whir_mine(&domain, &seed, SEARCH_LIMIT)?;
+        Some(Mined { seed, nonce })
+    }
+}
+
+/// The first accepted nonce and seed, before the first coset draw.
+pub struct FirstNonce<'a, 'm> {
+    evaluation: FirstEvaluation<'a, 'm>,
+    mined: Mined,
+}
+
+impl<'a, 'm> FirstEvaluation<'a, 'm> {
+    /// Try the registered nonce range in increasing order.
+    pub fn mine(mut self) -> Option<FirstNonce<'a, 'm>> {
+        let mined = self.root.folded.state.mine()?;
+        Some(FirstNonce {
+            evaluation: self,
+            mined,
+        })
+    }
+}
+
+impl FirstNonce<'_, '_> {
+    /// Output of the 32-byte proof-of-work seed request.
+    pub fn seed(&self) -> &[u8; 32] {
+        &self.mined.seed
+    }
+
+    /// The number of tests made, including the successful one, is nonce + 1.
+    pub fn nonce(&self) -> u64 {
+        self.mined.nonce
+    }
+
+    /// The seed request and response have entered the transcript.
+    pub fn transcript(&self) -> &[u8] {
+        self.evaluation.transcript()
+    }
+}

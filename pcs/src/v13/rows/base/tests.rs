@@ -758,6 +758,82 @@ fn prepared_from_one_job() {
     assert_eq!(child, evaluated.transcript());
     assert_eq!(trials, evaluated.trials());
     assert!((120..=270).contains(&trials));
+    let mined = evaluated.mine().unwrap();
+    let seed = challenge_bytes(&mut child, &domain, b"WHIR PoW seed v1", 32);
+    assert_eq!(seed, mined.seed());
+    assert_eq!(child, mined.transcript());
+    assert_eq!(child.len(), 46229);
+    assert!(mined.nonce() < 267 * (1 << 18));
+    let mut pow = [domain.as_slice(), b"WHIR-POW-v2", &seed, &[0; 8]].concat();
+    for id in 0..=mined.nonce() {
+        pow[85..].copy_from_slice(&id.to_le_bytes());
+        let d = hash(&pow);
+        assert_eq!(d[0] == 0 && d[1] == 0 && d[2] < 64, id == mined.nonce());
+    }
+}
+
+fn challenge_bytes(post: &mut Vec<u8>, domain: &[u8], label: &[u8], count: usize) -> Vec<u8> {
+    let mut absorb = |kind, bytes: &[u8]| {
+        post.push(kind);
+        post.extend((label.len() as u64).to_le_bytes());
+        post.extend(label);
+        post.extend((bytes.len() as u64).to_le_bytes());
+        post.extend(bytes);
+        if kind == 2 {
+            let mut state = Shake256::default();
+            state.update(domain);
+            state.update(post);
+            let mut data = vec![0; count];
+            state.finalize_xof().read(&mut data);
+            Some(data)
+        } else {
+            None
+        }
+    };
+    let output = absorb(2, &(count as u64).to_le_bytes()).unwrap();
+    absorb(3, &output);
+    output
+}
+
+#[test]
+fn bounded_pow_search_stops_on_the_first_hit() {
+    use std::cell::Cell;
+    struct Sequence {
+        hit: u64,
+        next: Cell<u64>,
+    }
+    impl kernel::ForkOracle for Sequence {
+        fn read64(&self, input: &[u8]) -> Hash {
+            let id = self.next.get();
+            self.next.set(id + 1);
+            assert_eq!(&input[..11], b"WHIR-POW-v2");
+            assert_eq!(&input[11..43], &[0x91; 32]);
+            assert_eq!(&input[43..], &id.to_le_bytes());
+            let mut d = [0; 64];
+            if id == self.hit {
+                d[2] = 63;
+            } else {
+                match id % 3 {
+                    0 => d[0] = 1,
+                    1 => d[1] = 1,
+                    _ => d[2] = 64,
+                }
+            }
+            d
+        }
+        fn start(&self, _: &[u8]) {
+            panic!("expected one hash per trial");
+        }
+    }
+    for (hit, limit) in [(0, 0), (0, 1), (1, 1), (1, 2), (256, 512), (512, 4096)] {
+        let stream = Sequence {
+            hit,
+            next: Cell::new(0),
+        };
+        let got = kernel::whir_mine(&stream, &[0x91; 32], limit);
+        assert_eq!(got, (hit < limit).then_some(hit));
+        assert_eq!(stream.next.get(), (hit + 1).min(limit));
+    }
 }
 
 fn check_extension<const W: usize, const H: usize>(
