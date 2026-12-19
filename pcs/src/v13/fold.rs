@@ -1143,7 +1143,12 @@ fn lookup_valid(denominators: &[Cell]) -> bool {
     true
 }
 
-fn lookup_try(start: usize, rows: &[Vec<u64>], y: Cell, draw: Cell) -> Option<(Cell, LookupGroup)> {
+pub(super) fn lookup_try(
+    start: usize,
+    rows: &[Vec<u64>],
+    y: Cell,
+    draw: Cell,
+) -> Option<(Cell, LookupGroup)> {
     let z = super::veil::gate_product([1, 0, 0, 0], draw, [0; 4]);
     if (z[0] | z[1] | z[2] | z[3]) == 0 {
         return None;

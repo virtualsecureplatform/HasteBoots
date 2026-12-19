@@ -2113,3 +2113,65 @@ pub fn gate_beta<S, D: LiveXof<S>>(
     post.extend_from_slice(&stage_frame(b"AuxZkBatch cross evals v1", &payload));
     live_scalar(domain, post, descriptor, b"AuxZkBatch stage beta v1", fuel)
 }
+
+/// Table compression for the two lookup challenges.
+pub trait ShiftTest<G> {
+    fn candidate(&self, y: [u64; 4], z: [u64; 4]) -> Option<G>;
+}
+
+/// Continue from the receipt of y, including receipts of rejected shifts.
+pub fn live_shift<S, D: LiveXof<S>, G, T: ShiftTest<G>>(
+    domain: &D,
+    mut input: Vec<u8>,
+    descriptor: &[u8; 1158],
+    fuel: usize,
+    mut attempts: usize,
+    table: &T,
+    y: [u64; 4],
+    mut spent: usize,
+) -> Option<(Vec<u8>, [u64; 4], G, usize)> {
+    while attempts > 0 {
+        let Some((post, z, used)) = live_scalar(
+            domain,
+            input,
+            descriptor,
+            b"extension tuple reciprocal challenge",
+            fuel,
+        ) else {
+            return None;
+        };
+        input = post;
+        spent += used;
+        if let Some(group) = table.candidate(y, z) {
+            return Some((input, z, group, spent));
+        }
+        attempts -= 1;
+    }
+    None
+}
+
+/// Draw a table hash challenge once, then retry only the reciprocal shift.
+pub fn live_table<S, D: LiveXof<S>, G, T: ShiftTest<G>>(
+    domain: &D,
+    input: Vec<u8>,
+    descriptor: &[u8; 1158],
+    fuel: usize,
+    attempts: usize,
+    table: &T,
+) -> Option<(Vec<u8>, [u64; 4], [u64; 4], G, usize)> {
+    let Some((pre, y, first)) = live_scalar(
+        domain,
+        input,
+        descriptor,
+        b"extension tuple hash challenge",
+        fuel,
+    ) else {
+        return None;
+    };
+    let Some((post, z, group, spent)) =
+        live_shift(domain, pre, descriptor, fuel, attempts, table, y, first)
+    else {
+        return None;
+    };
+    Some((post, y, z, group, spent))
+}

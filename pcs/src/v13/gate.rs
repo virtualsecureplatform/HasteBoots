@@ -133,6 +133,48 @@ impl kernel::GateEngine for Engine<'_> {
     }
 }
 
+/// A registered lookup table before the two challenges are drawn.
+pub struct LiveTable<'a> {
+    /// First destination in the short lookup column.
+    pub start: usize,
+    /// Base-field rows in registration order.
+    pub rows: &'a [Vec<u64>],
+}
+
+impl kernel::ShiftTest<fold::LookupGroup> for LiveTable<'_> {
+    fn candidate(&self, y: Cell, z: Cell) -> Option<fold::LookupGroup> {
+        fold::lookup_try(self.start, self.rows, y, z).map(|(_, group)| group)
+    }
+}
+
+/// Draw y and retry z from the supplied child transcript. Returns the
+/// extended transcript, y, z, the accepted group and total word trials.
+pub fn draw_table(
+    slot: u64,
+    salt: super::Salt,
+    mut pre: Vec<u8>,
+    table: LiveTable<'_>,
+    fuel: usize,
+    attempts: usize,
+) -> Option<(Vec<u8>, Cell, Cell, fold::LookupGroup, usize)> {
+    if fuel > (usize::MAX - 34) / 8 {
+        return None;
+    }
+    table.start.checked_add(table.rows.len())?;
+    attempts.checked_add(1)?.checked_mul(fuel)?;
+    let growth = attempts.checked_mul(1368)?.checked_add(1356)?;
+    pre.try_reserve_exact(growth).ok()?;
+    let domain = Domain::Online(slot, salt).shake();
+    kernel::live_table(
+        &domain,
+        pre,
+        include_bytes!("scalar.bin"),
+        fuel,
+        attempts,
+        &table,
+    )
+}
+
 /// Registered group order and the challenge for one short column.
 #[derive(Clone, Copy)]
 pub struct LookupBatch<'a> {
@@ -407,6 +449,99 @@ mod tests {
         };
         assert_eq!(value.words, expected);
         value.input
+    }
+
+    #[test]
+    fn live_lookup_matches_registered_scalar_replay() {
+        let pre = vec![3, 4, 5];
+        let table = LiveTable {
+            start: 7,
+            rows: &[vec![1, 2], vec![]],
+        };
+        let (post, y, z, group, spent) = draw_table(7, [3; 32], pre.clone(), table, 16, 4).unwrap();
+        let mut words = 0;
+        let mid = check(pre, b"extension tuple hash challenge", y, &mut words);
+        assert_eq!(
+            post,
+            check(mid, b"extension tuple reciprocal challenge", z, &mut words)
+        );
+        assert_eq!(post.len(), 3 + 1356 + 1368);
+        assert_eq!(spent, words);
+        let terms = fold::lookup_terms(&[group], y);
+        assert_eq!(terms[1].position, 8);
+        assert_eq!(terms[1].denominator, z);
+    }
+
+    #[test]
+    fn live_lookup_preserves_rejected_receipts_and_stops_on_scalar_failure() {
+        use std::cell::Cell as Counter;
+        #[derive(Default)]
+        struct Tape {
+            opens: Counter<usize>,
+            digests: Counter<usize>,
+            words: Counter<usize>,
+            fail: usize,
+        }
+        impl kernel::LiveXof<usize> for Tape {
+            fn open(&self, pre: &[u8], _: &[u8; 34]) -> usize {
+                let i = self.opens.get();
+                if i > 0 {
+                    let end = 1356 + (i - 1) * 1368;
+                    assert_eq!(&pre[end - 64..end], &[i as u8; 64]);
+                }
+                self.opens.set(i + 1);
+                0
+            }
+            fn trial(&self, state: &mut usize) -> [u8; 8] {
+                let i = self.opens.get();
+                *state += 1;
+                self.words.set(self.words.get() + 1);
+                if i == self.fail {
+                    return u64::MAX.to_le_bytes();
+                }
+                let x: u64 = if *state == 1 { [2, 0, 1, 3][i - 1] } else { 0 };
+                x.to_le_bytes()
+            }
+            fn absorb(&self, _: &mut usize, _: &[u8; 8]) {}
+            fn digest(&self, state: usize) -> [u8; 64] {
+                assert_eq!(state, 4);
+                self.digests.set(self.digests.get() + 1);
+                [self.opens.get() as u8; 64]
+            }
+        }
+        let table = LiveTable {
+            start: 0,
+            rows: &[vec![0xffff_ffff_0000_0000]],
+        };
+        for attempts in 0..=4 {
+            for fail in 0..=4 {
+                let tape = Tape {
+                    fail,
+                    ..Tape::default()
+                };
+                let result = kernel::live_table(
+                    &tape,
+                    vec![],
+                    include_bytes!("scalar.bin"),
+                    5,
+                    attempts,
+                    &table,
+                );
+                let calls = (attempts + 1).min(4);
+                let stopped = fail != 0 && fail <= calls;
+                let completed = if stopped { fail - 1 } else { calls };
+                assert_eq!(tape.digests.get(), completed);
+                assert_eq!(tape.opens.get(), completed + usize::from(stopped));
+                assert_eq!(tape.words.get(), 4 * completed + 5 * usize::from(stopped));
+                if completed == 4 {
+                    let (post, y, z, _, spent) = result.unwrap();
+                    assert_eq!((y, z, spent), ([2, 0, 0, 0], [3, 0, 0, 0], 16));
+                    assert_eq!(post.len(), 1356 + 3 * 1368);
+                } else {
+                    assert!(result.is_none());
+                }
+            }
+        }
     }
 
     #[test]

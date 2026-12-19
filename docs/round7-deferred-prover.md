@@ -14550,10 +14550,36 @@ the consumed list of shifts, including the rejected ones, from scalar
 reads with the same world, successive transcript prefixes and exact
 observation log. `retrySelectExact` proves that the canonical encoding of
 those reads makes the extracted selector return the registered shift
-and table while consuming the entire reconstructed slice. The Rust
-caller still supplies the slices, table contents and group ordering.
-Producing these slices online from the native transcript, including
-scalar sampling failure, remains outside this correspondence.
+and table while consuming the entire reconstructed slice.
+
+#### Live lookup draws
+
+Use `gate::draw_table` for a single table on a child transcript. Pass
+the online slot and salt, the current transcript, table start and rows,
+per-scalar fuel F and reciprocal attempt budget A. On success keep the
+returned transcript, challenges y and z, compressed group and total word
+trial count. The wrapper checks arithmetic bounds and reserves space for
+the longest transcript before entering the kernel. A failure aborts
+the lookup. This includes allocation and size failures in the wrapper.
+
+`kernel::live_table` samples y once. `kernel::live_shift` then samples z
+up to A times. Every completed scalar extends the transcript, even if
+the shift is zero or a denominator vanishes. A scalar that exhausts F
+word trials terminates the whole operation immediately. With A = 0 the
+kernel still samples y before returning failure, as specified by
+`WhirLookupRetry.challenges`.
+
+`liveShiftExact` and `liveTableExact` relate these extracted kernels to
+the registered retry program and the one-table challenge program in a
+shared oracle world. For k shift draws and U total eight-byte trials on
+success, the transcript grows by 1,356 + 1,368k bytes. The observation
+log contains U + 3(k + 1) commands and 8U + 64(k + 1) output bytes.
+Failure costs at most (A + 1)(F + 3) commands and (A + 1)(8F + 64)
+output bytes. These are oracle costs. Table arithmetic is counted
+separately above. The service checker pins the Rust table adapter and
+forwarding code. The proof assumes the stream contract, descriptor and
+size bounds. Connecting the full ordered table traversal to the gate
+stage and verifying the native SHAKE adapter remain open.
 
 `fold::lookup_terms` expands the groups in order, advancing the challenge
 power once per group even for an empty table. Row i uses position start + i.
