@@ -104,8 +104,7 @@ struct Writer<'a> {
     layers: Vec<LayerProof>,
     point: Vec<Cell>,
     weights: Vec<Vec<Cell>>,
-    prefix: Cell,
-    eq: Cell,
+    state: Pair,
 }
 
 impl<'a> Writer<'a> {
@@ -123,7 +122,7 @@ impl<'a> Writer<'a> {
             .into_par_iter()
             .map(|i| Tree::build(trace, depth == 20, i, &bins, depth))
             .collect::<Option<_>>()?;
-        let start = base + 12 * rounds + 4 * depth;
+        let start = fractions::header_base(base, rounds, depth);
         let mut top = LookupTop {
             evals: Vec::with_capacity(slots),
             sums: Vec::with_capacity(slots),
@@ -131,8 +130,11 @@ impl<'a> Writer<'a> {
             invs: Vec::with_capacity(slots),
         };
         for (i, t) in trees.iter().enumerate() {
-            let (v, sum, den, inv) =
-                fractions::header(aux, start + 28 * i, *t.levels.last()?.first()?)?;
+            let (v, sum, den, inv) = fractions::header(
+                aux,
+                fractions::row_offset(start, i),
+                *t.levels.last()?.first()?,
+            )?;
             top.evals.push(v);
             top.sums.push(sum);
             top.dens.push(den);
@@ -144,14 +146,13 @@ impl<'a> Writer<'a> {
                 trees,
                 depth,
                 base,
-                child_base: start + 48 * slots,
+                child_base: fractions::child_base(start, slots),
                 first: [0; 4],
                 zk: [0; 4],
                 layers: Vec::with_capacity(depth),
                 point: Vec::with_capacity(depth),
                 weights: Vec::new(),
-                prefix: [0; 4],
-                eq: ONE,
+                state: ([0; 4], ONE),
             },
             top,
         ))
@@ -184,8 +185,7 @@ impl GkrWriter for Writer<'_> {
             children: Vec::new(),
             mu: [0; 4],
         });
-        self.prefix = fractions::initial(self.aux, self.base);
-        self.eq = ONE;
+        self.state = (fractions::initial(self.aux, self.base), ONE);
         self.weights = fractions::weights(&self.point);
         Some(())
     }
@@ -204,19 +204,14 @@ impl GkrWriter for Writer<'_> {
         } else {
             self.trees.iter().map(sample).collect()
         };
-        let raw = fractions::cubic(
-            self.eq,
-            self.point[round],
-            fractions::combine(layer.alpha, &values),
-        );
-        let p = fractions::blind(
+        let p = fractions::polynomial(
             self.aux,
-            self.base + 4 + 12 * round,
-            self.base + 4 + 12 * d,
-            self.prefix,
+            (self.base, round),
+            &self.point,
+            self.state,
             self.zk,
-            1 << (d - round - 1),
-            raw,
+            layer.alpha,
+            &values,
         );
         layer.polys.push(p);
         Some(p)
@@ -236,14 +231,7 @@ impl GkrWriter for Writer<'_> {
         } else {
             self.trees.iter_mut().for_each(update);
         }
-        (self.prefix, self.eq) = fractions::advance(
-            self.aux,
-            self.base + 4 + 12 * round,
-            self.prefix,
-            self.eq,
-            self.point[round],
-            x,
-        );
+        self.state = fractions::update(self.aux, (self.base, round), &self.point, self.state, x);
         layer.rho.push(x);
         Some(())
     }
@@ -259,7 +247,11 @@ impl GkrWriter for Writer<'_> {
             .iter()
             .enumerate()
             .map(|(i, t)| {
-                fractions::masked(self.aux, self.child_base + 28 * i, t.child(d == self.depth))
+                fractions::masked(
+                    self.aux,
+                    fractions::row_offset(self.child_base, i),
+                    t.child(d == self.depth),
+                )
             })
             .collect();
         Some(layer.children.clone())
@@ -269,8 +261,8 @@ impl GkrWriter for Writer<'_> {
         let d = self.layers.len();
         let layer = self.layers.last_mut()?;
         layer.mu = mu;
-        self.base += 4 + 12 * d;
-        self.child_base += 28 * self.trees.len();
+        self.base = fractions::mask_offset(self.base, d);
+        self.child_base = fractions::row_offset(self.child_base, self.trees.len());
         self.point.clear();
         self.point.push(mu);
         self.point.extend_from_slice(&layer.rho);

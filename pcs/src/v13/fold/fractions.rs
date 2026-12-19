@@ -313,3 +313,54 @@ pub(crate) fn weights(point: &[Cell]) -> Vec<Vec<Cell>> {
     }
     stack
 }
+
+// Layout::regions checks the entire auxiliary interval before the first
+// header. All of these displacements are in base-field words.
+pub(crate) fn header_base(base: usize, rounds: usize, depth: usize) -> usize {
+    base + 12 * rounds + 4 * depth
+}
+
+pub(crate) fn child_base(header: usize, slots: usize) -> usize {
+    header + 48 * slots
+}
+
+pub(crate) fn row_offset(base: usize, index: usize) -> usize {
+    base + 28 * index
+}
+
+pub(crate) fn mask_offset(base: usize, index: usize) -> usize {
+    base + 4 + 12 * index
+}
+
+// The point and accumulated mask stay unchanged between emission and
+// binding. The degree-three mask uses all later Boolean coordinates.
+pub(crate) fn polynomial(
+    aux: &Auxiliary,
+    (base, round): (usize, usize),
+    point: &[Cell],
+    (prefix, eq): Pair,
+    zk: Cell,
+    alpha: Cell,
+    values: &[Samples],
+) -> Row {
+    let raw = cubic(eq, point[round], combine(alpha, values));
+    blind(
+        aux,
+        mask_offset(base, round),
+        mask_offset(base, point.len()),
+        prefix,
+        zk,
+        1u64 << (point.len() - 1 - round),
+        raw,
+    )
+}
+
+pub(crate) fn update(
+    aux: &Auxiliary,
+    (base, round): (usize, usize),
+    point: &[Cell],
+    (prefix, eq): Pair,
+    x: Cell,
+) -> Pair {
+    advance(aux, mask_offset(base, round), prefix, eq, point[round], x)
+}
