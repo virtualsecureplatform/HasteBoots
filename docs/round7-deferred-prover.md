@@ -15446,6 +15446,46 @@ are 400347 and 25246664. These are logical oracle costs through eta.
 The full-size Rust test recomputes the four dot products, rebuilds
 both frames and replays the draw independently.
 
+#### Derive validity from issuance
+
+`registeredEta` starts at the same public frame, guard and selected
+stage hypotheses as `registeredOpen`. There is no extra assumption
+that the compiled circuit is valid. `senderValid` derives validity,
+the lookup identities and clean placement. The proof recovers the
+actual commitment record at the selected root, transports the
+guarded result to the configured recipe and recovers the sampler
+execution from the two retained stage outputs. This argument is
+pointwise in the oracle world. The successful sampler premises are
+still required here.
+
+An early failure through beta gives `EtaStop`, with the same failing
+prefix and observation list as the masked program. The remaining
+branch supplies a mask commitment and `SharedEvidence`, which also
+covers failure at eta. These statements do not assume that the
+bounded scalar sampler always succeeds.
+
+#### Mix the five committed sources
+
+`Shared::mix` reuses the gate buffer for the polynomial and retains
+the beta-weighted vector in the auxiliary buffer. The four base rows
+have coefficients 1, eta, eta squared and eta cubed. The fourth
+power multiplies the private mask. Per coefficient, three scaled
+base-field additions use twelve lane multiply-adds. Only the mask
+uses a quartic multiply-add. The loop therefore uses 393216 lane
+multiply-adds and 32768 quartic multiply-adds. Three more quartic
+products generate the powers and four evaluate the claimed inner
+product. No further public input is absorbed at this step.
+
+`registeredMix` takes the successful eta receipt into
+`WhirHonestProver.start`. `MixEvidence` includes the compiled PBS
+statement, both prefix executions, the initial WHIR state invariant
+and the commitment and opening conditions of `WhirHonestReplay.Bound`.
+`MixWork` records 32768 iterations of the extracted in-place loop.
+`SumInputs` records both active prefixes, the claim, transcript and
+trial count. The full-size Rust test compares every coefficient to
+a five-term field calculation and the accumulated dot product to
+the initial claim. The ownership transfer remains source-checked.
+
 #### Witness-derived comparison branches
 
 Use `gate::Comparisons::prove` for the registered pair. Supply the slot,

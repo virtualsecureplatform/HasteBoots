@@ -641,6 +641,27 @@ fn prepared_from_one_job() {
     assert_eq!(child, stage.post);
     assert_eq!(trials, stage.trials);
     assert!((108..=243).contains(&trials));
+    let mixed = shared.mix().unwrap();
+    let batch = mixed.shared().committed().batch();
+    let rows = batch.installed().rows();
+    let coins = batch.installed().recorded().prepared().coins();
+    let ext = |x: &[u64; 4]| {
+        use algebra::{AbstractExtensionField, GoldilocksExtension4};
+        GoldilocksExtension4::from_base_fn(|j| F::new(x[j]))
+    };
+    let eta = ext(&mixed.shared().eta());
+    let mut dot = ext(&[0; 4]);
+    for (i, cell) in mixed.polynomial().iter().enumerate() {
+        let expected = rows
+            .iter()
+            .rev()
+            .fold(ext(&coins.final_mask(i).unwrap()), |acc, row| {
+                eta * acc + ext(&[row[i], 0, 0, 0])
+            });
+        assert_eq!(ext(cell), expected, "mixed coefficient {i}");
+        dot += expected * ext(&batch.weights()[i]);
+    }
+    assert_eq!(ext(&mixed.sigma()), dot);
 }
 
 fn check_batched<'a, 'm>(

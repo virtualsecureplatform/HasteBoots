@@ -638,3 +638,44 @@ impl<'a, 'm> Shared<'a, 'm> {
         self.eta
     }
 }
+
+/// Initial polynomial, weights and claimed inner product for the shared
+/// sumcheck. The gate scratch buffer now holds the mixed polynomial.
+pub struct Mixed<'a, 'm> {
+    shared: Shared<'a, 'm>,
+    sigma: Cell,
+}
+
+impl<'a, 'm> Shared<'a, 'm> {
+    /// Mix the committed sources in place using the challenge just drawn.
+    pub fn mix(mut self) -> Option<Mixed<'a, 'm>> {
+        let batch = &mut self.committed.batch;
+        let [aux, br, ks, gate] = batch.installed.rows();
+        let mask = batch.installed.recorded().prepared().coins().final_words();
+        if !fold::opening::mix(self.eta, aux, br, ks, gate, mask, batch.matrix.gate_out) {
+            return None;
+        }
+        let sigma = fold::opening::sigma(self.eta, &batch.claims, batch.mask);
+        Some(Mixed {
+            shared: self,
+            sigma,
+        })
+    }
+}
+
+impl<'a, 'm> Mixed<'a, 'm> {
+    /// Instance and retained commitments through eta.
+    pub fn shared(&self) -> &Shared<'a, 'm> {
+        &self.shared
+    }
+
+    /// Coefficients of the mixed polynomial in the registered order.
+    pub fn polynomial(&self) -> &[Cell; 32768] {
+        self.shared.committed.batch.matrix.gate_out
+    }
+
+    /// The inner product claimed by the verifier's initial state.
+    pub fn sigma(&self) -> Cell {
+        self.sigma
+    }
+}

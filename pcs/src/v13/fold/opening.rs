@@ -79,3 +79,47 @@ pub(crate) fn claims(
         weighted(beta, cross[9], cross[10], cross[11], gate),
     ]
 }
+
+// Each installed source contributes a base-field word. Defer reduction
+// to the one extension-field multiply-add for the mask.
+#[inline]
+fn scaled_sum(acc: Cell, power: Cell, word: u64) -> Cell {
+    [
+        super::lane_mac(acc[0], power[0], word),
+        super::lane_mac(acc[1], power[1], word),
+        super::lane_mac(acc[2], power[2], word),
+        super::lane_mac(acc[3], power[3], word),
+    ]
+}
+
+pub(crate) fn sigma(eta: Cell, values: &[Cell; 4], mask: Cell) -> Cell {
+    let tail = weighted(eta, values[1], values[2], values[3], mask);
+    gate_product(eta, tail, values[0])
+}
+
+// The four base rows and the independent mask use powers zero to four.
+pub(crate) fn mix(
+    eta: Cell,
+    aux: &[u64; 32768],
+    rotation: &[u64; 32768],
+    switching: &[u64; 32768],
+    gate: &[u64; 32768],
+    mask: &[u64; 131072],
+    out: &mut [Cell; 32768],
+) -> bool {
+    let square = gate_product(eta, eta, [0; 4]);
+    let cube = gate_product(square, eta, [0; 4]);
+    let fourth = gate_product(square, square, [0; 4]);
+    let mut i = 0;
+    while i < 32768 {
+        let Some(word) = mask_coefficient(mask, i) else {
+            return false;
+        };
+        let a = scaled_sum([aux[i], 0, 0, 0], eta, rotation[i]);
+        let b = scaled_sum(a, square, switching[i]);
+        let d = scaled_sum(b, cube, gate[i]);
+        out[i] = gate_product(fourth, word, d);
+        i += 1;
+    }
+    true
+}
