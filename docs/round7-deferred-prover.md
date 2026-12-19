@@ -16011,6 +16011,21 @@ claim, transcript, eta, roots, weights, stages and openings.
 Validation of the earlier transcript and preparation of the table
 are separate obligations.
 
+#### Submitted gate checks
+
+`alignedGate` connects `whir_gate` to `WhirForkExecution.gate`
+for arbitrary raw quartics. The initial claim is the sum of the
+first cubic at zero and one. Each subsequent sum must match the
+preceding evaluation. The terminal frame goes into the transcript.
+The opening matrix uses its four entries, the initial and final
+claims, the nonzero masking scalar and both challenge vectors.
+
+For an input of 3183 bytes, `gateCheckCharges` bounds all
+branches by 276 oracle commands, 457912 input bytes, 3128
+output bytes and 466100 padded bytes. These include the eleven
+equality coordinates, the masking draw and eleven round draws.
+They exclude the parent fork, linear draw and subsequent folds.
+
 #### Witness-derived comparison branches
 
 Use `gate::Comparisons::prove` for the registered pair. Supply the slot,

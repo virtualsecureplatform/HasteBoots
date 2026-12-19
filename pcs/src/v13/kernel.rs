@@ -4536,3 +4536,96 @@ pub fn whir_verify<
         last,
     )
 }
+
+// Cubic messages arrive as raw limbs. Absorb those bytes and reduce
+// only inside field arithmetic. The first sum supplies the initial
+// opening claim, which the folded public column will bind.
+fn whir_cubic_sum<M: WhirField>(math: &M, p: &[body::Scalar; 4]) -> body::Scalar {
+    math.add(math.add(math.add(math.add(p[0], p[0]), p[1]), p[2]), p[3])
+}
+
+fn whir_cubic_at<M: WhirField>(math: &M, p: &[body::Scalar; 4], z: body::Scalar) -> body::Scalar {
+    math.mac(z, math.mac(z, math.mac(z, p[3], p[2]), p[1]), p[0])
+}
+
+fn whir_cubic_draw<S, D: LiveXof<S>>(
+    domain: &D,
+    mut post: Vec<u8>,
+    descriptor: &[u8; 1158],
+    i: u8,
+    p: &[body::Scalar; 4],
+) -> Option<(Vec<u8>, body::Scalar, usize)> {
+    let Some(frame) = gate_poly_frame(i, p) else {
+        return None;
+    };
+    post.extend_from_slice(&frame);
+    live_scalar(domain, post, descriptor, b"AuxZkBatch gate sc z", 9)
+}
+
+fn whir_cubics<S, D: LiveXof<S>, M: WhirField>(
+    domain: &D,
+    math: &M,
+    descriptor: &[u8; 1158],
+    mut post: Vec<u8>,
+    gate: &body::Gate,
+    mut claim: body::Scalar,
+) -> Option<WhirChecks<11>> {
+    let mut alphas = [[0; 4]; 11];
+    let mut trials = 0;
+    let mut i = 0;
+    loop {
+        if i >= 11 {
+            post.extend_from_slice(&gate_end_frame(&gate.sent));
+            return Some(WhirChecks {
+                post,
+                claim,
+                alphas,
+                trials,
+            });
+        }
+        let p = &gate.polys[i];
+        if !whir_same(whir_cubic_sum(math, p), claim) {
+            return None;
+        }
+        let Some((next, z, used)) = whir_cubic_draw(domain, post, descriptor, i as u8, p) else {
+            return None;
+        };
+        post = next;
+        trials += used;
+        alphas[i] = z;
+        claim = whir_cubic_at(math, p, z);
+        i += 1;
+    }
+}
+
+/// Gate challenges and running claims used by the public opening matrix.
+pub struct WhirGate {
+    pub r: [body::Scalar; 11],
+    pub rho: body::Scalar,
+    pub initial: body::Scalar,
+    pub seeds: usize,
+    pub checked: WhirChecks<11>,
+}
+
+pub fn whir_gate<S, D: LiveXof<S>, M: WhirField>(
+    domain: &D,
+    math: &M,
+    descriptor: &[u8; 1158],
+    post: Vec<u8>,
+    gate: &body::Gate,
+) -> Option<WhirGate> {
+    let Some(seeds) = gate_seeds(domain, post, descriptor, 9, &gate.y) else {
+        return None;
+    };
+    let initial = whir_cubic_sum(math, &gate.polys[0]);
+    let Some(checked) = whir_cubics(domain, math, descriptor, seeds.input, gate, initial) else {
+        return None;
+    };
+    Some(WhirGate {
+        r: seeds.point,
+        rho: seeds.rho,
+        seeds: seeds.trials,
+        initial,
+        checked,
+    })
+}

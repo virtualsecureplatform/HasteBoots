@@ -500,6 +500,8 @@ fn prepared_from_one_job() {
     assert_eq!(child.len(), 3183);
     assert_eq!(gate.transcript(), child);
     check_gate_ledger(&gate);
+    let gate_start = child.clone();
+    let linear_trials = trials;
 
     let mut table: Box<fold::GateTable> = vec![[[u64::MAX; 4]; 4]; 2048]
         .into_boxed_slice()
@@ -540,6 +542,53 @@ fn prepared_from_one_job() {
     }
     frame(&mut child, b"AuxZkBatch gate terminal v1", None, &body.sent);
     assert_eq!(child.len(), 36269);
+    let mut gate_oracle = Shake256::default();
+    gate_oracle.update(&domain);
+    let replay_gate = |g: &crate::v13::body::Gate| {
+        kernel::whir_gate(
+            &gate_oracle,
+            &crate::v13::gate::Arithmetic,
+            include_bytes!("../../scalar.bin"),
+            gate_start.clone(),
+            g,
+        )
+    };
+    let received = replay_gate(body).unwrap();
+    assert_eq!(received.checked.post, child);
+    assert_eq!(received.r, *r);
+    assert_eq!(received.rho, *rho);
+    assert_eq!(received.checked.alphas, *z);
+    assert_eq!(
+        received.seeds + received.checked.trials + linear_trials,
+        trials
+    );
+    assert_eq!(
+        received.initial,
+        fold::gate_add(
+            body.polys[0][0],
+            fold::gate_next(&body.polys[0], [1, 0, 0, 0])
+        )
+    );
+    assert_eq!(
+        received.checked.claim,
+        fold::gate_next(&body.polys[10], z[10])
+    );
+    let mut tampered = crate::v13::body::Gate {
+        y: body.y,
+        polys: body.polys,
+        sent: body.sent,
+    };
+    for i in 0..11 {
+        tampered.polys[i][1][2] ^= 1;
+        assert!(replay_gate(&tampered).is_none());
+        tampered.polys[i][1][2] ^= 1;
+    }
+    // The terminal message only changes the next transcript at this
+    // point. The public matrix binds its values later.
+    tampered.sent[1][0] ^= 1;
+    let altered = replay_gate(&tampered).unwrap();
+    assert_ne!(altered.checked.post, child);
+    assert_eq!(altered.checked.claim, received.checked.claim);
     child = draw(
         child,
         b"AuxZkBatch root fold gamma v1",
