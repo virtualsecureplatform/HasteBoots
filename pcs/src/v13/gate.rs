@@ -13,7 +13,7 @@ use sha3::{
 
 pub use kernel::ForkFinish;
 
-static FORK: kernel::ForkFrames = kernel::ForkFrames {
+pub(super) static FORK: kernel::ForkFrames = kernel::ForkFrames {
     ask: *include_bytes!("ask.bin"),
     reply: *include_bytes!("reply.bin"),
     checkpoint: *include_bytes!("checkpoint.bin"),

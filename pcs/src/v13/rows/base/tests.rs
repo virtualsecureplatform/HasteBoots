@@ -647,6 +647,11 @@ fn prepared_from_one_job() {
     assert_eq!(stage.post, child);
     assert_eq!(stage.trials, trials);
     assert!((104..=234).contains(&trials));
+    let expected_mult = stage.claims;
+    let expected_beta_post = stage.post.clone();
+    let expected_draws = stage.batching;
+    let expected_points = stage.challenges;
+    let expected_trials = stage.trials;
     let committed = check_batched(opened);
     let batch = committed.batch();
     let field = |cell: &[u64; 4], data: &mut Vec<u8>| {
@@ -1285,6 +1290,35 @@ fn prepared_from_one_job() {
     assert_eq!(fields.prefix, public);
     let body = &fields.body;
     assert_eq!(body.flags, 0);
+    let verify_batch = |left, right| {
+        kernel::whir_batch(
+            &verifier_oracle,
+            &math,
+            descriptor,
+            &crate::v13::gate::FORK,
+            fields.prefix.clone(),
+            &f,
+            &left,
+            &right,
+            body,
+        )
+    };
+    let checked_batch = verify_batch(expected_mult[0], expected_mult[1]).unwrap();
+    assert_eq!(checked_batch.trials, expected_trials);
+    assert_eq!(checked_batch.post, expected_beta_post);
+    assert_eq!(
+        [checked_batch.lin, checked_batch.fold, checked_batch.beta],
+        expected_draws
+    );
+    assert_eq!(
+        (checked_batch.r, checked_batch.rho, checked_batch.z),
+        expected_points
+    );
+    assert_eq!(checked_batch.initial, received.initial);
+    assert_eq!(checked_batch.terminal, received.checked.claim);
+    let mut wrong_mult = expected_mult;
+    wrong_mult[1][2] ^= 1;
+    assert!(verify_batch(wrong_mult[0], wrong_mult[1]).is_none());
     assert_eq!(body.root, mask_root);
     assert_eq!(body.proof.initial.next_root, digest);
     assert_eq!(body.proof.second.next_root, second_root);

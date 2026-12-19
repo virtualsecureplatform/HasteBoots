@@ -16026,6 +16026,20 @@ output bytes and 466100 padded bytes. These include the eleven
 equality coordinates, the masking draw and eleven round draws.
 They exclude the parent fork, linear draw and subsequent folds.
 
+#### Detached child through beta
+
+`alignedBatch` relates `whir_batch` to the prefix of
+`WhirForkVerifier.verify` through beta. Its inputs are the
+registered parent frames, finish record, two raw multiplicity
+claims and the typed body. `BatchRead` preserves the gate
+messages and terminal claims as well as the public challenges,
+39406-byte transcript and trial bound. The helper copies twelve
+cross entries in order. For a prior of at most 117143 bytes,
+`beforeInstanceCharges` gives 319 oracle commands, 775011
+input bytes, 3728 output bytes and 784923 padded bytes.
+The caller still has to validate the public parent and derive
+the multiplicity inputs.
+
 #### Witness-derived comparison branches
 
 Use `gate::Comparisons::prove` for the registered pair. Supply the slot,

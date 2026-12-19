@@ -4629,3 +4629,70 @@ pub fn whir_gate<S, D: LiveXof<S>, M: WhirField>(
         checked,
     })
 }
+
+/// Transcript prefix before the instance and mask frames.
+pub struct WhirBatch {
+    pub post: Vec<u8>,
+    pub lin: body::Scalar,
+    pub fold: body::Scalar,
+    pub beta: body::Scalar,
+    pub r: [body::Scalar; 11],
+    pub rho: body::Scalar,
+    pub z: [body::Scalar; 11],
+    pub initial: body::Scalar,
+    pub terminal: body::Scalar,
+    pub trials: usize,
+}
+
+// Keep the array-to-vector conversion inside the extraction boundary.
+fn whir_cross(x: &[body::Scalar; 12]) -> Vec<body::Scalar> {
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i < 12 {
+        out.push(x[i]);
+        i += 1;
+    }
+    out
+}
+
+/// Replay the child fork and the gate verifier on the supplied raw
+/// messages. The two multiplicity claims come from the lookup prefix.
+#[allow(clippy::too_many_arguments)]
+pub fn whir_batch<S, D: LiveXof<S> + ForkOracle, M: WhirField>(
+    domain: &D,
+    math: &M,
+    descriptor: &[u8; 1158],
+    frames: &ForkFrames,
+    prior: Vec<u8>,
+    f: &ForkFinish,
+    br: &body::Scalar,
+    ks: &body::Scalar,
+    b: &body::Body,
+) -> Option<WhirBatch> {
+    let child = fork_child(domain, prior, f, frames);
+    let Some((pre, lin, first)) = gate_linear(domain, child, descriptor, 9, br, ks) else {
+        return None;
+    };
+    let Some(gate) = whir_gate(domain, math, descriptor, pre, &b.gates) else {
+        return None;
+    };
+    let Some((folded, fold, middle)) = gate_fold(domain, gate.checked.post, descriptor, 9) else {
+        return None;
+    };
+    let Some((post, beta, last)) = gate_beta(domain, folded, descriptor, 9, &whir_cross(&b.cross))
+    else {
+        return None;
+    };
+    Some(WhirBatch {
+        post,
+        lin,
+        fold,
+        beta,
+        r: gate.r,
+        rho: gate.rho,
+        z: gate.checked.alphas,
+        initial: gate.initial,
+        terminal: gate.checked.claim,
+        trials: first + gate.seeds + gate.checked.trials + middle + last,
+    })
+}
