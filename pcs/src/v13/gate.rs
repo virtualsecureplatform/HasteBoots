@@ -347,8 +347,58 @@ pub trait GkrWriter {
     fn children(&mut self) -> Option<Vec<[Cell; 4]>>;
     /// Fold the layer after committing the children.
     fn fold(&mut self, mu: Cell) -> Option<()>;
-    /// Unmasked folded evaluations in registry order after the final fold.
-    fn terminal(&mut self) -> Option<Vec<Cell>>;
+}
+// Split the final point [mu, rho...] after the two low lane bits.
+// The physical bank is evaluated once for both the terminal and stage frames.
+fn terminal_bank<S: fold::StageRead>(
+    trace: &S,
+    aux: &Auxiliary,
+    mu: Cell,
+    rho: &[Cell],
+) -> Option<(Vec<Cell>, kernel::StagePlan)> {
+    let depth = match rho.len() {
+        20 => 16,
+        10 => 9,
+        _ => return None,
+    };
+    let columns = fold::terminal_columns(mu, rho[0]);
+    let basis = fold::terminal_basis();
+    let mut query = Vec::with_capacity(depth);
+    query.push(fold::terminal_pair(&columns, rho[1]));
+    for &z in &rho[2..=depth] {
+        query.push(fold::terminal_pair(&basis, z));
+    }
+    if depth == 16 {
+        let bank = fold::rotation_bank(trace, &query)?;
+        let row = |i: usize| {
+            [
+                bank[4 * i],
+                bank[4 * i + 1],
+                bank[4 * i + 2],
+                bank[4 * i + 3],
+            ]
+        };
+        let values = (0..18)
+            .map(|i| {
+                let j = fold::rotation_base(i);
+                fold::rotation_high(row(j), row(j + 1), row(j + 2), rho[17], rho[18])
+            })
+            .collect();
+        Some((
+            values,
+            kernel::masked_rotation_stage(bank, &fold::rotation_pads(aux)),
+        ))
+    } else {
+        let bank = fold::switching_bank(trace, &query)?;
+        let values = bank
+            .chunks_exact(4)
+            .map(|x| [x[0], x[1], x[2], x[3]])
+            .collect();
+        Some((
+            values,
+            kernel::masked_switching_stage(bank, &fold::switching_pads(aux)),
+        ))
+    }
 }
 
 struct LayerCursor {
@@ -379,13 +429,27 @@ impl BranchLayers {
         (&self.draws.post, &self.draws.pairs)
     }
 
-    /// Execute the registered GKR schedule and then draw delta.
+    /// Execute GKR and derive the terminal and deferred stage from the same trace.
+    /// Use the returned stage plan for this branch's opening.
     pub fn finish(
         self,
         layout: GkrLayout,
         aux: &Auxiliary,
+        trace: &super::rows::StageTrace<'_>,
         writer: &mut impl GkrWriter,
-    ) -> Option<RegisteredBranch> {
+    ) -> Option<(RegisteredBranch, kernel::StagePlan)> {
+        self.run_layers(layout, aux, writer, |_, mu, rho| {
+            terminal_bank(trace, aux, mu, rho)
+        })
+    }
+
+    fn run_layers<W: GkrWriter, T>(
+        self,
+        layout: GkrLayout,
+        aux: &Auxiliary,
+        writer: &mut W,
+        terminal: impl FnOnce(&mut W, Cell, &[Cell]) -> Option<(Vec<Cell>, T)>,
+    ) -> Option<(RegisteredBranch, T)> {
         let BranchDraws {
             slot,
             salt,
@@ -412,6 +476,8 @@ impl BranchLayers {
         cursor.post.extend(kernel::gkr_masks(offset));
         let zk = cursor.draw(b"LogUp-GKR HyperPlonk ZK mask rho")?;
         writer.start(first, zk)?;
+        let mut last_mu = first;
+        let mut last_rho = Vec::with_capacity(n);
         for depth in 1..=n {
             writer.begin(depth, cursor.draw(b"LogUp-GKR layer batch alpha")?)?;
             let mut claim = None;
@@ -426,6 +492,9 @@ impl BranchLayers {
                 cursor.post.extend(kernel::gkr_poly(depth, round, &p));
                 let rho = cursor.draw(b"LogUp-GKR sumcheck rho")?;
                 claim = Some(fold::gate_next(&p, rho));
+                if depth == n {
+                    last_rho.push(rho);
+                }
                 writer.bind(rho)?;
             }
             let children = writer.children()?;
@@ -433,9 +502,10 @@ impl BranchLayers {
                 return None;
             }
             cursor.post.extend(kernel::gkr_children(depth, &children));
-            writer.fold(cursor.draw(b"LogUp-GKR layer fold mu")?)?;
+            last_mu = cursor.draw(b"LogUp-GKR layer fold mu")?;
+            writer.fold(last_mu)?;
         }
-        let values = writer.terminal()?;
+        let (values, stage) = terminal(writer, last_mu, &last_rho)?;
         if values.len() != layout.sources {
             return None;
         }
@@ -461,13 +531,16 @@ impl BranchLayers {
             fuel,
             cursor.trials,
         )?;
-        Some(RegisteredBranch {
-            post,
-            trials,
-            sums: self.sums,
-            groups,
-            delta,
-        })
+        Some((
+            RegisteredBranch {
+                post,
+                trials,
+                sums: self.sums,
+                groups,
+                delta,
+            },
+            stage,
+        ))
     }
 }
 
@@ -765,6 +838,8 @@ mod tests {
         depth: usize,
         claim: Option<Cell>,
         poly: [Cell; 4],
+        mu: Cell,
+        rhos: Vec<Cell>,
         bad_sum: bool,
         sources: usize,
     }
@@ -779,6 +854,8 @@ mod tests {
                 depth: 0,
                 claim: None,
                 poly: [[0; 4]; 4],
+                mu: [0; 4],
+                rhos: vec![],
                 bad_sum: false,
                 sources: 1,
             }
@@ -825,6 +902,7 @@ mod tests {
             Some(())
         }
         fn begin(&mut self, depth: usize, alpha: Cell) -> Option<()> {
+            self.rhos.clear();
             self.depth += 1;
             assert_eq!(self.depth, depth);
             self.claim = None;
@@ -845,6 +923,7 @@ mod tests {
             Some(self.poly)
         }
         fn bind(&mut self, rho: Cell) -> Option<()> {
+            self.rhos.push(rho);
             self.draw(b"LogUp-GKR sumcheck rho", rho);
             self.claim = Some(fold::gate_next(&self.poly, rho));
             Some(())
@@ -859,13 +938,31 @@ mod tests {
             Some(rows)
         }
         fn fold(&mut self, mu: Cell) -> Option<()> {
+            self.mu = mu;
             self.draw(b"LogUp-GKR layer fold mu", mu);
             Some(())
         }
+    }
+    impl BranchLayers {
+        fn finish_fixture(
+            self,
+            layout: GkrLayout,
+            aux: &Auxiliary,
+            writer: &mut ReplayLayers,
+        ) -> Option<RegisteredBranch> {
+            self.run_layers(layout, aux, writer, |w, _, _| Some((w.terminal()?, ())))
+                .map(|r| r.0)
+        }
+    }
+    impl ReplayLayers {
         fn terminal(&mut self) -> Option<Vec<Cell>> {
             let rows = (0..self.sources)
                 .map(|i| [i as u64, u64::MAX, 9, 18446744069414584320])
                 .collect::<Vec<_>>();
+            self.expected_terminal(&rows);
+            Some(rows)
+        }
+        fn expected_terminal(&mut self, rows: &[Cell]) {
             // Derive the mask address by walking the allocation, independently of regions.
             let mut pos = self.offset + self.slots * 48;
             for depth in 1..=self.depth {
@@ -878,7 +975,7 @@ mod tests {
                 payload.push(251);
                 payload.extend((rows.len() as u16).to_le_bytes());
             }
-            for row in &rows {
+            for row in rows {
                 payload.push(4);
                 for word in row {
                     let value = (*word as u128 + pad(pos) as u128) % 18446744069414584321;
@@ -892,7 +989,6 @@ mod tests {
             self.expected.extend(label);
             self.expected.extend((payload.len() as u64).to_le_bytes());
             self.expected.extend(payload);
-            Some(rows)
         }
     }
 
@@ -930,6 +1026,94 @@ mod tests {
         }
     }
 
+    // One nonzero base word per physical row. Its position varies in every bit.
+    struct SparseTrace;
+    fn sparse_index(row: usize, depth: usize) -> usize {
+        (row * 17029 + 1231) % (4 << depth)
+    }
+    impl fold::StageRead for SparseTrace {
+        fn witness(&self, row: usize, col: usize) -> u64 {
+            if col == sparse_index(row, 16) {
+                row as u64 + 7
+            } else {
+                0
+            }
+        }
+        fn blind(&self, row: usize, col: usize) -> u64 {
+            self.witness(row + 84, col)
+        }
+        fn coefficient(&self, row: usize, col: usize) -> u64 {
+            if col == sparse_index(row, 9) {
+                row as u64 + 7
+            } else {
+                0
+            }
+        }
+        fn borrow(&self, row: usize, col: usize) -> u64 {
+            self.coefficient(row + 13, col)
+        }
+    }
+
+    fn check_sparse(writer: &mut ReplayLayers, plan: kernel::StagePlan) {
+        use super::super::veil::gate_product;
+        let rot = writer.depth == 20;
+        let depth = if rot { 16 } else { 9 };
+        let point: Vec<_> = std::iter::once(writer.mu)
+            .chain(writer.rhos.iter().copied())
+            .collect();
+        let weighted = |mut value: Cell, index: usize, coords: &[Cell]| {
+            for (bit, &z) in coords.iter().enumerate() {
+                let factor = if (index >> bit) & 1 == 1 {
+                    z
+                } else {
+                    gate_product([18446744069414584320, 0, 0, 0], z, [1, 0, 0, 0])
+                };
+                value = gate_product(value, factor, [0; 4]);
+            }
+            value
+        };
+        let physical: Vec<_> = (0..if rot { 186 } else { 25 })
+            .map(|row| {
+                weighted(
+                    [row as u64 + 7, 0, 0, 0],
+                    sparse_index(row, depth),
+                    &point[..depth + 2],
+                )
+            })
+            .collect();
+        let kernel::StagePlan::Gamma(row, _, _, _, count) = plan else {
+            panic!("missing stage")
+        };
+        assert_eq!(count, physical.len());
+        let offset = if rot { 29000 } else { 30000 };
+        let expected: Vec<_> = physical
+            .iter()
+            .flatten()
+            .enumerate()
+            .flat_map(|(i, &v)| {
+                let masked = (v as u128 + pad(offset + i) as u128) % 18446744069414584321;
+                (masked as u64).to_le_bytes()
+            })
+            .collect();
+        assert_eq!(row.len(), expected.len() + if rot { 53 } else { 51 });
+        assert!(row.ends_with(&expected));
+        if rot {
+            let mut values = Vec::new();
+            for i in 0..18 {
+                let base = if i < 16 { 3 * i } else { 180 + 3 * (i - 16) };
+                let mut sum = [0; 4];
+                for block in [0, 1, 2, 4, 5, 6] {
+                    let word = weighted(physical[base + block % 4], block, &point[18..]);
+                    sum = gate_product([1, 0, 0, 0], word, sum);
+                }
+                values.push(sum);
+            }
+            writer.expected_terminal(&values);
+        } else {
+            writer.expected_terminal(&physical);
+        }
+    }
+
     #[test]
     #[ignore = "replays each full native GKR transcript, run in release mode"]
     fn native_terminal_replay() {
@@ -956,7 +1140,12 @@ mod tests {
             let mut writer = ReplayLayers::new(layers.inputs().0.to_vec(), 0, slots);
             writer.sources = count;
             writer.offset = offset;
-            let branch = layers.finish(layout, &aux, &mut writer).unwrap();
+            let (branch, stage) = layers
+                .run_layers(layout, &aux, &mut writer, |_, mu, rho| {
+                    terminal_bank(&SparseTrace, &aux, mu, rho)
+                })
+                .unwrap();
+            check_sparse(&mut writer, stage);
             assert_eq!(writer.depth, layout.layers);
             let at = writer.expected.len() - size;
             assert_eq!(
@@ -1048,7 +1237,7 @@ mod tests {
                     1
                 },
             };
-            let branch = layers.finish(layout, &aux, &mut writer).unwrap();
+            let branch = layers.finish_fixture(layout, &aux, &mut writer).unwrap();
             assert_eq!(writer.depth, layout.layers);
             let expected = writer.expected;
             trials = writer.trials;
@@ -1091,13 +1280,13 @@ mod tests {
         let layers = draw().begin_layers(1, top(1)).unwrap();
         let mut missing = ReplayLayers::new(layers.inputs().0.to_vec(), 0, 1);
         missing.sources = 0;
-        assert!(layers.finish(layout, &aux, &mut missing).is_none());
+        assert!(layers.finish_fixture(layout, &aux, &mut missing).is_none());
         assert_eq!(missing.depth, 2);
         for bad_sum in [false, true] {
             let layers = draw().begin_layers(1, top(1)).unwrap();
             let mut writer = ReplayLayers::new(layers.inputs().0.to_vec(), 0, bad_sum as usize);
             writer.bad_sum = bad_sum;
-            assert!(layers.finish(layout, &aux, &mut writer).is_none());
+            assert!(layers.finish_fixture(layout, &aux, &mut writer).is_none());
             assert_eq!(writer.depth, if bad_sum { 2 } else { 1 });
         }
         for bad in [
@@ -1118,7 +1307,7 @@ mod tests {
                 draw()
                     .begin_layers(1, top(1))
                     .unwrap()
-                    .finish(bad, &aux, &mut ReplayLayers::new(vec![], 0, 1))
+                    .finish_fixture(bad, &aux, &mut ReplayLayers::new(vec![], 0, 1))
                     .is_none()
             );
         }
@@ -1128,7 +1317,7 @@ mod tests {
             .unwrap();
         assert!(
             short
-                .finish(
+                .finish_fixture(
                     GkrLayout { slots: 0, ..layout },
                     &aux,
                     &mut ReplayLayers::new(vec![], 0, 0)

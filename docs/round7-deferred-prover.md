@@ -14618,8 +14618,9 @@ bytes including the tag. L is at most nine.
 
 `BranchLayers::inputs` exposes the extended transcript and ordered
 challenge pairs. The table draws and running trial count are private.
-`BranchLayers::finish` accepts a native layout, the auxiliary memory
-and a `GkrWriter`. It runs the layers, appends the masked terminal frame
+`BranchLayers::finish` accepts a native layout, the auxiliary memory,
+a `StageTrace` and a `GkrWriter`. It returns the registered branch and
+the deferred stage plan together. It appends the masked terminal frame
 and draws delta using the original salt, slot and fuel. The delta
 request adds 1,378 transcript bytes on success. It consumes U word
 trials, U + 3 oracle commands and 8U + 64 output bytes. The returned
@@ -14650,8 +14651,8 @@ zero-based round before its coefficients. Starting with the second
 round, check that p(0) + p(1) equals the previous evaluation before
 drawing rho. The writer receives rho after the frame is absorbed.
 Write one row of four child evaluations per slot and then draw the
-layer fold challenge. The writer supplies the terminal evaluations
-after all layers finish. Discard the writer on failure.
+layer fold challenge. The driver retains the final layer's rho
+vector and fold challenge mu. Discard the writer on failure.
 
 A successful schedule uses D = 2 + 2n + R scalar draws before delta.
 The driver reserves 1,360D + 62 + 193R + n(64 + 132S) bytes for this
@@ -14669,7 +14670,30 @@ The outer Rust driver is pinned by a source check.
 
 #### Native terminal mask and delta
 
-The writer returns one unmasked four-word evaluation per bank source.
+The driver derives the scalar query directly from the final point.
+Mu and rho[0] weight the four lanes in low-bit-first order. The first
+matrix pair combines these weights with rho[1]. Later pairs use the
+quartic basis. Switching takes nine pairs and returns all 25 folded
+rows. Rotation takes sixteen pairs and folds 186 physical rows.
+For each of 18 sources it interpolates [a,b,c,0] using rho[17] and
+rho[18]. The two halves selected by rho[19] are identical.
+
+The terminal frame and deferred stage use the same folded bank with
+separate pads. Use the returned stage plan for this live query.
+Query construction costs four quartic products plus eight per pair.
+Rotation adds three interpolations per source, giving 186 products
+for rotation and 76 for switching outside the bank folds and masking.
+These are source counts. The stream proofs count 12,189,696 cell reads
+and 12,189,510 reductions for rotation, 12,800 and 12,775 for switching.
+
+`terminalQueryExact` identifies the extracted pairs with the scalar
+query prefix. Both stream theorems expose the folded lanes alongside
+the masked stage. `routedBankExact` splits a routed table at the
+physical row boundary. `rotationBankExact` and `switchingBankExact`
+specialize this to the native depths given the matching query prefix
+and folded lanes. The correspondence of these tables to the live
+writer inputs still needs to be established.
+
 The driver checks the count, pairs each row with four successive
 auxiliary words and calls `kernel::gkr_terminal`. Each lane is the
 canonical Goldilocks sum of the folded value and its pad. The native
@@ -14694,11 +14718,12 @@ with D + 1 draws, excluding the earlier table trials. A failed delta
 has command and output bounds for the same combined history.
 
 The release test `native_terminal_replay` replays both native layer
-schedules from synthetic top values and a test writer, with an
-independent terminal encoder and scalar request replay. A full
-refinement still needs the concrete writer for the top, cubics,
-children and unmasked folds, a proof of the outer driver including
-failure paths, parent transcript integration and the SHAKE adapter.
+schedules from synthetic top values, a test writer and sparse rows.
+It computes scalar weights independently and checks both the terminal
+transcript and masked stage bytes. A full refinement still needs the
+concrete writer for the top, cubics and children, a proof of the
+outer driver including failure paths, parent transcript integration
+and the SHAKE adapter.
 
 #### Lookup expansion and batch inversion
 

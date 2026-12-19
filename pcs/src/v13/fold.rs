@@ -1182,3 +1182,58 @@ impl LookupGroup {
         None
     }
 }
+
+// The first two coordinates select a lane in low-bit-first order.
+pub(super) fn terminal_columns(mu: Cell, rho: Cell) -> [Cell; 4] {
+    let one = [1, 0, 0, 0];
+    let a = gate_difference(one, mu);
+    let b = gate_difference(one, rho);
+    [
+        super::veil::gate_product(a, b, [0; 4]),
+        super::veil::gate_product(mu, b, [0; 4]),
+        super::veil::gate_product(a, rho, [0; 4]),
+        super::veil::gate_product(mu, rho, [0; 4]),
+    ]
+}
+
+fn terminal_row(columns: &[Cell; 4], i: usize) -> Cell {
+    [columns[0][i], columns[1][i], columns[2][i], columns[3][i]]
+}
+
+fn terminal_matrix(columns: &[Cell; 4], z: Cell) -> [Cell; 4] {
+    let scaled = [
+        super::veil::gate_product(z, columns[0], [0; 4]),
+        super::veil::gate_product(z, columns[1], [0; 4]),
+        super::veil::gate_product(z, columns[2], [0; 4]),
+        super::veil::gate_product(z, columns[3], [0; 4]),
+    ];
+    [
+        terminal_row(&scaled, 0),
+        terminal_row(&scaled, 1),
+        terminal_row(&scaled, 2),
+        terminal_row(&scaled, 3),
+    ]
+}
+
+pub(super) fn terminal_pair(columns: &[Cell; 4], z: Cell) -> Weights {
+    [
+        terminal_matrix(columns, gate_difference([1, 0, 0, 0], z)),
+        terminal_matrix(columns, z),
+    ]
+}
+
+pub(super) fn terminal_basis() -> [Cell; 4] {
+    [[1, 0, 0, 0], [0, 1, 0, 0], [0, 0, 1, 0], [0, 0, 0, 1]]
+}
+
+// The three high rotation bits address [a,b,c,0,a,b,c,0].
+// Both halves agree so the last interpolation is the identity.
+pub(super) fn rotation_high(a: Cell, b: Cell, c: Cell, x: Cell, y: Cell) -> Cell {
+    let lo = gate_line(canonical_cell(a), canonical_cell(b), x);
+    let hi = gate_line(canonical_cell(c), [0; 4], x);
+    gate_line(lo, hi, y)
+}
+
+pub(super) fn rotation_base(i: usize) -> usize {
+    if i < 16 { 3 * i } else { 180 + 3 * (i - 16) }
+}
