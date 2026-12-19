@@ -15004,6 +15004,54 @@ tree. The Rust ownership and tree scheduling code is checked by
 source digest and exercised by `prepared_from_one_job`, including a
 separate traversal of every gate and a check of the new fourth path.
 
+#### Starting the gate proof from the installed job
+
+Call `Installed::begin_gate` on the job above. It uses the original slot,
+salt and complete recorded prefix, appends the response finish frame,
+and opens a gate child with cursor zero. It derives the 1,534 rotation
+weights and 255 switching weights from the comparison messages, reads
+the two committed multiplicity rows and writes the two masked claims.
+It then samples the linear challenge with a cap of nine word trials.
+On success `GateStart` retains the installed job, both short columns,
+both claims, the challenge, its trial count and the child transcript.
+A failed draw returns `None` and consumes the job.
+
+`registeredInstall` connects the 39,437-byte public entry, issued
+initial roots, successful comparisons and selected stage headers to
+the response, including the committed gate row and fork. It charges
+one more tree with 65,535 commands, 8,322,938 input bytes, 4,194,240
+answer bytes and 131,070 padded input blocks. The row transform has
+245,760 differences and at most 1,114,112 butterfly slots. The fork
+uses seven commands, four starts and 192 answer bytes. Its input is
+twice the finished parent length plus 1,988 bytes, at most 236,936.
+The 1,716-byte child grows by a 125-byte multiplicity frame and a
+1,342-byte scalar step.
+
+`registeredLinear` derives the claims for this same selected job from
+the two guarded comparisons. The initial multiplicity commitments
+supply the rows. The registration's pointer bounds and successful
+draws justify the diagonal identities. The theorem covers the
+extracted linear sampler on both success and bounded failure.
+
+Let t be the total number of eight-byte trials in the comparison
+and stage tapes (2,264 to 5,094) and k the trials for a successful
+linear draw (4 to 9). `ClaimCharge` bounds cumulative oracle traffic
+through this step, including the original trees and tapes.
+
+| Quantity | Successful draw |
+| --- | ---: |
+| Commands | 329,397 + t + k |
+| Answer bytes | 21,008,064 + 8(t + k) |
+| Logical input bytes | at most 136,876,397 + 8(t + k) |
+| Padded input blocks | at most 1,357,601 |
+
+The caps of 334,500 commands and 21,048,888 answer bytes also hold
+when the linear draw exhausts its budget. These are logical charges
+before prefix reuse. The Rust ownership code in `gate/registered.rs`
+is pinned separately from the extracted operations. The full-size
+job test recomputes both claims and independently replays all 3,183
+child bytes, the sampled coefficient and its trial count.
+
 #### Witness-derived comparison branches
 
 Use `gate::Comparisons::prove` for the registered pair. Supply the slot,
@@ -15305,8 +15353,9 @@ four calls to `lookup_limb` for the pad sum. These are source operation
 counts. `gateBatchClaim` matches the encoded field of the honest batch,
 and `capturedCross` uses that same balanced row and matches the wire's
 `gates.y`. The Lean encodings require equation and term counts to fit
-`usize`. The caller must still supply the registered circuit data and
-derive the linear challenge from the transcript.
+`usize`. The low-level entry point takes the circuit data and challenge
+as arguments. The installed job above derives the balanced row
+and linear challenge directly from the selected job.
 
 #### Cubic coefficients, mask and running claim
 

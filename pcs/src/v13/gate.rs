@@ -781,6 +781,9 @@ impl Segment<'_> {
     }
 }
 
+mod registered;
+pub use registered::GateStart;
+
 mod writer;
 pub use writer::{
     ComparisonRecord, ComparisonRoots, Comparisons, LayerProof, NativeBranch, StageSamples,

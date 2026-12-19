@@ -351,6 +351,100 @@ fn prepared_from_one_job() {
             &installed.recorded().prepared().trees()[i]
         ));
     }
+
+    let gate = installed.begin_gate().unwrap();
+    assert_eq!(gate.installed().recorded().prefix(), public);
+    let [_, br, ks, _] = gate.installed().rows();
+    let (left, right) = gate.weights();
+    let dot = |row: &Auxiliary, weights: &[[u64; 4]], blind: usize| {
+        std::array::from_fn(|k| {
+            weights
+                .iter()
+                .enumerate()
+                .fold(
+                    F::new(row[weights.len() + k]) + F::new(row[blind + k]),
+                    |acc, (i, w)| acc + F::new(row[i]) * F::new(w[k]),
+                )
+                .value()
+        })
+    };
+    assert_eq!(gate.claims(), [dot(br, left, 32268), dot(ks, right, 32272)]);
+    let mut domain = vec![1];
+    domain.extend(7u64.to_le_bytes());
+    domain.extend([3; 32]);
+    domain.push(1);
+    let digest = |input: &[u8]| hash(&[domain.as_slice(), input].concat());
+
+    // Independent framing of the registered parent and its detached child.
+    let mut key = public;
+    let tag = b"HasteBoots AuxZkBatch finish v1";
+    key.push(1);
+    key.extend((tag.len() as u64).to_le_bytes());
+    key.extend(tag);
+    key.extend(261u64.to_le_bytes());
+    key.extend([15, 0, 251]);
+    key.extend(1745u16.to_le_bytes());
+    for root in [f.aux, f.rotation, f.switching, f.gate_c] {
+        key.extend(root);
+    }
+    key.extend(include_bytes!("../../ask.bin"));
+    let mut child = include_bytes!("../../child.bin").to_vec();
+    child.extend(digest(&key));
+    child.extend(include_bytes!("../../identity.bin"));
+    child.extend(include_bytes!("../../receipt.bin"));
+    child.extend(digest(b"HasteBoots consumed field bytes v1"));
+    assert_eq!(child.len(), 1716);
+    let label = b"HasteBoots AuxZkBatch mult tilde claims v1";
+    child.push(1);
+    child.extend((label.len() as u64).to_le_bytes());
+    child.extend(label);
+    child.extend(66u64.to_le_bytes());
+    for cell in gate.claims() {
+        child.push(4);
+        for w in cell {
+            child.extend(w.to_le_bytes());
+        }
+    }
+    assert_eq!(child.len(), 1841);
+    use crate::v13::{
+        kernel::{Collector, PhaseMachine, PhaseQuery, ReplayStep},
+        replay,
+    };
+    let tag = b"AuxZkBatch gamma_lin v1";
+    let mut requests = replay::scalar_request(child.clone(), tag, 9).unwrap();
+    let mut reader = replay::scalar_replay(child, tag.to_vec(), 9).unwrap();
+    let mut trials = 0;
+    while let Some((pending, q)) = requests.next() {
+        let bytes = match q {
+            PhaseQuery::Start(_) => Vec::new(),
+            PhaseQuery::Read(msg, offset, n) => {
+                if n == 8 {
+                    trials += 1;
+                }
+                let mut state = Shake256::default();
+                state.update(&domain);
+                state.update(&msg);
+                let mut bytes = vec![0; offset + n];
+                state.finalize_xof().read(&mut bytes);
+                bytes.split_off(offset)
+            }
+            PhaseQuery::Hash(_) => panic!("unexpected hash"),
+        };
+        let ReplayStep::Need(next, n) = reader.step() else {
+            panic!("early end")
+        };
+        assert_eq!(n, bytes.len());
+        requests = pending.resume(&bytes);
+        reader = next.resume(bytes);
+    }
+    let ReplayStep::Done(Some(value)) = reader.step() else {
+        panic!("missing scalar")
+    };
+    assert_eq!(gate.trials(), trials);
+    assert!((4..=9).contains(&trials));
+    assert_eq!(value.words, gate.linear());
+    assert_eq!(gate.transcript().len(), 3183);
+    assert_eq!(gate.transcript(), value.input);
 }
 
 #[test]
