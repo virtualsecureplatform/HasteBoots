@@ -15636,6 +15636,25 @@ Each scale multiplies four base-field lanes.
 | 1024 | 1891 | 79794 | 80817 | 80896 | 78 | 2496 | 1014 |
 | 128 | 510 | 5969 | 6096 | 6144 | 47 | 1504 | 564 |
 
+#### All three shifts on the registered fork
+
+`FirstShift::remaining_shifts` runs the two remaining exchanges
+on the same transcript and retains all three extension trees.
+The successive batches use 2, 3 and 3 quadratic messages and
+106, 78 and 47 ordered queries. The final 128 cells and weights
+stay in the original buffers.
+
+`runRound` covers completion, failed scalar sampling and failed
+nonce search. `registeredThreeShifts` composes the successful
+runs with the honest replay under the stated mining event. For
+nonce widths a, b and c the fork reaches 48529 + a, 56645 + a + b
+and 64513 + a + b + c bytes. The cumulative scalar trial count
+through this point lies between 164 and 369. The three exchanges
+after eta together use at most 210018481 oracle commands and
+13441175112 bytes of oracle output. The receipt also accounts
+for absorbed bytes and rate blocks. The release test independently
+replays each exchange and compares the live values and weights.
+
 #### Witness-derived comparison branches
 
 Use `gate::Comparisons::prove` for the registered pair. Supply the slot,

@@ -835,6 +835,144 @@ fn prepared_from_one_job() {
         .zip(&weights)
         .fold(ext(&[0; 4]), |acc, (&a, &b)| acc + a * b);
     assert_eq!(ext(&shifted.claim()), sigma);
+    let rounds = shifted.remaining_shifts().unwrap();
+    let second = rounds.second();
+    let third = rounds.third();
+    assert_eq!(second.stage.next_root, second.tree.root());
+    assert_eq!(third.stage.next_root, third.tree.root());
+    let mut encoded = bincode::encode_to_vec(nonce, bincode::config::standard())
+        .unwrap()
+        .len();
+    for (round, stage, alphas, z, ordered, gamma, bits) in [
+        (
+            1u8,
+            &second.stage,
+            second.alphas,
+            second.point,
+            second.ordered.as_slice(),
+            second.gamma,
+            13,
+        ),
+        (
+            2u8,
+            &third.stage,
+            third.alphas,
+            third.point,
+            third.ordered.as_slice(),
+            third.gamma,
+            12,
+        ),
+    ] {
+        for (j, (poly, alpha)) in stage.checks.iter().zip(alphas).enumerate() {
+            let mut expected = [ext(&[0; 4]); 3];
+            for (c, w) in coeff.chunks_exact(2).zip(weights.chunks_exact(2)) {
+                let (a, b) = (c[1] - c[0], w[1] - w[0]);
+                expected[0] += c[0] * w[0];
+                expected[1] += a * w[0] + b * c[0];
+                expected[2] += a * b;
+            }
+            assert_eq!(poly.map(|c| ext(&c)), expected);
+            let mut data = vec![round, j as u8];
+            for c in poly {
+                field(c, &mut data);
+            }
+            let label = b"WHIR sumcheck poly v1";
+            child.push(1);
+            child.extend((label.len() as u64).to_le_bytes());
+            child.extend(label);
+            child.extend((data.len() as u64).to_le_bytes());
+            child.extend(data);
+            child = draw(child, b"WHIR sumcheck alpha v1", alpha, &mut trials);
+            let a = ext(&alpha);
+            for v in [&mut coeff, &mut weights] {
+                for i in 0..v.len() / 2 {
+                    v[i] = v[2 * i] * (one - a) + v[2 * i + 1] * a;
+                }
+                v.truncate(v.len() / 2);
+            }
+        }
+        let dest = round + 1;
+        if round == 1 {
+            check_extension(&second.tree, &domain, 2, &coeff);
+        } else {
+            check_extension(&third.tree, &domain, 3, &coeff);
+        }
+        let label = b"WHIR round root v1";
+        child.push(1);
+        child.extend((label.len() as u64).to_le_bytes());
+        child.extend(label);
+        child.extend(65u64.to_le_bytes());
+        child.push(dest);
+        child.extend(stage.next_root);
+        child = draw(child, b"WHIR ood point v1", z, &mut trials);
+        frame(&mut child, b"WHIR ood eval v1", Some(dest), &[stage.ood]);
+        let seed = challenge_bytes(&mut child, &domain, b"WHIR PoW seed v1", 32);
+        let mut pow = [domain.as_slice(), b"WHIR-POW-v2", &seed, &[0; 8]].concat();
+        assert!(stage.nonce < 267 * (1 << 18));
+        for id in 0..=stage.nonce {
+            pow[85..].copy_from_slice(&id.to_le_bytes());
+            let digest = hash(&pow);
+            assert_eq!(
+                digest[0] == 0 && digest[1] == 0 && digest[2] < 64,
+                id == stage.nonce
+            );
+        }
+        assert_eq!(
+            ordered,
+            positions(&mut child, &domain, stage.nonce, bits, ordered.len())
+        );
+        encoded += bincode::encode_to_vec(stage.nonce, bincode::config::standard())
+            .unwrap()
+            .len();
+        child = draw(child, b"WHIR shift gamma v1", gamma, &mut trials);
+        assert_eq!(
+            child.len(),
+            encoded + if round == 1 { 56645 } else { 64513 }
+        );
+        let mut power = one;
+        for (index, mut point) in std::iter::once(ext(&z))
+            .chain(
+                ordered
+                    .iter()
+                    .map(|&i| ext(&[domain_point(i, bits as u32).value(), 0, 0, 0])),
+            )
+            .enumerate()
+        {
+            let mut basis = vec![one];
+            while basis.len() < coeff.len() {
+                for j in 0..basis.len() {
+                    let v = basis[j] * point;
+                    basis.push(v);
+                    basis[j] -= v;
+                }
+                point *= point;
+            }
+            if index == 0 {
+                let y = coeff
+                    .iter()
+                    .zip(&basis)
+                    .fold(ext(&[0; 4]), |acc, (&a, &b)| acc + a * b);
+                assert_eq!(ext(&stage.ood), y);
+            }
+            power *= ext(&gamma);
+            for (w, v) in weights.iter_mut().zip(basis) {
+                *w += power * v;
+            }
+        }
+    }
+    assert_eq!(child, rounds.transcript());
+    assert_eq!(trials, rounds.trials());
+    assert!((164..=369).contains(&trials));
+    let (c, w) = rounds.folded();
+    assert_eq!((c.as_ptr(), w.as_ptr()), (coeff_ptr, weight_ptr));
+    assert_eq!(coeff.len(), 128);
+    assert_eq!(c.iter().map(ext).collect::<Vec<_>>(), coeff);
+    assert_eq!(w.iter().map(ext).collect::<Vec<_>>(), weights);
+    let sigma = coeff
+        .iter()
+        .zip(&weights)
+        .fold(ext(&[0; 4]), |acc, (&a, &b)| acc + a * b);
+    assert_eq!(ext(&rounds.claim()), sigma);
 }
 
 fn positions(

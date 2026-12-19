@@ -1115,3 +1115,110 @@ impl FirstShift<'_, '_> {
         self.reply.transcript()
     }
 }
+
+/// A three-variable exchange. The codeword answers the following
+/// round's queries. Only the stage itself enters the proof body.
+pub struct MiddleRound<const T: usize, const W: usize, const H: usize> {
+    /// Checked quadratics, next commitment, evaluation and nonce.
+    pub stage: super::body::Stage<3>,
+    /// Points at which the quadratics were bound.
+    pub alphas: [Cell; 3],
+    /// Out-of-domain challenge after absorbing the new commitment.
+    pub point: Cell,
+    /// Ordered locations used by the shift.
+    pub ordered: [usize; T],
+    /// Challenge for the ordered combination.
+    pub gamma: Cell,
+    /// Private codeword for the next opening.
+    pub tree: ExtensionTree<W, H>,
+}
+
+impl SumCursor<'_, '_> {
+    fn middle<const T: usize, const N: usize, const W: usize, const H: usize>(
+        &mut self,
+        round: u8,
+        bits: usize,
+    ) -> Option<MiddleRound<T, W, H>> {
+        let q = self.check::<3>(round)?;
+        let batch = &self.proof.batch;
+        let (slot, salt) = batch.installed.recorded().prepared().registration();
+        let domain = Domain::Online(slot, salt).shake();
+        let destination = round + 1;
+        let tree = ExtensionTree::commit_extension(
+            &domain,
+            destination,
+            &batch.matrix.gate_out[..self.size],
+        );
+        let next_root = tree.root();
+        let point = self.evaluate(destination, &next_root)?;
+        let mined = self.mine()?;
+        let draw = self.draw::<T, N>(mined.nonce, (1u64 << bits) - 1)?;
+        self.shift(&tree, bits, &point, &draw)?;
+        Some(MiddleRound {
+            stage: super::body::Stage {
+                checks: q.checks,
+                next_root,
+                ood: point.value,
+                nonce: mined.nonce,
+            },
+            alphas: q.points,
+            point: point.z,
+            ordered: draw.ordered,
+            gamma: draw.gamma,
+            tree,
+        })
+    }
+}
+
+/// All three WHIR shifts are complete. The last 128 cells remain live.
+pub struct ShiftedRounds<'a, 'm> {
+    first: FirstShift<'a, 'm>,
+    second: MiddleRound<78, 8, 12>,
+    third: MiddleRound<47, 2, 13>,
+}
+
+impl<'a, 'm> FirstShift<'a, 'm> {
+    /// Run the two remaining commitment and shift exchanges.
+    pub fn remaining_shifts(mut self) -> Option<ShiftedRounds<'a, 'm>> {
+        let state = &mut self.reply.previous.evaluation.root.folded.state;
+        let second = state.middle::<78, 624, 8, 12>(1, 13)?;
+        let third = state.middle::<47, 376, 2, 13>(2, 12)?;
+        Some(ShiftedRounds {
+            first: self,
+            second,
+            third,
+        })
+    }
+}
+
+impl ShiftedRounds<'_, '_> {
+    /// Exchange that reduces the polynomial to 1024 cells.
+    pub fn second(&self) -> &MiddleRound<78, 8, 12> {
+        &self.second
+    }
+
+    /// Exchange that reduces the polynomial to 128 cells.
+    pub fn third(&self) -> &MiddleRound<47, 2, 13> {
+        &self.third
+    }
+
+    /// Remaining polynomial and accumulated weights.
+    pub fn folded(&self) -> (&[Cell], &[Cell]) {
+        self.first.folded()
+    }
+
+    /// Claim for the final variable.
+    pub fn claim(&self) -> Cell {
+        self.first.claim()
+    }
+
+    /// Fork transcript through the third gamma.
+    pub fn transcript(&self) -> &[u8] {
+        self.first.transcript()
+    }
+
+    /// Number of field trials through the third gamma.
+    pub fn trials(&self) -> usize {
+        self.first.reply.trials()
+    }
+}
