@@ -15711,6 +15711,31 @@ projection of a Lean request. The registered case, auxiliary
 memory and table proofs in the full request require separate
 correspondence.
 
+#### One run from commitments to submission
+
+`registeredSubmission` builds a receipt for the exact fields
+of a successful Lean submission. `publicSubmission` also obtains
+the public frames from the registered inputs. The receipt carries
+the selected stages, batch, fork, mixing, shifts and openings in
+order. Its hypotheses include the matching public key and frames,
+the registered stream and oracle specifications, a successful
+lookup, and the mining event.
+
+`sentCharge` counts work from the first four commitments through
+the final query list. Let m count nonce tests, including winners,
+and T count scalar trials. Here m is at most 279969792, and T
+lies between 2432 and 5472.
+
+| Quantity | Formula or upper bound | Maximum |
+| --- | --- | --- |
+| Oracle commands | 436028 + m + T | 280411292 |
+| Oracle output bytes | 27828424 + 64m + 8T | 17945938888 |
+| Oracle input bytes | ≤ 159204637 + 51m + 8T | 14437707805 |
+| Rate blocks | ≤ 1608959 + m | 281578751 |
+
+These counts exclude registration, PBS evaluation, sampling
+random pads, side proofs and local memory or arithmetic costs.
+
 #### Witness-derived comparison branches
 
 Use `gate::Comparisons::prove` for the registered pair. Supply the slot,
