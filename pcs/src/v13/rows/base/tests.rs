@@ -1496,6 +1496,57 @@ fn prepared_from_one_job() {
         "WHIR public weights, median of seven, sequential {:?}, deferred {:?}",
         times[0][3], times[1][3]
     );
+
+    let checked = kernel::whir_last(
+        &verifier_oracle,
+        &math,
+        descriptor,
+        advanced.post,
+        advanced.claim,
+        p,
+    )
+    .unwrap();
+    assert_eq!(checked.alphas, read.alphas);
+    assert_eq!(checked.post, read.post);
+    assert_eq!(checked.claim, read.claim);
+    deferred_weights.copy_from_slice(&original[..]);
+    let stats = kernel::whir_close(
+        &verifier_oracle,
+        &math,
+        p,
+        &mut deferred_weights,
+        &started.carry,
+        &continued.carry,
+        &advanced.carry,
+        checked,
+    )
+    .unwrap();
+    assert_eq!(
+        stats.checks,
+        [
+            first_out.check_trials,
+            middle.check_trials,
+            last.check_trials,
+            read.trials
+        ]
+    );
+    assert_eq!(
+        stats.exchange,
+        [
+            first_out.reply.trials,
+            middle.reply.trials,
+            last.reply.trials
+        ]
+    );
+    assert_eq!(
+        stats.distinct,
+        [
+            first_out.unique.len(),
+            middle.unique.len(),
+            last.unique.len()
+        ]
+    );
+    assert_eq!(&deferred_weights[..64], terminal_weights.as_slice());
     assert!(finished_ok(alpha, &rebuilt, read.claim));
     assert!(finished_ok(alpha, &terminal_weights, read.claim));
     let mut bad = alpha;

@@ -15987,6 +15987,17 @@ and distinct openings. The test chains all three stages using
 one moved transcript buffer and the preceding output claim,
 then compares them to the independent prover state.
 
+#### Terminal verification with rebuilt weights
+
+`alignedLast` consumes the single terminal quadratic.
+`alignedClose` rebuilds the entire vector used for the final
+weighted check from the original public weights and the three
+verified round records. On acceptance `CloseRead` identifies
+the actual distinct table sizes, and bounds each of the four
+sumcheck trial counts and three exchange trial counts. The
+scratch array is consumed by the verifier. Its contents on
+rejection are immaterial to the verdict.
+
 #### Witness-derived comparison branches
 
 Use `gate::Comparisons::prove` for the registered pair. Supply the slot,

@@ -4372,3 +4372,67 @@ pub fn whir_advance<
     };
     Some(whir_step(round, next))
 }
+
+/// Retain the work needed for the accepted stages without storing
+/// another transcript or the opened cells.
+pub struct WhirCounts {
+    pub checks: [usize; 4],
+    pub exchange: [usize; 3],
+    pub distinct: [usize; 3],
+}
+
+pub fn whir_last<S, D: LiveXof<S>, M: WhirField>(
+    domain: &D,
+    math: &M,
+    descriptor: &[u8; 1158],
+    post: Vec<u8>,
+    claim: body::Scalar,
+    proof: &body::Proof,
+) -> Option<WhirChecks<1>> {
+    whir_checks(domain, math, descriptor, 3, &[proof.terminal], post, claim)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn whir_close<
+    D: ChallengeOracle + ForkOracle,
+    M: WhirField + WhirScale + WhirDomain + WhirWeights,
+>(
+    domain: &D,
+    math: &M,
+    proof: &body::Proof,
+    weights: &mut [body::Scalar; 32768],
+    first: &WhirCarry<2, 106>,
+    second: &WhirCarry<3, 78>,
+    third: &WhirCarry<3, 47>,
+    last: WhirChecks<1>,
+) -> Option<WhirCounts> {
+    let alpha = last.alphas[0];
+    let challenges = whir_alphas(&first.alphas, &second.alphas, &third.alphas, alpha);
+    let Some(active) = whir_rebuild(
+        math,
+        weights,
+        &challenges,
+        &first.saved,
+        &second.saved,
+        &third.saved,
+    ) else {
+        return None;
+    };
+    if !whir_finish(
+        domain,
+        math,
+        last.post,
+        &proof.third.next_root,
+        &proof.last,
+        alpha,
+        &active,
+        last.claim,
+    ) {
+        return None;
+    }
+    Some(WhirCounts {
+        checks: [first.checks, second.checks, third.checks, last.trials],
+        exchange: [first.exchange, second.exchange, third.exchange],
+        distinct: [first.distinct, second.distinct, third.distinct],
+    })
+}
