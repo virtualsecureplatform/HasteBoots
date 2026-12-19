@@ -1614,3 +1614,40 @@ fn lookup_groups_advance_across_empty_and_overlapping_tables() {
     assert!(LookupGroup::new(usize::MAX, vec![word(1)]).is_none());
     assert!(LookupGroup::new(usize::MAX, vec![]).is_some());
 }
+
+#[test]
+fn lookup_table_matches_forward_power_sums() {
+    use algebra::{AbstractExtensionField, Field, Goldilocks as F, GoldilocksExtension4 as K};
+    use pcs::v13::fold::{Cell, LookupGroup, lookup_terms, lookup_weights};
+    use rand::RngCore;
+    let mut rng = StdRng::seed_from_u64(771);
+    let rows: Vec<Vec<u64>> = (0..33)
+        .map(|n| (0..n).map(|_| rng.next_u64()).collect())
+        .collect();
+    let decode = |x: Cell| K::from_base_fn(|i| F::new(x[i]));
+    let unit = [1, 0, 0, 0];
+    let z = [u64::MAX, 7, 9, 4];
+    for y in [[0; 4], unit, [9, 11, u64::MAX, 19]] {
+        let group = LookupGroup::from_table(5, &rows, y, z).unwrap();
+        let terms = lookup_terms(&[group], unit);
+        assert_eq!(terms.len(), rows.len());
+        for (i, row) in rows.iter().enumerate() {
+            let mut acc = decode(z);
+            let mut power = decode(unit);
+            for &v in row {
+                acc += power * decode([v, 0, 0, 0]);
+                power *= decode(y);
+            }
+            assert_eq!(terms[i].position, 5 + i);
+            assert_eq!(
+                terms[i].denominator,
+                std::array::from_fn(|j| acc.as_base_slice()[j].value())
+            );
+        }
+    }
+    assert!(LookupGroup::from_table(usize::MAX, &rows, unit, z).is_none());
+    let bad = LookupGroup::from_table(0, &[vec![0xffff_ffff_0000_0000]], unit, unit).unwrap();
+    let mut out = [z];
+    assert!(!lookup_weights(&lookup_terms(&[bad], unit), &mut out));
+    assert_eq!(out, [z]);
+}

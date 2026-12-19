@@ -455,11 +455,11 @@ mod tests {
         let mut br = [[0; 4]; 1534];
         let mut ks = [[0; 4]; 255];
         let rotation_batch = LookupBatch {
-            groups: &[fold::LookupGroup::new(1533, vec![unit]).unwrap()],
+            groups: &[fold::LookupGroup::from_table(1533, &[vec![0, 0]], unit, unit).unwrap()],
             delta: [1, 2, 3, 4],
         };
         let switching_batch = LookupBatch {
-            groups: &[fold::LookupGroup::new(254, vec![unit]).unwrap()],
+            groups: &[fold::LookupGroup::from_table(254, &[vec![]], unit, unit).unwrap()],
             delta: [7, 5, 6, 2],
         };
         assert!(LookupColumns::build(rotation_batch, rotation_batch, &mut br, &mut ks).is_none());

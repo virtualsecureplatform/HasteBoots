@@ -14514,8 +14514,28 @@ weights are selected. The theorem takes arbitrary weight vectors.
 Build `gate::LookupColumns` from two `gate::LookupBatch` values with
 scratch for 1,534 rotation and 255 switching quartic cells. Each batch
 supplies the lookup challenge and ordered groups. Construct each group
-with `fold::LookupGroup::new` from its start and row denominators.
-The constructor rejects a start plus row count that overflows usize.
+with `fold::LookupGroup::from_table` from its start, ordered rows, row
+challenge y and selected shift z. The constructor rejects a start plus
+row count that overflows usize. The lower-level `new` constructor takes
+precomputed denominators.
+
+For a row of width w, reverse Horner evaluation starts at zero and
+performs w multiply-adds, then adds z with a final multiply-add by one.
+This gives z + sum(row[i] × y^i), including z for an empty row. The
+entire table uses C + R calls to `gate_product` for C entries across R
+rows and stores R quartic denominators. There are no oracle calls during
+this computation. A zero denominator causes the later batch to fail.
+
+`lookupDenominatorExact` connects the reverse loop to the forward
+`WhirLookupWeights.row` specification. `lookupTableExact` counts both
+loops and checks construction and overflow. `tablesBuiltExact` gives
+the per-group executions in registration order. `tableGroupsExact`
+uses the first acceptable shift in the supplied draw list to prove
+the denominators are nonzero. It also establishes the input relation
+for the expansion below. These results assume the draws and their
+selection, the table contents and the group ordering. They do not
+establish that the transcript generated those inputs.
+
 `fold::lookup_terms` expands the groups in order, advancing the challenge
 power once per group even for an empty table. Row i uses position start + i.
 For zero-based group g, the factor is delta raised to g + 1. This
@@ -14931,7 +14951,7 @@ checks the Rust forwarding calls at the source boundary. The proofs
 assume successful allocation, matching profile constants and the shared
 oracle contracts. The caller supplies the registered circuit with unweighted
 equations, completed auxiliary and multiplicity rows, parent prefix,
-finish fields, registered group starts, row denominators and lookup challenges.
+finish fields, registered tables, selected shifts and lookup challenges.
 Their construction, the concrete SHAKE adapter and the remaining WHIR
 opening phases are outside these theorems.
 

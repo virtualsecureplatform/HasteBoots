@@ -1105,3 +1105,28 @@ impl LookupGroup {
         })
     }
 }
+
+/// Evaluate z + sum(row[i] * y^i) in reverse column order.
+fn lookup_denominator(row: &[u64], y: Cell, z: Cell) -> Cell {
+    let mut acc = [0; 4];
+    let mut i = row.len();
+    while i > 0 {
+        i -= 1;
+        acc = super::veil::gate_product(y, acc, [row[i], 0, 0, 0]);
+    }
+    super::veil::gate_product([1, 0, 0, 0], z, acc)
+}
+
+impl LookupGroup {
+    /// Compress a registered table with its row challenge and selected shift.
+    /// A zero denominator is rejected during batch inversion.
+    pub fn from_table(start: usize, rows: &[Vec<u64>], y: Cell, z: Cell) -> Option<Self> {
+        let mut denominators = Vec::with_capacity(rows.len());
+        let mut i = 0;
+        while i < rows.len() {
+            denominators.push(lookup_denominator(&rows[i], y, z));
+            i += 1;
+        }
+        Self::new(start, denominators)
+    }
+}
