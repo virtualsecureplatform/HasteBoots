@@ -515,6 +515,7 @@ fn prepared_from_one_job() {
     check_gate_rounds(&proof);
     check_aux_gkr(&proof);
     check_terminal(&proof);
+    check_stage_masks(&proof);
     assert_eq!(proof.multiplicity_column().unwrap().len(), 1921);
     {
         use algebra::{AbstractExtensionField, GoldilocksExtension4 as K};
@@ -866,6 +867,51 @@ fn check_terminal(proof: &crate::v13::gate::GateProof<'_>) {
         assert!(run(raw, &l, &r, &br.registered.pairs[..2], &ks.layers).is_none());
         assert!(run(raw, &l, &r, &br.registered.pairs, &ks.layers[..9]).is_none());
     }
+}
+
+fn check_stage_masks(proof: &crate::v13::gate::GateProof<'_>) {
+    use algebra::{AbstractExtensionField, GoldilocksExtension4 as K};
+    let field = |w: &[u64]| K::from_base_fn(|i| F::new(w[i]));
+    let one = field(&[1, 0, 0, 0]);
+    let samples = proof.installed().recorded().stages();
+    let left = &samples.rotation.1[..188];
+    let right = &samples.switching.1[..27];
+    for raw in [[0; 4], [1, 0, 0, 0], [0, 5, 8, 2], proof.linear()] {
+        let got = fold::ledger::stage_masks(raw, left, right).unwrap();
+        assert_eq!(got.len(), 852);
+        if raw == proof.linear() {
+            assert_eq!(got, proof.stage_mask_column().unwrap());
+        }
+        let mut expected = Vec::new();
+        for (draws, base, index) in [(left, 29000, 203), (right, 30000, 262330)] {
+            let z = field(&raw);
+            let p = (0..=index).fold(one, |acc, _| acc * z);
+            let end = base + 4 * (draws.len() - 2);
+            for j in 0..4 {
+                let mut unit = [0; 4];
+                unit[j] = 1;
+                expected.push((end + j, p * field(&unit)));
+            }
+            for (i, row) in draws[2..].iter().enumerate() {
+                let g = field(&draws[0]);
+                for (j, v) in [one, g, g * g, g * g * g].into_iter().enumerate() {
+                    expected.push((base + 4 * i + j, p * (field(row) * v)));
+                }
+            }
+        }
+        assert_eq!(expected.len(), got.len());
+        for ((i, v), (j, w)) in got.iter().zip(expected) {
+            assert_eq!((*i, field(v)), (j, w));
+        }
+    }
+    let mut copy = left.to_vec();
+    copy[1] = vec![12, 34, 56, 78];
+    assert_eq!(
+        fold::ledger::stage_masks(proof.linear(), &copy, right),
+        proof.stage_mask_column()
+    );
+    assert!(fold::ledger::stage_masks(proof.linear(), &samples.rotation.1, right).is_none());
+    assert!(fold::ledger::stage_masks(proof.linear(), left, &right[..26]).is_none());
 }
 
 #[test]

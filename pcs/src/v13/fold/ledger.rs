@@ -567,3 +567,37 @@ pub(crate) fn terminals(
     terminal_slots(&mut out, (false, 13, 26363), ks, right[9].mu, z, q);
     Some(out)
 }
+
+// Four *scalar* pad coefficients in the challenge basis 1, g, g², g³.
+// The OTP at the end of a bank uses the extension basis instead.
+fn geometric(out: &mut SparseColumn, off: usize, p: Cell, g: Cell) {
+    let b = times(p, g);
+    let c = times(b, g);
+    let d = times(c, g);
+    out.push((off, p));
+    out.push((off + 1, b));
+    out.push((off + 2, c));
+    out.push((off + 3, d));
+}
+
+fn stage_mask<const N: usize>(out: &mut SparseColumn, off: usize, p: Cell, draws: &[Vec<u64>]) {
+    let (gamma, weights) = super::bank_challenges::<N>(draws);
+    append_block(out, off + 4 * N, p);
+    let mut i = 0;
+    while i < N {
+        geometric(out, off + 4 * i, times(p, weights[i]), gamma);
+        i += 1;
+    }
+}
+
+/// Both final row checks after the alias and lift equations. The two
+/// trailing DEEP draws of each stage do not participate in the masks.
+pub(crate) fn stage_masks(z: Cell, left: &[Vec<u64>], right: &[Vec<u64>]) -> Option<SparseColumn> {
+    if left.len() != 188 || right.len() != 27 {
+        return None;
+    }
+    let mut out = Vec::with_capacity(852);
+    stage_mask::<186>(&mut out, 29000, power(z, 204), left);
+    stage_mask::<25>(&mut out, 30000, power(z, 262331), right);
+    Some(out)
+}

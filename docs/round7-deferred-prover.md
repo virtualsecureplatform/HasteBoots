@@ -15252,6 +15252,27 @@ on its pad. `TermAnswer.ledger` holds for arbitrary linear draws and
 auxiliary memory. The lift equations and the two final stage mask
 checks remain in `stageRest`.
 
+#### Stage masks in the opening column
+
+`GateProof::stage_mask_column` borrows the stage draws retained in the
+registered record. The first 188 and 27 words of the two banks contain
+gamma, beta, and the row challenges. The two remaining draws in each bank
+stay in the transcript. Each bank contributes a four-lane pad, then four
+geometric weights for each row. The stage equation powers are 204 and
+262331, including the initial constant position. The implementation writes
+852 indexed extension elements without scanning the equation space.
+
+`WhirNativeFractionMaskTraceAt.issuedTraces` connects the recorded run to
+the traces of the selected package after the collector changes the
+queries and installs the challenge readers. `registeredGate` carries both
+stage results and their common reply tape. `senderMask` uses those results
+to extend the auxiliary column identity for every memory and challenge.
+It leaves the representative lift equations as a separate summand.
+`MaskWork` records the two power paths (8 and 19 steps), the 186 and 25
+weight reads and row iterations, and both pad writes. The four direct
+pushes in each row are checked individually. These are source operation
+counts. They do not measure CPU cycles.
+
 #### Witness-derived comparison branches
 
 Use `gate::Comparisons::prove` for the registered pair. Supply the slot,

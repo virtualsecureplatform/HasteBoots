@@ -294,6 +294,16 @@ impl<'a> GateProof<'a> {
         )
     }
 
+    /// Row masks from the exact challenge prefixes used for the bank outputs.
+    pub fn stage_mask_column(&self) -> Option<fold::SparseColumn> {
+        let stages = self.installed.recorded().stages();
+        fold::ledger::stage_masks(
+            self.lin,
+            stages.rotation.1.get(..188)?,
+            stages.switching.1.get(..27)?,
+        )
+    }
+
     /// Contribution of all public PBS rows to the first auxiliary block.
     pub fn pbs_coefficient(&self) -> Option<Cell> {
         fold::ledger::pbs(self.lin, &self.installed.ledger_angles())
