@@ -1547,3 +1547,39 @@ fn veil_sampling_stops_on_the_sixth_rejection_in_each_buffer() {
     assert!(all.eq(0..40292));
     assert_eq!(tape.cursor, 40292);
 }
+
+#[test]
+fn lookup_batch_matches_individual_field_divisions() {
+    use algebra::{AbstractExtensionField, Field, Goldilocks as F, GoldilocksExtension4 as K};
+    use pcs::v13::fold::{Cell, LookupTerm, lookup_weights};
+    use rand::RngCore;
+    let mut rng = StdRng::seed_from_u64(117);
+    let mut cell = || std::array::from_fn(|_| rng.next_u64());
+    let decode = |x: Cell| K::from_base_fn(|i| F::new(x[i]));
+    let mut terms = Vec::new();
+    let mut expected = [[0; 4]; 255];
+    for i in 0..767 {
+        let position = i % expected.len();
+        let factor = cell();
+        let denominator = cell();
+        terms.push(LookupTerm {
+            position,
+            factor,
+            denominator,
+        });
+        let value = decode(expected[position]) + decode(factor) / decode(denominator);
+        expected[position] = std::array::from_fn(|j| value.as_base_slice()[j].value());
+    }
+    let mut out = [[u64::MAX; 4]; 255];
+    assert!(lookup_weights(&terms, &mut out));
+    assert_eq!(out, expected);
+    assert!(lookup_weights(&[], &mut out));
+    assert_eq!(out, [[0; 4]; 255]);
+    terms[51].position = 255;
+    assert!(!lookup_weights(&terms, &mut out));
+    terms[51].position = 51;
+    for zero in [[0; 4], [0xffff_ffff_0000_0001; 4]] {
+        terms[511].denominator = zero;
+        assert!(!lookup_weights(&terms, &mut out));
+    }
+}

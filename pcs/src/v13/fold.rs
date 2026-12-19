@@ -979,3 +979,82 @@ pub(super) fn ledger_columns(
     }
     Some((a, g))
 }
+
+/// One registered contribution. The factor includes the final delta
+/// multiplier, so the first group uses delta to the first power.
+pub struct LookupTerm {
+    /// Destination in the short lookup column.
+    pub position: usize,
+    /// Power of the lookup challenge for this group.
+    pub factor: Cell,
+    /// Registered row denominator, required to be nonzero.
+    pub denominator: Cell,
+}
+
+fn lookup_shift(mut acc: Cell, count: usize, tail: Cell) -> Cell {
+    let mut i = 0;
+    while i < count {
+        acc = super::veil::gate_product(acc, acc, [0; 4]);
+        i += 1;
+    }
+    super::veil::gate_product(acc, tail, [0; 4])
+}
+
+/// Fixed addition chain for (2^64 - 2^32 + 1)^4 - 2.
+/// Each p_k has exponent 2^k - 1.
+fn lookup_inverse(x: Cell) -> Cell {
+    let p2 = lookup_shift(x, 1, x);
+    let p3 = lookup_shift(p2, 1, x);
+    let p4 = lookup_shift(p3, 1, x);
+    let p7 = lookup_shift(p4, 3, p3);
+    let p14 = lookup_shift(p7, 7, p7);
+    let p28 = lookup_shift(p14, 14, p14);
+    let p29 = lookup_shift(p28, 1, x);
+    let p30 = lookup_shift(p29, 1, x);
+    let p34 = lookup_shift(p30, 4, p4);
+    let v = lookup_shift(p30, 31, x);
+    let v = lookup_shift(v, 31, p29);
+    let v = lookup_shift(v, 32, x);
+    let v = lookup_shift(v, 3, x);
+    let v = lookup_shift(v, 29, p28);
+    let v = lookup_shift(v, 33, x);
+    let v = lookup_shift(v, 32, p30);
+    lookup_shift(v, 35, p34)
+}
+
+fn lookup_prefix(terms: &[LookupTerm]) -> (Vec<Cell>, Cell) {
+    let mut partial = Vec::with_capacity(terms.len());
+    let mut product = [1, 0, 0, 0];
+    let mut i = 0;
+    while i < terms.len() {
+        let t = &terms[i];
+        partial.push(super::veil::gate_product(product, t.factor, [0; 4]));
+        product = super::veil::gate_product(product, t.denominator, [0; 4]);
+        i += 1;
+    }
+    (partial, product)
+}
+
+/// Construct a short lookup column, accumulating overlapping groups.
+/// On failure discard the output. The batch product is canonical, so a
+/// zero test also catches a denominator supplied in a redundant encoding.
+pub fn lookup_weights<const N: usize>(terms: &[LookupTerm], out: &mut [Cell; N]) -> bool {
+    let (partial, product) = lookup_prefix(terms);
+    if (product[0] | product[1] | product[2] | product[3]) == 0 {
+        return false;
+    }
+    let mut inverse = lookup_inverse(product);
+    *out = [[0; 4]; N];
+    let mut i = terms.len();
+    while i > 0 {
+        i -= 1;
+        let t = &terms[i];
+        let j = t.position;
+        if j >= N {
+            return false;
+        }
+        out[j] = super::veil::gate_product(partial[i], inverse, out[j]);
+        inverse = super::veil::gate_product(inverse, t.denominator, [0; 4]);
+    }
+    true
+}

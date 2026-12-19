@@ -133,6 +133,28 @@ impl kernel::GateEngine for Engine<'_> {
     }
 }
 
+/// Short columns built together from the two registered batches.
+#[derive(Clone, Copy)]
+pub struct LookupColumns<'a> {
+    br: &'a [Cell; 1534],
+    ks: &'a [Cell; 255],
+}
+
+impl<'a> LookupColumns<'a> {
+    /// Return neither column on failure. Scratch can be reused after the last opening.
+    pub fn build(
+        rotation: &[fold::LookupTerm],
+        switching: &[fold::LookupTerm],
+        br: &'a mut [Cell; 1534],
+        ks: &'a mut [Cell; 255],
+    ) -> Option<Self> {
+        if !fold::lookup_weights(rotation, br) || !fold::lookup_weights(switching, ks) {
+            return None;
+        }
+        Some(Self { br, ks })
+    }
+}
+
 /// Arguments fixed before the gate claim is absorbed.
 pub struct Circuit<'a> {
     /// Completed auxiliary bank.
@@ -149,10 +171,8 @@ pub struct Circuit<'a> {
     pub rotation: &'a Auxiliary,
     /// Completed switching multiplicity row.
     pub switching: &'a Auxiliary,
-    /// Registered rotation coefficients before the two basis blocks.
-    pub br: &'a [Cell; 1534],
-    /// Registered switching coefficients before the two basis blocks.
-    pub ks: &'a [Cell; 255],
+    /// Verified batch computations for the two lookup columns.
+    pub columns: LookupColumns<'a>,
 }
 
 /// Prove the gate segment under the online registration domain. Fuel is
@@ -184,8 +204,7 @@ pub fn prove<'a>(
         gm,
         rotation,
         switching,
-        br,
-        ks,
+        columns: LookupColumns { br, ks },
     } = circuit;
     let claims = fold::lookup_claims(rotation, switching, br, ks);
     let (pre, lin, first) = kernel::gate_linear(
@@ -424,11 +443,19 @@ mod tests {
         switching[254] = 31;
         let mut br = [[0; 4]; 1534];
         let mut ks = [[0; 4]; 255];
-        br[1533] = [1, 2, 3, 4];
-        ks[254] = [7, 5, 6, 2];
+        let term = |position, factor| fold::LookupTerm {
+            position,
+            factor,
+            denominator: unit,
+        };
+        let rotation_terms = [term(1533, [1, 2, 3, 4])];
+        let switching_terms = [term(254, [7, 5, 6, 2])];
+        assert!(LookupColumns::build(&rotation_terms, &rotation_terms, &mut br, &mut ks).is_none());
+        let columns =
+            LookupColumns::build(&rotation_terms, &switching_terms, &mut br, &mut ks).unwrap();
         let claims = [
-            std::array::from_fn(|j| 1534 + 32268 + 2 * j as u64 + 17 * br[1533][j]),
-            std::array::from_fn(|j| 255 + 32272 + 2 * j as u64 + 31 * ks[254][j]),
+            std::array::from_fn(|j| 1534 + 32268 + 2 * j as u64 + 17 * rotation_terms[0].factor[j]),
+            std::array::from_fn(|j| 255 + 32272 + 2 * j as u64 + 31 * switching_terms[0].factor[j]),
         ];
         let circuit = || Circuit {
             aux: &aux,
@@ -438,8 +465,7 @@ mod tests {
             gm: 256,
             rotation: &rotation,
             switching: &switching,
-            br: &br,
-            ks: &ks,
+            columns,
         };
         let prior = vec![1, 2, 3];
         let finish = ForkFinish {
@@ -635,7 +661,9 @@ mod tests {
         assert_eq!(stage.claims, claims);
         assert_eq!(
             stage.cross,
-            fold::matrix_cross(&aux, &rotation, &switching, &row, &u, &br, &ks, &v)
+            fold::matrix_cross(
+                &aux, &rotation, &switching, &row, &u, columns.br, columns.ks, &v
+            )
         );
         assert_eq!(u[9000], lin);
         let mut power = one;

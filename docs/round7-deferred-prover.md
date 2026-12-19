@@ -14509,6 +14509,36 @@ excluding initialization and canonicalization. `capturedDiagonal`
 shows that the same captured trace produces both rows before the
 weights are selected. The theorem takes arbitrary weight vectors.
 
+#### Batched lookup weights
+
+Build `gate::LookupColumns` from the registered rotation and switching
+terms with scratch for 1,534 and 255 quartic cells respectively. Each
+`fold::LookupTerm` gives the destination, group factor and denominator.
+For zero-based group g, the factor is delta raised to g + 1. This
+includes the final multiplication by delta in `WhirLookupWeights.total`.
+Repeated positions accumulate, including across groups.
+
+The forward pass stores the product of earlier denominators times
+the current factor. It rejects a zero total product before writing the
+output column. The reverse pass starts with the inverse total product,
+adds each saved value times the current inverse at its destination,
+then removes the last denominator from the inverted product. Discard
+both scratch arrays if either batch fails. The driver also rejects
+out-of-range destinations.
+
+For T terms in one successful batch, the two passes perform T iterations
+each, with two quartic products per iteration. The fixed inversion chain
+adds 259 squarings and 17 multiplications. This gives 4T + 276 calls to
+`gate_product`, T saved quartics and one clear of the destination.
+A zero product costs 2T calls and skips the inverse and reverse pass.
+The two batches make no oracle calls. These counts exclude allocation.
+
+`lookupInverseExact` uses the cardinality of the quartic field to check
+the fixed exponent. `lookupWeightsExact` supplies the loop paths.
+`registeredWeightsExact` proves the resulting vector agrees with the
+registered weights and the rejection condition in `WhirLookupWeights.build`.
+`lookupColumnsExact` checks both short columns before the gate transcript.
+
 #### Compact lookup claims and matrix cross terms
 
 For the registered lookup vectors, use `fold::lookup_claims` for the
@@ -14630,8 +14660,8 @@ The registered gate driver below supplies those challenges.
 Call `v13::gate::prove` with the slot and salt of the registration,
 the parent bytes before the finish frame, `ForkFinish`, per-scalar
 fuel and the registered circuit. Include the auxiliary bank, both
-completed multiplicity rows and the two short lookup columns in
-`Circuit`. Supply a row for the balanced products and a reusable
+completed multiplicity rows and the result of `LookupColumns::build`
+in `Circuit`. Supply a row for the balanced products and a reusable
 gate table. Discard both scratch outputs on failure.
 
 `forkFinishExact` covers the three variable-length counters and four
@@ -14892,7 +14922,7 @@ checks the Rust forwarding calls at the source boundary. The proofs
 assume successful allocation, matching profile constants and the shared
 oracle contracts. The caller supplies the registered circuit with unweighted
 equations, completed auxiliary and multiplicity rows, parent prefix,
-finish fields and short lookup columns.
+finish fields and lookup terms matching the registered groups.
 Their construction, the concrete SHAKE adapter and the remaining WHIR
 opening phases are outside these theorems.
 
