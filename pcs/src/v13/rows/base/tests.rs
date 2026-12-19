@@ -679,6 +679,33 @@ fn prepared_from_one_job() {
     let expected_draws = stage.batching;
     let expected_points = stage.challenges;
     let expected_trials = stage.trials;
+    struct Saved {
+        a: Box<[[u64; 4]; 32768]>,
+        g: Box<[[u64; 4]; 32768]>,
+        c: [[u64; 4]; 3],
+    }
+    impl kernel::WhirColumns for Saved {
+        fn columns(
+            &self,
+            _: &kernel::WhirBatch,
+            a: &mut [[u64; 4]; 32768],
+            g: &mut [[u64; 4]; 32768],
+        ) -> Option<[[u64; 4]; 3]> {
+            a.copy_from_slice(self.a.as_slice());
+            g.copy_from_slice(self.g.as_slice());
+            Some(self.c)
+        }
+    }
+    let mut saved = Saved {
+        a: big(),
+        g: big(),
+        c: expected_constants,
+    };
+    let (a, g) = opened.folded();
+    saved.a.copy_from_slice(a);
+    saved.g.copy_from_slice(g);
+    let (l, r) = opened.lookup_weights();
+    let (short_br, short_ks) = (*l, *r);
     let committed = check_batched(opened);
     let batch = committed.batch();
     let field = |cell: &[u64; 4], data: &mut Vec<u8>| {
@@ -1769,6 +1796,47 @@ fn prepared_from_one_job() {
     assert_eq!(stats.checks, all_stats.checks);
     assert_eq!(stats.exchange, all_stats.exchange);
     assert_eq!(stats.distinct, all_stats.distinct);
+    let mut respond = |submitted: &Body, source: &Saved| {
+        kernel::whir_respond(
+            &verifier_oracle,
+            &math,
+            descriptor,
+            &crate::v13::gate::FORK,
+            fields.prefix.clone(),
+            &f,
+            submitted,
+            expected_mult[0],
+            expected_mult[1],
+            &short_br,
+            &short_ks,
+            source,
+            &mut aux_out,
+            &mut gate_out,
+        )
+    };
+    let now = std::time::Instant::now();
+    let report = respond(body, &saved).unwrap();
+    eprintln!("WHIR response with precomputed columns {:?}", now.elapsed());
+    assert_eq!(report.prefix, initial.1);
+    assert_eq!(report.rounds.checks, all_stats.checks);
+    assert_eq!(report.rounds.exchange, all_stats.exchange);
+    assert_eq!(report.rounds.distinct, all_stats.distinct);
+    assert!(respond(&changed_layout, &saved).is_none());
+    changed_layout.proof.first_path.paths.pop();
+    assert!(respond(&changed_layout, &saved).is_some());
+    changed_layout.cross[5][0] ^= 1;
+    assert!(respond(&changed_layout, &saved).is_none());
+    changed_layout.cross[5][0] ^= 1;
+    changed_layout.mask[1] ^= 1;
+    assert!(respond(&changed_layout, &saved).is_none());
+    changed_layout.mask[1] ^= 1;
+    changed_layout.proof.last.poly[1][3] ^= 1;
+    assert!(respond(&changed_layout, &saved).is_none());
+    saved.a[0][0] ^= 1;
+    assert!(respond(body, &saved).is_none());
+    saved.a[0][0] ^= 1;
+    saved.g[123][1] ^= 1;
+    assert!(respond(body, &saved).is_none());
     let mut changed = Body::from_batch_bytes(&encoded, &batch_roots, body.flags)
         .unwrap()
         .proof;

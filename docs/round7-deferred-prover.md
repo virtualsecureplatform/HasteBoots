@@ -16106,6 +16106,30 @@ constants, the registered descriptor layout and the parent
 replay state. The source guard pins all five arithmetic
 forwards to extracted functions.
 
+#### Complete response from a replayed parent
+
+`whir_respond` performs the registered layout check, child fork,
+cubic verifier, matrix reconstruction, eta draw, opening checks
+and WHIR continuation in one call. `alignedResponse` covers
+both success and rejection for arbitrary submitted body words.
+It uses `WhirHonestParentReplay.respond` on the four installed
+groups. A different group layout returns a rejection immediately.
+On success Rust reports the child scalar trials, the round trial
+counts and the three distinct-position counts.
+
+`responseCharges` gives an upper bound of 7,336 logical commands,
+3,049,837 input bytes, 443,928 output bytes and 4,004,681 padded
+bytes for this suffix. The bound includes the continuation once.
+It excludes earlier replay, field arithmetic, allocation and
+construction of the columns.
+
+The remaining interface here is `SuppliesColumns`. For every
+successful batch a service-side builder must derive the two long
+vectors and three constants for the public circuit. The two short
+vectors must be the public multiplicity weights. The test uses an
+independent copy of the columns to exercise the whole response,
+including failure with bad weights, cross entries, masks and paths.
+
 #### Witness-derived comparison branches
 
 Use `gate::Comparisons::prove` for the registered pair. Supply the slot,

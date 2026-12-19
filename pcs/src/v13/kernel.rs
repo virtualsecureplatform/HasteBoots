@@ -4855,3 +4855,129 @@ pub fn whir_instance<S, D: LiveXof<S>, M: WhirMatrix>(
         trials: x.trials + trials,
     })
 }
+
+/// The service, never the submitted body, supplies public columns.
+/// They depend on the replayed challenge vector and registered circuit.
+pub trait WhirColumns {
+    fn columns(
+        &self,
+        x: &WhirBatch,
+        aux: &mut [body::Scalar; 32768],
+        gate: &mut [body::Scalar; 32768],
+    ) -> Option<[body::Scalar; 3]>;
+}
+
+pub struct WhirReport {
+    pub prefix: usize,
+    pub rounds: WhirCounts,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn whir_tail<
+    S,
+    D: LiveXof<S> + ChallengeOracle + ForkOracle,
+    M: WhirField + WhirScale + WhirDomain + WhirMix + WhirWeights + WhirMatrix,
+>(
+    domain: &D,
+    math: &M,
+    descriptor: &[u8; 1158],
+    ready: WhirReady,
+    beta: body::Scalar,
+    b: &body::Body,
+    roots: &[body::Hash; 4],
+    br: &[body::Scalar; 1534],
+    ks: &[body::Scalar; 255],
+    aux: &mut [body::Scalar; 32768],
+    gate: &[body::Scalar; 32768],
+) -> Option<WhirReport> {
+    math.weights(beta, aux, br, ks, gate);
+    let Some(rounds) = whir_verify(
+        domain,
+        math,
+        descriptor,
+        ready.post,
+        ready.sigma,
+        roots,
+        &b.root,
+        ready.eta,
+        &b.proof,
+        aux,
+    ) else {
+        return None;
+    };
+    Some(WhirReport {
+        prefix: ready.trials,
+        rounds,
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn whir_body<
+    S,
+    D: LiveXof<S> + ChallengeOracle + ForkOracle,
+    M: WhirField + WhirScale + WhirDomain + WhirMix + WhirWeights + WhirMatrix,
+    L: WhirColumns,
+>(
+    domain: &D,
+    math: &M,
+    descriptor: &[u8; 1158],
+    f: &ForkFinish,
+    x: WhirBatch,
+    b: &body::Body,
+    roots: &[body::Hash; 4],
+    left: body::Scalar,
+    right: body::Scalar,
+    br: &[body::Scalar; 1534],
+    ks: &[body::Scalar; 255],
+    source: &L,
+    aux: &mut [body::Scalar; 32768],
+    gate: &mut [body::Scalar; 32768],
+) -> Option<WhirReport> {
+    let Some(constants) = source.columns(&x, aux, gate) else {
+        return None;
+    };
+    let beta = x.beta;
+    let Some(ready) = whir_instance(domain, math, descriptor, f, x, b, &constants, left, right)
+    else {
+        return None;
+    };
+    whir_tail(
+        domain, math, descriptor, ready, beta, b, roots, br, ks, aux, gate,
+    )
+}
+
+/// Registered response from the end of the parent replay.
+/// Reject unsupported group layouts before starting the child fork.
+#[allow(clippy::too_many_arguments)]
+pub fn whir_respond<
+    S,
+    D: LiveXof<S> + ChallengeOracle + ForkOracle,
+    M: WhirField + WhirScale + WhirDomain + WhirMix + WhirWeights + WhirMatrix,
+    L: WhirColumns,
+>(
+    domain: &D,
+    math: &M,
+    descriptor: &[u8; 1158],
+    frames: &ForkFrames,
+    prior: Vec<u8>,
+    f: &ForkFinish,
+    b: &body::Body,
+    left: body::Scalar,
+    right: body::Scalar,
+    br: &[body::Scalar; 1534],
+    ks: &[body::Scalar; 255],
+    source: &L,
+    aux: &mut [body::Scalar; 32768],
+    gate: &mut [body::Scalar; 32768],
+) -> Option<WhirReport> {
+    let roots = whir_roots(f);
+    if !whir_layout(&roots, b) {
+        return None;
+    }
+    let Some(x) = whir_batch(domain, math, descriptor, frames, prior, f, &left, &right, b) else {
+        return None;
+    };
+    whir_body(
+        domain, math, descriptor, f, x, b, &roots, left, right, br, ks, source, aux, gate,
+    )
+}
