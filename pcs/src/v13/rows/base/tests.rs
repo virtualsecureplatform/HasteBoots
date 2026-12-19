@@ -721,6 +721,53 @@ fn prepared_from_one_job() {
         assert_eq!(actual, checked);
         assert_eq!(&ua[..], &ca[..]);
         assert_eq!(&ug[..], &cg[..]);
+        let cached = fold::ledger::ledger_at(data.lin, &retained).unwrap();
+        let gates = retained.circuit.gates;
+        for i in 0..4 {
+            let mut changed = data.lin;
+            changed[i] ^= 1;
+            assert!(
+                fold::ledger::cached_columns(
+                    changed, &data.z, data.fold, gates, &cached, &mut ua, &mut ug,
+                )
+                .is_none()
+            );
+        }
+        ua.fill([u64::MAX; 4]);
+        ug.fill([u64::MAX; 4]);
+        let now = std::time::Instant::now();
+        let cached_at = fold::ledger::cached_columns(
+            data.lin, &data.z, data.fold, gates, &cached, &mut ua, &mut ug,
+        )
+        .unwrap();
+        eprintln!(
+            "Cached verifier columns in {:?}, {} auxiliary and {} product coefficients",
+            now.elapsed(),
+            cached.aux.len(),
+            cached.gate.len()
+        );
+        assert_eq!(cached_at, checked);
+        assert_eq!(&ua[..], &ca[..]);
+        assert_eq!(&ug[..], &cg[..]);
+        // Both later challenges still select the candidate's columns.
+        let mut another = data;
+        another.z[3][2] ^= 1;
+        another.fold[1] ^= 1;
+        let changed = fold::ledger::cached_columns(
+            another.lin,
+            &another.z,
+            another.fold,
+            gates,
+            &cached,
+            &mut ua,
+            &mut ug,
+        );
+        let (mut va, mut vg) = (big(), big());
+        let fresh = kernel::WhirColumns::columns(&retained, &another, &mut va, &mut vg);
+        assert!(fresh.is_some());
+        assert_eq!(changed, fresh);
+        assert_eq!(&ua[..], &va[..]);
+        assert_eq!(&ug[..], &vg[..]);
     }
     let draws = [proof.linear(), proof.root()];
     let opened = proof

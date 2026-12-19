@@ -16347,6 +16347,17 @@ request that the registered Lean verifier accepts. The trusted
 setup, frame and oracle refinements still apply. This does not
 give a fresh 2⁻¹²⁸ exception allowance per adaptive submission.
 
+#### Reusing the installed linear combination
+
+`ledger_at` freezes the linear challenge, constant and two
+sparse coefficient lists. `cachedRefines` proves that evaluation
+with a successfully built ledger and its original challenge
+returns exactly the same result, including changes to both
+scratch columns, as evaluation with the full retained circuit.
+This equality holds for arbitrary evaluation points and fold
+weights. Rust also checks all four challenge words before use.
+The implementation copies the short term arrays for each call.
+
 #### Witness-derived comparison branches
 
 Use `gate::Comparisons::prove` for the registered pair. Supply the slot,

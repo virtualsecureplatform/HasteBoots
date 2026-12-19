@@ -893,6 +893,32 @@ pub(crate) fn retained_columns(
     aux: &mut [Cell; 32768],
     gate: &mut [Cell; 32768],
 ) -> Option<[Cell; 3]> {
+    let Some(entry) = ledger_at(lin, source) else {
+        return None;
+    };
+    super::response_columns(
+        source.circuit.gates,
+        z,
+        root,
+        entry.constant,
+        entry.aux,
+        entry.gate,
+        aux,
+        gate,
+    )
+}
+
+/// The first challenge is bound to the recorded envelope and both
+/// multiplicities. The sparse coefficients and the public constant
+/// therefore stay fixed across all responses to this installation.
+pub(crate) struct LedgerAt {
+    pub lin: Cell,
+    pub constant: Cell,
+    pub aux: SparseColumn,
+    pub gate: SparseColumn,
+}
+
+pub(crate) fn ledger_at(lin: Cell, source: &RetainedCircuit<'_>) -> Option<LedgerAt> {
     let view = &source.circuit;
     let l = &view.left;
     let r = &view.right;
@@ -902,8 +928,53 @@ pub(crate) fn retained_columns(
     let Some(g) = column(lin, l.first, l.layers, r.first, r.layers) else {
         return None;
     };
-    let Some((c, a, g)) = retained_constant(source.aux, source.gate, a, g) else {
+    let Some((constant, aux, gate)) = retained_constant(source.aux, source.gate, a, g) else {
         return None;
     };
-    super::response_columns(view.gates, z, root, c, a, g, aux, gate)
+    Some(LedgerAt {
+        lin,
+        constant,
+        aux,
+        gate,
+    })
+}
+
+fn copy_terms(terms: &SparseColumn) -> SparseColumn {
+    let mut out = Vec::with_capacity(terms.len());
+    let mut i = 0;
+    while i < terms.len() {
+        out.push(terms[i]);
+        i += 1;
+    }
+    out
+}
+
+/// Only the first two columns are fixed. The challenge vector and
+/// root belong to this candidate. Never reuse either across requests.
+pub(crate) fn cached_columns(
+    lin: Cell,
+    z: &[Cell; 11],
+    root: Cell,
+    gates: &[super::Gate],
+    stored: &LedgerAt,
+    aux: &mut [Cell; 32768],
+    gate: &mut [Cell; 32768],
+) -> Option<[Cell; 3]> {
+    if lin[0] != stored.lin[0]
+        || lin[1] != stored.lin[1]
+        || lin[2] != stored.lin[2]
+        || lin[3] != stored.lin[3]
+    {
+        return None;
+    }
+    super::response_columns(
+        gates,
+        z,
+        root,
+        stored.constant,
+        copy_terms(&stored.aux),
+        copy_terms(&stored.gate),
+        aux,
+        gate,
+    )
 }
