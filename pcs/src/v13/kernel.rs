@@ -2795,3 +2795,17 @@ pub fn cache_request<S: PrefixState>(domain: &S, cache: &mut PrefixCache<S>, pen
     cache.reused += kept;
     cache.blocks += (42 + kept) / 136;
 }
+
+/// Fixed sizes in the registered header. Keep the initial fourth root
+/// on the replay tape and use the populated fourth root in the fork.
+pub fn registered_finish(roots: &[[u8; 64]; 4], gate_c: [u8; 64]) -> ForkFinish {
+    ForkFinish {
+        padded: 15,
+        cursor: 0,
+        gates: 1745,
+        aux: roots[0],
+        rotation: roots[1],
+        switching: roots[2],
+        gate_c,
+    }
+}

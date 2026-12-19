@@ -251,6 +251,106 @@ fn prepared_from_one_job() {
     assert_eq!(stages.record.starts(), 438);
     assert!(stages.record.commands() <= 2628);
     assert!(stages.record.replies().len() <= 29784);
+
+    // Populate the independent template by traversing messages, without
+    // mapping a flat gate index back to a layer or a slot.
+    let mut expanded = initial_gates();
+    let mut cursor = 0;
+    let b = recorded.prepared().comparisons();
+    for branch in [&b.rotation, &b.switching] {
+        let t = &branch.registered;
+        for (i, x) in t.evals.iter().enumerate() {
+            let all = [x[0], x[1], x[2], x[3], t.sums[i], t.dens[i], t.invs[i]];
+            for (l, r) in [(0, 3), (1, 2), (2, 3), (5, 6), (4, 5)] {
+                expanded[cursor].a.constant = all[l];
+                expanded[cursor].b.constant = all[r];
+                cursor += 1;
+            }
+        }
+        for layer in &branch.layers {
+            for x in &layer.children {
+                for (l, r) in [(0, 3), (1, 2), (2, 3)] {
+                    expanded[cursor].a.constant = x[l];
+                    expanded[cursor].b.constant = x[r];
+                    cursor += 1;
+                }
+            }
+        }
+    }
+    assert_eq!(cursor, 1625);
+    let l = installed_view(&b.rotation);
+    let r = installed_view(&b.switching);
+    for bad in [
+        fold::installed::Branch {
+            sums: &l.sums[..17],
+            ..l
+        },
+        fold::installed::Branch {
+            layers: &l.layers[..19],
+            ..l
+        },
+        r,
+    ] {
+        assert!(fold::installed::build(bad, r).is_none());
+    }
+    let mut short = crate::v13::gate::LayerProof {
+        alpha: [0; 4],
+        polys: vec![],
+        rho: vec![],
+        children: vec![],
+        mu: [0; 4],
+    };
+    // Exercise a missing final child in an otherwise correct branch.
+    let mut layers = (0..9)
+        .map(|_| crate::v13::gate::LayerProof {
+            alpha: [0; 4],
+            polys: vec![],
+            rho: vec![],
+            children: vec![[[0; 4]; 4]; 13],
+            mu: [0; 4],
+        })
+        .collect::<Vec<_>>();
+    short.children.resize(12, [[0; 4]; 4]);
+    layers.push(short);
+    assert!(
+        fold::installed::build(
+            l,
+            fold::installed::Branch {
+                layers: &layers,
+                ..r
+            }
+        )
+        .is_none()
+    );
+    let installed = recorded.install().unwrap();
+    assert_eq!(installed.recorded().prefix(), public);
+    assert_eq!(installed.recorded().prepared().roots(), roots);
+    assert_eq!(installed.gates().len(), 1745);
+    for (index, (actual, expect)) in installed.gates().iter().zip(&expanded).enumerate() {
+        assert_eq!(actual.offset, expect.offset, "product {index}");
+        for (x, y) in [(&actual.a, &expect.a), (&actual.b, &expect.b)] {
+            assert_eq!(x.constant, y.constant, "factor {index}");
+            assert_eq!(x.terms, y.terms, "masks {index}");
+        }
+    }
+    let aux = installed.rows()[0];
+    assert!(fold::gate_row(aux, &expanded, &mut product));
+    assert_eq!(installed.rows()[3], &*product);
+    let f = installed.finish();
+    assert_eq!((f.padded, f.cursor, f.gates), (15, 0, 1745));
+    assert_eq!([f.aux, f.rotation, f.switching], roots[..3]);
+    assert_ne!(f.gate_c, roots[3]);
+    assert_eq!(f.gate_c, path(installed.trees()[3], 17283, 7, [3; 32]));
+    assert_eq!(
+        installed.descriptors().map(|d| (d.tree, d.slot, d.count)),
+        [f.aux, f.rotation, f.switching, f.gate_c].map(|tree| (tree, 0, 1))
+    );
+    for i in 0..3 {
+        assert!(std::ptr::eq(
+            installed.trees()[i],
+            &installed.recorded().prepared().trees()[i]
+        ));
+    }
 }
 
 #[test]

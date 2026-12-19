@@ -14975,6 +14975,35 @@ were 85–86 ms and 2.1–2.2 ms. The fixed transcript reused 476,554 of
 blocks. Timing depends on hardware and load. Neither the rate nor
 the speedup applies to the whole prover.
 
+#### Installing the recorded gate products
+
+Call `Recorded::install` once after the two tapes have been built.
+It consumes the record. The returned `Installed` keeps the original
+record and the new gate row together. For each branch the builder
+takes its masked top messages and layer messages from this job.
+It checks 18 rotation slots across 20 layers and 13 switching slots
+across 10 layers. Each slot contributes five products at the top and
+three per child layer. This gives 1,170 rotation products and 455
+switching products. Each factor has a public constant and subtracts
+four indexed auxiliary pads. The remaining 120 gates have two zero
+factors. All 1,745 output positions include the additive pad.
+
+The fourth tree in the replay frame belongs to the initial assignment.
+That frame stays byte-for-byte intact. For the response, `rows()`,
+`trees()` and `descriptors()` reuse the first three commitments and
+expose the populated fourth row and its new tree. `finish()` uses
+these four digests, with padding 15, cursor 0 and gate count 1,745.
+Each descriptor selects slot 0 of a one-row group.
+
+The extracted shape and gate loops are covered by `installedBuild`.
+`installedPackage` ties the factors to the two recorded comparison
+branches and the retargeted package. `installedGateRow` gives the
+balanced row and `installedCost` counts the 13,000 sparse terms across
+the two factors. These counts exclude vector allocation and the new
+tree. The Rust ownership and tree scheduling code is checked by
+source digest and exercised by `prepared_from_one_job`, including a
+separate traversal of every gate and a check of the new fourth path.
+
 #### Witness-derived comparison branches
 
 Use `gate::Comparisons::prove` for the registered pair. Supply the slot,

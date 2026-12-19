@@ -246,5 +246,85 @@ impl<'a> Recorded<'a> {
     }
 }
 
+fn installed_view(b: &crate::v13::gate::NativeBranch) -> fold::installed::Branch<'_> {
+    fold::installed::Branch {
+        evals: &b.registered.evals,
+        sums: &b.registered.sums,
+        dens: &b.registered.dens,
+        invs: &b.registered.invs,
+        layers: &b.layers,
+    }
+}
+
+/// A recorded job and the gate products for its populated circuit.
+/// The original four roots are retained separately on the replay tape.
+pub struct Installed<'a> {
+    recorded: Recorded<'a>,
+    gates: Vec<fold::Gate>,
+    row: Box<Auxiliary>,
+    tree: BaseTree,
+}
+
+impl<'a> Recorded<'a> {
+    /// Use the masked messages of this proof and the same auxiliary pads.
+    /// Only the fourth commitment needs a new transform and tree.
+    pub fn install(self) -> Option<Installed<'a>> {
+        let job = &self.prepared;
+        let gates = fold::installed::build(
+            installed_view(&job.comparisons.rotation),
+            installed_view(&job.comparisons.switching),
+        )?;
+        let mut row: Box<Auxiliary> = vec![0; 32768].into_boxed_slice().try_into().ok()?;
+        if !fold::gate_row(job.rows()[0], &gates, &mut row) {
+            return None;
+        }
+        let tree = BaseTree::commit(&Domain::Online(job.slot, job.salt).shake(), &row);
+        Some(Installed {
+            recorded: self,
+            gates,
+            row,
+            tree,
+        })
+    }
+}
+
+impl<'a> Installed<'a> {
+    /// The original record, including the initial fourth tree.
+    pub fn recorded(&self) -> &Recorded<'a> {
+        &self.recorded
+    }
+
+    /// Multiplication gates in registered order, including the final pad copies.
+    pub fn gates(&self) -> &[fold::Gate] {
+        &self.gates
+    }
+
+    /// Committed rows for the gate proof and the subsequent openings.
+    pub fn rows(&self) -> [&Auxiliary; 4] {
+        let [a, b, d, _] = self.recorded.prepared.rows();
+        [a, b, d, &self.row]
+    }
+
+    /// The codewords corresponding to these rows.
+    pub fn trees(&self) -> [&BaseTree; 4] {
+        let [a, b, d, _] = self.recorded.prepared.trees();
+        [a, b, d, &self.tree]
+    }
+
+    /// Singleton descriptors for the response wire, in row order.
+    pub fn descriptors(&self) -> [Descriptor; 4] {
+        self.trees().map(|tree| Descriptor {
+            tree: tree.root(),
+            slot: 0,
+            count: 1,
+        })
+    }
+
+    /// Parent fields to append to the recorded prior before the gate fork.
+    pub fn finish(&self) -> crate::v13::gate::ForkFinish {
+        kernel::registered_finish(&self.recorded.prepared.roots(), self.tree.root())
+    }
+}
+
 #[cfg(test)]
 mod tests;
