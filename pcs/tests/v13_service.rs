@@ -1583,3 +1583,34 @@ fn lookup_batch_matches_individual_field_divisions() {
         assert!(!lookup_weights(&terms, &mut out));
     }
 }
+
+#[test]
+fn lookup_groups_advance_across_empty_and_overlapping_tables() {
+    use pcs::v13::fold::{LookupGroup, lookup_terms, lookup_weights};
+    let word = |x| [x, 0, 0, 0];
+    let groups = [
+        LookupGroup::new(1, vec![word(1), word(2)]).unwrap(),
+        LookupGroup::new(0, vec![]).unwrap(),
+        LookupGroup::new(2, vec![word(4), word(1)]).unwrap(),
+    ];
+    let terms = lookup_terms(&groups, word(2));
+    let actual: Vec<_> = terms
+        .iter()
+        .map(|t| (t.position, t.factor, t.denominator))
+        .collect();
+    assert_eq!(
+        actual,
+        [
+            (1, word(2), word(1)),
+            (2, word(2), word(2)),
+            (2, word(8), word(4)),
+            (3, word(8), word(1)),
+        ]
+    );
+    let mut out = [word(99); 4];
+    assert!(lookup_weights(&terms, &mut out));
+    assert_eq!(out, [word(0), word(2), word(3), word(8)]);
+    assert!(lookup_terms(&[], word(2)).is_empty());
+    assert!(LookupGroup::new(usize::MAX, vec![word(1)]).is_none());
+    assert!(LookupGroup::new(usize::MAX, vec![]).is_some());
+}

@@ -1058,3 +1058,50 @@ pub fn lookup_weights<const N: usize>(terms: &[LookupTerm], out: &mut [Cell; N])
     }
     true
 }
+
+/// Consecutive positions in a registered table. Different groups can overlap.
+pub struct LookupGroup {
+    /// First destination in the short column.
+    start: usize,
+    /// Row denominators in registration order.
+    denominators: Vec<Cell>,
+}
+
+fn lookup_group(out: &mut Vec<LookupTerm>, group: &LookupGroup, factor: Cell) {
+    let mut i = 0;
+    while i < group.denominators.len() {
+        out.push(LookupTerm {
+            position: group.start + i,
+            factor,
+            denominator: group.denominators[i],
+        });
+        i += 1;
+    }
+}
+
+/// Expand registered groups, advancing the challenge even on empty groups.
+/// Requires each group to fit in the short column.
+pub fn lookup_terms(groups: &[LookupGroup], delta: Cell) -> Vec<LookupTerm> {
+    let mut out = Vec::new();
+    let mut factor = [1, 0, 0, 0];
+    let mut g = 0;
+    while g < groups.len() {
+        factor = super::veil::gate_product(factor, delta, [0; 4]);
+        lookup_group(&mut out, &groups[g], factor);
+        g += 1;
+    }
+    out
+}
+
+impl LookupGroup {
+    /// Ensure every destination is representable before expanding the group.
+    pub fn new(start: usize, denominators: Vec<Cell>) -> Option<Self> {
+        if start > usize::MAX - denominators.len() {
+            return None;
+        }
+        Some(Self {
+            start,
+            denominators,
+        })
+    }
+}

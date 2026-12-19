@@ -14511,9 +14511,13 @@ weights are selected. The theorem takes arbitrary weight vectors.
 
 #### Batched lookup weights
 
-Build `gate::LookupColumns` from the registered rotation and switching
-terms with scratch for 1,534 and 255 quartic cells respectively. Each
-`fold::LookupTerm` gives the destination, group factor and denominator.
+Build `gate::LookupColumns` from two `gate::LookupBatch` values with
+scratch for 1,534 rotation and 255 switching quartic cells. Each batch
+supplies the lookup challenge and ordered groups. Construct each group
+with `fold::LookupGroup::new` from its start and row denominators.
+The constructor rejects a start plus row count that overflows usize.
+`fold::lookup_terms` expands the groups in order, advancing the challenge
+power once per group even for an empty table. Row i uses position start + i.
 For zero-based group g, the factor is delta raised to g + 1. This
 includes the final multiplication by delta in `WhirLookupWeights.total`.
 Repeated positions accumulate, including across groups.
@@ -14526,18 +14530,23 @@ then removes the last denominator from the inverted product. Discard
 both scratch arrays if either batch fails. The driver also rejects
 out-of-range destinations.
 
-For T terms in one successful batch, the two passes perform T iterations
+For G groups and T terms, expansion takes G quartic products and
+writes T terms. The two subsequent passes for a successful batch take T iterations
 each, with two quartic products per iteration. The fixed inversion chain
-adds 259 squarings and 17 multiplications. This gives 4T + 276 calls to
+adds 259 squarings and 17 multiplications. Including expansion gives G + 4T + 276 calls to
 `gate_product`, T saved quartics and one clear of the destination.
-A zero product costs 2T calls and skips the inverse and reverse pass.
+A zero product costs G + 2T calls and skips the inverse and reverse pass.
 The two batches make no oracle calls. These counts exclude allocation.
 
 `lookupInverseExact` uses the cardinality of the quartic field to check
 the fixed exponent. `lookupWeightsExact` supplies the loop paths.
 `registeredWeightsExact` proves the resulting vector agrees with the
 registered weights and the rejection condition in `WhirLookupWeights.build`.
-`lookupColumnsExact` checks both short columns before the gate transcript.
+`lookupTermsExact` proves the exact group and row counts and the ordered
+term list under `GroupsMatch`. This requires the registered starts,
+denominators and delta, a representable width and room for the flattened
+list. `groupedColumnsExact` composes expansion and both short columns
+before the gate transcript. A failed rotation skips switching.
 
 #### Compact lookup claims and matrix cross terms
 
@@ -14922,7 +14931,7 @@ checks the Rust forwarding calls at the source boundary. The proofs
 assume successful allocation, matching profile constants and the shared
 oracle contracts. The caller supplies the registered circuit with unweighted
 equations, completed auxiliary and multiplicity rows, parent prefix,
-finish fields and lookup terms matching the registered groups.
+finish fields, registered group starts, row denominators and lookup challenges.
 Their construction, the concrete SHAKE adapter and the remaining WHIR
 opening phases are outside these theorems.
 

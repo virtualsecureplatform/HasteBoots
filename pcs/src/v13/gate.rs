@@ -133,6 +133,15 @@ impl kernel::GateEngine for Engine<'_> {
     }
 }
 
+/// Registered group order and the challenge for one short column.
+#[derive(Clone, Copy)]
+pub struct LookupBatch<'a> {
+    /// Each group advances the power, including an empty group.
+    pub groups: &'a [fold::LookupGroup],
+    /// Challenge used to scale successive groups.
+    pub delta: Cell,
+}
+
 /// Short columns built together from the two registered batches.
 #[derive(Clone, Copy)]
 pub struct LookupColumns<'a> {
@@ -143,12 +152,14 @@ pub struct LookupColumns<'a> {
 impl<'a> LookupColumns<'a> {
     /// Return neither column on failure. Scratch can be reused after the last opening.
     pub fn build(
-        rotation: &[fold::LookupTerm],
-        switching: &[fold::LookupTerm],
+        rotation: LookupBatch<'_>,
+        switching: LookupBatch<'_>,
         br: &'a mut [Cell; 1534],
         ks: &'a mut [Cell; 255],
     ) -> Option<Self> {
-        if !fold::lookup_weights(rotation, br) || !fold::lookup_weights(switching, ks) {
+        if !fold::lookup_weights(&fold::lookup_terms(rotation.groups, rotation.delta), br)
+            || !fold::lookup_weights(&fold::lookup_terms(switching.groups, switching.delta), ks)
+        {
             return None;
         }
         Some(Self { br, ks })
@@ -443,19 +454,20 @@ mod tests {
         switching[254] = 31;
         let mut br = [[0; 4]; 1534];
         let mut ks = [[0; 4]; 255];
-        let term = |position, factor| fold::LookupTerm {
-            position,
-            factor,
-            denominator: unit,
+        let rotation_batch = LookupBatch {
+            groups: &[fold::LookupGroup::new(1533, vec![unit]).unwrap()],
+            delta: [1, 2, 3, 4],
         };
-        let rotation_terms = [term(1533, [1, 2, 3, 4])];
-        let switching_terms = [term(254, [7, 5, 6, 2])];
-        assert!(LookupColumns::build(&rotation_terms, &rotation_terms, &mut br, &mut ks).is_none());
+        let switching_batch = LookupBatch {
+            groups: &[fold::LookupGroup::new(254, vec![unit]).unwrap()],
+            delta: [7, 5, 6, 2],
+        };
+        assert!(LookupColumns::build(rotation_batch, rotation_batch, &mut br, &mut ks).is_none());
         let columns =
-            LookupColumns::build(&rotation_terms, &switching_terms, &mut br, &mut ks).unwrap();
+            LookupColumns::build(rotation_batch, switching_batch, &mut br, &mut ks).unwrap();
         let claims = [
-            std::array::from_fn(|j| 1534 + 32268 + 2 * j as u64 + 17 * rotation_terms[0].factor[j]),
-            std::array::from_fn(|j| 255 + 32272 + 2 * j as u64 + 31 * switching_terms[0].factor[j]),
+            std::array::from_fn(|j| 1534 + 32268 + 2 * j as u64 + 17 * rotation_batch.delta[j]),
+            std::array::from_fn(|j| 255 + 32272 + 2 * j as u64 + 31 * switching_batch.delta[j]),
         ];
         let circuit = || Circuit {
             aux: &aux,
