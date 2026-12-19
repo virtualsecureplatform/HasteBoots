@@ -341,7 +341,8 @@ pub(crate) fn aux_comparisons(
     if rotation.len() != 20 || switching.len() != 10 {
         return None;
     }
-    let mut out = Vec::with_capacity(17764);
+    // Leave room for 4,049 further terms when completing this ledger.
+    let mut out = Vec::with_capacity(21813);
     if !aux_branch(&mut out, (4138, 18, 1538), z, z, br, br_zk, rotation) {
         return None;
     }
@@ -713,4 +714,23 @@ pub(crate) fn lifts(
         None,
     );
     Some(out)
+}
+
+/// Finish the auxiliary ledger at the linear challenge. Reuse the largest
+/// allocation. The balancing term belongs to the last gate (index 1744).
+pub(crate) fn complete(
+    mut aux: SparseColumn,
+    public: Cell,
+    mult: &[(usize, Cell)],
+    terminal: &[(usize, Cell)],
+    masks: &[(usize, Cell)],
+    lifts: &[(usize, Cell)],
+) -> SparseColumn {
+    append_block(&mut aux, 0, public);
+    aux.extend_from_slice(mult);
+    aux.extend_from_slice(terminal);
+    aux.extend_from_slice(masks);
+    aux.extend_from_slice(lifts);
+    append_block(&mut aux, 6976, gate_difference([0; 4], [1, 0, 0, 0]));
+    aux
 }

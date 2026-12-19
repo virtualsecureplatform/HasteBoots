@@ -517,6 +517,7 @@ fn prepared_from_one_job() {
     check_terminal(&proof);
     check_stage_masks(&proof);
     check_lifts(&proof);
+    check_auxiliary(&proof);
     assert_eq!(proof.multiplicity_column().unwrap().len(), 1921);
     {
         use algebra::{AbstractExtensionField, GoldilocksExtension4 as K};
@@ -867,6 +868,38 @@ fn check_terminal(proof: &crate::v13::gate::GateProof<'_>) {
         }
         assert!(run(raw, &l, &r, &br.registered.pairs[..2], &ks.layers).is_none());
         assert!(run(raw, &l, &r, &br.registered.pairs, &ks.layers[..9]).is_none());
+    }
+}
+
+fn check_auxiliary(proof: &crate::v13::gate::GateProof<'_>) {
+    use algebra::{AbstractExtensionField, GoldilocksExtension4 as K};
+    let ext = |w: [u64; 4]| K::from_base_fn(|j| F::new(w[j]));
+    let unit = |k| K::from_base_fn(|j| F::new((j == k) as u64));
+    let aux = proof.auxiliary_column().unwrap();
+    let aliases = proof.installed().recorded().rotation_sources().1;
+    assert_eq!(aux.len() + 2 * aliases, 21813);
+    assert!(aux.iter().all(|&(i, _)| i < 32264));
+    assert_eq!(proof.installed().gates().last().unwrap().offset, 6976);
+    let mut rest = aux.as_slice();
+    let compare = proof.comparison_column().unwrap();
+    rest = rest.strip_prefix(compare.as_slice()).unwrap();
+    for (i, &(offset, w)) in rest[..4].iter().enumerate() {
+        assert_eq!(offset, i);
+        assert_eq!(ext(w), ext(proof.pbs_coefficient().unwrap()) * unit(i));
+    }
+    rest = &rest[4..];
+    for expected in [
+        proof.multiplicity_column().unwrap(),
+        proof.terminal_column().unwrap(),
+        proof.stage_mask_column().unwrap(),
+        proof.lift_column().unwrap(),
+    ] {
+        rest = rest.strip_prefix(expected.as_slice()).unwrap();
+    }
+    assert_eq!(rest.len(), 4);
+    for (i, &(offset, w)) in rest.iter().enumerate() {
+        assert_eq!(offset, 6976 + i);
+        assert_eq!(ext(w), -unit(i));
     }
 }
 

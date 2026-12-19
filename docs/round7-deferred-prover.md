@@ -15300,6 +15300,24 @@ and linear challenge. It covers comparisons, the public PBS rows,
 multiplicities, terminal checks, stage masks and representative lifts.
 The final balancing block belongs to the opening column.
 
+#### Assembling the first two opening columns
+
+`GateProof::auxiliary_column` keeps the comparison allocation, adds the
+public PBS coefficient at zero and appends multiplicity, terminal, mask
+and lift entries. Four negative basis terms at word 6976 balance the
+last gate. This offset follows from the installed gate at index 1744.
+The resulting count is `21813 - 2*u`, where `u` counts rotation alias
+rows. The switching contributions to terminal and lift lengths cancel.
+The comparison allocation reserves the maximum once.
+
+`FullAux` verifies this assembly and the count. `FirstAux` and
+`FirstGate` identify the functions computed by the sparse columns for
+all memories. The gate column has 6504 terms. In
+`WhirNativeFractionFoldAgree`, evaluating on the unit memories recovers
+the sum of the coefficients at each index, including repeated indices.
+Consequently the compact columns can replace the first columns of
+the registered matrix while preserving both installed blind blocks.
+
 #### Witness-derived comparison branches
 
 Use `gate::Comparisons::prove` for the registered pair. Supply the slot,

@@ -320,6 +320,19 @@ impl<'a> GateProof<'a> {
         fold::ledger::pbs(self.lin, &self.installed.ledger_angles())
     }
 
+    /// All auxiliary equations and the final balancing block, before
+    /// installing the blind. This is the first of six auxiliary columns.
+    pub fn auxiliary_column(&self) -> Option<fold::SparseColumn> {
+        Some(fold::ledger::complete(
+            self.comparison_column()?,
+            self.pbs_coefficient()?,
+            &self.multiplicity_column()?,
+            &self.terminal_column()?,
+            &self.stage_mask_column()?,
+            &self.lift_column()?,
+        ))
+    }
+
     /// The job retains both the initial replay header and the response trees.
     pub fn installed(&self) -> &Installed<'a> {
         &self.installed
