@@ -399,6 +399,50 @@ impl LayerCursor {
     }
 }
 
+struct OnlineLayers<'a, W> {
+    cursor: &'a mut LayerCursor,
+    writer: &'a mut W,
+    slots: usize,
+    claim: Option<Cell>,
+}
+
+impl<W: GkrWriter> fold::LayerSource for OnlineLayers<'_, W> {
+    fn alpha(&mut self, depth: usize) -> Option<Cell> {
+        let x = self.cursor.draw(b"LogUp-GKR layer batch alpha")?;
+        self.writer.begin(depth, x)?;
+        self.claim = None;
+        Some(x)
+    }
+
+    fn rho(&mut self, depth: usize, round: usize) -> Option<Cell> {
+        let p = self.writer.polynomial(round, self.claim)?;
+        if let Some(c) = self.claim {
+            let sum = super::veil::horner([1, 0, 0, 0], p[0], p[1], p[2], p[3], p[0]);
+            if sum != c {
+                return None;
+            }
+        }
+        self.cursor.post.extend(kernel::gkr_poly(depth, round, &p));
+        let x = self.cursor.draw(b"LogUp-GKR sumcheck rho")?;
+        self.claim = Some(fold::gate_next(&p, x));
+        self.writer.bind(x)?;
+        Some(x)
+    }
+
+    fn mu(&mut self, depth: usize) -> Option<Cell> {
+        let children = self.writer.children()?;
+        if children.len() != self.slots {
+            return None;
+        }
+        self.cursor
+            .post
+            .extend(kernel::gkr_children(depth, &children));
+        let x = self.cursor.draw(b"LogUp-GKR layer fold mu")?;
+        self.writer.fold(x)?;
+        Some(x)
+    }
+}
+
 impl BranchLayers {
     /// Input and challenge pairs for the layer prover.
     pub fn inputs(&self) -> (&[u8], &[(Cell, Cell)]) {
@@ -452,35 +496,16 @@ impl BranchLayers {
         cursor.post.extend(kernel::gkr_masks(offset));
         let zk = cursor.draw(b"LogUp-GKR HyperPlonk ZK mask rho")?;
         writer.start(first, zk)?;
-        let mut last_mu = first;
-        let mut last_rho = Vec::with_capacity(n);
-        for depth in 1..=n {
-            writer.begin(depth, cursor.draw(b"LogUp-GKR layer batch alpha")?)?;
-            let mut claim = None;
-            for round in 0..depth {
-                let p = writer.polynomial(round, claim)?;
-                if let Some(c) = claim {
-                    let sum = super::veil::horner([1, 0, 0, 0], p[0], p[1], p[2], p[3], p[0]);
-                    if sum != c {
-                        return None;
-                    }
-                }
-                cursor.post.extend(kernel::gkr_poly(depth, round, &p));
-                let rho = cursor.draw(b"LogUp-GKR sumcheck rho")?;
-                claim = Some(fold::gate_next(&p, rho));
-                if depth == n {
-                    last_rho.push(rho);
-                }
-                writer.bind(rho)?;
-            }
-            let children = writer.children()?;
-            if children.len() != slots {
-                return None;
-            }
-            cursor.post.extend(kernel::gkr_children(depth, &children));
-            last_mu = cursor.draw(b"LogUp-GKR layer fold mu")?;
-            writer.fold(last_mu)?;
-        }
+        let (last_mu, last_rho) = fold::collect_layers(
+            &mut OnlineLayers {
+                cursor: &mut cursor,
+                writer,
+                slots,
+                claim: None,
+            },
+            n,
+            first,
+        )?;
         let (values, stage) = terminal(writer, last_mu, &last_rho)?;
         if values.len() != layout.sources {
             return None;
@@ -966,6 +991,61 @@ mod tests {
             u64::MAX - pos as u64
         } else {
             pos as u64 + 1
+        }
+    }
+
+    #[test]
+    fn layer_collection_stops_at_each_failed_draw() {
+        struct Draws {
+            calls: Vec<Cell>,
+            fail: usize,
+        }
+        impl Draws {
+            fn read(&mut self, kind: u64, depth: usize, round: usize) -> Option<Cell> {
+                let index = self.calls.len();
+                let x = [kind, depth as u64, round as u64, index as u64];
+                self.calls.push(x);
+                (index != self.fail).then_some(x)
+            }
+        }
+        impl fold::LayerSource for Draws {
+            fn alpha(&mut self, depth: usize) -> Option<Cell> {
+                self.read(1, depth, 0)
+            }
+            fn rho(&mut self, depth: usize, round: usize) -> Option<Cell> {
+                self.read(2, depth, round)
+            }
+            fn mu(&mut self, depth: usize) -> Option<Cell> {
+                self.read(3, depth, 0)
+            }
+        }
+        for n in [0usize, 1, 10, 20] {
+            let mut expected = Vec::new();
+            for d in 1..=n as u64 {
+                expected.push([1, d, 0, expected.len() as u64]);
+                for r in 0..d {
+                    expected.push([2, d, r, expected.len() as u64]);
+                }
+                expected.push([3, d, 0, expected.len() as u64]);
+            }
+            for fail in 0..=expected.len() {
+                let mut source = Draws {
+                    calls: Vec::new(),
+                    fail,
+                };
+                let first = [7; 4];
+                let result = fold::collect_layers(&mut source, n, first);
+                if fail < expected.len() {
+                    assert_eq!(result, None);
+                    assert_eq!(source.calls, expected[..=fail]);
+                } else {
+                    let (mu, rho) = result.unwrap();
+                    assert_eq!(source.calls, expected);
+                    assert_eq!(mu, expected.last().copied().unwrap_or(first));
+                    let end = expected.len().saturating_sub(1);
+                    assert_eq!(rho, expected[end - n..end]);
+                }
+            }
         }
     }
 

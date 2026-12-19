@@ -1298,3 +1298,54 @@ pub(super) fn rotation_query(mu: Cell, rho: &[Cell]) -> (Vec<Weights>, Cell, Cel
 pub(super) fn switching_query(mu: Cell, rho: &[Cell]) -> Vec<Weights> {
     final_query(mu, rho, 9)
 }
+
+// Each successful callback consumes its own transcript frame and draw.
+pub(super) trait LayerSource {
+    fn alpha(&mut self, depth: usize) -> Option<Cell>;
+    fn rho(&mut self, depth: usize, round: usize) -> Option<Cell>;
+    fn mu(&mut self, depth: usize) -> Option<Cell>;
+}
+
+fn collect_rounds<S: LayerSource>(
+    source: &mut S,
+    depth: usize,
+    last: bool,
+    mut retained: Vec<Cell>,
+) -> Option<Vec<Cell>> {
+    let mut round = 0;
+    while round < depth {
+        let Some(x) = source.rho(depth, round) else {
+            return None;
+        };
+        if last {
+            retained.push(x);
+        }
+        round += 1;
+    }
+    Some(retained)
+}
+
+pub(super) fn collect_layers<S: LayerSource>(
+    source: &mut S,
+    n: usize,
+    first: Cell,
+) -> Option<(Cell, Vec<Cell>)> {
+    let mut retained = Vec::with_capacity(n);
+    let mut mu = first;
+    let mut depth = 0;
+    while depth < n {
+        depth += 1;
+        let Some(_) = source.alpha(depth) else {
+            return None;
+        };
+        let Some(rows) = collect_rounds(source, depth, depth == n, retained) else {
+            return None;
+        };
+        retained = rows;
+        let Some(x) = source.mu(depth) else {
+            return None;
+        };
+        mu = x;
+    }
+    Some((mu, retained))
+}

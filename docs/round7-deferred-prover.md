@@ -14669,8 +14669,27 @@ two accounting equalities above. Both paths retain the label and
 quartic value of every draw in order. `gkrLastExact` locates the
 final rho sequence followed by mu in that same event list.
 `retainedUnique` proves a suffix of the native length determines
-both the rho slice and mu uniquely. This is a successful replay
-result. A source check pins the outer Rust driver.
+both the rho slice and mu uniquely.
+
+The extracted `fold::collect_layers` drives both loops through
+`LayerSource`. Its callbacks receive one-based depths and zero-based
+rounds. `LayerCalls` specifies the callback results and state changes.
+Each successful callback returns the corresponding registered draw.
+A failed callback returns `None` and its resulting state. There are
+no requirements on subsequent callbacks after failure.
+
+`collectRoundsExact` and `collectLayersExact` prove that the loops
+propagate that first failure and its state, or return the last layer's
+mu and ordered rho vector on success. The callback count includes
+the first failed call and is bounded by 2n + R, with equality on
+success. This counts attempts to draw a scalar, including a callback
+that can fail before an oracle request. It excludes the initial fold,
+masking challenge and delta. `collectedRotationQuery` and
+`collectedSwitchingQuery` connect successful collection to the
+extracted query builders and specialize the count to 250 and 75.
+The Rust test `layer_collection_stops_at_each_failed_draw` checks
+every failure position, complete success and the zero-layer fallback.
+The positive-depth Lean theorem covers both native layouts.
 
 #### Native terminal mask and delta
 
@@ -14727,9 +14746,10 @@ iterations, each reading three four-word rows and applying three
 interpolations. Switching runs 25 iterations, each copying one
 four-word row. These counts describe the extracted operations.
 They exclude allocation, compiler optimizations and machine costs.
-The remaining driver obligation is to verify the actual Rust
-collection of final-layer draws and the handoff between these kernels,
-including failures.
+A source check pins the `OnlineLayers` adapter and outer driver.
+The remaining obligations include deriving `LayerCalls` from the
+concrete writer and cursor, accounting for work inside failed callbacks,
+and verifying the handoff from the query to both masked outputs.
 
 The driver checks the count, pairs each row with four successive
 auxiliary words and calls `kernel::gkr_terminal`. Each lane is the
