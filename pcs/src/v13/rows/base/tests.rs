@@ -669,6 +669,12 @@ fn prepared_from_one_job() {
     assert_eq!(ext(&mixed.sigma()), dot);
     let mut coeff: Vec<_> = mixed.polynomial().iter().map(ext).collect();
     let mut weights: Vec<_> = batch.weights().iter().map(ext).collect();
+    let mut deferred_weights: Box<[[u64; 4]; 32768]> = batch
+        .weights()
+        .to_vec()
+        .into_boxed_slice()
+        .try_into()
+        .unwrap();
     let coeff_ptr = mixed.polynomial().as_ptr();
     let weight_ptr = batch.weights().as_ptr();
     let mut verifier_oracle = Shake256::default();
@@ -1289,6 +1295,7 @@ fn prepared_from_one_job() {
     assert_eq!(second_claim, verifier_starts[1].1);
     assert!(later(second_root, &p.second_path).is_none());
     assert!(later(digest, &p.third_path).is_none());
+    let saved_middle = kernel::whir_save(&middle.reply);
     let last = kernel::whir_later::<_, _, _, 376, 47>(
         &verifier_oracle,
         &math,
@@ -1361,6 +1368,81 @@ fn prepared_from_one_job() {
         )
     };
     let alpha = read.alphas[0];
+    let all = kernel::whir_alphas(&first_out.alphas, &middle.alphas, &last.alphas, alpha);
+    let first_saved = kernel::whir_save(&first_out.reply);
+    let last_saved = kernel::whir_save(&last.reply);
+    let rebuild = |w: &mut [[u64; 4]; 32768]| {
+        kernel::whir_rebuild(&math, w, &all, &first_saved, &saved_middle, &last_saved).unwrap()
+    };
+    let original = deferred_weights.clone();
+    let rebuilt = rebuild(&mut deferred_weights);
+    assert_eq!(rebuilt, terminal_weights);
+    // Compare with folding the full weights after each shift. Time just
+    // the two weight routines on identical inputs. No timing threshold.
+    let stages = [
+        (
+            2,
+            15,
+            first_out.reply.ordered.as_slice(),
+            first_out.reply.point,
+            first_out.reply.gamma,
+        ),
+        (
+            5,
+            13,
+            middle.reply.ordered.as_slice(),
+            middle.reply.point,
+            middle.reply.gamma,
+        ),
+        (
+            8,
+            12,
+            last.reply.ordered.as_slice(),
+            last.reply.point,
+            last.reply.gamma,
+        ),
+    ];
+    let eager = |w: &mut [[u64; 4]; 32768]| {
+        use crate::v13::fold::opening::{bind, coset_point, shift_one};
+        use kernel::WhirField;
+        for (offset, &a) in all.iter().enumerate() {
+            let size = 32768 >> (offset + 1);
+            assert!(bind(w, size, a));
+            for (start, bits, positions, point, gamma) in stages {
+                if start == offset + 1 {
+                    let mut power = gamma;
+                    shift_one(w, size, power, point, false);
+                    for &id in positions {
+                        let z = coset_point(id, bits).unwrap();
+                        power = math.mac(power, gamma, [0; 4]);
+                        shift_one(w, size, power, [z, 0, 0, 0], true);
+                    }
+                }
+            }
+        }
+        kernel::whir_weights64(w)
+    };
+    let mut times = [[std::time::Duration::ZERO; 7]; 2];
+    for trial in 0..7 {
+        for which in [trial % 2, 1 - trial % 2] {
+            deferred_weights.copy_from_slice(&original[..]);
+            let now = std::time::Instant::now();
+            let result = if which == 0 {
+                eager(&mut deferred_weights)
+            } else {
+                rebuild(&mut deferred_weights)
+            };
+            times[which][trial] = now.elapsed();
+            assert_eq!(result, terminal_weights);
+        }
+    }
+    times[0].sort();
+    times[1].sort();
+    eprintln!(
+        "WHIR public weights, median of seven, sequential {:?}, deferred {:?}",
+        times[0][3], times[1][3]
+    );
+    assert!(finished_ok(alpha, &rebuilt, read.claim));
     assert!(finished_ok(alpha, &terminal_weights, read.claim));
     let mut bad = alpha;
     bad[1] ^= 1;

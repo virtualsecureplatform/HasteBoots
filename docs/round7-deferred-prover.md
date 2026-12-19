@@ -15956,6 +15956,26 @@ weight expansion for 63 cell splits, five point squarings and
 base and extension points and checks their explicit folds against
 the small-buffer routine.
 
+#### Deferred verifier weights
+
+`saveVerifierReply` records the out-of-domain point, ordered
+positions and gamma. `registeredSaved` identifies these with the
+saved points of the Lean edge. For all three registered edges,
+`continuationWeights` therefore uses the same function as
+`rebuildExact`. The resulting 64 cells match both the verifier
+and the sequential calculation by `WeightRebuild.agrees`.
+
+For all 234 saved points, including the three out-of-domain
+points, the deferred calculation uses 1,113 transport steps,
+14,742 splits, 1,170 squarings during expansion and 14,976
+additions into the active weights. Full expansion at the three
+intermediate sizes would use 963,584 such additions. These
+counts exclude the domain lookups, the 231 updates of powers
+of gamma, the shared initial weight binds and the copy. The
+registered test times both schedules on the same initial
+weights, alternates their order, and compares all 64 outputs
+of each run with the prover.
+
 #### Witness-derived comparison branches
 
 Use `gate::Comparisons::prove` for the registered pair. Supply the slot,

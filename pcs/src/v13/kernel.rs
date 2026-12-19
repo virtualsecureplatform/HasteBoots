@@ -4204,3 +4204,59 @@ pub fn whir_propagate<M: WhirField + WhirScale + WhirWeights>(
     }
     math.add64(weights, power, point, base);
 }
+
+/// Only the ordered points and the challenge are needed once the claim
+/// has been advanced. The transcript buffer can move to the next round.
+pub struct WhirSaved<const T: usize> {
+    ordered: [usize; T],
+    point: body::Scalar,
+    gamma: body::Scalar,
+}
+
+pub fn whir_save<const T: usize>(reply: &WhirReply<T>) -> WhirSaved<T> {
+    WhirSaved {
+        ordered: reply.ordered,
+        point: reply.point,
+        gamma: reply.gamma,
+    }
+}
+
+pub fn whir_accumulate<M: WhirField + WhirScale + WhirWeights + WhirDomain, const T: usize>(
+    math: &M,
+    weights: &mut [body::Scalar; 32768],
+    challenges: &[body::Scalar; 9],
+    start: usize,
+    bits: usize,
+    saved: &WhirSaved<T>,
+) -> bool {
+    let mut power = saved.gamma;
+    whir_propagate(math, weights, challenges, start, saved.point, power, false);
+    let mut i = 0;
+    while i < T {
+        let Some(x) = math.point(saved.ordered[i], bits) else {
+            return false;
+        };
+        power = math.mac(power, saved.gamma, [0; 4]);
+        whir_propagate(math, weights, challenges, start, [x, 0, 0, 0], power, true);
+        i += 1;
+    }
+    true
+}
+
+pub fn whir_rebuild<M: WhirField + WhirScale + WhirWeights + WhirDomain>(
+    math: &M,
+    weights: &mut [body::Scalar; 32768],
+    challenges: &[body::Scalar; 9],
+    first: &WhirSaved<106>,
+    second: &WhirSaved<78>,
+    third: &WhirSaved<47>,
+) -> Option<[body::Scalar; 64]> {
+    if !whir_compact(math, weights, challenges)
+        || !whir_accumulate(math, weights, challenges, 2, 15, first)
+        || !whir_accumulate(math, weights, challenges, 5, 13, second)
+        || !whir_accumulate(math, weights, challenges, 8, 12, third)
+    {
+        return None;
+    }
+    Some(whir_weights64(weights))
+}
