@@ -1237,3 +1237,42 @@ pub(super) fn rotation_high(a: Cell, b: Cell, c: Cell, x: Cell, y: Cell) -> Cell
 pub(super) fn rotation_base(i: usize) -> usize {
     if i < 16 { 3 * i } else { 180 + 3 * (i - 16) }
 }
+
+fn bank_row<const N: usize>(bank: &[u64; N], i: usize) -> Cell {
+    let j = 4 * i;
+    [bank[j], bank[j + 1], bank[j + 2], bank[j + 3]]
+}
+
+fn bank_value<const N: usize>(bank: &[u64; N], rotation: bool, x: Cell, y: Cell, i: usize) -> Cell {
+    if rotation {
+        let j = rotation_base(i);
+        rotation_high(
+            bank_row(bank, j),
+            bank_row(bank, j + 1),
+            bank_row(bank, j + 2),
+            x,
+            y,
+        )
+    } else {
+        bank_row(bank, i)
+    }
+}
+
+fn bank_values<const N: usize>(bank: &[u64; N], rotation: bool, x: Cell, y: Cell) -> Vec<Cell> {
+    let count = if rotation { 18 } else { 25 };
+    let mut values = Vec::with_capacity(count);
+    let mut i = 0;
+    while i < count {
+        values.push(bank_value(bank, rotation, x, y, i));
+        i += 1;
+    }
+    values
+}
+
+pub(super) fn rotation_values(bank: &[u64; 744], x: Cell, y: Cell) -> Vec<Cell> {
+    bank_values(bank, true, x, y)
+}
+
+pub(super) fn switching_values(bank: &[u64; 100]) -> Vec<Cell> {
+    bank_values(bank, false, [0; 4], [0; 4])
+}

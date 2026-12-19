@@ -14701,8 +14701,22 @@ agreement of source words for slots sharing a root. Given the streamed
 bank, `registeredBankExact` reduces that fold to the high coordinates.
 `registeredValuesExact` then supplies the evaluation condition for
 `terminalDeltaExact` if each returned vector entry matches its high
-fold. Wiring the concrete vector construction and final challenges
-through the outer driver still needs a proof.
+fold.
+
+The extracted vector builder reads the bank in groups of four words.
+`bankRowExact` checks the word offsets. `bankValuesExact` proves one
+successful loop iteration per entry, followed by one exit test.
+`registeredRotationValues` and `registeredSwitchingValues` show that
+the resulting vector satisfies the evaluation condition given the
+matching registered bank folds, membership and root consistency.
+Rotation also requires the registered three-row routing and the two
+high challenges from the final layer. The rotation loop runs 18
+iterations, each reading three four-word rows and applying three
+interpolations. Switching runs 25 iterations, each copying one
+four-word row. These counts describe the extracted operations.
+They exclude allocation, compiler optimizations and machine costs.
+The outer driver still needs a proof that it supplies the registered
+challenges and bank query from the same GKR execution.
 
 The driver checks the count, pairs each row with four successive
 auxiliary words and calls `kernel::gkr_terminal`. Each lane is the

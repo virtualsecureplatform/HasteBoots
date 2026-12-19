@@ -370,30 +370,14 @@ fn terminal_bank<S: fold::StageRead>(
     }
     if depth == 16 {
         let bank = fold::rotation_bank(trace, &query)?;
-        let row = |i: usize| {
-            [
-                bank[4 * i],
-                bank[4 * i + 1],
-                bank[4 * i + 2],
-                bank[4 * i + 3],
-            ]
-        };
-        let values = (0..18)
-            .map(|i| {
-                let j = fold::rotation_base(i);
-                fold::rotation_high(row(j), row(j + 1), row(j + 2), rho[17], rho[18])
-            })
-            .collect();
+        let values = fold::rotation_values(&bank, rho[17], rho[18]);
         Some((
             values,
             kernel::masked_rotation_stage(bank, &fold::rotation_pads(aux)),
         ))
     } else {
         let bank = fold::switching_bank(trace, &query)?;
-        let values = bank
-            .chunks_exact(4)
-            .map(|x| [x[0], x[1], x[2], x[3]])
-            .collect();
+        let values = fold::switching_values(&bank);
         Some((
             values,
             kernel::masked_switching_stage(bank, &fold::switching_pads(aux)),
