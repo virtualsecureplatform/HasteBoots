@@ -228,6 +228,54 @@ fn writer_matches_direct_masked_suffix_sums() {
 }
 
 #[test]
+fn compact_leaves_and_reverse_stacks() {
+    let bins: Vec<_> = (0..255).map(|i| [i, 0, 0, 0]).collect();
+    let read = |slot, j| kernel::fraction_bin(&Short, false, slot, j).unwrap() as usize;
+    for depth in 2..=10 {
+        for slot in 0..13 {
+            let leaves = kernel::fraction_leaves(&Short, false, slot, depth, &bins).unwrap();
+            assert_eq!(leaves.len(), 1 << (depth - 1));
+            for (j, &(a, b)) in leaves.iter().enumerate() {
+                assert_eq!(a, bins[read(slot, j * 2)]);
+                assert_eq!(b, bins[read(slot, j * 2 + 1)]);
+            }
+            let mut levels = fractions::levels(&leaves, depth);
+            assert_eq!(levels.len(), depth - 1);
+            for i in 0..depth - 1 {
+                assert_eq!(levels.pop().unwrap().len(), 1 << i);
+            }
+        }
+        let mut weights = fractions::weights(&vec![ONE; depth]);
+        assert_eq!(weights.len(), depth);
+        for i in 0..depth - 1 {
+            let row = weights.pop().unwrap();
+            assert_eq!(row.len(), 1 << (depth - 2 - i));
+            assert_eq!(row.last(), Some(&ONE));
+            assert!(row[..row.len() - 1].iter().all(|x| *x == [0; 4]));
+        }
+        assert_eq!(weights.pop(), Some(vec![]));
+    }
+    assert_eq!(fractions::weights(&[ONE]), vec![Vec::<Cell>::new()]);
+    for (rotation, depth) in [
+        (false, 0),
+        (true, 1),
+        (false, 11),
+        (true, 21),
+        (true, usize::MAX),
+    ] {
+        assert!(kernel::fraction_leaves(&Short, rotation, 0, depth, &bins).is_none());
+    }
+    assert!(kernel::fraction_leaves(&Short, true, 18, 20, &bins).is_none());
+    assert!(kernel::fraction_leaves(&Short, false, 13, 10, &bins).is_none());
+    assert!(kernel::fraction_leaves(&Short, false, 0, 2, &[]).is_none());
+    // The first read succeeds and the adjacent denominator is missing.
+    let i = read(12, 0);
+    let j = read(12, 1);
+    assert!(i < j);
+    assert!(kernel::fraction_leaves(&Short, false, 12, 2, &bins[..j]).is_none());
+}
+
+#[test]
 fn comparison_tables_and_fraction_guards() {
     for (rotation, sizes) in [
         (true, &[257, 256, 1021][..]),

@@ -57,20 +57,8 @@ impl Tree {
         bins: &[Cell],
         depth: usize,
     ) -> Option<Self> {
-        let read = |i| {
-            bins.get(kernel::fraction_bin(trace, rotation, slot, i)? as usize)
-                .copied()
-        };
-        let count = 1usize << (depth - 1);
-        let mut leaves = Vec::with_capacity(count);
-        for i in 0..count {
-            leaves.push((read(2 * i)?, read(2 * i + 1)?));
-        }
-        let mut levels = Vec::with_capacity(depth - 1);
-        levels.push(fractions::bottom(&leaves));
-        while levels.last()?.len() > 1 {
-            levels.push(fractions::ascend(levels.last()?));
-        }
+        let leaves = kernel::fraction_leaves(trace, rotation, slot, depth, bins)?;
+        let levels = fractions::levels(&leaves, depth);
         Some(Self {
             leaves,
             levels,
@@ -161,7 +149,7 @@ impl<'a> Writer<'a> {
                 zk: [0; 4],
                 layers: Vec::with_capacity(depth),
                 point: Vec::with_capacity(depth),
-                weights: Vec::with_capacity(depth),
+                weights: Vec::new(),
                 prefix: [0; 4],
                 eq: ONE,
             },
@@ -198,15 +186,7 @@ impl GkrWriter for Writer<'_> {
         });
         self.prefix = fractions::initial(self.aux, self.base);
         self.eq = ONE;
-        // Empty is the marker for the repeated high bit. Pop once per bind.
-        self.weights.push(Vec::new());
-        if depth > 1 {
-            self.weights.push(vec![ONE]);
-            for i in (1..depth - 1).rev() {
-                self.weights
-                    .push(fractions::suffix(self.weights.last()?, self.point[i]));
-            }
-        }
+        self.weights = fractions::weights(&self.point);
         Some(())
     }
 

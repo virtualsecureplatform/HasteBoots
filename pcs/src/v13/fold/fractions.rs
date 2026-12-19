@@ -281,3 +281,35 @@ pub(crate) fn advance(
 pub(crate) fn initial(aux: &Auxiliary, base: usize) -> Cell {
     gate_pad(aux, base)
 }
+
+// Put the shallowest layer at the end for subsequent in-place consumption.
+pub(crate) fn levels(leaves: &[Pair], depth: usize) -> Vec<Vec<Row>> {
+    let mut levels = Vec::with_capacity(depth);
+    let mut current = bottom(leaves);
+    while current.len() > 1 {
+        let next = ascend(&current);
+        levels.push(current);
+        current = next;
+    }
+    levels.push(current);
+    levels
+}
+
+// Pop once per bind. The empty marker retains the repeated high bit.
+pub(crate) fn weights(point: &[Cell]) -> Vec<Vec<Cell>> {
+    let mut stack = Vec::with_capacity(point.len());
+    stack.push(Vec::new());
+    if point.len() > 1 {
+        let mut current = Vec::with_capacity(1);
+        current.push([1, 0, 0, 0]);
+        let mut i = point.len() - 1;
+        while i > 1 {
+            i -= 1;
+            let next = suffix(&current, point[i]);
+            stack.push(current);
+            current = next;
+        }
+        stack.push(current);
+    }
+    stack
+}

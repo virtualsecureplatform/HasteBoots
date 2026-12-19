@@ -2496,3 +2496,51 @@ pub fn fraction_bin<T: LookupTrace>(
         None
     }
 }
+
+/// Read one denominator through the same checked address used by the histogram.
+#[inline]
+fn fraction_read<T: LookupTrace>(
+    trace: &T,
+    rotation: bool,
+    slot: usize,
+    i: usize,
+    bins: &[[u64; 4]],
+) -> Option<[u64; 4]> {
+    let Some(bin) = fraction_bin(trace, rotation, slot, i) else {
+        return None;
+    };
+    let j = bin as usize;
+    if j >= bins.len() {
+        return None;
+    }
+    Some(bins[j])
+}
+
+/// Adjacent denominators for one slot, with the repeated high coordinate
+/// omitted. Each read is checked before advancing to the next address.
+pub fn fraction_leaves<T: LookupTrace>(
+    trace: &T,
+    rotation: bool,
+    slot: usize,
+    depth: usize,
+    bins: &[[u64; 4]],
+) -> Option<Vec<([u64; 4], [u64; 4])>> {
+    let limit = if rotation { 20 } else { 10 };
+    if depth < 2 || depth > limit {
+        return None;
+    }
+    let count = 1usize << (depth - 1);
+    let mut leaves = Vec::with_capacity(count);
+    let mut j = 0;
+    while j < count {
+        let Some(lo) = fraction_read(trace, rotation, slot, 2 * j, bins) else {
+            break;
+        };
+        let Some(hi) = fraction_read(trace, rotation, slot, 2 * j + 1, bins) else {
+            break;
+        };
+        leaves.push((lo, hi));
+        j += 1;
+    }
+    if j == count { Some(leaves) } else { None }
+}
