@@ -1222,3 +1222,72 @@ impl ShiftedRounds<'_, '_> {
         self.first.reply.trials()
     }
 }
+
+/// All proof messages and the four ordered query lists, before path extraction.
+pub struct FinalRound<'a, 'm> {
+    rounds: ShiftedRounds<'a, 'm>,
+    terminal: super::body::Polynomial,
+    alpha: Cell,
+    nonce: u64,
+    ordered: [usize; 34],
+}
+
+impl<'a, 'm> ShiftedRounds<'a, 'm> {
+    /// Bind the last variable and the resulting 64 coefficients. The last
+    /// opening uses a fresh nonce and has no shift or OOD challenge.
+    pub fn finish(mut self) -> Option<FinalRound<'a, 'm>> {
+        let state = &mut self.first.reply.previous.evaluation.root.folded.state;
+        let q = state.check::<1>(3)?;
+        let batch = &mut state.proof.batch;
+        let poly = batch.matrix.gate_out[..state.size].try_into().ok()?;
+        let post = &mut batch.stage.post;
+        post.try_reserve(2148).ok()?;
+        *post = kernel::whir_final(std::mem::take(post), poly);
+        let mined = state.mine()?;
+        let ordered = state.queries::<34, 272>(mined.nonce, 8191)?;
+        Some(FinalRound {
+            rounds: self,
+            terminal: q.checks[0],
+            alpha: q.points[0],
+            nonce: mined.nonce,
+            ordered,
+        })
+    }
+}
+
+impl FinalRound<'_, '_> {
+    /// The ninth quadratic and its binding challenge.
+    pub fn terminal(&self) -> (&super::body::Polynomial, Cell) {
+        (&self.terminal, self.alpha)
+    }
+
+    /// Final coefficients and the weights for the closing inner product.
+    pub fn folded(&self) -> (&[Cell], &[Cell]) {
+        self.rounds.folded()
+    }
+
+    /// Value of the last quadratic at its challenge.
+    pub fn claim(&self) -> Cell {
+        self.rounds.claim()
+    }
+
+    /// First successful nonce for the final message.
+    pub fn nonce(&self) -> u64 {
+        self.nonce
+    }
+
+    /// Final leaf locations before multiproof deduplication.
+    pub fn ordered(&self) -> &[usize; 34] {
+        &self.ordered
+    }
+
+    /// Fork transcript through the final query answer.
+    pub fn transcript(&self) -> &[u8] {
+        self.rounds.transcript()
+    }
+
+    /// Scalar trials consumed by this fork.
+    pub fn trials(&self) -> usize {
+        self.rounds.trials()
+    }
+}

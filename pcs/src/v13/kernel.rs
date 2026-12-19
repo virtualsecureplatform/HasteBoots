@@ -3107,3 +3107,16 @@ pub fn whir_gamma<S, D: LiveXof<S>>(
 ) -> Option<(Vec<u8>, [u64; 4], usize)> {
     live_scalar(domain, post, descriptor, b"WHIR shift gamma v1", fuel)
 }
+
+/// Bind the 64 final coefficients with the bincode sequence length.
+/// They are the folded cells themselves, in increasing index order.
+pub fn whir_final(mut post: Vec<u8>, coefficients: &[[u64; 4]; 64]) -> Vec<u8> {
+    let mut data = stage_length(Vec::new(), 64);
+    let mut i = 0;
+    while i < 64 {
+        data = coefficients[i].write_stage(data);
+        i += 1;
+    }
+    post.extend_from_slice(&stage_frame(b"WHIR final poly v1", &data));
+    post
+}

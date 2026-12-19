@@ -973,6 +973,71 @@ fn prepared_from_one_job() {
         .zip(&weights)
         .fold(ext(&[0; 4]), |acc, (&a, &b)| acc + a * b);
     assert_eq!(ext(&rounds.claim()), sigma);
+    let finished = rounds.finish().unwrap();
+    let (poly, alpha) = finished.terminal();
+    let mut expected = [ext(&[0; 4]); 3];
+    for (c, w) in coeff.chunks_exact(2).zip(weights.chunks_exact(2)) {
+        let (a, b) = (c[1] - c[0], w[1] - w[0]);
+        expected[0] += c[0] * w[0];
+        expected[1] += a * w[0] + b * c[0];
+        expected[2] += a * b;
+    }
+    assert_eq!(poly.map(|c| ext(&c)), expected);
+    assert_eq!(
+        expected[0] + expected.iter().copied().fold(ext(&[0; 4]), |x, y| x + y),
+        sigma
+    );
+    let label = b"WHIR sumcheck poly v1";
+    child.push(1);
+    child.extend((label.len() as u64).to_le_bytes());
+    child.extend(label);
+    child.extend(101u64.to_le_bytes());
+    child.extend([3, 0]);
+    for c in poly {
+        field(c, &mut child);
+    }
+    child = draw(child, b"WHIR sumcheck alpha v1", alpha, &mut trials);
+    let a = ext(&alpha);
+    for v in [&mut coeff, &mut weights] {
+        for i in 0..64 {
+            v[i] = v[2 * i] * (one - a) + v[2 * i + 1] * a;
+        }
+        v.truncate(64);
+    }
+    let (c, w) = finished.folded();
+    assert_eq!((c.as_ptr(), w.as_ptr()), (coeff_ptr, weight_ptr));
+    assert_eq!(c.iter().map(ext).collect::<Vec<_>>(), coeff);
+    assert_eq!(w.iter().map(ext).collect::<Vec<_>>(), weights);
+    let sigma = coeff
+        .iter()
+        .zip(&weights)
+        .fold(ext(&[0; 4]), |acc, (&a, &b)| acc + a * b);
+    assert_eq!(expected[0] + a * (expected[1] + a * expected[2]), sigma);
+    assert_eq!(ext(&finished.claim()), sigma);
+    frame(&mut child, b"WHIR final poly v1", Some(64), c);
+    let seed = challenge_bytes(&mut child, &domain, b"WHIR PoW seed v1", 32);
+    let mut pow = [domain.as_slice(), b"WHIR-POW-v2", &seed, &[0; 8]].concat();
+    let nonce = finished.nonce();
+    assert!(nonce < 267 * (1 << 18));
+    for id in 0..=nonce {
+        pow[85..].copy_from_slice(&id.to_le_bytes());
+        let digest = hash(&pow);
+        assert_eq!(
+            digest[0] == 0 && digest[1] == 0 && digest[2] < 64,
+            id == nonce
+        );
+    }
+    assert_eq!(
+        finished.ordered().as_slice(),
+        positions(&mut child, &domain, nonce, 13, 34)
+    );
+    encoded += bincode::encode_to_vec(nonce, bincode::config::standard())
+        .unwrap()
+        .len();
+    assert_eq!(child.len(), 68636 + encoded);
+    assert_eq!(child, finished.transcript());
+    assert_eq!(trials, finished.trials());
+    assert!((168..=378).contains(&trials));
 }
 
 fn positions(

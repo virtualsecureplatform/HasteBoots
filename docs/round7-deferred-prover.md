@@ -15655,6 +15655,25 @@ after eta together use at most 210018481 oracle commands and
 for absorbed bytes and rate blocks. The release test independently
 replays each exchange and compares the live values and weights.
 
+#### Terminal polynomial and final queries
+
+`ShiftedRounds::finish` folds the remaining variable with the
+ninth quadratic message. The final polynomial consists of the
+64 remaining quartic cells in order. Its 2113-byte payload and
+2148-byte frame precede the last nonce search and the 34 ordered
+13-bit queries. The transcript ends there.
+
+`registeredPost` connects all four exchanges to the successful
+honest nonce schedule under the mining event. The receipt binds
+the codewords, terminal response, nonces and cost to one run.
+The cursor ends at 68636 bytes plus the four encoded nonce widths,
+at most 68672 bytes, after 168 to 378 scalar trials since the fork.
+From eta through the final queries, the caps are 280010945 oracle
+commands and 17920692224 bytes of oracle output. They include the
+worst permitted search lengths. The release test checks the folded
+polynomial and independently reproduces the terminal frame, nonce,
+query list and cursor.
+
 #### Witness-derived comparison branches
 
 Use `gate::Comparisons::prove` for the registered pair. Supply the slot,
