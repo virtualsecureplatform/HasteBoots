@@ -15941,6 +15941,21 @@ The Rust test evaluates the 512-term multilinear basis against
 every segment independently, then overwrites the entire inactive
 tail before checking the copy.
 
+#### Transporting a saved point
+
+`transportPoint` proves the update of the point and its scalar
+coefficient through one remaining challenge. When the point belongs
+to the base field, two four-lane scales replace extension products
+for the slope and square. The branch on that fact follows the
+public type of the draw.
+
+`propagateOne` charges one transport step per remaining challenge
+and one dimension-six addition. The addition reuses the prover's
+weight expansion for 63 cell splits, five point squarings and
+64 additions. The test builds the complete weight vectors for
+base and extension points and checks their explicit folds against
+the small-buffer routine.
+
 #### Witness-derived comparison branches
 
 Use `gate::Comparisons::prove` for the registered pair. Supply the slot,

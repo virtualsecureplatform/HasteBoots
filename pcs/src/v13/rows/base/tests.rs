@@ -3014,3 +3014,57 @@ fn compact_public_weights_in_challenge_order() {
     input[64..].fill([u64::MAX; 4]);
     assert_eq!(kernel::whir_weights64(&input).as_slice(), expected);
 }
+
+#[test]
+fn compact_shift_matches_explicit_boolean_weights() {
+    use algebra::{AbstractExtensionField, GoldilocksExtension4 as K};
+
+    const P: u64 = 0xffff_ffff_0000_0001;
+    let math = crate::v13::gate::Arithmetic;
+    let ext = |x: [u64; 4]| K::from_base_fn(|i| F::new(x[i] % P));
+    let words = |x: K| std::array::from_fn(|i| x.as_base_slice()[i].value());
+    let one = ext([1, 0, 0, 0]);
+    let power = [9, 11, 7, P - 1];
+    let all = std::array::from_fn(|i| [P - i as u64 - 1, 3 * i as u64 + 2, i as u64, 17]);
+    let mut scratch: Box<[[u64; 4]; 32768]> = vec![[u64::MAX; 4]; 32768]
+        .into_boxed_slice()
+        .try_into()
+        .unwrap();
+    let mut expected = vec![one; 64];
+    scratch[..64].fill(words(one));
+    for start in [2, 5, 8, 9] {
+        for z in [
+            [0; 4],
+            [1, 0, 0, 0],
+            [P - 1, 0, 0, 0],
+            [17, 0, 0, 0],
+            [3, 7, 11, 31],
+        ] {
+            let mut full = vec![ext(power)];
+            let mut point = ext(z);
+            for _ in start..15 {
+                for j in 0..full.len() {
+                    let old = full[j];
+                    full[j] = old * (one - point);
+                    full.push(old * point);
+                }
+                point *= point;
+            }
+            for &alpha in &all[start..] {
+                full = full
+                    .chunks_exact(2)
+                    .map(|pair| pair[0] + ext(alpha) * (pair[1] - pair[0]))
+                    .collect();
+            }
+            assert_eq!(full.len(), 64);
+            for (w, delta) in expected.iter_mut().zip(full) {
+                *w += delta;
+            }
+            kernel::whir_propagate(&math, &mut scratch, &all, start, z, power, z[1..] == [0; 3]);
+            assert_eq!(
+                kernel::whir_weights64(&scratch).as_slice(),
+                expected.iter().copied().map(words).collect::<Vec<_>>()
+            );
+        }
+    }
+}

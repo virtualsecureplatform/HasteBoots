@@ -4162,3 +4162,45 @@ pub fn whir_weights64(weights: &[body::Scalar; 32768]) -> [body::Scalar; 64] {
     }
     out
 }
+
+// Fold a Boolean evaluation weight through the remaining challenges.
+// For base points all higher lanes of both z and 2*z-1 are zero.
+fn whir_transport<M: WhirField + WhirScale>(
+    math: &M,
+    z: body::Scalar,
+    power: body::Scalar,
+    alpha: body::Scalar,
+    base: bool,
+) -> (body::Scalar, body::Scalar) {
+    let low = math.sub([1, 0, 0, 0], z);
+    let slope = math.sub(z, low);
+    let factor = if base {
+        math.add(math.scale(alpha, slope[0]), low)
+    } else {
+        math.mac(alpha, slope, low)
+    };
+    let squared = if base {
+        math.scale(z, z[0])
+    } else {
+        math.mac(z, z, [0; 4])
+    };
+    (squared, math.mac(power, factor, [0; 4]))
+}
+
+/// Add the contribution of one saved point directly at dimension six.
+/// The caller supplies the offset after its stage (2, 5, or 8).
+pub fn whir_propagate<M: WhirField + WhirScale + WhirWeights>(
+    math: &M,
+    weights: &mut [body::Scalar; 32768],
+    challenges: &[body::Scalar; 9],
+    mut start: usize,
+    mut point: body::Scalar,
+    mut power: body::Scalar,
+    base: bool,
+) {
+    while start < 9 {
+        (point, power) = whir_transport(math, point, power, challenges[start], base);
+        start += 1;
+    }
+    math.add64(weights, power, point, base);
+}
