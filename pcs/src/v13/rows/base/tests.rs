@@ -2899,3 +2899,52 @@ fn opened_block_width_and_domain_bounds() {
         }
     }
 }
+
+#[test]
+fn shifted_claim_keeps_duplicate_draws_in_order() {
+    use algebra::{AbstractExtensionField, GoldilocksExtension4 as K};
+
+    const P: u64 = 0xffff_ffff_0000_0001;
+    let math = crate::v13::gate::Arithmetic;
+    let ext = |x: [u64; 4]| K::from_base_fn(|i| F::new(x[i] % P));
+    let words = |x: K| std::array::from_fn(|i| x.as_base_slice()[i].value());
+    let ood = [P + 2, u64::MAX, 4, 7];
+    let mut round = kernel::WhirRound {
+        reply: kernel::WhirReply {
+            post: Vec::new(),
+            point: [0; 4],
+            ordered: [0; 106],
+            gamma: [13, 11, 7, 17],
+            trials: 1,
+        },
+        alphas: [[0; 4]; 2],
+        claim: [1, 5, 9, 7],
+        check_trials: 2,
+        unique: Vec::new(),
+    };
+    let run = |r: &kernel::WhirRound<2, 106>, values: &Vec<_>| {
+        kernel::whir_shift_claim(&math, r, ood, values)
+    };
+    assert_eq!(run(&round, &Vec::new()), None);
+    let mut values = Vec::new();
+    for len in 1..=106 {
+        round.unique.push(2 * len);
+        values.push([len as u64, 65537, P, 91]);
+        let mut expected = ext(round.claim) + ext(ood) * ext(round.reply.gamma);
+        let mut power = ext(round.reply.gamma);
+        for (i, pos) in round.reply.ordered.iter_mut().enumerate() {
+            let j = (105 - i) % len;
+            *pos = 2 * (j + 1);
+            power *= ext(round.reply.gamma);
+            expected += power * ext(values[j]);
+        }
+        assert_eq!(run(&round, &values), Some(words(expected)));
+        for absent in [0, 3, 2 * len + 1, usize::MAX] {
+            round.reply.ordered[105] = absent;
+            assert_eq!(run(&round, &values), None);
+        }
+    }
+    round.reply.ordered[105] = 2;
+    values.pop();
+    assert_eq!(run(&round, &values), None);
+}

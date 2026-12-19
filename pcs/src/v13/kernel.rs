@@ -4017,3 +4017,49 @@ pub fn whir_mix_leaf<M: WhirField + WhirMix>(
         &opening.masks[i],
     )
 }
+
+// Return the ordinal in an authenticated, sorted opening. The upper
+// endpoint stays exclusive, including when the identifier is absent.
+fn whir_slot(unique: &Vec<usize>, position: usize) -> Option<usize> {
+    let mut lo = 0;
+    let mut hi = unique.len();
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2;
+        let x = unique[mid];
+        if x == position {
+            return Some(mid);
+        }
+        if x < position {
+            lo = mid + 1;
+        } else {
+            hi = mid;
+        }
+    }
+    None
+}
+
+/// Visit the OOD reply, then every draw in transcript order. Repeated
+/// draws consume separate powers of gamma but share the folded value.
+pub fn whir_shift_claim<M: WhirField, const K: usize, const T: usize>(
+    math: &M,
+    round: &WhirRound<K, T>,
+    evaluation: body::Scalar,
+    folded: &Vec<body::Scalar>,
+) -> Option<body::Scalar> {
+    if folded.len() != round.unique.len() {
+        return None;
+    }
+    let gamma = round.reply.gamma;
+    let mut power = gamma;
+    let mut claim = math.mac(power, evaluation, round.claim);
+    let mut i = 0;
+    while i < T {
+        let Some(j) = whir_slot(&round.unique, round.reply.ordered[i]) else {
+            return None;
+        };
+        power = math.mac(power, gamma, [0; 4]);
+        claim = math.mac(power, folded[j], claim);
+        i += 1;
+    }
+    Some(claim)
+}

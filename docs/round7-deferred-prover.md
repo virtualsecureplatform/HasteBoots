@@ -15894,6 +15894,22 @@ The release test compares the resulting values at all 106, 78
 and 47 drawn positions with polynomial evaluations from the
 prover's coefficients.
 
+#### Shifting the running claim
+
+The out-of-domain value has coefficient gamma. For each draw the
+verifier advances the power by one and looks up its folded value by
+binary search. `selectDraw` shows that every requested position
+is found within seven probes. `shiftedClaim` matches the claim
+in `WhirProofLoop.update` followed by `Shift.next` for arbitrary
+challenge values and all orders and multiplicities. It takes a
+`FoldedValues` table for the authenticated positions.
+
+The executable loop visits every draw exactly once. Including the
+three out-of-domain terms, the three calls use 465 extension-field
+multiply-adds and at most 1,617 table probes. The standalone Rust
+test covers each table size from 1 to 106, repeats and reversed
+orders, missing identifiers and a mismatched table length.
+
 #### Witness-derived comparison branches
 
 Use `gate::Comparisons::prove` for the registered pair. Supply the slot,
