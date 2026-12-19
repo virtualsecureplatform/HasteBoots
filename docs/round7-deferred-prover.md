@@ -16151,6 +16151,23 @@ to arbitrary submitted cubic coefficients, independent of
 honest generation. The full-size test compares both resulting
 vectors with the prover and then reuses them for the response.
 
+#### Sparse public equation constants
+
+The registered ledger has 4,194,304 equation positions.
+`constantSource` constructs a finite representation that skips
+zeros and retains absolute positions. `ledgerConstantExact`
+proves agreement with the weighted public constant at every
+linear challenge, including zero. Consecutive positions require
+one multiplication and one multiply-add. Gaps use binary
+powering without dividing by the challenge. `limits` bounds
+the total binary steps by the smaller of the full ledger
+length and 23 times the number of retained coefficients.
+
+Only the service can supply this list. Its contents are the
+constants of the decoded circuit, independent of the linear
+challenge. Submitted equation constants would require a separate
+proof of their binding to that circuit.
+
 #### Witness-derived comparison branches
 
 Use `gate::Comparisons::prove` for the registered pair. Supply the slot,

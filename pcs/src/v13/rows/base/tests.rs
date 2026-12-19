@@ -3669,3 +3669,48 @@ fn instance_claim_flags_restore_exactly_the_available_upper_limbs() {
         }
     }
 }
+
+#[test]
+fn public_ledger_uses_absolute_equation_numbers() {
+    use crate::v13::fold::ledger::public_constant;
+    use algebra::{AbstractExtensionField, GoldilocksExtension4 as K};
+    let ext = |x: [u64; 4]| K::from_base_fn(|i| F::new(x[i]));
+    let one = [1, 0, 0, 0];
+    let rows = [
+        (0, [3, 1, 15, 7]),
+        (1, [0, u64::MAX, 0, 1]),
+        (5, [3, 7, 6, 9]),
+        (262_330, [4, 0, 0, 3]),
+        (262_331, [9, 4, 6, 1]),
+        (4_194_303, [6, 3, 9, 10]),
+    ];
+    for z in [[0; 4], one, [9, 4, 5, 6], [u64::MAX; 4]] {
+        assert_eq!(public_constant(z, &[]), Some([0; 4]));
+        for first in 0..rows.len() {
+            let terms = &rows[first..];
+            let mut want = ext([0; 4]);
+            for &(idx, c) in terms {
+                let mut scale = ext(one);
+                let mut base = ext(z);
+                let mut n = idx + 1;
+                while n != 0 {
+                    if n & 1 == 1 {
+                        scale *= base;
+                    }
+                    base *= base;
+                    n >>= 1;
+                }
+                want += scale * ext(c);
+            }
+            assert_eq!(ext(public_constant(z, terms).unwrap()), want);
+        }
+    }
+    for invalid in [
+        &[(4194304, one)][..],
+        &[(usize::MAX, one)],
+        &[(4, one), (4, one)],
+        &[(4, one), (3, one)],
+    ] {
+        assert!(public_constant(one, invalid).is_none());
+    }
+}

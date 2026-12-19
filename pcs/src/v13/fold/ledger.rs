@@ -734,3 +734,29 @@ pub(crate) fn complete(
     append_block(&mut aux, 6976, gate_difference([0; 4], [1, 0, 0, 0]));
     aux
 }
+
+// Public affine constants, indexed by absolute equation number.
+// Skip zero intervals without dividing by the challenge. The common
+// consecutive case takes one multiplication and one multiply-add.
+pub(crate) fn public_constant(z: Cell, terms: &[(usize, Cell)]) -> Option<Cell> {
+    let mut acc = [0; 4];
+    let mut scale = [1, 0, 0, 0];
+    let mut next = 0;
+    let mut i = 0;
+    while i < terms.len() {
+        let (at, coefficient) = terms[i];
+        if at >= 4194304 || at < next {
+            return None;
+        }
+        let step = if at == next {
+            z
+        } else {
+            power(z, at + 1 - next)
+        };
+        scale = times(scale, step);
+        acc = gate_product(scale, coefficient, acc);
+        next = at + 1;
+        i += 1;
+    }
+    Some(acc)
+}
