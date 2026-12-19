@@ -2228,6 +2228,52 @@ pub fn gate_beta<S, D: LiveXof<S>>(
     live_scalar(domain, post, descriptor, b"AuxZkBatch stage beta v1", fuel)
 }
 
+// At the installed profile each group is a singleton. The instance
+// binds both vectors of roots, followed by slots, widths and claims.
+fn instance_roots(out: Vec<u8>, f: &ForkFinish) -> Vec<u8> {
+    let out = emit_block(out, &[4]);
+    let out = emit_block(out, &f.aux);
+    let out = emit_block(out, &f.rotation);
+    let out = emit_block(out, &f.switching);
+    emit_block(out, &f.gate_c)
+}
+
+fn instance_payload(f: &ForkFinish, claims: &[[u64; 4]; 4]) -> Vec<u8> {
+    let out = emit_block(Vec::new(), &base_header().1);
+    let out = instance_roots(out, f);
+    let out = instance_roots(out, f);
+    let out = emit_block(out, &[4, 0, 0, 0, 0]);
+    let out = emit_block(out, &[4, 1, 1, 1, 1]);
+    gate_four(claims, emit_block(out, &[4]))
+}
+
+/// Complete the registered instance and mask frames before sampling eta.
+pub fn instance_eta<S, D: LiveXof<S>>(
+    domain: &D,
+    mut post: Vec<u8>,
+    descriptor: &[u8; 1158],
+    fuel: usize,
+    f: &ForkFinish,
+    claims: &[[u64; 4]; 4],
+    mask: &[u8; 64],
+    value: &[u64; 4],
+) -> Option<(Vec<u8>, [u64; 4], usize)> {
+    let payload = instance_payload(f, claims);
+    post.extend_from_slice(&stage_frame(
+        b"WHIR shared multi-root instance v2",
+        &payload,
+    ));
+    let hidden = value.write_stage(emit_block(Vec::new(), mask));
+    post.extend_from_slice(&stage_frame(b"WHIR shared ZK mask v1", &hidden));
+    live_scalar(
+        domain,
+        post,
+        descriptor,
+        b"WHIR shared multi-root eta v1",
+        fuel,
+    )
+}
+
 /// Table compression for the two lookup challenges.
 pub trait ShiftTest<G> {
     fn candidate(&self, y: [u64; 4], z: [u64; 4]) -> Option<G>;

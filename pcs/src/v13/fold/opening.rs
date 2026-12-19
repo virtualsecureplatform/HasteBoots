@@ -53,3 +53,29 @@ pub(crate) fn batch(
     }
     Some(claim)
 }
+
+// Horner order is the reverse of the transcript's column order.
+fn weighted(beta: Cell, a: Cell, b: Cell, c: Cell, d: Cell) -> Cell {
+    gate_product(beta, gate_product(beta, gate_product(beta, d, c), b), a)
+}
+
+// Reuse the two multiplicity claims and the terminal gate diagonal.
+// The caller computes the first diagonal before overwriting its column.
+pub(crate) fn claims(
+    beta: Cell,
+    aux: Cell,
+    rotation: Cell,
+    switching: Cell,
+    y: Cell,
+    root: Cell,
+    terminal: Cell,
+    cross: &[Cell; 12],
+) -> [Cell; 4] {
+    let gate = gate_product(root, terminal, y);
+    [
+        weighted(beta, aux, cross[0], cross[1], cross[2]),
+        weighted(beta, cross[3], rotation, cross[4], cross[5]),
+        weighted(beta, cross[6], cross[7], switching, cross[8]),
+        weighted(beta, cross[9], cross[10], cross[11], gate),
+    ]
+}

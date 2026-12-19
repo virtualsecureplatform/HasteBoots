@@ -15416,6 +15416,36 @@ roots, reconstruct paths and evaluate a sampled mask directly at 12
 points. The transform adapter and parallel assembly remain reviewed
 source boundaries.
 
+#### Bind the shared instance and sample eta
+
+`Opened::batch` computes the auxiliary diagonal before overwriting
+its column. The two lookup claims and the gate terminal supply the
+other diagonals. This uses one new full dot product, one quartic
+multiply-add for the gate and twelve for the four Horner evaluations.
+`Committed::sample_eta` uses the finished gate root and the other
+three installed roots in order. Each descriptor has slot zero and
+count one, even when roots coincide. The 721-byte instance payload
+binds these descriptors and all four claims. The mask root and its
+claim follow in a separate frame. The input grows from 39406 bytes
+to 40314 before the draw and to 41668 after a successful draw.
+
+`senderEta` takes the mask receipt and validity of the installed
+assignment. `SharedEvidence` links the extracted arithmetic, framing
+and bounded draw to `WhirHonestMasked.generate`. On success,
+`EtaPath` gives the same result and observation list for
+`WhirForkVerifier.verify`. Exhaustion gives a failed generator run
+with the observations actually made. The wrapper that preserves
+ownership of the matrix and commitments is checked by source digest.
+
+For T total scalar trials through eta, `SharedPrice` gives 395010 + T
+commands and 25203968 + 8T received bytes on success. Payload input
+is at most 148788673 + 8T bytes and the padded rate block bound is
+1492979. The gate through eta contributes 108 to 243 trials to T.
+Counting exhaustion as well, the command and received byte bounds
+are 400347 and 25246664. These are logical oracle costs through eta.
+The full-size Rust test recomputes the four dot products, rebuilds
+both frames and replays the draw independently.
+
 #### Witness-derived comparison branches
 
 Use `gate::Comparisons::prove` for the registered pair. Supply the slot,

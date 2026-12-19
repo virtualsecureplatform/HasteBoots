@@ -485,6 +485,7 @@ pub struct Batched<'a, 'm> {
     stage: super::Stage,
     matrix: super::Matrix<'m>,
     mask: Cell,
+    claims: [Cell; 4],
 }
 
 impl<'a, 'm> Opened<'a, 'm> {
@@ -499,6 +500,17 @@ impl<'a, 'm> Opened<'a, 'm> {
             aux,
             gate,
         } = self;
+        let first = fold::multiplicity_dot(installed.rows()[0], aux);
+        let claims = fold::opening::claims(
+            stage.batching[2],
+            first,
+            stage.claims[0],
+            stage.claims[1],
+            stage.proof.y,
+            stage.batching[1],
+            stage.proof.sent[2],
+            &stage.cross,
+        );
         let mask = fold::opening::batch(
             stage.batching[2],
             aux,
@@ -515,6 +527,7 @@ impl<'a, 'm> Opened<'a, 'm> {
                 gate_out: gate,
             },
             mask,
+            claims,
         })
     }
 }
@@ -533,6 +546,11 @@ impl<'a> Batched<'a, '_> {
     /// All four opening vectors combined in ascending powers of beta.
     pub fn weights(&self) -> &[Cell; 32768] {
         self.matrix.aux_out
+    }
+
+    /// Inner products with the combined vector in the installed row order.
+    pub fn row_claims(&self) -> &[Cell; 4] {
+        &self.claims
     }
 
     /// Inner product of the private mask and the combined vector.
@@ -570,5 +588,53 @@ impl<'a, 'm> Committed<'a, 'm> {
     /// Mask leaves and authentication nodes for the queried indices.
     pub fn mask_tree(&self) -> &crate::v13::rows::MaskTree {
         &self.tree
+    }
+}
+
+/// The four-row opening and the mask have been bound to the transcript.
+pub struct Shared<'a, 'm> {
+    committed: Committed<'a, 'm>,
+    eta: Cell,
+}
+
+impl<'a, 'm> Committed<'a, 'm> {
+    /// Bind the installed descriptors, row claims, mask root and mask claim
+    /// before mixing the five sources. Use the same online domain and fuel.
+    pub fn sample_eta(mut self) -> Option<Shared<'a, 'm>> {
+        let (slot, salt) = self.batch.installed.recorded().prepared().registration();
+        let finish = self.batch.installed.finish();
+        let stage = &mut self.batch.stage;
+        stage.post.try_reserve(2262).ok()?;
+        let (post, eta, used) = kernel::instance_eta(
+            &Domain::Online(slot, salt).shake(),
+            std::mem::take(&mut stage.post),
+            include_bytes!("../scalar.bin"),
+            9,
+            &finish,
+            &self.batch.claims,
+            &self.tree.root(),
+            &self.batch.mask,
+        )?;
+        if post.len() != 41668 {
+            return None;
+        }
+        stage.post = post;
+        stage.trials = stage.trials.checked_add(used)?;
+        Some(Shared {
+            committed: self,
+            eta,
+        })
+    }
+}
+
+impl<'a, 'm> Shared<'a, 'm> {
+    /// The retained opening with its transcript advanced through eta.
+    pub fn committed(&self) -> &Committed<'a, 'm> {
+        &self.committed
+    }
+
+    /// Challenge for the four rows and the mask, in ascending powers.
+    pub fn eta(&self) -> Cell {
+        self.eta
     }
 }

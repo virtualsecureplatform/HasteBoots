@@ -714,7 +714,7 @@ pub struct Stage {
     pub batching: [Cell; 3],
     /// Equality point, masking scalar and gate challenges.
     pub challenges: ([Cell; 11], Cell, [Cell; 11]),
-    /// Child transcript through the beta receipt.
+    /// Child transcript through the latest receipt, starting with beta.
     pub post: Vec<u8>,
     /// Cumulative eight-byte trials including rejections.
     pub trials: usize,
@@ -758,7 +758,7 @@ impl Segment<'_> {
 }
 
 mod registered;
-pub use registered::{Batched, Committed, GateProof, GateStart, Opened};
+pub use registered::{Batched, Committed, GateProof, GateStart, Opened, Shared};
 
 mod writer;
 pub use writer::{

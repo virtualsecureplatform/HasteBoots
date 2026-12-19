@@ -595,10 +595,57 @@ fn prepared_from_one_job() {
     assert_eq!(stage.post, child);
     assert_eq!(stage.trials, trials);
     assert!((104..=234).contains(&trials));
-    check_batched(opened);
+    let committed = check_batched(opened);
+    let batch = committed.batch();
+    let field = |cell: &[u64; 4], data: &mut Vec<u8>| {
+        data.push(4);
+        for word in cell {
+            data.extend(word.to_le_bytes());
+        }
+    };
+    let mut payload = kernel::base_header().1.to_vec();
+    for _ in 0..2 {
+        payload.push(4);
+        for root in [f.aux, f.rotation, f.switching, f.gate_c] {
+            payload.extend(root);
+        }
+    }
+    payload.extend([4, 0, 0, 0, 0, 4, 1, 1, 1, 1, 4]);
+    for claim in batch.row_claims() {
+        field(claim, &mut payload);
+    }
+    assert_eq!(payload.len(), 721);
+    let mut hidden = committed.mask_tree().root().to_vec();
+    field(&batch.mask_claim(), &mut hidden);
+    assert_eq!(hidden.len(), 97);
+    for (label, data) in [
+        (b"WHIR shared multi-root instance v2".as_slice(), payload),
+        (b"WHIR shared ZK mask v1".as_slice(), hidden),
+    ] {
+        child.push(1);
+        child.extend((label.len() as u64).to_le_bytes());
+        child.extend(label);
+        child.extend((data.len() as u64).to_le_bytes());
+        child.extend(data);
+    }
+    assert_eq!(child.len(), 40314);
+    let shared = committed.sample_eta().unwrap();
+    child = draw(
+        child,
+        b"WHIR shared multi-root eta v1",
+        shared.eta(),
+        &mut trials,
+    );
+    assert_eq!(child.len(), 41668);
+    let stage = shared.committed().batch().stage();
+    assert_eq!(child, stage.post);
+    assert_eq!(trials, stage.trials);
+    assert!((108..=243).contains(&trials));
 }
 
-fn check_batched(opened: crate::v13::gate::Opened<'_, '_>) {
+fn check_batched<'a, 'm>(
+    opened: crate::v13::gate::Opened<'a, 'm>,
+) -> crate::v13::gate::Committed<'a, 'm> {
     use algebra::{AbstractExtensionField, GoldilocksExtension4 as K};
     let ext = |w: &[u64]| K::from_base_fn(|j| F::new(w[j]));
     let (a, g) = opened.folded();
@@ -629,6 +676,18 @@ fn check_batched(opened: crate::v13::gate::Opened<'_, '_>) {
     let batched = opened.batch().unwrap();
     assert_eq!(ptr, batched.weights().as_ptr());
     assert_eq!(claim, ext(&batched.mask_claim()));
+    for (row, claim) in batched
+        .installed()
+        .rows()
+        .into_iter()
+        .zip(batched.row_claims())
+    {
+        let got = row
+            .iter()
+            .zip(&values)
+            .fold(zero, |a, (&v, &k)| a + k * F::new(v));
+        assert_eq!(got, ext(claim));
+    }
     for (i, (w, want)) in batched.weights().iter().zip(values).enumerate() {
         assert_eq!(ext(w), want, "weight {i}");
     }
@@ -668,6 +727,7 @@ fn check_batched(opened: crate::v13::gate::Opened<'_, '_>) {
             }
         }
     }
+    committed
 }
 
 // Direct matrix multiplication with explicit base-field pads and blinds.
