@@ -1260,6 +1260,10 @@ fn prepared_from_one_job() {
     assert_eq!(first_out.reply.ordered.as_slice(), first_indices.as_slice());
     assert_eq!(first_out.unique, ids);
     assert_eq!(first_out.reply.post, verifier_starts[0].0);
+    let base_claim =
+        kernel::whir_base_claim(&math, &first_out, verify_eta, p.initial.ood, &p.first_path)
+            .unwrap();
+    assert_eq!(base_claim, verifier_starts[0].1);
     base.mask_path.push([0; 64]);
     assert!(first(&base).is_none());
     let later = |root, path: &crate::v13::body::Opening<8>| {
@@ -1270,7 +1274,7 @@ fn prepared_from_one_job() {
             1,
             &p.second,
             first_out.reply.post.clone(),
-            verifier_starts[0].1,
+            base_claim,
             8191,
             &root,
             13,
@@ -1280,6 +1284,9 @@ fn prepared_from_one_job() {
     let middle = later(digest, &p.second_path).unwrap();
     assert_eq!(middle.reply.ordered, second_indices);
     assert_eq!(middle.reply.post, verifier_starts[1].0);
+    let second_claim =
+        kernel::whir_later_claim(&math, &middle, 13, p.second.ood, &p.second_path).unwrap();
+    assert_eq!(second_claim, verifier_starts[1].1);
     assert!(later(second_root, &p.second_path).is_none());
     assert!(later(digest, &p.third_path).is_none());
     let last = kernel::whir_later::<_, _, _, 376, 47>(
@@ -1289,7 +1296,7 @@ fn prepared_from_one_job() {
         2,
         &p.third,
         middle.reply.post,
-        verifier_starts[1].1,
+        second_claim,
         4095,
         &second_root,
         12,
@@ -1298,6 +1305,9 @@ fn prepared_from_one_job() {
     .unwrap();
     assert_eq!(last.reply.ordered, third_indices);
     assert_eq!(last.reply.post, final_start);
+    let last_claim =
+        kernel::whir_later_claim(&math, &last, 12, p.third.ood, &p.third_path).unwrap();
+    assert_eq!(last_claim, final_claim);
     let powers = kernel::whir_powers(&math, verify_eta);
     for (&pos, expected) in first_indices.iter().zip(&responses[0]) {
         let slot = first_out.unique.binary_search(&pos).unwrap();

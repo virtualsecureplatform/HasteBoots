@@ -4063,3 +4063,52 @@ pub fn whir_shift_claim<M: WhirField, const K: usize, const T: usize>(
     }
     Some(claim)
 }
+
+/// Called after whir_first authenticated all five columns and lengths.
+/// Fold each distinct block once, then replay the ordered draws.
+pub fn whir_base_claim<M: WhirField + WhirScale + WhirDomain + WhirMix>(
+    math: &M,
+    round: &WhirRound<2, 106>,
+    eta: body::Scalar,
+    evaluation: body::Scalar,
+    opening: &body::Base,
+) -> Option<body::Scalar> {
+    let powers = whir_powers(math, eta);
+    let mut values = Vec::with_capacity(round.unique.len());
+    let mut j = 0;
+    while j < round.unique.len() {
+        let block = whir_mix_leaf(math, &powers, opening, j);
+        let Some(value) = whir_fold(math, block, 15, round.unique[j], &round.alphas) else {
+            return None;
+        };
+        values.push(value);
+        j += 1;
+    }
+    whir_shift_claim(math, round, evaluation, &values)
+}
+
+/// Called after whir_later authenticated the extension opening.
+pub fn whir_later_claim<M: WhirField + WhirScale + WhirDomain, const T: usize>(
+    math: &M,
+    round: &WhirRound<3, T>,
+    bits: usize,
+    evaluation: body::Scalar,
+    opening: &body::Opening<8>,
+) -> Option<body::Scalar> {
+    let mut values = Vec::with_capacity(round.unique.len());
+    let mut j = 0;
+    while j < round.unique.len() {
+        let Some(value) = whir_fold(
+            math,
+            opening.blocks[j],
+            bits,
+            round.unique[j],
+            &round.alphas,
+        ) else {
+            return None;
+        };
+        values.push(value);
+        j += 1;
+    }
+    whir_shift_claim(math, round, evaluation, &values)
+}

@@ -15910,6 +15910,23 @@ multiply-adds and at most 1,617 table probes. The standalone Rust
 test covers each table size from 1 to 106, repeats and reversed
 orders, missing identifiers and a mismatched table length.
 
+#### Building the response table
+
+`baseClaim` and `laterClaim` supply the full folded table and the
+shifted running claim from the corresponding registered opening.
+They use a `RoundRead` and the lengths obtained on a successful
+round, with the registered roots of unity. `FoldReceipt` links
+one visit per distinct block to the response specified by
+`WhirProofLoop.startResponse` or `WhirProofLoop.responseAt`,
+the in-place folding path and the ordered claim pass.
+
+`responseTotals` bounds all three shifts at 587 folding layers
+and 1,193 pair evaluations, in addition to the claim work above.
+These are operation counts. The oracle traffic is separate and
+appears in `continuationTotals`. The registered test now feeds
+each computed claim into the following round and checks it
+against the prover's independent intermediate state.
+
 #### Witness-derived comparison branches
 
 Use `gate::Comparisons::prove` for the registered pair. Supply the slot,
