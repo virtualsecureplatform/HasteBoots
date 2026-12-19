@@ -332,22 +332,29 @@ impl GkrLayout {
     }
 }
 
-/// Online prover for a single lookup chain. Discard the writer on failure.
-/// Depth starts at one. Each polynomial is committed before its rho is drawn.
-pub trait GkrWriter {
-    /// Initialize the chain from the first fold and masking challenges.
-    fn start(&mut self, first: Cell, zk: Cell) -> Option<()>;
-    /// Start the next layer using its batching challenge.
-    fn begin(&mut self, depth: usize, alpha: Cell) -> Option<()>;
-    /// Return four cubic coefficients. The first round has no prior claim.
-    fn polynomial(&mut self, round: usize, claim: Option<Cell>) -> Option<[Cell; 4]>;
-    /// Bind this round’s variable to the sampled sumcheck challenge.
-    fn bind(&mut self, rho: Cell) -> Option<()>;
-    /// Return four child evaluations per slot in registration order.
-    fn children(&mut self) -> Option<Vec<[Cell; 4]>>;
-    /// Fold the layer after committing the children.
-    fn fold(&mut self, mu: Cell) -> Option<()>;
+pub use fold::GkrWriter;
+
+impl<W: GkrWriter> GkrWriter for &mut W {
+    fn start(&mut self, first: Cell, zk: Cell) -> Option<()> {
+        (**self).start(first, zk)
+    }
+    fn begin(&mut self, depth: usize, alpha: Cell) -> Option<()> {
+        (**self).begin(depth, alpha)
+    }
+    fn polynomial(&mut self, round: usize, claim: Option<Cell>) -> Option<[Cell; 4]> {
+        (**self).polynomial(round, claim)
+    }
+    fn bind(&mut self, rho: Cell) -> Option<()> {
+        (**self).bind(rho)
+    }
+    fn children(&mut self) -> Option<Vec<[Cell; 4]>> {
+        (**self).children()
+    }
+    fn fold(&mut self, mu: Cell) -> Option<()> {
+        (**self).fold(mu)
+    }
 }
+
 // Split the final point [mu, rho...] after the two low lane bits.
 // The physical bank is evaluated once for both the terminal and stage frames.
 fn terminal_bank<S: fold::StageRead>(
@@ -400,43 +407,15 @@ impl LayerCursor {
     }
 }
 
-struct OnlineLayers<'a, W> {
-    cursor: &'a mut LayerCursor,
-    writer: &'a mut W,
-    slots: usize,
-    claim: Option<Cell>,
-}
-
-impl<W: GkrWriter> fold::LayerSource for OnlineLayers<'_, W> {
-    fn alpha(&mut self, depth: usize) -> Option<Cell> {
-        let x = self.cursor.draw(kernel::GkrRequest::Alpha)?;
-        self.writer.begin(depth, x)?;
-        self.claim = None;
-        Some(x)
+impl fold::LayerDraw for LayerCursor {
+    fn alpha(&mut self) -> Option<Cell> {
+        self.draw(kernel::GkrRequest::Alpha)
     }
-
-    fn rho(&mut self, depth: usize, round: usize) -> Option<Cell> {
-        let p = self.writer.polynomial(round, self.claim)?;
-        if let Some(c) = self.claim {
-            let sum = super::veil::horner([1, 0, 0, 0], p[0], p[1], p[2], p[3], p[0]);
-            if sum != c {
-                return None;
-            }
-        }
-        let x = self.cursor.draw(kernel::GkrRequest::Rho(depth, round, p))?;
-        self.claim = Some(fold::gate_next(&p, x));
-        self.writer.bind(x)?;
-        Some(x)
+    fn rho(&mut self, depth: usize, round: usize, p: [Cell; 4]) -> Option<Cell> {
+        self.draw(kernel::GkrRequest::Rho(depth, round, p))
     }
-
-    fn mu(&mut self, depth: usize) -> Option<Cell> {
-        let children = self.writer.children()?;
-        if children.len() != self.slots {
-            return None;
-        }
-        let x = self.cursor.draw(kernel::GkrRequest::Mu(depth, children))?;
-        self.writer.fold(x)?;
-        Some(x)
+    fn mu(&mut self, depth: usize, children: Vec<[Cell; 4]>) -> Option<Cell> {
+        self.draw(kernel::GkrRequest::Mu(depth, children))
     }
 }
 
@@ -492,17 +471,15 @@ impl BranchLayers {
         let first = cursor.draw(kernel::GkrRequest::First)?;
         let zk = cursor.draw(kernel::GkrRequest::Mask(offset))?;
         writer.start(first, zk)?;
-        let (last_mu, last_rho) = fold::collect_layers(
-            &mut OnlineLayers {
-                cursor: &mut cursor,
-                writer,
-                slots,
-                claim: None,
-            },
-            n,
-            first,
-        )?;
-        let (values, stage) = terminal(writer, last_mu, &last_rho)?;
+        let mut online = fold::OnlineLayers {
+            cursor,
+            writer,
+            slots,
+            claim: None,
+        };
+        let (last_mu, last_rho) = fold::collect_layers(&mut online, n, first)?;
+        let (values, stage) = terminal(online.writer, last_mu, &last_rho)?;
+        let mut cursor = online.cursor;
         if values.len() != layout.sources {
             return None;
         }
@@ -1040,6 +1017,98 @@ mod tests {
         assert_eq!(x, [1, 2, 3, 4]);
         assert_eq!(total, usize::MAX);
         assert!(draw(8, usize::MAX - 4).is_none());
+    }
+
+    #[test]
+    fn online_layer_failures_preserve_callback_order() {
+        use std::cell::RefCell;
+        struct Tape<'a> {
+            calls: &'a RefCell<Vec<&'static str>>,
+            fail: &'static str,
+        }
+        impl Tape<'_> {
+            fn visit(&self, name: &'static str) -> Option<()> {
+                self.calls.borrow_mut().push(name);
+                (self.fail != name).then_some(())
+            }
+        }
+        impl fold::LayerDraw for Tape<'_> {
+            fn alpha(&mut self) -> Option<Cell> {
+                self.visit("alpha")?;
+                Some([1; 4])
+            }
+            fn rho(&mut self, d: usize, r: usize, p: [Cell; 4]) -> Option<Cell> {
+                assert_eq!((d, r, p), (1, 0, [[0; 4]; 4]));
+                self.visit("rho")?;
+                Some([2; 4])
+            }
+            fn mu(&mut self, d: usize, children: Vec<[Cell; 4]>) -> Option<Cell> {
+                assert_eq!((d, children), (1, vec![[[3; 4]; 4]]));
+                self.visit("mu")?;
+                Some([4; 4])
+            }
+        }
+        impl GkrWriter for Tape<'_> {
+            fn start(&mut self, _: Cell, _: Cell) -> Option<()> {
+                unreachable!()
+            }
+            fn begin(&mut self, d: usize, x: Cell) -> Option<()> {
+                assert_eq!((d, x), (1, [1; 4]));
+                self.visit("begin")
+            }
+            fn polynomial(&mut self, r: usize, c: Option<Cell>) -> Option<[Cell; 4]> {
+                self.visit("poly")?;
+                if r == 1 {
+                    assert_eq!(c, Some([0; 4]));
+                    return Some([[1; 4]; 4]);
+                }
+                assert_eq!((r, c), (0, None));
+                Some([[0; 4]; 4])
+            }
+            fn bind(&mut self, x: Cell) -> Option<()> {
+                assert_eq!(x, [2; 4]);
+                self.visit("bind")
+            }
+            fn children(&mut self) -> Option<Vec<[Cell; 4]>> {
+                self.visit("children")?;
+                Some(vec![[[3; 4]; 4]])
+            }
+            fn fold(&mut self, x: Cell) -> Option<()> {
+                assert_eq!(x, [4; 4]);
+                self.visit("fold")
+            }
+        }
+        let calls = RefCell::new(vec![]);
+        let setup = |fail| fold::OnlineLayers {
+            cursor: Tape {
+                calls: &calls,
+                fail,
+            },
+            writer: Tape {
+                calls: &calls,
+                fail,
+            },
+            slots: 1,
+            claim: Some([5; 4]),
+        };
+        let order = [
+            "alpha", "begin", "poly", "rho", "bind", "children", "mu", "fold",
+        ];
+        for (i, &name) in order.iter().enumerate() {
+            assert!(fold::collect_layers(&mut setup(name), 1, [0; 4]).is_none());
+            assert_eq!(calls.take(), order[..=i]);
+        }
+        let mut ok = setup("");
+        assert_eq!(
+            fold::collect_layers(&mut ok, 1, [0; 4]),
+            Some(([4; 4], vec![[2; 4]]))
+        );
+        assert_eq!(calls.take(), order);
+        assert!(fold::LayerSource::rho(&mut ok, 2, 1).is_none());
+        assert_eq!(calls.take(), ["poly"]);
+        ok.slots = 2;
+        assert!(fold::LayerSource::mu(&mut ok, 1).is_none());
+        assert_eq!(calls.take(), ["children"]);
     }
 
     #[test]

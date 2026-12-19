@@ -14711,6 +14711,37 @@ The Rust test `layer_collection_stops_at_each_failed_draw` checks
 every failure position, complete success and the zero-layer fallback.
 The positive-depth Lean theorem covers both native layouts.
 
+#### Online layer callbacks
+
+The extracted `fold::OnlineLayers` combines a writer, a challenge
+cursor, the slot count and an optional previous claim.
+`onlineClaimExact` checks all four encoded limbs of the Boolean sum
+against that claim. `onlineNextExact` identifies the next claim with
+the cubic evaluated at the decoded challenge.
+
+`onlineAlphaExact`, `onlineRhoExact` and `onlineMuExact` give the
+result and state after each specified callback trace. A missing
+polynomial, mismatched claim, missing child vector or incorrect slot
+count stops before the draw. A failed draw retains its returned
+cursor. If the writer fails after a draw, the cursor has already
+advanced. In particular, a failed bind retains the new claim.
+`online_layer_failures_preserve_callback_order` exercises these paths.
+
+`onlineScheduleExact` turns the writer and cursor traces into
+`LayerCalls` for the extracted adapter. Its work list counts one
+event per writer call, cursor request, claim check or claim update.
+A failed schedule counts the executed prefix, with at most five
+events per attempted callback. On success, each layer has two
+events at alpha and three at mu. The first cubic has four events
+and each remaining cubic has five. `onlineSuccessWork` gives
+4n + 5R events, or 1,130 for rotation and 315 for switching.
+
+These events have different costs. A cursor request includes the
+scalar work described above. The trace theorems assume the specified
+writer and cursor method results. They do not derive the concrete
+writer's messages from the witness or price its internal work.
+The Rust forwarding methods and request mapping are source-checked.
+
 #### Native terminal mask and delta
 
 The driver derives the scalar query directly from the final point.

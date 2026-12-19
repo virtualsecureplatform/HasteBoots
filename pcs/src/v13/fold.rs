@@ -1349,3 +1349,86 @@ pub(super) fn collect_layers<S: LayerSource>(
     }
     Some((mu, retained))
 }
+
+/// Online prover for a single lookup chain. Discard the writer on failure.
+/// Depth starts at one. Each polynomial is committed before its rho is drawn.
+pub trait GkrWriter {
+    /// Initialize the chain from the first fold and masking challenges.
+    fn start(&mut self, first: Cell, zk: Cell) -> Option<()>;
+    /// Start the next layer using its batching challenge.
+    fn begin(&mut self, depth: usize, alpha: Cell) -> Option<()>;
+    /// Return four cubic coefficients. The first round has no prior claim.
+    fn polynomial(&mut self, round: usize, claim: Option<Cell>) -> Option<[Cell; 4]>;
+    /// Bind this round’s variable to the sampled sumcheck challenge.
+    fn bind(&mut self, rho: Cell) -> Option<()>;
+    /// Return four child evaluations per slot in registration order.
+    fn children(&mut self) -> Option<Vec<[Cell; 4]>>;
+    /// Fold the layer after committing the children.
+    fn fold(&mut self, mu: Cell) -> Option<()>;
+}
+
+pub(super) trait LayerDraw {
+    fn alpha(&mut self) -> Option<Cell>;
+    fn rho(&mut self, depth: usize, round: usize, p: [Cell; 4]) -> Option<Cell>;
+    fn mu(&mut self, depth: usize, children: Vec<[Cell; 4]>) -> Option<Cell>;
+}
+
+pub(super) struct OnlineLayers<C, W> {
+    pub cursor: C,
+    pub writer: W,
+    pub slots: usize,
+    pub claim: Option<Cell>,
+}
+
+fn claim_matches(p: &[Cell; 4], claim: Cell) -> bool {
+    let sum = super::veil::horner([1, 0, 0, 0], p[0], p[1], p[2], p[3], p[0]);
+    sum[0] == claim[0] && sum[1] == claim[1] && sum[2] == claim[2] && sum[3] == claim[3]
+}
+
+impl<C: LayerDraw, W: GkrWriter> LayerSource for OnlineLayers<C, W> {
+    fn alpha(&mut self, depth: usize) -> Option<Cell> {
+        let Some(x) = self.cursor.alpha() else {
+            return None;
+        };
+        let Some(()) = self.writer.begin(depth, x) else {
+            return None;
+        };
+        self.claim = None;
+        Some(x)
+    }
+
+    fn rho(&mut self, depth: usize, round: usize) -> Option<Cell> {
+        let Some(p) = self.writer.polynomial(round, self.claim) else {
+            return None;
+        };
+        if let Some(c) = self.claim {
+            if !claim_matches(&p, c) {
+                return None;
+            }
+        }
+        let Some(x) = self.cursor.rho(depth, round, p) else {
+            return None;
+        };
+        self.claim = Some(gate_next(&p, x));
+        let Some(()) = self.writer.bind(x) else {
+            return None;
+        };
+        Some(x)
+    }
+
+    fn mu(&mut self, depth: usize) -> Option<Cell> {
+        let Some(children) = self.writer.children() else {
+            return None;
+        };
+        if children.len() != self.slots {
+            return None;
+        }
+        let Some(x) = self.cursor.mu(depth, children) else {
+            return None;
+        };
+        let Some(()) = self.writer.fold(x) else {
+            return None;
+        };
+        Some(x)
+    }
+}
