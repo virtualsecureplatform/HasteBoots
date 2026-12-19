@@ -601,3 +601,116 @@ pub(crate) fn stage_masks(z: Cell, left: &[Vec<u64>], right: &[Vec<u64>]) -> Opt
     stage_mask::<25>(&mut out, 30000, power(z, 262331), right);
     Some(out)
 }
+
+// Contract one column of the base-field multiplication matrix against
+// 1, z, z^2, z^3. This is a polynomial in z, not an extension-field pad.
+fn lift_entry(z: Cell, c: Cell) -> Cell {
+    super::gate_next(
+        &[
+            [c[0], 0, 0, 0],
+            [c[1], 0, 0, 0],
+            [c[2], 0, 0, 0],
+            [c[3], 0, 0, 0],
+        ],
+        z,
+    )
+}
+
+fn lift_dual(z: Cell, c: Cell) -> [Cell; 4] {
+    let e = super::terminal_basis();
+    [
+        lift_entry(z, times(c, e[0])),
+        lift_entry(z, times(c, e[1])),
+        lift_entry(z, times(c, e[2])),
+        lift_entry(z, times(c, e[3])),
+    ]
+}
+
+// Every representative uses the same final rotation point. Both halves
+// of the eight high addresses agree and the fourth row is zero.
+fn lift_weights(z: Cell, x: Cell, y: Cell) -> [[Cell; 4]; 3] {
+    let u = gate_difference([1, 0, 0, 0], x);
+    let v = gate_difference([1, 0, 0, 0], y);
+    [
+        lift_dual(z, times(u, v)),
+        lift_dual(z, times(x, v)),
+        lift_dual(z, times(u, y)),
+    ]
+}
+
+fn lift_block(out: &mut SparseColumn, off: usize, p: Cell, w: &[Cell; 4]) {
+    out.push((off, times(p, w[0])));
+    out.push((off + 1, times(p, w[1])));
+    out.push((off + 2, times(p, w[2])));
+    out.push((off + 3, times(p, w[3])));
+}
+
+fn lift_slot(out: &mut SparseColumn, i: usize, z: Cell, p: Cell, weights: Option<&[[Cell; 4]; 3]>) {
+    let neg = gate_difference([0; 4], p);
+    if let Some(w) = weights {
+        geometric(out, 15082 + 4 * i, neg, z);
+        let j = 4 * super::rotation_base(i);
+        lift_block(out, 29000 + j, p, &w[0]);
+        lift_block(out, 29004 + j, p, &w[1]);
+        lift_block(out, 29008 + j, p, &w[2]);
+    } else {
+        geometric(out, 26727 + 4 * i, neg, z);
+        geometric(out, 30000 + 4 * i, p, z);
+    }
+}
+
+fn lift_rows<const N: usize>(
+    out: &mut SparseColumn,
+    sources: &[usize; N],
+    z: Cell,
+    stride: Cell,
+    mut p: Cell,
+    weights: Option<&[[Cell; 4]; 3]>,
+) {
+    let mut i = 0;
+    while i < N {
+        if sources[i] == i {
+            lift_slot(out, i, z, p, weights);
+            p = times(p, stride);
+        }
+        i += 1;
+    }
+}
+
+/// Lift each first occurrence in registry order. Each duplicate already
+/// used four positions in the terminal alias checks.
+pub(crate) fn lifts(
+    z: Cell,
+    left: &([usize; 18], usize),
+    right: &([usize; 25], usize),
+    layers: &[LayerProof],
+) -> Option<SparseColumn> {
+    if left.1 > 72 || right.1 > 100 || layers.len() != 20 {
+        return None;
+    }
+    let rho = &layers[19].rho;
+    if rho.len() != 20 {
+        return None;
+    }
+    let w = lift_weights(z, rho[17], rho[18]);
+    let square = times(z, z);
+    let stride = times(square, square);
+    let mut out = Vec::with_capacity(488);
+    lift_rows(
+        &mut out,
+        &left.0,
+        z,
+        stride,
+        power(z, 132 + left.1),
+        Some(&w),
+    );
+    lift_rows(
+        &mut out,
+        &right.0,
+        z,
+        stride,
+        power(z, 262231 + right.1),
+        None,
+    );
+    Some(out)
+}

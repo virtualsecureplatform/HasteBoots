@@ -15273,6 +15273,33 @@ weight reads and row iterations, and both pad writes. The four direct
 pushes in each row are checked individually. These are source operation
 counts. They do not measure CPU cycles.
 
+#### Representative lifts in the opening column
+
+`GateProof::lift_column` reuses the two root layouts and the last
+rotation layer. For challenges `x = rho[17]` and `y = rho[18]`, the
+eight addresses of each rotation source have the form
+`[a,b,c,0,a,b,c,0]`. Their fold has three coefficients
+`(1-x)(1-y)`, `x(1-y)` and `(1-x)y`. The kernel computes the three
+quartic multiplication matrices once. It applies their transposes to
+the four successive equation weights for each retained source.
+Switching needs a single four-lane copy. Each bank also subtracts the
+four lanes of the source at the terminal.
+
+`WhirNativeFractionLiftRank` relates the ordinal in the representative
+set to the count of earlier fixed points. The proofs carry this order
+through the selected job, address computation and final-layer reads.
+`LiftWork` covers the two power loops (8 and 19 steps) and the scans of
+18 and 25 roots. For `u` and `v` alias rows in the two banks, the
+number of emitted terms is exactly `488 - 4*u - 2*v`. Each repeated
+rotation root contributes four alias rows, and so does each repeated
+switching root. The full-size Rust test compares the result with direct
+eight-address folds of every basis vector under several root layouts.
+
+`senderLift` completes the auxiliary ledger identity for every memory
+and linear challenge. It covers comparisons, the public PBS rows,
+multiplicities, terminal checks, stage masks and representative lifts.
+The final balancing block belongs to the opening column.
+
 #### Witness-derived comparison branches
 
 Use `gate::Comparisons::prove` for the registered pair. Supply the slot,

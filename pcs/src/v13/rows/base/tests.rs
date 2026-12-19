@@ -516,6 +516,7 @@ fn prepared_from_one_job() {
     check_aux_gkr(&proof);
     check_terminal(&proof);
     check_stage_masks(&proof);
+    check_lifts(&proof);
     assert_eq!(proof.multiplicity_column().unwrap().len(), 1921);
     {
         use algebra::{AbstractExtensionField, GoldilocksExtension4 as K};
@@ -867,6 +868,109 @@ fn check_terminal(proof: &crate::v13::gate::GateProof<'_>) {
         assert!(run(raw, &l, &r, &br.registered.pairs[..2], &ks.layers).is_none());
         assert!(run(raw, &l, &r, &br.registered.pairs, &ks.layers[..9]).is_none());
     }
+}
+
+// Independently fold the high coordinates on each base-field unit vector.
+// Repeated roots can be interleaved with later first occurrences.
+fn check_lifts(proof: &crate::v13::gate::GateProof<'_>) {
+    use algebra::{AbstractExtensionField, GoldilocksExtension4 as K};
+    let ext = |w: [u64; 4]| K::from_base_fn(|j| F::new(w[j]));
+    let zero = ext([0; 4]);
+    let one = ext([1, 0, 0, 0]);
+    let unit = |k| K::from_base_fn(|j| F::new((k == j) as u64));
+    let job = proof.installed().recorded();
+    let layers = &job.prepared().comparisons().rotation.layers;
+    let rho = &layers[19].rho;
+    for (raw, pattern) in [
+        ([0; 4], 0),
+        ([1, 0, 0, 0], 1),
+        ([1, 4, 8, 9], 1),
+        ([0, 8, 12, 5], 2),
+        (proof.linear(), 3),
+    ] {
+        let roots = |i: usize| {
+            let id = match pattern {
+                0 => i % 5,
+                1 => 0,
+                2 => (i * i + i / 5) % 19,
+                _ => i,
+            };
+            [id as u8; 64]
+        };
+        let left = kernel::root_layout(&std::array::from_fn(roots));
+        let right = kernel::root_layout(&std::array::from_fn(roots));
+        let got = fold::ledger::lifts(raw, &left, &right, layers).unwrap();
+        if pattern == 3 {
+            assert_eq!(got, proof.lift_column().unwrap());
+        }
+        let z = ext(raw);
+        let mut expected = Vec::new();
+        for (top, base, stop, ids) in [
+            (true, 15082, 204, left.0.as_slice()),
+            (false, 26727, 262331, right.0.as_slice()),
+        ] {
+            let rows = ids.iter().enumerate().filter(|(i, j)| *i == **j).count();
+            let mut p = (0..stop - 4 * rows).fold(one, |w, _| w * z);
+            for (i, &first) in ids.iter().enumerate() {
+                if i != first {
+                    continue;
+                }
+                let mut powers = [zero; 4];
+                for (j, w) in powers.iter_mut().enumerate() {
+                    *w = p;
+                    expected.push((base + 4 * i + j, -p));
+                    p *= z;
+                }
+                let off = if top {
+                    29000 + 12 * i + if i < 16 { 0 } else { 528 }
+                } else {
+                    30000 + 4 * i
+                };
+                for row in 0..if top { 3 } else { 1 } {
+                    for k in 0..4 {
+                        let mut table = [zero; 8];
+                        table[row] = unit(k);
+                        table[row + 4] = unit(k);
+                        if top {
+                            for (shift, &x) in rho[17..20].iter().enumerate() {
+                                let t = ext(x);
+                                for j in 0..(4 >> shift) {
+                                    let lo = table[2 * j];
+                                    let hi = table[2 * j + 1];
+                                    table[j] = lo + (hi - lo) * t;
+                                }
+                            }
+                        }
+                        let mut value = zero;
+                        for (w, b) in powers.iter().zip(table[0].as_base_slice()) {
+                            value += *w * ext([b.value(), 0, 0, 0]);
+                        }
+                        expected.push((off + row * 4 + k, value));
+                    }
+                }
+            }
+        }
+        assert_eq!(got.len(), expected.len());
+        for ((i, v), (j, w)) in got.into_iter().zip(expected) {
+            assert_eq!((i, ext(v)), (j, w));
+        }
+    }
+    let run = |l, r, data: &[_]| fold::ledger::lifts(proof.linear(), l, r, data);
+    let l = job.rotation_sources();
+    let r = job.switching_sources();
+    assert!(run(l, r, &layers[..19]).is_none());
+    let excessive_left = (l.0, 73);
+    let excessive_right = (r.0, 101);
+    assert!(run(&excessive_left, r, layers).is_none());
+    assert!(run(l, &excessive_right, layers).is_none());
+    let short = std::array::from_fn::<_, 20, _>(|i| fold::chain::LayerProof {
+        alpha: layers[i].alpha,
+        polys: Vec::new(),
+        rho: layers[i].rho.iter().take(19).copied().collect(),
+        children: Vec::new(),
+        mu: layers[i].mu,
+    });
+    assert!(run(l, r, &short).is_none());
 }
 
 fn check_stage_masks(proof: &crate::v13::gate::GateProof<'_>) {

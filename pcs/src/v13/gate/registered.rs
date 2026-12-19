@@ -304,6 +304,17 @@ impl<'a> GateProof<'a> {
         )
     }
 
+    /// Representative lifts between the terminal source and stage rows.
+    pub fn lift_column(&self) -> Option<fold::SparseColumn> {
+        let job = self.installed.recorded();
+        fold::ledger::lifts(
+            self.lin,
+            job.rotation_sources(),
+            job.switching_sources(),
+            &job.prepared().comparisons().rotation.layers,
+        )
+    }
+
     /// Contribution of all public PBS rows to the first auxiliary block.
     pub fn pbs_coefficient(&self) -> Option<Cell> {
         fold::ledger::pbs(self.lin, &self.installed.ledger_angles())
