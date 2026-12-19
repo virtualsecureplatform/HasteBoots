@@ -14808,6 +14808,22 @@ observations and 22,592 + 8T output bytes. T is at most 3,123.
 of the checked branch program. The upper bound of 4,178 observations
 excludes the initial commitments and the later stage sampler.
 
+`Comparisons::record` holds the public replies in program order, including
+each rejected word. `fractionRegisteredRecord` relates a successful
+checked run to the extracted `ReplyTape` callbacks and the registered
+producer's exact replay bytes. It shows that replay consumes all the
+bytes and subtracts exactly the recorded command count from any
+sufficient allowance. The caller still supplies the three commitments.
+The four-root header, stage log and chunk framing are separate.
+
+The two branches use 702 oracle starts. T ranges from 1,388 to 3,123.
+The tape needs at most 47,576 bytes. The request payloads total
+65,426,745 + 8T bytes. The logical SHAKE256 input cost sums
+`1 + floor((42 + n) / 136)` over every payload of length n, including
+the domain and padding for each independent request. The proof
+bounds that sum by 482,181 blocks. This price excludes squeezing,
+memory operations, allocation and the arithmetic of the proof.
+
 The service check extracts the arithmetic and loops from
 `fold/fractions.rs`, `fold/chain.rs` and the transcript kernel.
 The Lean proof connects the callback steps and their index order.
@@ -14820,8 +14836,11 @@ Run the full-size witness test with
 It checks both branches on a saved trace, including top sums against
 the independently accumulated histogram, layer endpoints, claim
 updates, terminal openings and every weight against direct inversion.
-Its reported pair time excludes trace construction and weight checks. The smaller direct-sum test checks masked
-coefficients including zero and one challenges.
+It independently rebuilds each scalar request from the public frames,
+rehashes it in full and checks every reply and all tape counters. Its
+reported pair time excludes trace construction and these checks. The
+smaller direct-sum test checks masked coefficients including zero
+and one challenges.
 
 #### Native terminal mask and delta
 

@@ -73,6 +73,7 @@ pub struct Segment<'a> {
 struct Streams {
     reader: sha3::Shake256Reader,
     receipt: Shake256,
+    receipt_len: usize,
 }
 
 impl kernel::LiveXof<Streams> for Shake256 {
@@ -84,6 +85,7 @@ impl kernel::LiveXof<Streams> for Shake256 {
         Streams {
             reader: request.finalize_xof(),
             receipt,
+            receipt_len: tag.len(),
         }
     }
 
@@ -95,6 +97,7 @@ impl kernel::LiveXof<Streams> for Shake256 {
 
     fn absorb(&self, state: &mut Streams, bytes: &[u8; 8]) {
         state.receipt.update(bytes);
+        state.receipt_len += bytes.len();
     }
 
     fn digest(&self, state: Streams) -> [u8; 64] {
@@ -202,6 +205,19 @@ impl BranchDraws {
 pub fn draw_tables(
     slot: u64,
     salt: super::Salt,
+    pre: Vec<u8>,
+    tables: &[LiveTable<'_>],
+    fuel: usize,
+    attempts: usize,
+) -> Option<BranchDraws> {
+    let domain = Domain::Online(slot, salt).shake();
+    draw_tables_with(&domain, slot, salt, pre, tables, fuel, attempts)
+}
+
+fn draw_tables_with(
+    domain: &impl kernel::LiveXof<Streams>,
+    slot: u64,
+    salt: super::Salt,
     mut pre: Vec<u8>,
     tables: &[LiveTable<'_>],
     fuel: usize,
@@ -222,9 +238,8 @@ pub fn draw_tables(
         pre.try_reserve_exact(growth.checked_mul(tables.len())?)
             .ok()?;
     }
-    let domain = Domain::Online(slot, salt).shake();
     let (post, pairs, groups, trials) = kernel::live_tables(
-        &domain,
+        domain,
         pre,
         include_bytes!("scalar.bin"),
         fuel,
@@ -391,17 +406,17 @@ fn terminal_bank<S: fold::StageRead>(
     }
 }
 
-struct LayerCursor {
+struct LayerCursor<'a, D> {
     post: Vec<u8>,
     trials: usize,
-    domain: Shake256,
+    domain: &'a D,
     fuel: usize,
 }
 
-impl LayerCursor {
+impl<D: kernel::LiveXof<Streams>> LayerCursor<'_, D> {
     fn draw(&mut self, request: kernel::GkrRequest) -> Option<Cell> {
         let (post, x, total) = kernel::gkr_draw(
-            &self.domain,
+            self.domain,
             std::mem::take(&mut self.post),
             include_bytes!("scalar.bin"),
             request,
@@ -414,7 +429,7 @@ impl LayerCursor {
     }
 }
 
-impl fold::LayerDraw for LayerCursor {
+impl<D: kernel::LiveXof<Streams>> fold::LayerDraw for LayerCursor<'_, D> {
     fn alpha(&mut self) -> Option<Cell> {
         self.draw(kernel::GkrRequest::Alpha)
     }
@@ -453,14 +468,25 @@ impl BranchLayers {
         writer: &mut W,
         terminal: impl FnOnce(&mut W, Cell, &[Cell]) -> Option<(Vec<Cell>, T)>,
     ) -> Option<(RegisteredBranch, T)> {
+        let domain = Domain::Online(self.draws.slot, self.draws.salt).shake();
+        self.run_layers_with(&domain, layout, aux, writer, terminal)
+    }
+
+    fn run_layers_with<W: GkrWriter, T>(
+        self,
+        domain: &impl kernel::LiveXof<Streams>,
+        layout: GkrLayout,
+        aux: &Auxiliary,
+        writer: &mut W,
+        terminal: impl FnOnce(&mut W, Cell, &[Cell]) -> Option<(Vec<Cell>, T)>,
+    ) -> Option<(RegisteredBranch, T)> {
         let BranchDraws {
-            slot,
-            salt,
             fuel,
             post,
             groups,
             trials,
             pairs,
+            ..
         } = self.draws;
         let slots = self.top.sums.len();
         let (offset, rounds, region) = layout.regions(slots)?;
@@ -468,7 +494,7 @@ impl BranchLayers {
         let mut cursor = LayerCursor {
             post,
             trials,
-            domain: Domain::Online(slot, salt).shake(),
+            domain,
             fuel,
         };
         // Each draw adds at most 1360 bytes. Allow nine bytes per ordinal.
@@ -499,7 +525,7 @@ impl BranchLayers {
             .ok()?;
         cursor.post.extend_from_slice(&suffix);
         let (post, delta, trials) = kernel::live_delta(
-            &cursor.domain,
+            cursor.domain,
             cursor.post,
             include_bytes!("scalar.bin"),
             fuel,
@@ -756,7 +782,7 @@ impl Segment<'_> {
 }
 
 mod writer;
-pub use writer::{ComparisonRoots, Comparisons, LayerProof, NativeBranch};
+pub use writer::{ComparisonRecord, ComparisonRoots, Comparisons, LayerProof, NativeBranch};
 
 #[cfg(test)]
 mod tests {

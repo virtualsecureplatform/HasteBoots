@@ -30,6 +30,98 @@ static LOOKUP: kernel::LookupFrames = kernel::LookupFrames {
     },
 };
 
+/// Responses of the two checked comparison branches, in program order.
+/// These public oracle answers precede the separate stage answers in
+/// the registered replay record. They do not include the four roots.
+pub struct ComparisonRecord(kernel::ReplyTape);
+
+impl ComparisonRecord {
+    /// Every seed, checkpoint, consumed word and receipt, including rejects.
+    pub fn replies(&self) -> &[u8] {
+        &self.0.bytes
+    }
+
+    /// Number of start and output observations in the shared log.
+    pub fn commands(&self) -> usize {
+        self.0.commands
+    }
+
+    /// Number of oracle starts, including the two empty field requests.
+    pub fn starts(&self) -> usize {
+        self.0.starts
+    }
+
+    /// Sum of request lengths before the slot and salt domain.
+    pub fn absorbed(&self) -> usize {
+        self.0.absorbed
+    }
+
+    /// SHAKE256 input rate blocks including the domain and final padding.
+    pub fn rate_blocks(&self) -> usize {
+        self.0.blocks
+    }
+}
+
+// Only the serial transcript callbacks touch the tape. Parallel tree
+// workers have no reference to the oracle or its answers.
+struct Recording {
+    domain: sha3::Shake256,
+    log: std::cell::RefCell<kernel::ReplyTape>,
+}
+
+impl Recording {
+    fn new(slot: u64, salt: Salt) -> Option<Self> {
+        let mut bytes = Vec::new();
+        // 2 forks, 347 scalar receipts and at most 9 trials per scalar.
+        bytes.try_reserve_exact(2 * 192 + 347 * (64 + 9 * 8)).ok()?;
+        Some(Self {
+            domain: Domain::Online(slot, salt).shake(),
+            log: std::cell::RefCell::new(kernel::ReplyTape::new(bytes)),
+        })
+    }
+}
+
+impl kernel::ForkOracle for Recording {
+    fn read64(&self, input: &[u8]) -> Hash {
+        let bytes = self.domain.read64(input);
+        let mut log = self.log.borrow_mut();
+        log.request(input.len());
+        log.read(&bytes);
+        bytes
+    }
+
+    fn start(&self, input: &[u8]) {
+        self.domain.start(input);
+        self.log.borrow_mut().request(input.len());
+    }
+}
+
+impl kernel::LiveXof<super::Streams> for Recording {
+    fn open(&self, pending: &[u8], tag: &[u8; 34]) -> super::Streams {
+        self.log.borrow_mut().request(pending.len());
+        self.domain.open(pending, tag)
+    }
+
+    fn trial(&self, state: &mut super::Streams) -> [u8; 8] {
+        let word = self.domain.trial(state);
+        self.log.borrow_mut().read(&word);
+        word
+    }
+
+    fn absorb(&self, state: &mut super::Streams, bytes: &[u8; 8]) {
+        self.domain.absorb(state, bytes);
+    }
+
+    fn digest(&self, state: super::Streams) -> Hash {
+        let len = state.receipt_len;
+        let bytes = self.domain.digest(state);
+        let mut log = self.log.borrow_mut();
+        log.request(len);
+        log.read(&bytes);
+        bytes
+    }
+}
+
 /// Commitments available before the comparison challenges. The caller
 /// must derive all three from this job's private rows in the online domain.
 pub struct ComparisonRoots {
@@ -47,6 +139,8 @@ pub struct Comparisons {
     pub rotation: NativeBranch,
     /// Second branch, including the opening of the 25-source bank.
     pub switching: NativeBranch,
+    /// Shared record of the two branches.
+    pub record: ComparisonRecord,
 }
 
 impl Comparisons {
@@ -59,16 +153,17 @@ impl Comparisons {
         trace: &StageTrace<'_>,
         aux: &Auxiliary,
     ) -> Option<Self> {
-        let domain = Domain::Online(slot, salt).shake();
+        let domain = Recording::new(slot, salt)?;
         let prove = |layout: GkrLayout, mult: &Hash| {
             let pre = kernel::lookup_child(&domain, &roots.aux, mult, &LOOKUP);
-            layout.prove(slot, salt, pre, trace, aux, 9, 1)
+            layout.prove_with(&domain, slot, salt, pre, trace, aux, 9, 1)
         };
         let rotation = prove(GkrLayout::rotation(), &roots.rotation)?;
         let switching = prove(GkrLayout::switching(), &roots.switching)?;
         Some(Self {
             rotation,
             switching,
+            record: ComparisonRecord(domain.log.into_inner()),
         })
     }
 
@@ -180,6 +275,21 @@ impl GkrLayout {
         fuel: usize,
         attempts: usize,
     ) -> Option<NativeBranch> {
+        let domain = Domain::Online(slot, salt).shake();
+        self.prove_with(&domain, slot, salt, pre, trace, aux, fuel, attempts)
+    }
+
+    fn prove_with(
+        self,
+        domain: &impl kernel::LiveXof<super::Streams>,
+        slot: u64,
+        salt: Salt,
+        pre: Vec<u8>,
+        trace: &StageTrace<'_>,
+        aux: &Auxiliary,
+        fuel: usize,
+        attempts: usize,
+    ) -> Option<NativeBranch> {
         let rotation = self.layers == 20;
         let tables = (0..if rotation { 3 } else { 5 })
             .map(|g| kernel::comparison_table(rotation, g))
@@ -191,10 +301,13 @@ impl GkrLayout {
                 rows,
             })
             .collect();
-        let draws = super::draw_tables(slot, salt, pre, &views, fuel, attempts)?;
+        let draws = super::draw_tables_with(domain, slot, salt, pre, &views, fuel, attempts)?;
         let (mut writer, top) = build(self, aux, trace, &draws.groups)?;
         let layers = draws.begin_layers(self.slots, top)?;
-        let (registered, stage) = layers.finish(self, aux, trace, &mut writer)?;
+        let (registered, stage) =
+            layers.run_layers_with(domain, self, aux, &mut writer, |_, mu, rho| {
+                super::terminal_bank(trace, aux, mu, rho)
+            })?;
         Some(NativeBranch {
             registered,
             first: writer.first,

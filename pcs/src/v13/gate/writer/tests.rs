@@ -539,6 +539,112 @@ fn registered_lookup_forks_match_frames_and_work() {
     }
 }
 
+// Walk the public frames again, independently reconstructing both input
+// streams of each scalar. The recorder itself never performs this replay.
+#[derive(Default)]
+struct ReferenceRecord {
+    bytes: Vec<u8>,
+    starts: usize,
+    absorbed: usize,
+    blocks: usize,
+    trials: usize,
+    scalars: usize,
+}
+
+impl ReferenceRecord {
+    fn request(&mut self, message: &[u8], len: usize) -> Vec<u8> {
+        use sha3::digest::{ExtendableOutput, Update, XofReader};
+        let mut shake = Domain::Online(7, [3; 32]).shake();
+        shake.update(message);
+        self.starts += 1;
+        self.absorbed += message.len();
+        self.blocks += (message.len() + 43).div_ceil(136);
+        let mut out = vec![0; len];
+        shake.finalize_xof().read(&mut out);
+        self.bytes.extend(&out);
+        out
+    }
+
+    fn branch(&mut self, branch: &RegisteredBranch, aux: &Hash, mult: &Hash) {
+        let (pre, inputs) = lookup_reference(aux, mult);
+        for (input, width) in inputs.iter().zip([64, 64, 0, 64]) {
+            self.request(input, width);
+        }
+        let post = &branch.post;
+        assert!(post.starts_with(&pre));
+        let mut pos = pre.len();
+        let mut receipt = None;
+        let start = self.trials;
+        let word = |i| u64::from_le_bytes(post[i..i + 8].try_into().unwrap()) as usize;
+        while pos < post.len() {
+            let kind = post[pos];
+            let n = word(pos + 1);
+            let label = &post[pos + 9..pos + 9 + n];
+            let size = word(pos + 9 + n);
+            pos += 17 + n;
+            let msg = &post[pos..pos + size];
+            pos += size;
+            match kind {
+                1 => assert!(receipt.is_none()),
+                4 => {
+                    assert_eq!(size, 24);
+                    assert_eq!(word(pos - 8), 4);
+                    assert!(receipt.replace((pos, label)).is_none());
+                }
+                5 => {
+                    let (pending, name) = receipt.take().unwrap();
+                    assert_eq!(name, label);
+                    assert_eq!(size, 80);
+                    let used = u128::from_le_bytes(msg[..16].try_into().unwrap());
+                    assert!((32..=72).contains(&used) && used % 8 == 0);
+                    let words = self.request(&post[..pending], used as usize);
+                    let mut accepted = 0;
+                    for trial in words.chunks_exact(8) {
+                        assert!(accepted < 4);
+                        accepted += usize::from(
+                            u64::from_le_bytes(trial.try_into().unwrap()) < 0xffff_ffff_0000_0001,
+                        );
+                        self.trials += 1;
+                    }
+                    assert_eq!(accepted, 4);
+                    let mut key = b"HasteBoots consumed field bytes v1".to_vec();
+                    key.extend(words);
+                    assert_eq!(self.request(&key, 64), msg[16..]);
+                    self.scalars += 1;
+                }
+                _ => panic!("unexpected frame kind {kind}"),
+            }
+        }
+        assert!(receipt.is_none());
+        assert_eq!(self.trials - start, branch.trials);
+    }
+}
+
+fn check_record(branches: &Comparisons, roots: &ComparisonRoots) {
+    let mut expected = ReferenceRecord::default();
+    expected.branch(&branches.rotation.registered, &roots.aux, &roots.rotation);
+    assert_eq!(expected.scalars, 259);
+    expected.branch(&branches.switching.registered, &roots.aux, &roots.switching);
+    assert_eq!(expected.scalars, 347);
+    let record = &branches.record;
+    assert_eq!(record.replies(), expected.bytes);
+    assert_eq!(record.commands(), 1055 + expected.trials);
+    assert_eq!(record.starts(), 702);
+    assert_eq!(record.starts(), expected.starts);
+    assert_eq!(record.absorbed(), expected.absorbed);
+    assert_eq!(record.rate_blocks(), expected.blocks);
+    assert_eq!(record.replies().len(), 22592 + 8 * expected.trials);
+    assert!(record.replies().len() <= 47576);
+    eprintln!(
+        "{} trials, {} commands, {} answer bytes, {} input bytes, {} rate blocks",
+        expected.trials,
+        record.commands(),
+        expected.bytes.len(),
+        record.absorbed(),
+        record.rate_blocks()
+    );
+}
+
 #[test]
 #[ignore = "full native comparison trees and terminal banks"]
 fn native_writer_both_branches() {
@@ -572,6 +678,7 @@ fn native_writer_both_branches() {
     let start = std::time::Instant::now();
     let branches = Comparisons::prove(7, [3; 32], &roots, &trace, &aux).unwrap();
     eprintln!("registered pair in {:?}", start.elapsed());
+    check_record(&branches, &roots);
     let mut br = [[0; 4]; 1534];
     let mut ks = [[0; 4]; 255];
     branches.columns(&mut br, &mut ks).unwrap();

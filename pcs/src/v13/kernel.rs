@@ -1822,6 +1822,42 @@ pub fn gate_end_frame(sent: &[[u64; 4]; 4]) -> Vec<u8> {
     stage_frame(b"AuxZkBatch gate terminal v1", &gate_four(sent, Vec::new()))
 }
 
+/// Logical oracle responses of a bounded registered online comparison.
+/// Each request starts from the same 42-byte slot and salt domain. At
+/// most nine eight-byte words or one digest are read per request, so the
+/// output fits in the first SHAKE256 rate block.
+pub struct ReplyTape {
+    pub bytes: Vec<u8>,
+    pub commands: usize,
+    pub starts: usize,
+    pub absorbed: usize,
+    pub blocks: usize,
+}
+
+impl ReplyTape {
+    pub fn new(bytes: Vec<u8>) -> Self {
+        Self {
+            bytes,
+            commands: 0,
+            starts: 0,
+            absorbed: 0,
+            blocks: 0,
+        }
+    }
+
+    pub fn request(&mut self, len: usize) {
+        self.commands += 1;
+        self.starts += 1;
+        self.absorbed += len;
+        self.blocks += 1 + (42 + len) / 136;
+    }
+
+    pub fn read<const N: usize>(&mut self, bytes: &[u8; N]) {
+        self.commands += 1;
+        self.bytes.extend_from_slice(bytes);
+    }
+}
+
 /// Streaming operations in one fixed online oracle domain.
 pub trait LiveXof<S> {
     fn open(&self, pending: &[u8], receipt_tag: &[u8; 34]) -> S;
