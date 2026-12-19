@@ -84,6 +84,60 @@ impl kernel::WhirWeights for Arithmetic {
     }
 }
 
+impl kernel::WhirMatrix for Arithmetic {
+    #[inline]
+    fn equality(&self, r: &[Cell; 11], z: &[Cell; 11]) -> Cell {
+        fold::opening::gate_equality(r, z)
+    }
+
+    #[inline]
+    fn diagonal(
+        &self,
+        fold: Cell,
+        rho: Cell,
+        eq: Cell,
+        y: Cell,
+        sent: &[Cell; 4],
+        initial: Cell,
+        terminal: Cell,
+        constants: &[Cell; 3],
+    ) -> Cell {
+        fold::opening::gate_diagonal(fold, rho, eq, y, sent, initial, terminal, constants)
+    }
+
+    #[inline]
+    fn claims(
+        &self,
+        beta: Cell,
+        aux: Cell,
+        br: Cell,
+        ks: Cell,
+        y: Cell,
+        fold: Cell,
+        terminal: Cell,
+        cross: &[Cell; 12],
+    ) -> [Cell; 4] {
+        fold::opening::claims(beta, aux, br, ks, y, fold, terminal, cross)
+    }
+
+    #[inline]
+    fn sigma(&self, eta: Cell, values: &[Cell; 4], mask: Cell) -> Cell {
+        fold::opening::sigma(eta, values, mask)
+    }
+
+    #[inline]
+    fn weights(
+        &self,
+        beta: Cell,
+        aux: &mut [Cell; 32768],
+        br: &[Cell; 1534],
+        ks: &[Cell; 255],
+        gate: &[Cell; 32768],
+    ) {
+        fold::opening::public_weights(beta, aux, br, ks, gate)
+    }
+}
+
 impl kernel::ChallengeOracle for Shake256 {
     fn bytes<const N: usize>(&self, input: &[u8]) -> [u8; N] {
         let mut state = self.clone();

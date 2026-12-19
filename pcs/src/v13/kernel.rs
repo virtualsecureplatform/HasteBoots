@@ -4745,3 +4745,113 @@ pub fn whir_layout(roots: &[body::Hash; 4], b: &body::Body) -> bool {
         && whir_singleton(&roots[2], &b.groups[2])
         && whir_singleton(&roots[3], &b.groups[3])
 }
+
+/// Arithmetic shared with the prover. All control over supplied
+/// messages and the choice of representatives stays in this module.
+pub trait WhirMatrix {
+    fn equality(&self, r: &[body::Scalar; 11], z: &[body::Scalar; 11]) -> body::Scalar;
+    #[allow(clippy::too_many_arguments)]
+    fn diagonal(
+        &self,
+        fold: body::Scalar,
+        rho: body::Scalar,
+        eq: body::Scalar,
+        y: body::Scalar,
+        sent: &[body::Scalar; 4],
+        initial: body::Scalar,
+        terminal: body::Scalar,
+        constants: &[body::Scalar; 3],
+    ) -> body::Scalar;
+    #[allow(clippy::too_many_arguments)]
+    fn claims(
+        &self,
+        beta: body::Scalar,
+        aux: body::Scalar,
+        br: body::Scalar,
+        ks: body::Scalar,
+        y: body::Scalar,
+        fold: body::Scalar,
+        terminal: body::Scalar,
+        cross: &[body::Scalar; 12],
+    ) -> [body::Scalar; 4];
+    fn sigma(
+        &self,
+        eta: body::Scalar,
+        values: &[body::Scalar; 4],
+        mask: body::Scalar,
+    ) -> body::Scalar;
+    fn weights(
+        &self,
+        beta: body::Scalar,
+        aux: &mut [body::Scalar; 32768],
+        br: &[body::Scalar; 1534],
+        ks: &[body::Scalar; 255],
+        gate: &[body::Scalar; 32768],
+    );
+}
+
+fn whir_claims<M: WhirMatrix>(
+    math: &M,
+    x: &WhirBatch,
+    b: &body::Body,
+    constants: &[body::Scalar; 3],
+    br: body::Scalar,
+    ks: body::Scalar,
+) -> [body::Scalar; 4] {
+    let eq = math.equality(&x.r, &x.z);
+    let d = math.diagonal(
+        x.fold,
+        x.rho,
+        eq,
+        b.gates.y,
+        &b.gates.sent,
+        x.initial,
+        x.terminal,
+        constants,
+    );
+    let values = math.claims(
+        x.beta,
+        d,
+        br,
+        ks,
+        b.gates.y,
+        x.fold,
+        b.gates.sent[2],
+        &b.cross,
+    );
+    whir_represent_claims(&values, b.flags)
+}
+
+pub struct WhirReady {
+    pub post: Vec<u8>,
+    pub eta: body::Scalar,
+    pub sigma: body::Scalar,
+    pub trials: usize,
+}
+
+/// Finish the registered child transcript after checking whir_layout.
+#[allow(clippy::too_many_arguments)]
+pub fn whir_instance<S, D: LiveXof<S>, M: WhirMatrix>(
+    domain: &D,
+    math: &M,
+    descriptor: &[u8; 1158],
+    f: &ForkFinish,
+    x: WhirBatch,
+    b: &body::Body,
+    constants: &[body::Scalar; 3],
+    br: body::Scalar,
+    ks: body::Scalar,
+) -> Option<WhirReady> {
+    let values = whir_claims(math, &x, b, constants, br, ks);
+    let Some((post, eta, trials)) =
+        instance_eta(domain, x.post, descriptor, 9, f, &values, &b.root, &b.mask)
+    else {
+        return None;
+    };
+    Some(WhirReady {
+        post,
+        eta,
+        sigma: math.sigma(eta, &values, b.mask),
+        trials: x.trials + trials,
+    })
+}

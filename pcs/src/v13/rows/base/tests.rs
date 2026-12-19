@@ -621,6 +621,33 @@ fn prepared_from_one_job() {
             .unwrap()
     };
     let (mut aux_out, mut gate_out) = (big(), big());
+    // Independent reference values for the verifier's three public
+    // constants. Recover the first from the honest ledger equation.
+    let expected_constants = {
+        let row = proof.installed().rows()[0];
+        let first = proof
+            .auxiliary_column()
+            .unwrap()
+            .into_iter()
+            .fold(proof.proof().y, |acc, (i, w)| {
+                fold::gate_add(acc, fold::gate_scale(w, row[i]))
+            });
+        // fold_columns installs the independent auxiliary blind after
+        // folding the sparse terms, with coefficient one.
+        let first = fold::gate_add(first, row[32264..32268].try_into().unwrap());
+        let mut a = [0; 4];
+        let mut b = [0; 4];
+        for (gate, &w) in proof
+            .installed()
+            .gates()
+            .iter()
+            .zip(proof.terminal_weights())
+        {
+            a = crate::v13::veil::gate_product(w, gate.a.constant, a);
+            b = crate::v13::veil::gate_product(w, gate.b.constant, b);
+        }
+        [fold::gate_difference([0; 4], first), a, b]
+    };
     let draws = [proof.linear(), proof.root()];
     let opened = proof
         .open(crate::v13::gate::Matrix {
@@ -1316,6 +1343,33 @@ fn prepared_from_one_job() {
     );
     assert_eq!(checked_batch.initial, received.initial);
     assert_eq!(checked_batch.terminal, received.checked.claim);
+    let verify_initial = |x, constants| {
+        kernel::whir_instance(
+            &verifier_oracle,
+            &math,
+            descriptor,
+            &f,
+            x,
+            body,
+            &constants,
+            expected_mult[0],
+            expected_mult[1],
+        )
+        .unwrap()
+    };
+    let ready = verify_initial(checked_batch, expected_constants);
+    assert_eq!(ready.post, initial.0);
+    assert_eq!(ready.sigma, initial.2);
+    assert_eq!(ready.eta, verify_eta);
+    assert_eq!(ready.trials, initial.1);
+    for i in 0..3 {
+        let mut changed = expected_constants;
+        changed[i][1] ^= 1;
+        let x = verify_batch(expected_mult[0], expected_mult[1]).unwrap();
+        let other = verify_initial(x, changed);
+        assert_ne!(ready.eta, other.eta);
+        assert_ne!(ready.sigma, other.sigma);
+    }
     let mut wrong_mult = expected_mult;
     wrong_mult[1][2] ^= 1;
     assert!(verify_batch(wrong_mult[0], wrong_mult[1]).is_none());

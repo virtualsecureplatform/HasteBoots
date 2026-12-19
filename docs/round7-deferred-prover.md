@@ -16088,6 +16088,24 @@ columns, including both sets of blind positions in each lookup
 column. The full-size test compares every limb with the
 separately evaluated prover batch.
 
+#### Verifier reconstruction of the instance
+
+`instanceRead` ties the extracted arithmetic and the raw
+representation flags to the entire Lean instance, including
+the roots and the mask. `alignedInstance` then proves
+agreement with the end of `WhirForkVerifier.verify`, for
+both exhaustion and a successful draw. Success includes
+the reconstructed running claim, the exact 41,668-byte
+post-state, the prepared table and at most 243 scalar trials
+since linear batching.
+
+The child fork through eta has budget 331 oracle commands,
+816,659 input bytes, 3,864 output bytes and 826,927 padded
+bytes. The statement still requires the three public
+constants, the registered descriptor layout and the parent
+replay state. The source guard pins all five arithmetic
+forwards to extracted functions.
+
 #### Witness-derived comparison branches
 
 Use `gate::Comparisons::prove` for the registered pair. Supply the slot,
