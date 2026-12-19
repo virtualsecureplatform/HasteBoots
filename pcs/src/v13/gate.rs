@@ -177,6 +177,9 @@ pub fn draw_table(
 
 /// Completed lookup challenges for one branch, in registration order.
 pub struct BranchDraws {
+    slot: u64,
+    salt: super::Salt,
+    fuel: usize,
     /// Transcript after the last accepted reciprocal challenge.
     pub post: Vec<u8>,
     /// Per-table hash and shift, used by the subsequent layer prover.
@@ -222,11 +225,92 @@ pub fn draw_tables(
         tables,
     )?;
     Some(BranchDraws {
+        slot,
+        salt,
+        fuel,
         post,
         pairs,
         groups,
         trials,
     })
+}
+
+pub use kernel::LookupTop;
+
+/// Branch state immediately after absorbing the registered top frame.
+pub struct BranchLayers {
+    draws: BranchDraws,
+    sums: Vec<Cell>,
+}
+
+/// Completed lookup branch, including the retained inputs to the gate.
+pub struct RegisteredBranch {
+    /// Transcript through the delta receipt.
+    pub post: Vec<u8>,
+    /// Eight-byte trials including the table, layer and delta draws.
+    pub trials: usize,
+    /// Masked sums in the order committed by the top frame.
+    pub sums: Vec<Cell>,
+    groups: Vec<fold::LookupGroup>,
+    delta: Cell,
+}
+
+impl BranchDraws {
+    /// Slots count request repetitions, which may exceed the table count.
+    pub fn begin_layers(mut self, slots: usize, top: LookupTop) -> Option<BranchLayers> {
+        let bound = slots.checked_mul(231)?.checked_add(80)?;
+        self.post.try_reserve_exact(bound).ok()?;
+        self.post = kernel::lookup_top(self.post, slots, &top)?;
+        Some(BranchLayers {
+            draws: self,
+            sums: top.sums,
+        })
+    }
+}
+
+impl BranchLayers {
+    /// Input and challenge pairs for the layer prover.
+    pub fn inputs(&self) -> (&[u8], &[(Cell, Cell)]) {
+        (&self.draws.post, &self.draws.pairs)
+    }
+
+    /// Append the layer frames, receipts and branch suffix exactly once.
+    /// The caller supplies the layer transcript extension and its word count.
+    pub fn finish(self, rest: &[u8], layer_trials: usize) -> Option<RegisteredBranch> {
+        let BranchDraws {
+            slot,
+            salt,
+            fuel,
+            mut post,
+            groups,
+            trials,
+            ..
+        } = self.draws;
+        let trials = trials.checked_add(layer_trials)?;
+        trials.checked_add(fuel)?;
+        post.try_reserve_exact(rest.len().checked_add(1378)?).ok()?;
+        post.extend_from_slice(rest);
+        let domain = Domain::Online(slot, salt).shake();
+        let (post, delta, trials) =
+            kernel::live_delta(&domain, post, include_bytes!("scalar.bin"), fuel, trials)?;
+        Some(RegisteredBranch {
+            post,
+            trials,
+            sums: self.sums,
+            groups,
+            delta,
+        })
+    }
+}
+
+impl RegisteredBranch {
+    /// Use the delta and groups from this branch together.
+    pub fn batch(&self) -> LookupBatch<'_> {
+        LookupBatch {
+            groups: &self.groups,
+            delta: self.delta,
+        }
+    }
 }
 
 /// Registered group order and the challenge for one short column.
@@ -503,6 +587,101 @@ mod tests {
         };
         assert_eq!(value.words, expected);
         value.input
+    }
+
+    #[test]
+    fn branch_top_and_delta_match_registered_bytes() {
+        fn write_cell(out: &mut Vec<u8>, cell: &Cell) {
+            out.push(4);
+            for word in cell {
+                out.extend(word.to_le_bytes());
+            }
+        }
+        let tables = [LiveTable {
+            start: 0,
+            rows: &[vec![1]],
+        }];
+        let draw = || draw_tables(7, [3; 32], vec![9, 8], &tables, 16, 4).unwrap();
+        let top = |n: usize| LookupTop {
+            evals: (0..n)
+                .map(|i| std::array::from_fn(|j| [i as u64, j as u64, 2, 3]))
+                .collect(),
+            sums: (0..n).map(|i| [i as u64, u64::MAX, 7, 8]).collect(),
+            dens: vec![[9; 4]; n],
+            invs: vec![[11; 4]; n],
+        };
+        for slots in [0, 1, 2, 250, 251, 256] {
+            let first = draw();
+            let mut expected = first.post.clone();
+            let mut trials = first.trials;
+            let data = top(slots);
+            let mut len = vec![];
+            if slots < 251 {
+                len.push(slots as u8);
+            } else {
+                len.push(251);
+                len.extend((slots as u16).to_le_bytes());
+            }
+            let mut payload = len.clone();
+            for cells in &data.evals {
+                for c in cells {
+                    write_cell(&mut payload, c);
+                }
+            }
+            for v in [&data.sums, &data.dens, &data.invs] {
+                payload.extend(&len);
+                for c in v {
+                    write_cell(&mut payload, c);
+                }
+            }
+            let label = b"LogUp-GKR hvzk top evals v1";
+            expected.push(1);
+            expected.extend((label.len() as u64).to_le_bytes());
+            expected.extend(label);
+            expected.extend((payload.len() as u64).to_le_bytes());
+            expected.extend(payload);
+            let layers = first.begin_layers(slots, data).unwrap();
+            assert_eq!(layers.inputs().0, expected);
+            let rest = [19, 22, 29];
+            expected.extend(rest);
+            trials += 13;
+            let branch = layers.finish(&rest, 13).unwrap();
+            let post = check(
+                expected,
+                b"LogUp-GKR hvzk committed mult batch delta",
+                branch.batch().delta,
+                &mut trials,
+            );
+            assert_eq!(branch.post, post);
+            assert_eq!(branch.trials, trials);
+            assert_eq!(branch.sums, top(slots).sums);
+            assert_eq!(branch.batch().groups.len(), 1);
+        }
+        for field in 0..4 {
+            let mut data = top(2);
+            match field {
+                0 => {
+                    data.evals.pop();
+                }
+                1 => {
+                    data.sums.pop();
+                }
+                2 => {
+                    data.dens.pop();
+                }
+                _ => {
+                    data.invs.pop();
+                }
+            }
+            assert!(draw().begin_layers(2, data).is_none());
+        }
+        assert!(
+            draw()
+                .begin_layers(1, top(1))
+                .unwrap()
+                .finish(&[], usize::MAX)
+                .is_none()
+        );
     }
 
     #[test]

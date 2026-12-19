@@ -14603,10 +14603,42 @@ The extraction assumes successful allocation.
 any later sums and delta with enough space for the expanded terms, the
 returned groups equal the groups of a `TableBatch` for that registration.
 Each table's reciprocal reads form a sublist of the shared observation
-log. This supplies the batch input used by `liveStageExact`. Computing
-the later sums and delta from branch frames, connecting both branch
-transcripts to the parent, and verifying the native SHAKE adapter
-remain open.
+log. This supplies the batch input used by `liveStageExact`.
+
+#### Lookup top frame and branch delta
+
+Call `BranchDraws::begin_layers` with the registered slot count and a
+`LookupTop`. Slots count repetitions of requests. Each of the four
+vectors must have that many entries. The frame writes evaluations,
+masked sums, masked denominator products and masked inverses in this
+order. The evaluation entry contains four quartics. The other entries
+each contain one. Every vector has its own native length prefix.
+For n slots with a prefix of L bytes the frame occupies 44 + 4L + 231n
+bytes including the tag. L is at most nine.
+
+`BranchLayers::inputs` exposes the extended transcript and the ordered
+challenge pairs. Supply only the subsequent layer bytes, including their
+receipts and the branch suffix, to `BranchLayers::finish` along with the
+layer word trials. The branch retains its original salt, slot and fuel.
+The delta request adds 1,378 transcript bytes on success. It consumes
+U word trials, U + 3 oracle commands and 8U + 64 output bytes. The
+returned trial count includes the earlier table and layer trials.
+`RegisteredBranch::batch` pairs the retained groups with this delta.
+
+`lookupTopExact` proves the byte layout and recovers the sums by applying
+the registered reader to the emitted frame with any suffix.
+`lookupTopReject` covers all four length checks. `liveDeltaExact` covers
+the scalar and its failure path. `branchRegistrationExact` connects
+the two kernels to the branch verifier given a matching child start,
+ordered table run and layer run. It uses the stored sums and the
+sampled delta for the registration. The layer prover still supplies
+the top values, layer bytes and layer trial count. The correspondence
+does not yet construct those inputs or check that count.
+
+Connecting both branch transcripts to the parent and verifying the
+native SHAKE adapter also remain open.
+
+#### Lookup expansion and batch inversion
 
 `fold::lookup_terms` expands the groups in order, advancing the challenge
 power once per group even for an empty table. Row i uses position start + i.

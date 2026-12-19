@@ -2204,3 +2204,58 @@ pub fn live_tables<S, D: LiveXof<S>, G, T: ShiftTest<G>>(
     }
     Some((input, pairs, groups, spent))
 }
+
+impl StageWrite for [[u64; 4]; 4] {
+    fn write_stage(&self, out: Vec<u8>) -> Vec<u8> {
+        gate_four(self, out)
+    }
+}
+
+/// The four registered vectors, indexed by request repetition.
+pub struct LookupTop {
+    /// Four masked evaluations per slot.
+    pub evals: Vec<[[u64; 4]; 4]>,
+    /// Masked rational sums used by the registered gate equations.
+    pub sums: Vec<[u64; 4]>,
+    /// Masked denominator products.
+    pub dens: Vec<[u64; 4]>,
+    /// Masked inverses of the products.
+    pub invs: Vec<[u64; 4]>,
+}
+
+/// Append the complete top frame before the first layer request.
+pub fn lookup_top(mut input: Vec<u8>, slots: usize, top: &LookupTop) -> Option<Vec<u8>> {
+    if top.evals.len() != slots
+        || top.sums.len() != slots
+        || top.dens.len() != slots
+        || top.invs.len() != slots
+    {
+        return None;
+    }
+    let out = top.evals.write_stage(Vec::new());
+    let out = top.sums.write_stage(out);
+    let out = top.dens.write_stage(out);
+    let out = top.invs.write_stage(out);
+    input.extend_from_slice(&stage_frame(b"LogUp-GKR hvzk top evals v1", &out));
+    Some(input)
+}
+
+/// The input includes all layer frames, their receipts and the branch suffix.
+pub fn live_delta<S, D: LiveXof<S>>(
+    domain: &D,
+    input: Vec<u8>,
+    descriptor: &[u8; 1158],
+    fuel: usize,
+    trials: usize,
+) -> Option<(Vec<u8>, [u64; 4], usize)> {
+    let Some((post, delta, used)) = live_scalar(
+        domain,
+        input,
+        descriptor,
+        b"LogUp-GKR hvzk committed mult batch delta",
+        fuel,
+    ) else {
+        return None;
+    };
+    Some((post, delta, trials + used))
+}
