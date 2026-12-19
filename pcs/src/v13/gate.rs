@@ -22,6 +22,25 @@ static FORK: kernel::ForkFrames = kernel::ForkFrames {
     receipt: *include_bytes!("receipt.bin"),
 };
 
+pub(super) struct Arithmetic;
+
+impl kernel::WhirField for Arithmetic {
+    #[inline]
+    fn add(&self, a: Cell, b: Cell) -> Cell {
+        fold::gate_add(a, b)
+    }
+
+    #[inline]
+    fn sub(&self, a: Cell, b: Cell) -> Cell {
+        fold::gate_difference(a, b)
+    }
+
+    #[inline]
+    fn mac(&self, a: Cell, b: Cell, c: Cell) -> Cell {
+        super::veil::gate_product(a, b, c)
+    }
+}
+
 impl kernel::ChallengeOracle for Shake256 {
     fn bytes<const N: usize>(&self, input: &[u8]) -> [u8; N] {
         let mut state = self.clone();

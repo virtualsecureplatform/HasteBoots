@@ -670,7 +670,26 @@ fn prepared_from_one_job() {
     let mut weights: Vec<_> = batch.weights().iter().map(ext).collect();
     let coeff_ptr = mixed.polynomial().as_ptr();
     let weight_ptr = batch.weights().as_ptr();
+    let mut verifier_oracle = Shake256::default();
+    verifier_oracle.update(&domain);
+    let math = crate::v13::gate::Arithmetic;
+    let descriptor = include_bytes!("../../scalar.bin");
+    let initial = (child.clone(), trials, mixed.sigma());
     let folded = mixed.first_fold().unwrap();
+    let read = kernel::whir_checks(
+        &verifier_oracle,
+        &math,
+        descriptor,
+        0,
+        folded.checks(),
+        initial.0,
+        initial.2,
+    )
+    .unwrap();
+    assert_eq!(read.post, folded.transcript());
+    assert_eq!(&read.alphas, folded.points());
+    assert_eq!(read.claim, folded.claim());
+    assert_eq!(read.trials + initial.1, folded.trials());
     for (j, (poly, &point)) in folded.checks().iter().zip(folded.points()).enumerate() {
         // Compute all three coefficients independently of the running claim.
         let mut expected = [ext(&[0; 4]); 3];
@@ -713,8 +732,6 @@ fn prepared_from_one_job() {
         .zip(&weights)
         .fold(ext(&[0; 4]), |acc, (&a, &b)| acc + a * b);
     assert_eq!(ext(&folded.claim()), value);
-    let mut verifier_oracle = Shake256::default();
-    verifier_oracle.update(&domain);
     let before = (child.clone(), trials);
     let checks = *folded.checks();
     let root = folded.commit();
@@ -886,6 +903,25 @@ fn prepared_from_one_job() {
             12,
         ),
     ] {
+        let claim = coeff
+            .iter()
+            .zip(&weights)
+            .fold(ext(&[0; 4]), |s, (&a, &b)| s + a * b);
+        let value = {
+            use algebra::AbstractExtensionField;
+            std::array::from_fn(|j| claim.as_base_slice()[j].value())
+        };
+        let read = kernel::whir_checks(
+            &verifier_oracle,
+            &math,
+            descriptor,
+            round,
+            &stage.checks,
+            child.clone(),
+            value,
+        )
+        .unwrap();
+        let before_checks = trials;
         for (j, (poly, alpha)) in stage.checks.iter().zip(alphas).enumerate() {
             let mut expected = [ext(&[0; 4]); 3];
             for (c, w) in coeff.chunks_exact(2).zip(weights.chunks_exact(2)) {
@@ -915,6 +951,16 @@ fn prepared_from_one_job() {
             }
         }
         let before = (child.clone(), trials);
+        assert_eq!(read.post, child);
+        assert_eq!(read.alphas, alphas);
+        assert_eq!(read.trials + before_checks, trials);
+        assert_eq!(
+            ext(&read.claim),
+            coeff
+                .iter()
+                .zip(&weights)
+                .fold(ext(&[0; 4]), |s, (&a, &b)| s + a * b)
+        );
         let dest = round + 1;
         if round == 1 {
             check_extension(&second.tree, &domain, 2, &coeff);
@@ -1027,6 +1073,7 @@ fn prepared_from_one_job() {
     let first_indices = expected;
     let (second_indices, third_indices) = (second.ordered, third.ordered);
     let (second_root, third_root) = (second.tree.root(), third.tree.root());
+    let final_claim = rounds.claim();
     let finished = rounds.finish().unwrap();
     let (poly, alpha) = finished.terminal();
     let mut expected = [ext(&[0; 4]); 3];
@@ -1041,6 +1088,20 @@ fn prepared_from_one_job() {
         expected[0] + expected.iter().copied().fold(ext(&[0; 4]), |x, y| x + y),
         sigma
     );
+    let read = kernel::whir_checks(
+        &verifier_oracle,
+        &math,
+        descriptor,
+        3,
+        &[*poly],
+        child.clone(),
+        final_claim,
+    )
+    .unwrap();
+    assert_eq!(read.alphas, [alpha]);
+    assert_eq!(read.claim, finished.claim());
+    assert_eq!(read.trials + trials, finished.trials());
+    assert_eq!(read.post, finished.transcript()[..read.post.len()]);
     let label = b"WHIR sumcheck poly v1";
     child.push(1);
     child.extend((label.len() as u64).to_le_bytes());
@@ -2583,4 +2644,44 @@ fn verifier_checks_one_nonce_before_drawing() {
             assert_eq!(stream.1.into_inner(), [32, 64]);
         }
     }
+}
+
+#[test]
+fn quadratic_wire_and_retry_paths() {
+    let math = crate::v13::gate::Arithmetic;
+    let descriptor = include_bytes!("../../scalar.bin");
+    struct Count(std::cell::Cell<usize>);
+    impl kernel::LiveXof<()> for Count {
+        fn open(&self, _: &[u8], _: &[u8; 34]) {}
+        fn trial(&self, _: &mut ()) -> [u8; 8] {
+            self.0.set(self.0.get() + 1);
+            [255; 8]
+        }
+        fn absorb(&self, _: &mut (), _: &[u8; 8]) {}
+        fn digest(&self, _: ()) -> Hash {
+            panic!("no digest after retry exhaustion");
+        }
+    }
+    let count = Count(std::cell::Cell::new(0));
+    let empty = [[[0; 4]; 3]; 1];
+    for j in 0..4 {
+        let mut wrong = [0; 4];
+        wrong[j] = 1;
+        assert!(kernel::whir_checks(&count, &math, descriptor, 0, &empty, vec![], wrong).is_none());
+    }
+    assert_eq!(count.0.get(), 0);
+    assert!(kernel::whir_checks(&count, &math, descriptor, 0, &empty, vec![], [0; 4]).is_none());
+    assert_eq!(count.0.get(), 9);
+    let oracle = Domain::Online(7, [3; 32]).shake();
+    let run = |poly: [[[u64; 4]; 3]; 1]| {
+        kernel::whir_checks(&oracle, &math, descriptor, 0, &poly, vec![], [0; 4]).unwrap()
+    };
+    let first = run(empty);
+    let mut other = empty;
+    other[0][2][3] = 0xffff_ffff_0000_0001;
+    let second = run(other);
+    assert_eq!(first.claim, [0; 4]);
+    assert_eq!(second.claim, [0; 4]);
+    assert_ne!(first.post, second.post);
+    assert_ne!(first.alphas, second.alphas);
 }

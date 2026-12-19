@@ -3537,3 +3537,79 @@ pub fn whir_exchange<
         trials: used + extra,
     })
 }
+
+/// The registered verifier instantiates these three operations with the
+/// same four-lane arithmetic used by the prover. Each result is canonical.
+pub trait WhirField {
+    fn add(&self, a: body::Scalar, b: body::Scalar) -> body::Scalar;
+    fn sub(&self, a: body::Scalar, b: body::Scalar) -> body::Scalar;
+    fn mac(&self, a: body::Scalar, b: body::Scalar, c: body::Scalar) -> body::Scalar;
+}
+
+fn whir_same(x: body::Scalar, y: body::Scalar) -> bool {
+    x[0] == y[0] && x[1] == y[1] && x[2] == y[2] && x[3] == y[3]
+}
+
+fn whir_endpoints<M: WhirField>(math: &M, poly: &body::Polynomial, claim: body::Scalar) -> bool {
+    let sum = math.add(math.add(math.add(poly[0], poly[0]), poly[1]), poly[2]);
+    whir_same(sum, claim)
+}
+
+fn whir_horner<M: WhirField>(
+    math: &M,
+    poly: &body::Polynomial,
+    alpha: body::Scalar,
+) -> body::Scalar {
+    math.mac(alpha, math.mac(alpha, poly[2], poly[1]), poly[0])
+}
+
+/// Last claim and transcript after one stage of 1–3 quadratic messages.
+pub struct WhirChecks<const K: usize> {
+    pub post: Vec<u8>,
+    pub claim: body::Scalar,
+    pub alphas: [body::Scalar; K],
+    pub trials: usize,
+}
+
+/// Check the endpoint sum before drawing each challenge. Absorb the
+/// submitted limbs unchanged, including noncanonical representatives.
+pub fn whir_checks<S, D: LiveXof<S>, M: WhirField, const K: usize>(
+    domain: &D,
+    math: &M,
+    descriptor: &[u8; 1158],
+    round: u8,
+    checks: &[body::Polynomial; K],
+    mut post: Vec<u8>,
+    mut claim: body::Scalar,
+) -> Option<WhirChecks<K>> {
+    if K > 3 {
+        return None;
+    }
+    let mut alphas = [[0; 4]; K];
+    let mut trials = 0;
+    let mut i = 0;
+    loop {
+        if i >= K {
+            return Some(WhirChecks {
+                post,
+                claim,
+                alphas,
+                trials,
+            });
+        }
+        let p = &checks[i];
+        if !whir_endpoints(math, p, claim) {
+            return None;
+        }
+        let Some((next, alpha, used)) =
+            quadratic_alpha(domain, post, descriptor, 9, round, i as u8, p)
+        else {
+            return None;
+        };
+        post = next;
+        trials += used;
+        alphas[i] = alpha;
+        claim = whir_horner(math, p, alpha);
+        i += 1;
+    }
+}

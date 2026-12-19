@@ -15812,6 +15812,22 @@ The release test independently replays the three exchanges and
 last draw and checks all resulting positions and transcripts.
 A scripted oracle tests both branches at the largest wire nonce.
 
+#### Submitted sumcheck polynomials
+
+`alignedChecks` relates `whir_checks` to
+`WhirProofLoop.execute` at the registered retry limit. Every
+submitted quadratic is tested at 0 and 1 before sampling its
+challenge. The Rust field operations reduce coefficients for
+arithmetic. They preserve all four original limbs for framing.
+Even two encodings of the same value can lead to different
+oracle inputs.
+
+For up to three checks in any of the four rounds the proof
+covers rejection, bounded retries and success. On success it
+identifies all challenge words, the next claim and the full
+transcript, with 1479 bytes added per polynomial. `checksCap`
+bounds calls, input, output and padded traffic on either branch.
+
 #### Witness-derived comparison branches
 
 Use `gate::Comparisons::prove` for the registered pair. Supply the slot,

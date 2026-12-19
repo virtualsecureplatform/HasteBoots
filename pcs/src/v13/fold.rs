@@ -478,7 +478,7 @@ pub fn gate_claim(
     Some(super::veil::gate_product(lin, acc, pad))
 }
 
-fn gate_difference(x: Cell, y: Cell) -> Cell {
+pub(super) fn gate_difference(x: Cell, y: Cell) -> Cell {
     canonical_cell([
         lane_mac(x[0], y[0], 0xffff_ffff_0000_0000),
         lane_mac(x[1], y[1], 0xffff_ffff_0000_0000),
@@ -629,7 +629,7 @@ fn gate_scale(x: Cell, factor: u64) -> Cell {
     ])
 }
 
-fn gate_add(x: Cell, y: Cell) -> Cell {
+pub(super) fn gate_add(x: Cell, y: Cell) -> Cell {
     canonical_cell([
         lane_mac(x[0], y[0], 1),
         lane_mac(x[1], y[1], 1),
