@@ -14616,13 +14616,14 @@ each contain one. Every vector has its own native length prefix.
 For n slots with a prefix of L bytes the frame occupies 44 + 4L + 231n
 bytes including the tag. L is at most nine.
 
-`BranchLayers::inputs` exposes the extended transcript and the ordered
-challenge pairs. Supply only the subsequent layer bytes, including their
-receipts and the branch suffix, to `BranchLayers::finish` along with the
-layer word trials. The branch retains its original salt, slot and fuel.
-The delta request adds 1,378 transcript bytes on success. It consumes
-U word trials, U + 3 oracle commands and 8U + 64 output bytes. The
-returned trial count includes the earlier table and layer trials.
+`BranchLayers::inputs` exposes the extended transcript and ordered
+challenge pairs. The table draws and running trial count are private.
+`BranchLayers::finish` accepts the registered layout and a `GkrWriter`.
+It runs the layer schedule below, appends the writer's terminal bytes
+and draws delta using the original salt, slot and fuel. The delta
+request adds 1,378 transcript bytes on success. It consumes U word
+trials, U + 3 oracle commands and 8U + 64 output bytes. The returned
+trial count includes the earlier table and layer trials.
 `RegisteredBranch::batch` pairs the retained groups with this delta.
 
 `lookupTopExact` proves the byte layout and recovers the sums by applying
@@ -14631,12 +14632,43 @@ the registered reader to the emitted frame with any suffix.
 the scalar and its failure path. `branchRegistrationExact` connects
 the two kernels to the branch verifier given a matching child start,
 ordered table run and layer run. It uses the stored sums and the
-sampled delta for the registration. The layer prover still supplies
-the top values, layer bytes and layer trial count. The correspondence
-does not yet construct those inputs or check that count.
+sampled delta for the registration.
 
-Connecting both branch transcripts to the parent and verifying the
-native SHAKE adapter also remain open.
+#### Registered lookup layers
+
+The layout supplies the multiplicity offset, width and layer count n.
+The mask frame records offset + width + 4. With R = n(n+1)/2 rounds
+and S slots, the end of the occupied region is the mask offset plus
+12R + 4n + 28S. Reject layouts past word 32,264, the start of the
+reserved tail. The caller must still match these inputs to the setup.
+
+Draw the initial fold challenge, write the mask frame and draw the
+masking challenge even when n is zero. At depth d from 1 through n,
+draw alpha and process d cubics. Each cubic frame has the depth and
+zero-based round before its coefficients. Starting with the second
+round, check that p(0) + p(1) equals the previous evaluation before
+drawing rho. The writer receives rho after the frame is absorbed.
+Write one row of four child evaluations per slot and then draw the
+layer fold challenge. The writer supplies the terminal bytes only
+after all layers finish. Discard the writer on failure.
+
+A successful schedule uses D = 2 + 2n + R scalar draws before delta.
+The driver reserves 1,360D + 62 + 193R + n(64 + 132S) bytes for this
+part, allowing nine bytes per ordinal. It counts the actual eight-byte
+trials from every draw, including rejected words. For U such trials,
+the schedule issues U + 3D oracle commands and reads 8U + 64D bytes.
+
+`gkrMasksExact`, `gkrPolyExact` and `gkrChildrenExact` match extracted
+encoders to the registered frames. `gkrExecutionPath` decomposes a
+successful Lean execution into its ordered frames and scalar draws.
+Under the stream specification and size bounds, `gkrWorkExact`
+realizes these draws with the extracted scalar kernel and proves the
+two accounting equalities above. This is a successful replay result.
+The outer Rust driver is pinned by a source check. A full refinement
+still needs the concrete writer, including the masked top and terminal
+bytes, and a proof of the driver and its failure paths. Connecting
+both child transcripts to the parent and verifying the native SHAKE
+adapter also remain open.
 
 #### Lookup expansion and batch inversion
 

@@ -181,13 +181,20 @@ pub struct BranchDraws {
     salt: super::Salt,
     fuel: usize,
     /// Transcript after the last accepted reciprocal challenge.
-    pub post: Vec<u8>,
+    post: Vec<u8>,
     /// Per-table hash and shift, used by the subsequent layer prover.
-    pub pairs: Vec<(Cell, Cell)>,
+    pairs: Vec<(Cell, Cell)>,
     /// Compressed tables retained until the branch delta is available.
-    pub groups: Vec<fold::LookupGroup>,
+    groups: Vec<fold::LookupGroup>,
     /// Eight-byte trials across all tables, including rejections.
-    pub trials: usize,
+    trials: usize,
+}
+
+impl BranchDraws {
+    /// Return the ordered table challenges used to construct the top.
+    pub fn pairs(&self) -> &[(Cell, Cell)] {
+        &self.pairs
+    }
 }
 
 /// Draw every registered table from the same child transcript and domain.
@@ -268,31 +275,142 @@ impl BranchDraws {
     }
 }
 
+/// Registered branch layout. The number of request slots comes from the top.
+#[derive(Clone, Copy)]
+pub struct GkrLayout {
+    /// First word of the multiplicity vector in auxiliary memory.
+    pub offset: usize,
+    /// Total number of multiplicity words before the four blind words.
+    pub width: usize,
+    /// Registered number of GKR layers.
+    pub layers: usize,
+}
+
+/// Online prover for a single lookup chain. Discard the writer on failure.
+/// Depth starts at one. Each polynomial is committed before its rho is drawn.
+pub trait GkrWriter {
+    /// Initialize the chain from the first fold and masking challenges.
+    fn start(&mut self, first: Cell, zk: Cell) -> Option<()>;
+    /// Start the next layer using its batching challenge.
+    fn begin(&mut self, depth: usize, alpha: Cell) -> Option<()>;
+    /// Return four cubic coefficients. The first round has no prior claim.
+    fn polynomial(&mut self, round: usize, claim: Option<Cell>) -> Option<[Cell; 4]>;
+    /// Bind this round’s variable to the sampled sumcheck challenge.
+    fn bind(&mut self, rho: Cell) -> Option<()>;
+    /// Return four child evaluations per slot in registration order.
+    fn children(&mut self) -> Option<Vec<[Cell; 4]>>;
+    /// Fold the layer after committing the children.
+    fn fold(&mut self, mu: Cell) -> Option<()>;
+    /// Only the terminal frame follows the final fold.
+    fn terminal(&mut self) -> Option<Vec<u8>>;
+}
+
+struct LayerCursor {
+    post: Vec<u8>,
+    trials: usize,
+    domain: Shake256,
+    fuel: usize,
+}
+
+impl LayerCursor {
+    fn draw(&mut self, label: &[u8]) -> Option<Cell> {
+        let (post, x, used) = kernel::live_scalar(
+            &self.domain,
+            std::mem::take(&mut self.post),
+            include_bytes!("scalar.bin"),
+            label,
+            self.fuel,
+        )?;
+        self.post = post;
+        self.trials = self.trials.checked_add(used)?;
+        Some(x)
+    }
+}
+
 impl BranchLayers {
     /// Input and challenge pairs for the layer prover.
     pub fn inputs(&self) -> (&[u8], &[(Cell, Cell)]) {
         (&self.draws.post, &self.draws.pairs)
     }
 
-    /// Append the layer frames, receipts and branch suffix exactly once.
-    /// The caller supplies the layer transcript extension and its word count.
-    pub fn finish(self, rest: &[u8], layer_trials: usize) -> Option<RegisteredBranch> {
+    /// Execute the registered GKR schedule and then draw delta.
+    pub fn finish(
+        self,
+        layout: GkrLayout,
+        writer: &mut impl GkrWriter,
+    ) -> Option<RegisteredBranch> {
         let BranchDraws {
             slot,
             salt,
             fuel,
-            mut post,
+            post,
             groups,
             trials,
             ..
         } = self.draws;
-        let trials = trials.checked_add(layer_trials)?;
-        trials.checked_add(fuel)?;
-        post.try_reserve_exact(rest.len().checked_add(1378)?).ok()?;
-        post.extend_from_slice(rest);
-        let domain = Domain::Online(slot, salt).shake();
-        let (post, delta, trials) =
-            kernel::live_delta(&domain, post, include_bytes!("scalar.bin"), fuel, trials)?;
+        let slots = self.sums.len();
+        let offset = layout.offset.checked_add(layout.width)?.checked_add(4)?;
+        let n = layout.layers;
+        let rounds = n.checked_mul(n.checked_add(1)?)? / 2;
+        let masks = rounds.checked_mul(12)?.checked_add(n.checked_mul(4)?)?;
+        if offset
+            .checked_add(masks)?
+            .checked_add(slots.checked_mul(28)?)?
+            > 32264
+        {
+            return None;
+        }
+        let mut cursor = LayerCursor {
+            post,
+            trials,
+            domain: Domain::Online(slot, salt).shake(),
+            fuel,
+        };
+        // Each draw adds at most 1360 bytes. Allow nine bytes per ordinal.
+        let draws = 2 + 2 * n + rounds;
+        let growth = draws * 1360 + 62 + rounds * 193 + n * (64 + 132 * slots);
+        cursor.post.try_reserve_exact(growth).ok()?;
+        let first = cursor.draw(b"LogUp-GKR layer fold mu")?;
+        cursor.post.extend(kernel::gkr_masks(offset));
+        let zk = cursor.draw(b"LogUp-GKR HyperPlonk ZK mask rho")?;
+        writer.start(first, zk)?;
+        for depth in 1..=n {
+            writer.begin(depth, cursor.draw(b"LogUp-GKR layer batch alpha")?)?;
+            let mut claim = None;
+            for round in 0..depth {
+                let p = writer.polynomial(round, claim)?;
+                if let Some(c) = claim {
+                    let sum = super::veil::horner([1, 0, 0, 0], p[0], p[1], p[2], p[3], p[0]);
+                    if sum != c {
+                        return None;
+                    }
+                }
+                cursor.post.extend(kernel::gkr_poly(depth, round, &p));
+                let rho = cursor.draw(b"LogUp-GKR sumcheck rho")?;
+                claim = Some(fold::gate_next(&p, rho));
+                writer.bind(rho)?;
+            }
+            let children = writer.children()?;
+            if children.len() != slots {
+                return None;
+            }
+            cursor.post.extend(kernel::gkr_children(depth, &children));
+            writer.fold(cursor.draw(b"LogUp-GKR layer fold mu")?)?;
+        }
+        let suffix = writer.terminal()?;
+        cursor.trials.checked_add(fuel)?;
+        cursor
+            .post
+            .try_reserve_exact(suffix.len().checked_add(1378)?)
+            .ok()?;
+        cursor.post.extend_from_slice(&suffix);
+        let (post, delta, trials) = kernel::live_delta(
+            &cursor.domain,
+            cursor.post,
+            include_bytes!("scalar.bin"),
+            fuel,
+            cursor.trials,
+        )?;
         Some(RegisteredBranch {
             post,
             trials,
@@ -589,6 +707,116 @@ mod tests {
         value.input
     }
 
+    struct ReplayLayers {
+        expected: Vec<u8>,
+        trials: usize,
+        offset: usize,
+        slots: usize,
+        depth: usize,
+        claim: Option<Cell>,
+        poly: [Cell; 4],
+        bad_sum: bool,
+    }
+
+    impl ReplayLayers {
+        fn new(expected: Vec<u8>, trials: usize, slots: usize) -> Self {
+            Self {
+                expected,
+                trials,
+                slots,
+                offset: 251,
+                depth: 0,
+                claim: None,
+                poly: [[0; 4]; 4],
+                bad_sum: false,
+            }
+        }
+        fn draw(&mut self, label: &[u8], value: Cell) {
+            self.expected = check(
+                std::mem::take(&mut self.expected),
+                label,
+                value,
+                &mut self.trials,
+            );
+        }
+        fn emit(&mut self, label: &[u8], indices: &[usize], cells: &[[Cell; 4]]) {
+            let mut payload = Vec::new();
+            for &i in indices {
+                if i < 251 {
+                    payload.push(i as u8);
+                } else {
+                    payload.push(251);
+                    payload.extend((i as u16).to_le_bytes());
+                }
+            }
+            for row in cells {
+                for cell in row {
+                    payload.push(4);
+                    for word in cell {
+                        payload.extend(word.to_le_bytes());
+                    }
+                }
+            }
+            self.expected.push(1);
+            self.expected.extend((label.len() as u64).to_le_bytes());
+            self.expected.extend(label);
+            self.expected.extend((payload.len() as u64).to_le_bytes());
+            self.expected.extend(payload);
+        }
+    }
+
+    impl GkrWriter for ReplayLayers {
+        fn start(&mut self, first: Cell, zk: Cell) -> Option<()> {
+            self.draw(b"LogUp-GKR layer fold mu", first);
+            self.emit(b"LogUp-GKR hvzk layer masks offset v1", &[self.offset], &[]);
+            self.draw(b"LogUp-GKR HyperPlonk ZK mask rho", zk);
+            Some(())
+        }
+        fn begin(&mut self, depth: usize, alpha: Cell) -> Option<()> {
+            self.depth += 1;
+            assert_eq!(self.depth, depth);
+            self.claim = None;
+            self.draw(b"LogUp-GKR layer batch alpha", alpha);
+            Some(())
+        }
+        fn polynomial(&mut self, round: usize, claim: Option<Cell>) -> Option<[Cell; 4]> {
+            assert_eq!(claim, self.claim);
+            self.poly = match claim {
+                None => [[1; 4], [2; 4], [3; 4], [4; 4]],
+                Some(c) => [[0; 4], c, [0; 4], [self.bad_sum as u64; 4]],
+            };
+            self.emit(
+                b"LogUp-GKR sumcheck poly v1",
+                &[self.depth, round],
+                &[self.poly],
+            );
+            Some(self.poly)
+        }
+        fn bind(&mut self, rho: Cell) -> Option<()> {
+            self.draw(b"LogUp-GKR sumcheck rho", rho);
+            self.claim = Some(fold::gate_next(&self.poly, rho));
+            Some(())
+        }
+        fn children(&mut self) -> Option<Vec<[Cell; 4]>> {
+            let rows = vec![self.poly; self.slots];
+            self.emit(
+                b"LogUp-GKR hvzk child evals v1",
+                &[self.depth, self.slots],
+                &rows,
+            );
+            Some(rows)
+        }
+        fn fold(&mut self, mu: Cell) -> Option<()> {
+            self.draw(b"LogUp-GKR layer fold mu", mu);
+            Some(())
+        }
+        fn terminal(&mut self) -> Option<Vec<u8>> {
+            let suffix = vec![19, 22, 29];
+            self.expected.extend(&suffix);
+            Some(suffix)
+        }
+    }
+
     #[test]
     fn branch_top_and_delta_match_registered_bytes() {
         fn write_cell(out: &mut Vec<u8>, cell: &Cell) {
@@ -642,10 +870,22 @@ mod tests {
             expected.extend(payload);
             let layers = first.begin_layers(slots, data).unwrap();
             assert_eq!(layers.inputs().0, expected);
-            let rest = [19, 22, 29];
-            expected.extend(rest);
-            trials += 13;
-            let branch = layers.finish(&rest, 13).unwrap();
+            let mut writer = ReplayLayers::new(expected, trials, slots);
+            let layout = GkrLayout {
+                offset: 12,
+                width: 235,
+                layers: if slots == 0 {
+                    0
+                } else if slots == 2 {
+                    3
+                } else {
+                    1
+                },
+            };
+            let branch = layers.finish(layout, &mut writer).unwrap();
+            assert_eq!(writer.depth, layout.layers);
+            let expected = writer.expected;
+            trials = writer.trials;
             let post = check(
                 expected,
                 b"LogUp-GKR hvzk committed mult batch delta",
@@ -675,11 +915,47 @@ mod tests {
             }
             assert!(draw().begin_layers(2, data).is_none());
         }
+        let layout = GkrLayout {
+            offset: 12,
+            width: 235,
+            layers: 2,
+        };
+        for bad_sum in [false, true] {
+            let layers = draw().begin_layers(1, top(1)).unwrap();
+            let mut writer = ReplayLayers::new(layers.inputs().0.to_vec(), 0, bad_sum as usize);
+            writer.bad_sum = bad_sum;
+            assert!(layers.finish(layout, &mut writer).is_none());
+            assert_eq!(writer.depth, if bad_sum { 2 } else { 1 });
+        }
+        for bad in [
+            GkrLayout {
+                layers: usize::MAX,
+                ..layout
+            },
+            GkrLayout {
+                offset: usize::MAX,
+                ..layout
+            },
+            GkrLayout {
+                width: 32264,
+                ..layout
+            },
+        ] {
+            assert!(
+                draw()
+                    .begin_layers(1, top(1))
+                    .unwrap()
+                    .finish(bad, &mut ReplayLayers::new(vec![], 0, 1))
+                    .is_none()
+            );
+        }
+        let short = draw_tables(7, [3; 32], vec![], &[], 3, 4)
+            .unwrap()
+            .begin_layers(0, top(0))
+            .unwrap();
         assert!(
-            draw()
-                .begin_layers(1, top(1))
-                .unwrap()
-                .finish(&[], usize::MAX)
+            short
+                .finish(layout, &mut ReplayLayers::new(vec![], 0, 0))
                 .is_none()
         );
     }

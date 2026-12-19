@@ -2259,3 +2259,24 @@ pub fn live_delta<S, D: LiveXof<S>>(
     };
     Some((post, delta, trials + used))
 }
+
+/// Offset of the layer masks, immediately after the multiplicity blind.
+pub fn gkr_masks(offset: usize) -> Vec<u8> {
+    stage_frame(
+        b"LogUp-GKR hvzk layer masks offset v1",
+        &stage_length(Vec::new(), offset as u64),
+    )
+}
+
+/// Depth is one-based, round is zero-based.
+pub fn gkr_poly(depth: usize, round: usize, poly: &[[u64; 4]; 4]) -> Vec<u8> {
+    let out = stage_length(Vec::new(), depth as u64);
+    let out = stage_length(out, round as u64);
+    stage_frame(b"LogUp-GKR sumcheck poly v1", &gate_four(poly, out))
+}
+
+/// The vector header carries the number of registered request slots.
+pub fn gkr_children(depth: usize, children: &Vec<[[u64; 4]; 4]>) -> Vec<u8> {
+    let out = stage_length(Vec::new(), depth as u64);
+    stage_frame(b"LogUp-GKR hvzk child evals v1", &children.write_stage(out))
+}
