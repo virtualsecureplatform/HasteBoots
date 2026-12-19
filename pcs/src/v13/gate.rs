@@ -162,6 +162,17 @@ impl kernel::WhirColumns for fold::ledger::PublicCircuit<'_> {
     }
 }
 
+impl kernel::WhirColumns for fold::ledger::RetainedCircuit<'_> {
+    fn columns(
+        &self,
+        x: &kernel::WhirBatch,
+        aux: &mut [Cell; 32768],
+        gate: &mut [Cell; 32768],
+    ) -> Option<[Cell; 3]> {
+        fold::ledger::retained_columns(x.lin, &x.z, x.fold, self, aux, gate)
+    }
+}
+
 impl kernel::ChallengeOracle for Shake256 {
     fn bytes<const N: usize>(&self, input: &[u8]) -> [u8; N] {
         let mut state = self.clone();

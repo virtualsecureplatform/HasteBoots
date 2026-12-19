@@ -704,6 +704,23 @@ fn prepared_from_one_job() {
         assert_eq!(c, [[0; 4], checked[1], checked[2]]);
         assert_eq!(&ua[..], &ca[..]);
         assert_eq!(&ug[..], &cg[..]);
+        let [aux, _, _, gate] = proof.installed().rows();
+        let retained = fold::ledger::RetainedCircuit {
+            circuit: src,
+            aux,
+            gate,
+        };
+        ua.fill([u64::MAX; 4]);
+        ug.fill([u64::MAX; 4]);
+        let now = std::time::Instant::now();
+        let actual = kernel::WhirColumns::columns(&retained, &data, &mut ua, &mut ug).unwrap();
+        eprintln!(
+            "Reconstructed verifier columns from retained rows in {:?}",
+            now.elapsed()
+        );
+        assert_eq!(actual, checked);
+        assert_eq!(&ua[..], &ca[..]);
+        assert_eq!(&ug[..], &cg[..]);
     }
     let draws = [proof.linear(), proof.root()];
     let opened = proof

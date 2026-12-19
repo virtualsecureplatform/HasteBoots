@@ -875,3 +875,35 @@ pub(crate) fn retained_constant(
     let c = gate_difference(gate_difference([0; 4], x), y);
     Some((c, expr.terms, terms))
 }
+
+/// A decoder using its own registered rows. The borrowed public view
+/// fixes the circuit data and the two multiplicity columns. The sparse
+/// constants field is unused on this path.
+pub(crate) struct RetainedCircuit<'a> {
+    pub circuit: PublicCircuit<'a>,
+    pub aux: &'a Auxiliary,
+    pub gate: &'a Auxiliary,
+}
+
+pub(crate) fn retained_columns(
+    lin: Cell,
+    z: &[Cell; 11],
+    root: Cell,
+    source: &RetainedCircuit<'_>,
+    aux: &mut [Cell; 32768],
+    gate: &mut [Cell; 32768],
+) -> Option<[Cell; 3]> {
+    let view = &source.circuit;
+    let l = &view.left;
+    let r = &view.right;
+    let Some(a) = public_aux(lin, &view.angles, l, r, view.br, view.ks) else {
+        return None;
+    };
+    let Some(g) = column(lin, l.first, l.layers, r.first, r.layers) else {
+        return None;
+    };
+    let Some((c, a, g)) = retained_constant(source.aux, source.gate, a, g) else {
+        return None;
+    };
+    super::response_columns(view.gates, z, root, c, a, g, aux, gate)
+}

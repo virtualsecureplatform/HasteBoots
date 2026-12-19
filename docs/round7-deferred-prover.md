@@ -16217,6 +16217,17 @@ the registered row equations and uses neither a submitted claim
 nor a submitted evaluation. It is only for a decoder that already
 has these valid rows.
 
+#### A verifier with retained registered rows
+
+`retained_columns` computes the constants and both columns in
+one pass through the reconstructed sparse terms. It reuses the
+terms for the folds. `retainedColumns` and `alignedRetained`
+show that this builder gives the same Lean response, including
+rejection, when the registered rows satisfy the circuit.
+The service supplies the auxiliary row and balanced gate row.
+Neither row is a wire field, and the public constant index
+is never read by this builder.
+
 #### Witness-derived comparison branches
 
 Use `gate::Comparisons::prove` for the registered pair. Supply the slot,
