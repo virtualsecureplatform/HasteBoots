@@ -16062,6 +16062,20 @@ canonical value. `verifyClaimsRead` checks the full field of
 16 flags against `WhirClaimWords.combine`, including choices
 that cannot produce an additional 64-bit representative.
 
+#### Registered layout guard
+
+The registered backend accepts four independent descriptors in
+auxiliary, rotation, switching and gate order. It checks each
+slot, width and digest against the public parent and requires
+exactly four base paths. Equal digests do not merge rows.
+`verifyLayout` proves the result of this check for any body.
+`prepareRegistered` proves that its success supplies a table
+and that Lean's preparation returns it without any oracle work.
+
+This is the installed profile used by the registered prover.
+The more general Lean checker can also represent shared trees.
+The Rust backend rejects such descriptors before verification.
+
 #### Witness-derived comparison branches
 
 Use `gate::Comparisons::prove` for the registered pair. Supply the slot,

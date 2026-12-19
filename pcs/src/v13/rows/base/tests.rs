@@ -1658,6 +1658,27 @@ fn prepared_from_one_job() {
     let encoded = body.batch_bytes(&batch_roots);
     let parsed = Body::from_batch_bytes(&encoded, &batch_roots, body.flags).unwrap();
     assert_eq!(parsed.to_bytes(), body.to_bytes());
+    let ordered_roots = kernel::whir_roots(&f);
+    assert_eq!(ordered_roots, roots);
+    assert!(kernel::whir_layout(&ordered_roots, body));
+    let mut changed_layout = parsed;
+    for i in 0..4 {
+        changed_layout.groups[i].count = 2;
+        assert!(!kernel::whir_layout(&ordered_roots, &changed_layout));
+        changed_layout.groups[i].count = 1;
+        changed_layout.groups[i].slot = 1;
+        assert!(!kernel::whir_layout(&ordered_roots, &changed_layout));
+        changed_layout.groups[i].slot = 0;
+        changed_layout.groups[i].tree[1] ^= 1;
+        assert!(!kernel::whir_layout(&ordered_roots, &changed_layout));
+        changed_layout.groups[i].tree[1] ^= 1;
+    }
+    assert!(kernel::whir_layout(&ordered_roots, &changed_layout));
+    let h = changed_layout.proof.first_path.paths.pop().unwrap();
+    assert!(!kernel::whir_layout(&ordered_roots, &changed_layout));
+    changed_layout.proof.first_path.paths.push(h);
+    changed_layout.proof.first_path.paths.push(Vec::new());
+    assert!(!kernel::whir_layout(&ordered_roots, &changed_layout));
     let mut verify =
         |post, claim, eta, roots: &[_; 4], mask, proof: &crate::v13::body::Proof, bad_weight| {
             deferred_weights.copy_from_slice(&original[..]);

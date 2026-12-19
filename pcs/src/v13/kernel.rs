@@ -4725,3 +4725,23 @@ pub fn whir_represent_claims(x: &[body::Scalar; 4], flags: u16) -> [body::Scalar
         whir_represent_row(&x[3], flags, 3),
     ]
 }
+
+/// The registered prover installs four independent commitments, even
+/// if two root digests happen to agree.
+pub fn whir_roots(f: &ForkFinish) -> [body::Hash; 4] {
+    [f.aux, f.rotation, f.switching, f.gate_c]
+}
+
+fn whir_singleton(root: &body::Hash, row: &body::Descriptor) -> bool {
+    row.slot == 0 && row.count == 1 && replay_matches(root, row.tree)
+}
+
+/// Restrict the registered backend to precisely its installed layout.
+/// Do not authenticate a multirow descriptor as a singleton.
+pub fn whir_layout(roots: &[body::Hash; 4], b: &body::Body) -> bool {
+    b.proof.first_path.paths.len() == 4
+        && whir_singleton(&roots[0], &b.groups[0])
+        && whir_singleton(&roots[1], &b.groups[1])
+        && whir_singleton(&roots[2], &b.groups[2])
+        && whir_singleton(&roots[3], &b.groups[3])
+}
