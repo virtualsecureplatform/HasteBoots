@@ -3421,3 +3421,62 @@ fn compact_shift_matches_explicit_boolean_weights() {
         }
     }
 }
+
+#[test]
+fn public_gate_diagonal_matches_the_six_openings() {
+    use crate::v13::fold::opening::{gate_diagonal, gate_equality};
+    use algebra::{AbstractExtensionField, GoldilocksExtension4 as K};
+    const P: u64 = 0xffff_ffff_0000_0001;
+    let ext = |x: [u64; 4]| K::from_base_fn(|i| F::new(x[i] % P));
+    let zero = ext([0; 4]);
+    let one = ext([1, 0, 0, 0]);
+    let words = |x: K| std::array::from_fn(|i| x.as_base_slice()[i].value());
+    let r = std::array::from_fn(|i| [i as u64, 5, 7, 11]);
+    let z = std::array::from_fn(|i| [3, 2 * i as u64, 9, 13]);
+    let eq = r.iter().zip(z).fold(one, |a, (&x, y)| {
+        a * ((one - ext(x)) * (one - ext(y)) + ext(x) * ext(y))
+    });
+    assert_eq!(gate_equality(&r, &z), words(eq));
+    let sent = [
+        [P + 7, 0, 2, 1],
+        [u64::MAX, 4, 18, 3],
+        [5, 2, 17, 8],
+        [P, 6, 2, 22],
+    ];
+    let [a, b, c, d] = sent.map(ext);
+    let y = [P + 11, 3, 1, u64::MAX];
+    let constants = [[3, 5, 7, 23], [2, 9, 4, 51], [7, 7, 2, 12]];
+    let [ledger, left, right] = constants.map(ext);
+    let initial = ext([2, 10, 5, 8]);
+    let last = ext([0, 7, 9, 21]);
+    for rho in [one, ext([0, 5, 2, 6]), ext([P - 1, 9, 12, 3])] {
+        let scaled = [
+            -(ledger + ext(y)) * rho,
+            (a - left) * rho,
+            (b - right) * rho,
+            d * rho,
+            last - eq * (a * b - (c - d)),
+            initial,
+        ];
+        for fold in [zero, one, ext([7, 3, 41, 16])] {
+            let mut want = zero;
+            let mut power = one;
+            for entry in scaled {
+                want += power * entry;
+                power *= fold;
+            }
+            let got = gate_diagonal(
+                words(fold),
+                words(rho),
+                words(eq),
+                y,
+                &sent,
+                words(initial),
+                words(last),
+                &constants,
+            );
+            assert_eq!(ext(got) * rho, want);
+            assert_eq!(got, words(ext(got)));
+        }
+    }
+}

@@ -16040,6 +16040,19 @@ input bytes, 3728 output bytes and 784923 padded bytes.
 The caller still has to validate the public parent and derive
 the multiplicity inputs.
 
+#### Public gate diagonal
+
+The opening matrix uses the same four row claims in both
+directions. The verifier computes the first diagonal from the
+six public opening expressions. `verifyEquality` uses eleven
+updates for the product of coordinate agreements. The masking
+scalar inverse uses the existing fixed chain. `verifyDiagonal`
+and `canonicalClaimsRead` take the ledger and two factor
+constants as `GateConstants` and account for the raw gate and
+cross entries. No mask coefficients enter this computation.
+Representation flags act on the resulting canonical claims
+before transcript absorption.
+
 #### Witness-derived comparison branches
 
 Use `gate::Comparisons::prove` for the registered pair. Supply the slot,

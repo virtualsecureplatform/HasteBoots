@@ -337,3 +337,46 @@ pub(crate) fn shift<const T: usize, const W: usize>(
     }
     Some(claim)
 }
+
+// The verifier has the two challenge vectors, but no prover-side
+// equality table for their inner product.
+pub(crate) fn gate_equality(r: &[Cell; 11], z: &[Cell; 11]) -> Cell {
+    let one = [1, 0, 0, 0];
+    let mut acc = one;
+    let mut i = 0;
+    while i < 11 {
+        let y = z[i];
+        let slope = super::gate_difference(super::gate_add(y, y), one);
+        let factor = gate_product(r[i], slope, super::gate_difference(one, y));
+        acc = gate_product(acc, factor, [0; 4]);
+        i += 1;
+    }
+    acc
+}
+
+/// First diagonal of the opening matrix from public constants and
+/// submitted messages. The gate verifier enforces nonzero rho.
+/// Constants are ordered as ledger, first factor, second factor.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn gate_diagonal(
+    fold: Cell,
+    rho: Cell,
+    equality: Cell,
+    y: Cell,
+    sent: &[Cell; 4],
+    initial: Cell,
+    terminal: Cell,
+    constants: &[Cell; 3],
+) -> Cell {
+    let inv = super::lookup_inverse(rho);
+    let product = gate_product(sent[0], sent[1], [0; 4]);
+    let diff = super::gate_difference(product, super::gate_difference(sent[2], sent[3]));
+    let residual = super::gate_difference(terminal, gate_product(equality, diff, [0; 4]));
+    let eval = gate_product(residual, inv, [0; 4]);
+    let sum = gate_product(initial, inv, [0; 4]);
+    let a = super::gate_difference(sent[0], constants[1]);
+    let b = super::gate_difference(sent[1], constants[2]);
+    let first = super::gate_difference([0; 4], super::gate_add(constants[0], y));
+    let tail = weighted(fold, b, sent[3], eval, sum);
+    gate_product(fold, gate_product(fold, tail, a), first)
+}
