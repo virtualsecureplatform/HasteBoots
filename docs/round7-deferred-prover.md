@@ -16311,6 +16311,23 @@ opposite direction `readAt` recovers a successful response
 from the capped check by identifying its installed stage and
 decoded public rows.
 
+#### Installing new fields in a fixed registered plan
+
+`linkedActual` obtains the plan's table sides and the linked
+prelude from the selected registered lookup. For fixed public
+inputs and private tapes, `registryReadyBound` bounds failure
+of that preparation together with the honest search event by
+2⁻¹²⁸ under the common oracle law. This bound applies to one
+fixed preparation. It is not an adaptive lifetime bound.
+
+`reattach` decodes a candidate into the same stored table,
+banks, seed and statement. `validatesPlan` quantifies over
+all candidates. The envelope and layout remain explicit.
+`checkedWork` relates a pair-matching plan to the interpreter
+in either outcome. `exactOnSuccess` links a successful
+candidate to a typed request, its restored claim, a positive
+decision and exact remaining allowance.
+
 #### Witness-derived comparison branches
 
 Use `gate::Comparisons::prove` for the registered pair. Supply the slot,
