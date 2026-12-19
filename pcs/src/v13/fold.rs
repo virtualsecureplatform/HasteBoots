@@ -1433,4 +1433,5 @@ impl<C: LayerDraw, W: GkrWriter> LayerSource for OnlineLayers<C, W> {
     }
 }
 
+pub(crate) mod chain;
 pub(crate) mod fractions;

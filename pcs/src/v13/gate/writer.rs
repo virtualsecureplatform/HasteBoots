@@ -1,30 +1,19 @@
 //! Witness-derived native comparison proof. The saved PBS trace and auxiliary
 //! stream are borrowed for the whole branch, including the terminal opening.
 
-use super::{Auxiliary, Cell, GkrLayout, GkrWriter, LiveTable, LookupTop, RegisteredBranch};
+use super::{Auxiliary, Cell, GkrLayout, LiveTable, LookupTop, RegisteredBranch};
 use crate::v13::{
     Salt,
-    fold::fractions::{self, Pair, Row, Samples},
+    fold::{
+        chain::{Tree, Workers, Writer},
+        fractions::{self, Row, Samples},
+    },
     kernel::{self, LookupTrace, StagePlan},
     rows::StageTrace,
 };
 use rayon::prelude::*;
 
-const ONE: Cell = [1, 0, 0, 0];
-
-/// Absorbed layer messages and the challenges used by the gate equations.
-pub struct LayerProof {
-    /// Per-slot batching base.
-    pub alpha: Cell,
-    /// Cubic coefficients in increasing degree order, one row per round.
-    pub polys: Vec<[Cell; 4]>,
-    /// One challenge per polynomial in absorption order.
-    pub rho: Vec<Cell>,
-    /// Masked child evaluations in request order.
-    pub children: Vec<[Cell; 4]>,
-    /// Fold challenge drawn after the child frame.
-    pub mu: Cell,
-}
+pub use crate::v13::fold::chain::LayerProof;
 
 /// Public messages and derived challenges for one registered branch.
 /// No unmasked fraction, trace row or private pad is returned.
@@ -41,233 +30,68 @@ pub struct NativeBranch {
     pub stage: StagePlan,
 }
 
-// The highest source bit selects identical copies. Store one, with
-// implicit unit numerators at the leaves. Consume levels from the root.
-struct Tree {
-    leaves: Vec<Pair>,
-    levels: Vec<Vec<Row>>,
-    rows: Vec<Row>,
-}
-
-impl Tree {
-    fn build(
-        trace: &impl LookupTrace,
-        rotation: bool,
-        slot: usize,
-        bins: &[Cell],
-        depth: usize,
-    ) -> Option<Self> {
-        let leaves = kernel::fraction_leaves(trace, rotation, slot, depth, bins)?;
-        let levels = fractions::levels(&leaves, depth);
-        Some(Self {
-            leaves,
-            levels,
-            rows: Vec::new(),
-        })
+impl Workers for Vec<Tree> {
+    fn load(&mut self, depth: usize, leaf: bool) -> bool {
+        self.iter_mut().all(|tree| tree.load(depth, leaf))
     }
 
-    fn child(&self, leaf: bool) -> Row {
-        if leaf {
-            fractions::leaf_row(self.leaves[0])
+    fn samples(&self, leaf: bool, weights: &[Cell]) -> Vec<Samples> {
+        let sample = |tree: &Tree| tree.samples(leaf, weights);
+        // Both iterators preserve the slot index in their output.
+        if weights.len() >= 128 {
+            self.par_iter().map(sample).collect()
         } else {
-            self.rows[0]
-        }
-    }
-
-    fn samples(&self, leaf: bool, weights: &[Cell]) -> Samples {
-        if weights.is_empty() {
-            fractions::repeated(self.child(leaf))
-        } else if leaf {
-            fractions::leaf_samples(&self.leaves, weights)
-        } else {
-            fractions::samples(&self.rows, weights)
+            self.iter().map(sample).collect()
         }
     }
 
     fn bind(&mut self, leaf: bool, count: usize, x: Cell) {
-        if leaf {
-            fractions::bind_leaf(&mut self.leaves, count, x);
-        } else {
-            fractions::bind(&mut self.rows, count, x);
-        }
-    }
-}
-
-struct Writer<'a> {
-    aux: &'a Auxiliary,
-    trees: Vec<Tree>,
-    depth: usize,
-    base: usize,
-    child_base: usize,
-    first: Cell,
-    zk: Cell,
-    layers: Vec<LayerProof>,
-    point: Vec<Cell>,
-    weights: Vec<Vec<Cell>>,
-    state: Pair,
-}
-
-impl<'a> Writer<'a> {
-    fn new(
-        layout: GkrLayout,
-        aux: &'a Auxiliary,
-        trace: &(impl LookupTrace + Sync),
-        groups: &[super::fold::LookupGroup],
-    ) -> Option<(Self, LookupTop)> {
-        let (base, rounds, _) = layout.regions(layout.slots)?;
-        let depth = layout.layers;
-        let slots = layout.slots;
-        let bins = fractions::denominators(groups, layout.width)?;
-        let trees: Vec<Tree> = (0..slots)
-            .into_par_iter()
-            .map(|i| Tree::build(trace, depth == 20, i, &bins, depth))
-            .collect::<Option<_>>()?;
-        let start = fractions::header_base(base, rounds, depth);
-        let mut top = LookupTop {
-            evals: Vec::with_capacity(slots),
-            sums: Vec::with_capacity(slots),
-            dens: Vec::with_capacity(slots),
-            invs: Vec::with_capacity(slots),
-        };
-        for (i, t) in trees.iter().enumerate() {
-            let (v, sum, den, inv) = fractions::header(
-                aux,
-                fractions::row_offset(start, i),
-                *t.levels.last()?.first()?,
-            )?;
-            top.evals.push(v);
-            top.sums.push(sum);
-            top.dens.push(den);
-            top.invs.push(inv);
-        }
-        Some((
-            Self {
-                aux,
-                trees,
-                depth,
-                base,
-                child_base: fractions::child_base(start, slots),
-                first: [0; 4],
-                zk: [0; 4],
-                layers: Vec::with_capacity(depth),
-                point: Vec::with_capacity(depth),
-                weights: Vec::new(),
-                state: ([0; 4], ONE),
-            },
-            top,
-        ))
-    }
-}
-
-impl GkrWriter for Writer<'_> {
-    fn start(&mut self, first: Cell, zk: Cell) -> Option<()> {
-        self.first = first;
-        self.zk = zk;
-        self.point.push(first);
-        Some(())
-    }
-
-    fn begin(&mut self, depth: usize, alpha: Cell) -> Option<()> {
-        if depth != self.layers.len() + 1 || depth != self.point.len() || depth > self.depth {
-            return None;
-        }
-        for tree in &mut self.trees {
-            tree.rows = if depth == self.depth {
-                Vec::new()
-            } else {
-                tree.levels.pop()?
-            };
-        }
-        self.layers.push(LayerProof {
-            alpha,
-            polys: Vec::with_capacity(depth),
-            rho: Vec::with_capacity(depth),
-            children: Vec::new(),
-            mu: [0; 4],
-        });
-        self.state = (fractions::initial(self.aux, self.base), ONE);
-        self.weights = fractions::weights(&self.point);
-        Some(())
-    }
-
-    fn polynomial(&mut self, round: usize, _claim: Option<Cell>) -> Option<Row> {
-        let d = self.layers.len();
-        let layer = self.layers.last_mut()?;
-        if round != layer.rho.len() || round != layer.polys.len() {
-            return None;
-        }
-        let weights = self.weights.last()?;
-        let sample = |t: &Tree| t.samples(d == self.depth, weights);
-        // Indexed parallel collection preserves the registered slot order.
-        let values: Vec<_> = if weights.len() >= 128 {
-            self.trees.par_iter().map(sample).collect()
-        } else {
-            self.trees.iter().map(sample).collect()
-        };
-        let p = fractions::polynomial(
-            self.aux,
-            (self.base, round),
-            &self.point,
-            self.state,
-            self.zk,
-            layer.alpha,
-            &values,
-        );
-        layer.polys.push(p);
-        Some(p)
-    }
-
-    fn bind(&mut self, x: Cell) -> Option<()> {
-        let d = self.layers.len();
-        let layer = self.layers.last_mut()?;
-        let round = layer.rho.len();
-        if layer.polys.len() != round + 1 {
-            return None;
-        }
-        let count = self.weights.pop()?.len();
-        let update = |t: &mut Tree| t.bind(d == self.depth, count, x);
+        let update = |tree: &mut Tree| tree.bind(leaf, count, x);
         if count >= 128 {
-            self.trees.par_iter_mut().for_each(update);
+            self.par_iter_mut().for_each(update);
         } else {
-            self.trees.iter_mut().for_each(update);
+            self.iter_mut().for_each(update);
         }
-        self.state = fractions::update(self.aux, (self.base, round), &self.point, self.state, x);
-        layer.rho.push(x);
-        Some(())
     }
 
-    fn children(&mut self) -> Option<Vec<Row>> {
-        let d = self.layers.len();
-        let layer = self.layers.last_mut()?;
-        if layer.rho.len() != d {
-            return None;
-        }
-        layer.children = self
-            .trees
-            .iter()
-            .enumerate()
-            .map(|(i, t)| {
-                fractions::masked(
-                    self.aux,
-                    fractions::row_offset(self.child_base, i),
-                    t.child(d == self.depth),
-                )
-            })
-            .collect();
-        Some(layer.children.clone())
+    fn child(&self, slot: usize, leaf: bool) -> Row {
+        self[slot].child(leaf)
     }
+}
 
-    fn fold(&mut self, mu: Cell) -> Option<()> {
-        let d = self.layers.len();
-        let layer = self.layers.last_mut()?;
-        layer.mu = mu;
-        self.base = fractions::mask_offset(self.base, d);
-        self.child_base = fractions::row_offset(self.child_base, self.trees.len());
-        self.point.clear();
-        self.point.push(mu);
-        self.point.extend_from_slice(&layer.rho);
-        Some(())
+fn build<'a>(
+    layout: GkrLayout,
+    aux: &'a Auxiliary,
+    trace: &(impl LookupTrace + Sync),
+    groups: &[super::fold::LookupGroup],
+) -> Option<(Writer<'a, Vec<Tree>>, LookupTop)> {
+    let (base, rounds, _) = layout.regions(layout.slots)?;
+    let depth = layout.layers;
+    let slots = layout.slots;
+    let bins = fractions::denominators(groups, layout.width)?;
+    let trees: Vec<Tree> = (0..slots)
+        .into_par_iter()
+        .map(|i| {
+            let leaves = kernel::fraction_leaves(trace, depth == 20, i, depth, &bins)?;
+            Some(Tree::new(leaves, depth))
+        })
+        .collect::<Option<_>>()?;
+    let start = fractions::header_base(base, rounds, depth);
+    let mut top = LookupTop {
+        evals: Vec::with_capacity(slots),
+        sums: Vec::with_capacity(slots),
+        dens: Vec::with_capacity(slots),
+        invs: Vec::with_capacity(slots),
+    };
+    for (i, t) in trees.iter().enumerate() {
+        let (v, sum, den, inv) =
+            fractions::header(aux, fractions::row_offset(start, i), t.root()?)?;
+        top.evals.push(v);
+        top.sums.push(sum);
+        top.dens.push(den);
+        top.invs.push(inv);
     }
+    Some((Writer::new(aux, trees, depth, slots, base, start), top))
 }
 
 impl GkrLayout {
@@ -296,7 +120,7 @@ impl GkrLayout {
             })
             .collect();
         let draws = super::draw_tables(slot, salt, pre, &views, fuel, attempts)?;
-        let (mut writer, top) = Writer::new(self, aux, trace, &draws.groups)?;
+        let (mut writer, top) = build(self, aux, trace, &draws.groups)?;
         let layers = draws.begin_layers(self.slots, top)?;
         let (registered, stage) = layers.finish(self, aux, trace, &mut writer)?;
         Some(NativeBranch {

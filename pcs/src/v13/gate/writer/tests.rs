@@ -1,7 +1,10 @@
 use super::*;
+use crate::v13::fold::GkrWriter;
 use crate::v13::{fold, gate::draw_tables};
 use algebra::{AbstractExtensionField, Field, Goldilocks as F, GoldilocksExtension4 as K};
 use num_traits::{Inv, One, Zero};
+
+const ONE: Cell = [1, 0, 0, 0];
 
 fn k(x: Cell) -> K {
     K::from_base_fn(|i| F::new(x[i]))
@@ -163,7 +166,7 @@ fn writer_matches_direct_masked_suffix_sums() {
         })
         .collect();
     let draws = draw_tables(7, [3; 32], vec![1, 2, 3], &views, 16, 4).unwrap();
-    let (mut writer, top) = Writer::new(layout, &aux, &Short, &draws.groups).unwrap();
+    let (mut writer, top) = build(layout, &aux, &Short, &draws.groups).unwrap();
     let tables: Vec<_> = (0..13)
         .map(|i| {
             let (y, z) = draws.pairs[group(false, i)];
@@ -469,4 +472,87 @@ fn native_writer_both_branches() {
         );
         endpoints(layout, &trace, &aux, proof);
     }
+}
+
+#[test]
+fn writer_guards_and_one_time_tree_moves() {
+    let mut tree = Tree::new(vec![(ONE, ONE); 4], 3);
+    assert!(tree.root().is_some());
+    assert!(!tree.load(0, false));
+    assert!(!tree.load(3, false));
+    assert!(tree.load(1, false));
+    assert!(tree.root().is_none());
+    assert!(!tree.load(1, false));
+    assert!(tree.load(2, false));
+    assert!(!tree.load(2, false));
+    assert!(tree.load(3, true));
+
+    let aux = secret();
+    let trees = vec![Tree::new(vec![(ONE, ONE); 2], 2)];
+    let mut writer = Writer::new(&aux, trees, 2, 1, 0, 44);
+    assert!(writer.begin(1, ONE).is_none());
+    assert!(writer.polynomial(0, None).is_none());
+    assert!(writer.bind(ONE).is_none());
+    assert!(writer.children().is_none());
+    assert!(writer.fold(ONE).is_none());
+    writer.start(ONE, ONE).unwrap();
+    assert!(writer.begin(2, ONE).is_none());
+    for d in 1..=2 {
+        writer.begin(d, ONE).unwrap();
+        assert!(writer.begin(d, ONE).is_none());
+        for i in 0..d {
+            assert!(writer.children().is_none());
+            assert!(writer.bind(ONE).is_none());
+            assert!(writer.polynomial(i + 1, None).is_none());
+            writer.polynomial(i, None).unwrap();
+            assert!(writer.polynomial(i, None).is_none());
+            writer.bind(ONE).unwrap();
+        }
+        assert!(writer.bind(ONE).is_none());
+        assert!(writer.polynomial(d, None).is_none());
+        assert_eq!(writer.children().unwrap().len(), 1);
+        writer.fold(ONE).unwrap();
+    }
+    assert!(writer.begin(3, ONE).is_none());
+}
+
+#[test]
+fn indexed_workers_preserve_transcript_order() {
+    let aux = secret();
+    let layout = GkrLayout::switching();
+    let tables: Vec<_> = (0..5)
+        .map(|i| kernel::comparison_table(false, i).unwrap())
+        .collect();
+    let views: Vec<_> = tables
+        .iter()
+        .map(|(start, rows)| LiveTable {
+            start: *start,
+            rows,
+        })
+        .collect();
+    let draws = draw_tables(7, [3; 32], vec![1, 2, 3], &views, 16, 4).unwrap();
+    let run = |threads| {
+        let pool = rayon::ThreadPoolBuilder::new()
+            .num_threads(threads)
+            .build()
+            .unwrap();
+        pool.install(|| {
+            let (mut writer, top) = build(layout, &aux, &Short, &draws.groups).unwrap();
+            let mut frames = top.evals;
+            writer.start(ONE, [3, 4, 7, 11]).unwrap();
+            for d in 1..=layout.layers {
+                writer.begin(d, [13, 17, d as u64, 23]).unwrap();
+                for i in 0..d {
+                    frames.push(writer.polynomial(i, None).unwrap());
+                    writer.bind([i as u64, d as u64, 3, 4]).unwrap();
+                }
+                frames.extend(writer.children().unwrap());
+                writer.fold([17, 5, d as u64, 7]).unwrap();
+            }
+            (frames, top.sums, top.dens, top.invs)
+        })
+    };
+    let serial = run(1);
+    assert_eq!(serial.0.len(), layout.slots * 11 + 55);
+    assert_eq!(serial, run(4));
 }
