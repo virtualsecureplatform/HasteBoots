@@ -769,8 +769,8 @@ impl Segment<'_> {
 
 mod registered;
 pub use registered::{
-    Batched, Committed, FirstEvaluation, FirstFold, FirstNonce, FirstRoot, GateProof, GateStart,
-    Mixed, Opened, Shared,
+    Batched, Committed, FirstEvaluation, FirstFold, FirstNonce, FirstReply, FirstRoot, GateProof,
+    GateStart, Mixed, Opened, Shared,
 };
 
 mod writer;

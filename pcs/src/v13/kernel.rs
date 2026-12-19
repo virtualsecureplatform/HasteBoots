@@ -3058,3 +3058,52 @@ pub fn whir_mine<D: ForkOracle>(domain: &D, seed: &[u8; 32], limit: u64) -> Opti
     }
     None
 }
+
+/// Append the standard variable-width nonce before sampling any positions.
+pub fn whir_queries<D: ChallengeOracle, const N: usize>(
+    domain: &D,
+    mut post: Vec<u8>,
+    nonce: u64,
+) -> (Vec<u8>, [u8; N]) {
+    let encoded = stage_length(Vec::new(), nonce);
+    post.extend_from_slice(&stage_frame(b"WHIR PoW nonce v1", &encoded));
+    whir_bytes(domain, post, b"WHIR coset queries v1")
+}
+
+/// Keep repeated indices in draw order for the algebraic shift. Deduplication
+/// only applies to the Merkle opening.
+pub fn whir_positions<const N: usize, const T: usize>(
+    bytes: &[u8; N],
+    mask: u64,
+) -> Option<[usize; T]> {
+    if N != 8 * T {
+        return None;
+    }
+    let mut result = [0; T];
+    let mut i = 0;
+    while i < T {
+        let j = 8 * i;
+        let word = u64::from_le_bytes([
+            bytes[j],
+            bytes[j + 1],
+            bytes[j + 2],
+            bytes[j + 3],
+            bytes[j + 4],
+            bytes[j + 5],
+            bytes[j + 6],
+            bytes[j + 7],
+        ]);
+        result[i] = (word & mask) as usize;
+        i += 1;
+    }
+    Some(result)
+}
+
+pub fn whir_gamma<S, D: LiveXof<S>>(
+    domain: &D,
+    post: Vec<u8>,
+    descriptor: &[u8; 1158],
+    fuel: usize,
+) -> Option<(Vec<u8>, [u64; 4], usize)> {
+    live_scalar(domain, post, descriptor, b"WHIR shift gamma v1", fuel)
+}

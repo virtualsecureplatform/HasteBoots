@@ -15584,6 +15584,24 @@ The exhaustion theorem shows that the good-mining event fails,
 so this default is never needed in the correspondence on that
 event. Exhaustion is included in the work bounds.
 
+#### Nonce commitment, ordered cosets and the first shift challenge
+
+`FirstNonce::draw` binds the standard bincode nonce and draws 848
+bytes in one response. Each consecutive little-endian word selects
+a location by its low 15 bits. Keep all 106 entries in draw order,
+including repeats. Only the later Merkle traversal removes duplicates.
+The gamma request follows the query answer on the same transcript.
+
+`registeredReply` checks the extracted encoders, draw and mask loop
+through gamma, including trial exhaustion. `firstStageMatch` relates
+success to the honest generator and verifier exchange. With m nonce
+tests, T total scalar trials and an ell-byte nonce, success uses
+411409 + m + T commands, 26253616 + 64m + 8T output bytes, at most
+153503102 + 51m + 2ell + 8T input bytes and at most 1544166 + m
+padded rate blocks. The fork now has 48529 + ell bytes and has used
+124 to 279 field trials. The command and output caps through this
+step are 70409230 and 4505813272.
+
 #### Witness-derived comparison branches
 
 Use `gate::Comparisons::prove` for the registered pair. Supply the slot,

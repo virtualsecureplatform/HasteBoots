@@ -770,6 +770,79 @@ fn prepared_from_one_job() {
         let d = hash(&pow);
         assert_eq!(d[0] == 0 && d[1] == 0 && d[2] < 64, id == mined.nonce());
     }
+    let nonce = mined.nonce();
+    let expected = positions(&mut child, &domain, nonce, 15, 106);
+    let reply = mined.draw().unwrap();
+    assert_eq!(reply.ordered().as_slice(), expected);
+    child = draw(child, b"WHIR shift gamma v1", reply.gamma(), &mut trials);
+    assert_eq!(child, reply.transcript());
+    assert_eq!(trials, reply.trials());
+    assert!((124..=279).contains(&trials));
+    assert_eq!(
+        child.len(),
+        48529
+            + bincode::encode_to_vec(nonce, bincode::config::standard())
+                .unwrap()
+                .len()
+    );
+}
+
+fn positions(
+    post: &mut Vec<u8>,
+    domain: &[u8],
+    nonce: u64,
+    bits: usize,
+    count: usize,
+) -> Vec<usize> {
+    let encoding = bincode::encode_to_vec(nonce, bincode::config::standard()).unwrap();
+    let label = b"WHIR PoW nonce v1";
+    post.push(1);
+    post.extend((label.len() as u64).to_le_bytes());
+    post.extend(label);
+    post.extend((encoding.len() as u64).to_le_bytes());
+    post.extend(encoding);
+    challenge_bytes(post, domain, b"WHIR coset queries v1", 8 * count)
+        .chunks_exact(8)
+        .map(|x| (u64::from_le_bytes(x.try_into().unwrap()) % (1 << bits)) as usize)
+        .collect()
+}
+
+#[test]
+fn nonce_width_and_repeated_positions() {
+    let state = Domain::Online(7, [3; 32]).shake();
+    let mut domain = vec![1];
+    domain.extend(7u64.to_le_bytes());
+    domain.extend([3; 32]);
+    domain.push(1);
+    for n in [
+        0,
+        250,
+        251,
+        65535,
+        65536,
+        u32::MAX as u64,
+        1 << 32,
+        u64::MAX,
+    ] {
+        let mut post = vec![42; 96];
+        let (got, bytes) = kernel::whir_queries::<_, 24>(&state, post.clone(), n);
+        let expected = positions(&mut post, &domain, n, 13, 3);
+        assert_eq!(post, got);
+        assert_eq!(
+            kernel::whir_positions::<24, 3>(&bytes, 8191)
+                .unwrap()
+                .as_slice(),
+            expected
+        );
+    }
+    let words = [0x9abcu64, u64::MAX, 0x9abc, 0];
+    let raw = words.map(u64::to_le_bytes);
+    let bytes: &[u8; 32] = raw.as_flattened().try_into().unwrap();
+    assert_eq!(
+        kernel::whir_positions::<32, 4>(bytes, 4095).unwrap(),
+        [0xabc, 4095, 0xabc, 0]
+    );
+    assert!(kernel::whir_positions::<32, 3>(bytes, 4095).is_none());
 }
 
 fn challenge_bytes(post: &mut Vec<u8>, domain: &[u8], label: &[u8], count: usize) -> Vec<u8> {

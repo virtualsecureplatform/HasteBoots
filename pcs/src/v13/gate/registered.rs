@@ -956,3 +956,87 @@ impl FirstNonce<'_, '_> {
         self.evaluation.transcript()
     }
 }
+
+struct Draw<const T: usize> {
+    ordered: [usize; T],
+    gamma: Cell,
+}
+
+impl SumCursor<'_, '_> {
+    fn queries<const T: usize, const N: usize>(
+        &mut self,
+        nonce: u64,
+        mask: u64,
+    ) -> Option<[usize; T]> {
+        let batch = &mut self.proof.batch;
+        let (slot, salt) = batch.installed.recorded().prepared().registration();
+        let domain = Domain::Online(slot, salt).shake();
+        let post = &mut batch.stage.post;
+        post.try_reserve(127 + N).ok()?;
+        let (next, bytes) = kernel::whir_queries::<_, N>(&domain, std::mem::take(post), nonce);
+        *post = next;
+        kernel::whir_positions(&bytes, mask)
+    }
+
+    fn draw<const T: usize, const N: usize>(&mut self, nonce: u64, mask: u64) -> Option<Draw<T>> {
+        let ordered = self.queries::<T, N>(nonce, mask)?;
+        let batch = &mut self.proof.batch;
+        let (slot, salt) = batch.installed.recorded().prepared().registration();
+        let domain = Domain::Online(slot, salt).shake();
+        let stage = &mut batch.stage;
+        stage.post.try_reserve(1334).ok()?;
+        let (post, gamma, used) = kernel::whir_gamma(
+            &domain,
+            std::mem::take(&mut stage.post),
+            include_bytes!("../scalar.bin"),
+            9,
+        )?;
+        stage.post = post;
+        stage.trials = stage.trials.checked_add(used)?;
+        Some(Draw { ordered, gamma })
+    }
+}
+
+/// The first WHIR exchange through the shift challenge.
+pub struct FirstReply<'a, 'm> {
+    previous: FirstNonce<'a, 'm>,
+    draw: Draw<106>,
+}
+
+impl<'a, 'm> FirstNonce<'a, 'm> {
+    /// Bind this nonce, then sample all 106 positions and the shift scalar.
+    pub fn draw(mut self) -> Option<FirstReply<'a, 'm>> {
+        let draw = self
+            .evaluation
+            .root
+            .folded
+            .state
+            .draw::<106, 848>(self.mined.nonce, 32767)?;
+        Some(FirstReply {
+            previous: self,
+            draw,
+        })
+    }
+}
+
+impl FirstReply<'_, '_> {
+    /// Leaf positions including duplicates, in the original draw order.
+    pub fn ordered(&self) -> &[usize; 106] {
+        &self.draw.ordered
+    }
+
+    /// Scalar used to combine the current claim with the new evaluations.
+    pub fn gamma(&self) -> Cell {
+        self.draw.gamma
+    }
+
+    /// Transcript through the first shift challenge.
+    pub fn transcript(&self) -> &[u8] {
+        self.previous.transcript()
+    }
+
+    /// Total scalar trials in the current fork.
+    pub fn trials(&self) -> usize {
+        self.previous.evaluation.trials()
+    }
+}
