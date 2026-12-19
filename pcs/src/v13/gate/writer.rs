@@ -30,9 +30,8 @@ static LOOKUP: kernel::LookupFrames = kernel::LookupFrames {
     },
 };
 
-/// Responses of the two checked comparison branches, in program order.
-/// These public oracle answers precede the separate stage answers in
-/// the registered replay record. They do not include the four roots.
+/// Public oracle replies of either the comparison pair or the stage pair.
+/// The replay contains four roots, then the two tapes in that order.
 pub struct ComparisonRecord(kernel::ReplyTape);
 
 impl ComparisonRecord {
@@ -46,7 +45,7 @@ impl ComparisonRecord {
         self.0.commands
     }
 
-    /// Number of oracle starts, including the two empty field requests.
+    /// Number of oracle starts. The comparison tape includes two empty field requests.
     pub fn starts(&self) -> usize {
         self.0.starts
     }
@@ -71,9 +70,13 @@ struct Recording {
 
 impl Recording {
     fn new(slot: u64, salt: Salt) -> Option<Self> {
-        let mut bytes = Vec::new();
         // 2 forks, 347 scalar receipts and at most 9 trials per scalar.
-        bytes.try_reserve_exact(2 * 192 + 347 * (64 + 9 * 8)).ok()?;
+        Self::reserve(slot, salt, 2 * 192 + 347 * (64 + 9 * 8))
+    }
+
+    fn reserve(slot: u64, salt: Salt, capacity: usize) -> Option<Self> {
+        let mut bytes = Vec::new();
+        bytes.try_reserve_exact(capacity).ok()?;
         Some(Self {
             domain: Domain::Online(slot, salt).shake(),
             log: std::cell::RefCell::new(kernel::ReplyTape::new(bytes)),
@@ -143,7 +146,48 @@ pub struct Comparisons {
     pub record: ComparisonRecord,
 }
 
+/// Registered row-fold challenges in the same order as scalar replay.
+/// Each output is the final transcript followed by the list of four-word draws.
+pub struct StageSamples {
+    /// Gamma, beta, 186 row weights and two DEEP challenges.
+    pub rotation: kernel::FoldValues,
+    /// Gamma, beta, 25 row weights and two DEEP challenges.
+    pub switching: kernel::FoldValues,
+    /// Recorded draws and receipts, rotation before switching.
+    pub record: ComparisonRecord,
+}
+
 impl Comparisons {
+    pub(in crate::v13) fn stages(
+        &self,
+        slot: u64,
+        salt: Salt,
+        veil: &crate::v13::veil::VeilJob,
+    ) -> Option<StageSamples> {
+        let domain = Recording::reserve(slot, salt, (190 + 29) * (64 + 9 * 8))?;
+        let sample = |branch: &NativeBranch, rotation, growth| {
+            let mut input = Vec::new();
+            input
+                .try_reserve_exact(branch.head.len().checked_add(growth)?)
+                .ok()?;
+            input.extend_from_slice(&branch.head);
+            kernel::live_veil(
+                &domain,
+                input,
+                include_bytes!("../scalar.bin"),
+                &branch.stage,
+                veil.bank(rotation),
+            )
+        };
+        let rotation = sample(&self.rotation, true, 6005 + 50 + 13081 + 1356 * 186)?;
+        let switching = sample(&self.switching, false, 851 + 50 + 13081 + 1356 * 25)?;
+        Some(StageSamples {
+            rotation,
+            switching,
+            record: ComparisonRecord(domain.log.into_inner()),
+        })
+    }
+
     /// Derive both children and prove the comparisons with the registered
     /// budgets, in transcript order. Discard the whole job on failure.
     pub fn prove(
@@ -195,6 +239,8 @@ pub struct NativeBranch {
     pub layers: Vec<LayerProof>,
     /// Deferred opening for the same final query.
     pub stage: StagePlan,
+    // Branch through the top frame, before any GKR layer challenges.
+    head: Vec<u8>,
 }
 
 impl Workers for Vec<Tree> {
@@ -304,6 +350,9 @@ impl GkrLayout {
         let draws = super::draw_tables_with(domain, slot, salt, pre, &views, fuel, attempts)?;
         let (mut writer, top) = build(self, aux, trace, &draws.groups)?;
         let layers = draws.begin_layers(self.slots, top)?;
+        let mut head = Vec::new();
+        head.try_reserve_exact(layers.inputs().0.len()).ok()?;
+        head.extend_from_slice(layers.inputs().0);
         let (registered, stage) =
             layers.run_layers_with(domain, self, aux, &mut writer, |_, mu, rho| {
                 super::terminal_bank(trace, aux, mu, rho)
@@ -314,6 +363,7 @@ impl GkrLayout {
             zk: writer.zk,
             layers: writer.layers,
             stage,
+            head,
         })
     }
 }

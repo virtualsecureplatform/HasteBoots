@@ -782,7 +782,9 @@ impl Segment<'_> {
 }
 
 mod writer;
-pub use writer::{ComparisonRecord, ComparisonRoots, Comparisons, LayerProof, NativeBranch};
+pub use writer::{
+    ComparisonRecord, ComparisonRoots, Comparisons, LayerProof, NativeBranch, StageSamples,
+};
 
 #[cfg(test)]
 mod tests {

@@ -6,7 +6,7 @@ use crate::v13::{
     Domain, Salt,
     body::{Descriptor, Hash},
     fold::{self, Auxiliary},
-    gate::{ComparisonRoots, Comparisons},
+    gate::{ComparisonRoots, Comparisons, StageSamples},
     kernel,
     veil::ProofCoins,
 };
@@ -156,6 +156,13 @@ impl<'a> Prepared<'a> {
     /// Public branch messages, challenges and replay answers.
     pub fn comparisons(&self) -> &Comparisons {
         &self.comparisons
+    }
+
+    /// Sample both row-fold stages at the terminal points of this proof.
+    /// Discard the whole job if the bounded scalar sampler fails.
+    pub fn stages(&self) -> Option<StageSamples> {
+        self.comparisons
+            .stages(self.slot, self.salt, &self.coins.stages.veil)
     }
 
     /// Private rows in the same order as the commitments.

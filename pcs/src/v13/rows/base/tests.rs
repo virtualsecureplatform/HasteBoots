@@ -213,4 +213,12 @@ fn prepared_from_one_job() {
     assert!(branches.record.commands() <= 4178);
     assert!(branches.record.rate_blocks() <= 482181);
     assert!(branches.record.replies().len() <= 47576);
+    let stages = job.stages().unwrap();
+    assert_eq!(
+        (stages.rotation.1.len(), stages.switching.1.len()),
+        (190, 29)
+    );
+    assert_eq!(stages.record.starts(), 438);
+    assert!(stages.record.commands() <= 2628);
+    assert!(stages.record.replies().len() <= 29784);
 }

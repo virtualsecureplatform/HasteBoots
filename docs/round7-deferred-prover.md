@@ -14823,6 +14823,49 @@ retained rows and paths. `initial_commitment_matches_expanded_template`
 also compares all 32,768 words of the compact and expanded circuits
 on random inputs and field boundary values.
 
+#### Sampling the two registered stages
+
+Call `Prepared::stages` to continue the same job. Each branch saves
+its input through the top frame. The stage resumes there, using the
+masked terminal bank at the final GKR point. It does not rerun the
+blind rotations. The live sampler and scalar replay use the same
+`VeilPlan`. Gamma, beta and the row weights determine the two VEIL
+frames. The two DEEP challenges follow those frames. Keep both final
+transcripts and the accepted coordinates for subsequent openings.
+
+| Successful stage | Rotation | Switching |
+| --- | ---: | ---: |
+| Saved head bytes | 14,108 | 18,401 |
+| Masked row frame bytes | 6,005 | 851 |
+| Cross frame bytes | 50 | 50 |
+| Row weights | 186 | 25 |
+| VEIL suffix bytes | 7,663 | 7,663 |
+| Scalar draws | 190 | 29 |
+| Final transcript bytes | 285,460 | 66,283 |
+
+For T trials across the stages, 876 ≤ T ≤ 1,971. The stage tape
+has 438 starts, 657 + T commands, 29,594,929 + 8T input bytes,
+14,016 + 8T reply bytes and at most 218,298 padded input blocks.
+The two VEIL banks together take 7,211 continuing loop iterations
+and 26,176 base-field multiply-accumulates in the bank model.
+A rejected word still goes into the receipt and the tape. Exhaustion
+ends the job immediately.
+
+`savedStageSources` identifies the copied heads and the two masked
+plans on a successful comparison. `liveChainPath` verifies the loop
+including early termination. `stagePairReady` connects the two
+extracted live samplers to the stage messages, their saved outputs
+and the same replay tape. This part assumes the corresponding Lean
+runs, the stream specification and the fixed descriptor. The callback
+and reservation adapters remain source-checked.
+
+`stage_rejections_and_exhaustion_match_replay` forces failure at
+each switching draw in turn and checks the successful nine-trial
+boundary. The full-size `native_writer_both_branches` test also
+recomputes every SHAKE256 request and receipt, checks both final
+transcripts against scalar replay and verifies the byte and block
+totals. Run the ignored tests explicitly for these large jobs.
+
 #### Witness-derived comparison branches
 
 Use `gate::Comparisons::prove` for the registered pair. Supply the slot,

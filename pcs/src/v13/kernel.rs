@@ -2646,3 +2646,60 @@ pub fn base_leaf(i: u64, values: &[u64; 4]) -> [[u8; 8]; 6] {
         values[3].to_le_bytes(),
     ]
 }
+
+/// Run the same challenge plan as scalar_chain in the online domain.
+/// Only reached with a fresh registered plan. Its 190 or 29 draws bound
+/// both the transcript growth and the total number of nine-word trials.
+fn live_chain<S, D: LiveXof<S>, P: DrawPlan>(
+    domain: &D,
+    mut input: Vec<u8>,
+    descriptor: &[u8; 1158],
+    mut plan: P,
+) -> Option<FoldValues> {
+    let mut words = Vec::new();
+    loop {
+        let Some((next, extra, label)) = plan.next(&words) else {
+            return Some((input, words));
+        };
+        input.extend_from_slice(&extra);
+        let Some((post, cell, _)) = live_scalar(domain, input, descriptor, &label, 9) else {
+            return None;
+        };
+        let mut row = Vec::new();
+        row.extend_from_slice(&cell);
+        words.push(row);
+        input = post;
+        plan = next;
+    }
+}
+
+fn stage_copy(bytes: &[u8]) -> Vec<u8> {
+    let mut out = Vec::new();
+    out.extend_from_slice(bytes);
+    out
+}
+
+/// Bind the masked terminal bank to the saved head through the top
+/// frame. The VEIL suffix is determined by the draws of this run.
+pub fn live_veil<S, D: LiveXof<S>, T: VeilSource>(
+    domain: &D,
+    input: Vec<u8>,
+    descriptor: &[u8; 1158],
+    stage: &StagePlan,
+    source: T,
+) -> Option<FoldValues> {
+    let StagePlan::Gamma(row, cross, middle, suffix, k) = stage else {
+        return None;
+    };
+    let fresh = StagePlan::Gamma(
+        stage_copy(row),
+        stage_copy(cross),
+        stage_copy(middle),
+        stage_copy(suffix),
+        *k,
+    );
+    let Some(plan) = VeilPlan::new(fresh, source) else {
+        return None;
+    };
+    live_chain(domain, input, descriptor, plan)
+}

@@ -39,7 +39,7 @@ impl VeilJob {
         )
     }
 
-    fn bank(&self, rotation: bool) -> Bank<'_> {
+    pub(in crate::v13) fn bank(&self, rotation: bool) -> Bank<'_> {
         Bank {
             job: self,
             rotation,

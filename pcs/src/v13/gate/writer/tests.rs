@@ -327,7 +327,7 @@ fn endpoints(layout: GkrLayout, trace: &StageTrace<'_>, aux: &Auxiliary, proof: 
         first,
         zk,
         layers,
-        stage: _,
+        ..
     } = proof;
     let rotation = layout.layers == 20;
     let (mut base, rounds, terminal) = layout.regions(layout.slots).unwrap();
@@ -570,11 +570,14 @@ impl ReferenceRecord {
         for (input, width) in inputs.iter().zip([64, 64, 0, 64]) {
             self.request(input, width);
         }
-        let post = &branch.post;
-        assert!(post.starts_with(&pre));
-        let mut pos = pre.len();
-        let mut receipt = None;
+        assert!(branch.post.starts_with(&pre));
         let start = self.trials;
+        self.scalars_in(&branch.post, pre.len());
+        assert_eq!(self.trials - start, branch.trials);
+    }
+
+    fn scalars_in(&mut self, post: &[u8], mut pos: usize) {
+        let mut receipt = None;
         let word = |i| u64::from_le_bytes(post[i..i + 8].try_into().unwrap()) as usize;
         while pos < post.len() {
             let kind = post[pos];
@@ -616,8 +619,84 @@ impl ReferenceRecord {
             }
         }
         assert!(receipt.is_none());
-        assert_eq!(self.trials - start, branch.trials);
     }
+}
+
+fn check_stages(branches: &Comparisons, veil: &crate::v13::veil::VeilJob) {
+    use crate::v13::replay::{self, Collector, ReplayStep, VeilPlan};
+
+    let stages = branches.stages(7, [3; 32], veil).unwrap();
+    let mut expected = ReferenceRecord::default();
+    let mut replies = stages.record.replies();
+    let mut commands = 0;
+    for (branch, output, rotation, count, head_bytes, growth) in [
+        (
+            &branches.rotation,
+            &stages.rotation,
+            true,
+            190,
+            14108,
+            6005 + 50 + 13081 + 1356 * 186,
+        ),
+        (
+            &branches.switching,
+            &stages.switching,
+            false,
+            29,
+            18401,
+            851 + 50 + 13081 + 1356 * 25,
+        ),
+    ] {
+        assert_eq!(branch.head.len(), head_bytes);
+        assert!(branch.registered.post.starts_with(&branch.head));
+        assert!(output.0.starts_with(&branch.head));
+        assert_eq!(output.0.len(), head_bytes + growth);
+        assert_eq!(output.1.len(), count);
+        let StagePlan::Gamma(row, cross, middle, suffix, folds) = &branch.stage else {
+            panic!("expected a fresh stage")
+        };
+        assert!(output.0[head_bytes..].starts_with(row));
+        assert!(middle.is_empty() && suffix.is_empty());
+        let base = StagePlan::Gamma(row.clone(), cross.clone(), vec![], vec![], *folds);
+        let plan = VeilPlan::new(base, veil.bank(rotation)).unwrap();
+        let mut replay = replay::scalar_chain(branch.head.clone(), 9, plan);
+        loop {
+            match replay.step() {
+                ReplayStep::Need(next, n) => {
+                    commands += 1;
+                    let (answer, rest) = replies.split_at(n);
+                    replies = rest;
+                    replay = next.resume(answer.to_vec());
+                }
+                ReplayStep::Done(Some(out)) => {
+                    assert_eq!(output, &out);
+                    break;
+                }
+                _ => panic!("stage replay failed"),
+            }
+        }
+        expected.scalars_in(&output.0, head_bytes);
+    }
+    assert!(replies.is_empty());
+    assert_eq!(expected.scalars, 219);
+    assert_eq!(commands, expected.trials + 657);
+    assert_eq!(stages.record.commands(), commands);
+    assert_eq!(stages.record.replies(), expected.bytes);
+    assert_eq!(stages.record.starts(), 438);
+    assert_eq!(stages.record.starts(), expected.starts);
+    assert_eq!(stages.record.absorbed(), expected.absorbed);
+    assert_eq!(expected.absorbed, 29594929 + 8 * expected.trials);
+    assert!(expected.blocks <= 218298);
+    assert_eq!(stages.record.rate_blocks(), expected.blocks);
+    assert_eq!(expected.bytes.len(), 14016 + 8 * expected.trials);
+    assert!(expected.bytes.len() <= 29784);
+    eprintln!(
+        "stages in {} trials, {} bytes, {} input bytes, {} blocks",
+        expected.trials,
+        expected.bytes.len(),
+        expected.absorbed,
+        expected.blocks
+    );
 }
 
 fn check_record(branches: &Comparisons, roots: &ComparisonRoots) {
@@ -679,6 +758,10 @@ fn native_writer_both_branches() {
     let branches = Comparisons::prove(7, [3; 32], &roots, &trace, &aux).unwrap();
     eprintln!("registered pair in {:?}", start.elapsed());
     check_record(&branches, &roots);
+    use rand::{SeedableRng, rngs::StdRng};
+    let mut veil = crate::v13::veil::VeilJob::sample(&mut StdRng::seed_from_u64(902)).unwrap();
+    veil.auxiliary.copy_from_slice(&*aux);
+    check_stages(&branches, &veil);
     let mut br = [[0; 4]; 1534];
     let mut ks = [[0; 4]; 255];
     branches.columns(&mut br, &mut ks).unwrap();
@@ -801,4 +884,109 @@ fn indexed_workers_preserve_transcript_order() {
     let serial = run(1);
     assert_eq!(serial.0.len(), layout.slots * 11 + 55);
     assert_eq!(serial, run(4));
+}
+
+#[test]
+fn stage_rejections_and_exhaustion_match_replay() {
+    use crate::v13::replay::{self, Collector, ReplayStep, VeilPlan};
+    use rand::{SeedableRng, rngs::StdRng};
+    use std::cell::RefCell;
+
+    struct Script {
+        fail: usize,
+        log: RefCell<kernel::ReplyTape>,
+    }
+
+    impl kernel::LiveXof<(usize, usize)> for Script {
+        fn open(&self, pending: &[u8], tag: &[u8; 34]) -> (usize, usize) {
+            assert_eq!(tag, b"HasteBoots consumed field bytes v1");
+            let mut log = self.log.borrow_mut();
+            let index = log.starts / 2;
+            assert_eq!(log.starts, 2 * index);
+            log.request(pending.len());
+            (index, 0)
+        }
+
+        fn trial(&self, state: &mut (usize, usize)) -> [u8; 8] {
+            assert!(state.1 < 9);
+            // Five rejections and four canonical words. One extra rejection
+            // in the selected draw exhausts exactly the registered budget.
+            let word = if state.1 < 5 || (state.0 == self.fail && state.1 == 8) {
+                0xffff_ffff_0000_0001
+            } else {
+                (10 * state.0 + state.1) as u64
+            };
+            state.1 += 1;
+            let bytes = word.to_le_bytes();
+            self.log.borrow_mut().read(&bytes);
+            bytes
+        }
+
+        fn absorb(&self, _: &mut (usize, usize), word: &[u8; 8]) {
+            assert!(self.log.borrow().bytes.ends_with(word));
+        }
+
+        fn digest(&self, (i, used): (usize, usize)) -> Hash {
+            assert_eq!(used, 9);
+            assert!(i < self.fail);
+            let mut log = self.log.borrow_mut();
+            let digest = [i as u8; 64];
+            log.request(34 + 8 * used);
+            log.read(&digest);
+            digest
+        }
+    }
+
+    let coins = crate::v13::veil::VeilJob::sample(&mut StdRng::seed_from_u64(89)).unwrap();
+    for fail in 0..=29 {
+        let script = Script {
+            fail,
+            log: RefCell::new(kernel::ReplyTape::new(Vec::new())),
+        };
+        let pre = vec![39; 18401];
+        let fresh = || kernel::switching_stage(&[0; 100]);
+        let live = kernel::live_veil(
+            &script,
+            pre.clone(),
+            include_bytes!("../../scalar.bin"),
+            &fresh(),
+            coins.bank(false),
+        );
+        let tape = script.log.into_inner();
+        let success = fail == 29;
+        assert_eq!(live.is_some(), success);
+        assert_eq!(tape.commands, 12 * fail + if success { 0 } else { 10 });
+        assert_eq!(tape.bytes.len(), 136 * fail + if success { 0 } else { 72 });
+        assert_eq!(tape.starts, 2 * fail + usize::from(!success));
+        if let Some((post, words)) = &live {
+            assert_eq!(tape.absorbed, 1162126 + 8 * 9 * 29);
+            assert_eq!(post.len(), 66283);
+            assert_eq!(words.len(), 29);
+            for (i, row) in words.iter().enumerate() {
+                let x = (10 * i + 5) as u64;
+                assert_eq!(row, &[x, x + 1, x + 2, x + 3]);
+            }
+        }
+        let plan = VeilPlan::new(fresh(), coins.bank(false)).unwrap();
+        let mut state = replay::scalar_chain(pre, 9, plan);
+        let mut remaining = tape.bytes.as_slice();
+        let mut debit = 0;
+        loop {
+            match state.step() {
+                ReplayStep::Need(next, n) => {
+                    debit += 1;
+                    let (answer, rest) = remaining.split_at(n);
+                    remaining = rest;
+                    state = next.resume(answer.to_vec());
+                }
+                ReplayStep::Done(value) => {
+                    assert_eq!(value, live);
+                    break;
+                }
+                ReplayStep::Reject => panic!("a complete reply tape was rejected"),
+            }
+        }
+        assert!(remaining.is_empty());
+        assert_eq!(debit, tape.commands);
+    }
 }
