@@ -1531,6 +1531,18 @@ fn masked_word(x: u64, pad: u64) -> u64 {
     if a >= gap { a - gap } else { a + b }
 }
 
+/// Negacyclic shifts for the registered PBS rows, in ciphertext mask order.
+pub fn ledger_angles(pair: &[u64; 1458]) -> [usize; 728] {
+    let mut angles = [0; 728];
+    let mut i = 0;
+    while i < 728 {
+        let x = masked_word(pair[i], pair[729 + i]);
+        angles[i] = rotation(x) as usize;
+        i += 1;
+    }
+    angles
+}
+
 fn mask_lanes<const N: usize>(mut folded: [u64; N], pads: &[u64; N]) -> [u64; N] {
     let mut i = 0;
     while i < N {

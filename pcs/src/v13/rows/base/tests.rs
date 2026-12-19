@@ -505,6 +505,73 @@ fn prepared_from_one_job() {
     assert_eq!(proof.trials(), trials);
     assert!((100..=225).contains(&trials));
     check_gate_rounds(&proof);
+    {
+        use algebra::{AbstractExtensionField, GoldilocksExtension4 as K};
+        let v = proof.pbs_coefficient().unwrap();
+        assert_eq!(
+            K::from_base_fn(|i| F::new(v[i])),
+            pbs_direct(proof.linear(), &proof.installed().ledger_angles())
+        );
+    }
+}
+
+fn pbs_direct(raw: [u64; 4], angles: &[usize; 728]) -> algebra::GoldilocksExtension4 {
+    use algebra::{AbstractExtensionField, GoldilocksExtension4 as K};
+    let ext = |words: [u64; 4]| K::from_base_fn(|i| F::new(words[i]));
+    let one = ext([1, 0, 0, 0]);
+    let z = ext(raw);
+    let mut coeff = ext([0; 4]);
+    let mut p = one;
+    for _ in 0..262332 {
+        p *= z;
+    }
+    // Scan the equations in order, with the sign from each source address.
+    for (j, &e) in angles.iter().enumerate() {
+        for i in 0..2048 {
+            if j != 0 && (2048 + i % 1024 - e) % 2048 >= 1024 {
+                coeff += p + p;
+            }
+            p *= z;
+        }
+        for _ in 0..2048 {
+            if j == 0 {
+                coeff -= p;
+            }
+            p *= z;
+        }
+    }
+    for _ in 0..1024 {
+        coeff += p;
+        p *= z;
+    }
+    for _ in 0..728 {
+        p *= z;
+    }
+    coeff - p
+}
+
+#[test]
+fn pbs_rotation_boundaries() {
+    use algebra::{AbstractExtensionField, GoldilocksExtension4 as K};
+    let shifts = [0u128, 1, 1023, 1024, 1025, 2047, 77, 1966];
+    let q = 18446744069414584321u128;
+    let mut pair = [0u64; 1458];
+    for i in 0..728 {
+        // Exercise normalization and rounding after modular addition.
+        pair[i] = (q - 1) as u64;
+        pair[729 + i] = (1 + q * shifts[i % shifts.len()] / 2048) as u64;
+    }
+    let angles = kernel::ledger_angles(&pair);
+    for (i, &angle) in angles.iter().enumerate() {
+        assert_eq!(angle, shifts[i % shifts.len()] as usize);
+    }
+    for z in [[0; 4], [1, 0, 0, 0], [17, 29, 7, 11]] {
+        let v = fold::ledger::pbs(z, &angles).unwrap();
+        assert_eq!(K::from_base_fn(|i| F::new(v[i])), pbs_direct(z, &angles));
+    }
+    let mut bad = angles;
+    bad[1] = 2048;
+    assert!(fold::ledger::pbs([1; 4], &bad).is_none());
 }
 
 fn check_gate_rounds(proof: &crate::v13::gate::GateProof<'_>) {

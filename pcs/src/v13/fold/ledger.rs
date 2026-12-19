@@ -1,9 +1,9 @@
-//! Gate-dependent part of the registered equation ledger. Keep the
+//! Sparse parts of the registered equation ledger. Keep the
 //! absolute equation powers even where whole spans have no gate terms.
 use super::super::veil::gate_product;
 use super::{
     Auxiliary, Cell, GateExpr, SparseColumn, append_block, canonical_cell, chain::LayerProof,
-    gate_affine, gate_difference, gate_line, gate_pad,
+    gate_add, gate_affine, gate_difference, gate_line, gate_pad,
 };
 
 fn times(a: Cell, b: Cell) -> Cell {
@@ -141,4 +141,80 @@ pub(crate) fn claim(row: &Auxiliary, terms: SparseColumn) -> Option<(Cell, Spars
         return None;
     };
     Some((canonical_cell(y), expr.terms))
+}
+
+// Binary powering also handles zero challenges. The offsets refer to the
+// full equation order even when a whole row contributes no auxiliary term.
+fn power(mut z: Cell, mut n: usize) -> Cell {
+    let mut value = [1, 0, 0, 0];
+    while n > 0 {
+        if n % 2 == 1 {
+            value = times(value, z);
+        }
+        z = times(z, z);
+        n /= 2;
+    }
+    value
+}
+
+// Each entry i is 1 + z + ... + z^(i-1), including entry zero.
+fn sums(z: Cell) -> (Vec<Cell>, Cell) {
+    let mut out = Vec::with_capacity(1025);
+    let mut value = [0; 4];
+    let mut p = [1, 0, 0, 0];
+    let mut i = 0;
+    while i < 1024 {
+        out.push(value);
+        value = gate_add(value, p);
+        p = times(p, z);
+        i += 1;
+    }
+    out.push(value);
+    (out, p)
+}
+
+// The two halves have the same mask coefficient. Only the outputs
+// receiving a negative sign survive subtraction of the previous state.
+fn corrections(
+    angles: &[usize; 728],
+    table: &[Cell],
+    scale: Cell,
+    step: Cell,
+    mut acc: Cell,
+) -> Option<Cell> {
+    let mut i = 728;
+    while i > 1 {
+        i -= 1;
+        let e = angles[i];
+        if e >= 2048 {
+            return None;
+        }
+        let span = if e < 1024 {
+            table[e]
+        } else {
+            gate_difference(table[1024], table[e - 1024])
+        };
+        acc = gate_product(step, acc, times(scale, span));
+    }
+    Some(acc)
+}
+
+/// Auxiliary block zero in the 2,983,641 registered public PBS equations.
+/// The right mask has index 262330. The following row uses z^262332.
+pub(crate) fn pbs(z: Cell, angles: &[usize; 728]) -> Option<Cell> {
+    let (table, w) = sums(z);
+    let w2 = times(w, w);
+    let step = times(w2, w2);
+    let pair = gate_add([1, 0, 0, 0], w);
+    let tail = gate_difference(table[1024], power(z, 1752));
+    let Some(acc) = corrections(angles, &table, gate_add(pair, pair), step, tail) else {
+        return None;
+    };
+    // The initial accumulator is public. Only this first set of output
+    // equations contributes a nonzero difference of state masks.
+    let first = gate_difference([0; 4], times(times(pair, w2), table[1024]));
+    Some(canonical_cell(times(
+        power(z, 262332),
+        gate_product(step, acc, first),
+    )))
 }

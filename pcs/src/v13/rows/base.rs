@@ -320,6 +320,10 @@ impl<'a> Installed<'a> {
         })
     }
 
+    pub(crate) fn ledger_angles(&self) -> [usize; 728] {
+        kernel::ledger_angles(self.recorded.prepared.trace.pair.words())
+    }
+
     /// Parent fields to append to the recorded prior before the gate fork.
     pub fn finish(&self) -> crate::v13::gate::ForkFinish {
         kernel::registered_finish(&self.recorded.prepared.roots(), self.tree.root())

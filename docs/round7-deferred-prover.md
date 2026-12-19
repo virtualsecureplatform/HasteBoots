@@ -15136,6 +15136,41 @@ traffic. They exclude allocator and scheduling costs. The full-size
 test replays every child draw and independently evaluates each cubic,
 the terminal checks and the equality table.
 
+#### Compact public PBS contribution
+
+`GateProof::pbs_coefficient` uses the saved linear challenge and the
+installed ciphertext pair. All 2,983,641 public PBS equations contribute
+to a single four-word block at auxiliary offset zero. The public digits
+are literals. Each masked state uses the same negative pad. The two
+mask slots have absolute indices 203 and 262,330, so the first PBS
+row has index 262,331 and weight z^262332. The slot calculation counts
+a repeated source's alias check in place of its lift checks.
+
+Write S(k) for the sum of z^i over 0 ≤ i < k, and w for z^1024.
+The initial public accumulator contributes
+−(1 + w) w² S(1024). At each subsequent rotation the masks cancel
+except at the negated outputs. For a shift e below 1,024, set U(e)
+to S(e). For the other shifts use S(1024) − S(e − 1024).
+
+1. Start with S(1024) − z^1752 for the final equations.
+2. Visit controls 727 down to 1. Replace the running value A by
+   2(1 + w) U(e) + z^4096 A.
+3. Add the initial contribution to z^4096 A and multiply by z^262332.
+
+The loop builds a 1,025-entry table and performs 727 updates after
+deriving 728 shifts. The two binary powers take 11 and 19 iterations.
+There is no division by z or z − 1. The release tests compare with
+a direct scan at zero, one, an extension field value and the actual
+job challenge. They cover both edges of the sign change and modular
+rounding in the public input.
+
+`senderPbs` ties the extracted shift calculation and coefficient loops
+to the chosen registered circuit. `PbsAnswer.rows` gives the public
+PBS slice for every auxiliary memory, including nonzero pads. This
+covers one component of the auxiliary column. The owner method is
+checked by its source digest. Allocation, scheduling and the machine
+code remain outside the loop proof.
+
 #### Witness-derived comparison branches
 
 Use `gate::Comparisons::prove` for the registered pair. Supply the slot,

@@ -249,6 +249,11 @@ impl<'a> GateStart<'a> {
 }
 
 impl<'a> GateProof<'a> {
+    /// Contribution of all public PBS rows to the first auxiliary block.
+    pub fn pbs_coefficient(&self) -> Option<Cell> {
+        fold::ledger::pbs(self.lin, &self.installed.ledger_angles())
+    }
+
     /// The job retains both the initial replay header and the response trees.
     pub fn installed(&self) -> &Installed<'a> {
         &self.installed
