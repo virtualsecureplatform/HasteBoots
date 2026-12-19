@@ -16328,6 +16328,25 @@ in either outcome. `exactOnSuccess` links a successful
 candidate to a typed request, its restored claim, a positive
 decision and exact remaining allowance.
 
+#### One issued request and all replacement candidates
+
+`slotIssuedBound` fixes the registration world, selected salt,
+pads and inputs and assumes a good registration packet. Over
+the independent online oracle at that salt, the probability
+that verifier preparation or proof issuance fails is at most
+2⁻¹²⁸. The events use a single search budget. The lemma
+`available` also allows a prior program selecting the roots,
+cursor and vector within 2⁴⁶ units on the same history.
+
+Given the issued request on that event, `verifyAtSlot` connects
+the source driver, payload and charge to the actual registered
+`prove` and `verify` functions. For every proposed output and
+field record, a report exists exactly when the envelope passes
+and reattaching the candidate to the recorded plan gives a
+request that the registered Lean verifier accepts. The trusted
+setup, frame and oracle refinements still apply. This does not
+give a fresh 2⁻¹²⁸ exception allowance per adaptive submission.
+
 #### Witness-derived comparison branches
 
 Use `gate::Comparisons::prove` for the registered pair. Supply the slot,
