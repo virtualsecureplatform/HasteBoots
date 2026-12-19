@@ -14578,8 +14578,35 @@ Failure costs at most (A + 1)(F + 3) commands and (A + 1)(8F + 64)
 output bytes. These are oracle costs. Table arithmetic is counted
 separately above. The service checker pins the Rust table adapter and
 forwarding code. The proof assumes the stream contract, descriptor and
-size bounds. Connecting the full ordered table traversal to the gate
-stage and verifying the native SHAKE adapter remain open.
+size bounds.
+
+#### Ordered registration branches
+
+Call `gate::draw_tables` once for each branch on its own child transcript.
+Pass tables in the order given by `WhirLookupLayout.rows`. The kernel
+threads each completed receipt into the next table. A failed draw stops
+the branch before any further table is read. An empty branch returns the
+original transcript with empty vectors and zero trials. Retain the
+challenge pairs for the layers and the compressed groups for
+`LookupBatch` once the branch delta is available.
+
+For m tables and k total reciprocal draws on success, m ≤ k ≤ mA.
+The transcript grows by 1,356m + 1,368k bytes. With U word trials, the
+observation log has U + 3(m + k) commands and 8U + 64(m + k) output
+bytes. The cumulative trial bound is (m + k)F. On failure the bounds
+are m(A + 1)(F + 3) commands and m(A + 1)(8F + 64) output bytes.
+The wrapper checks the trial and transcript size bounds before entry.
+The extraction assumes successful allocation.
+
+`liveTablesExact` relates the loop to `WhirLookupRetry.challenges`.
+`registeredTablesExact` specializes this result to registered rows. For
+any later sums and delta with enough space for the expanded terms, the
+returned groups equal the groups of a `TableBatch` for that registration.
+Each table's reciprocal reads form a sublist of the shared observation
+log. This supplies the batch input used by `liveStageExact`. Computing
+the later sums and delta from branch frames, connecting both branch
+transcripts to the parent, and verifying the native SHAKE adapter
+remain open.
 
 `fold::lookup_terms` expands the groups in order, advancing the challenge
 power once per group even for an empty table. Row i uses position start + i.

@@ -175,6 +175,60 @@ pub fn draw_table(
     )
 }
 
+/// Completed lookup challenges for one branch, in registration order.
+pub struct BranchDraws {
+    /// Transcript after the last accepted reciprocal challenge.
+    pub post: Vec<u8>,
+    /// Per-table hash and shift, used by the subsequent layer prover.
+    pub pairs: Vec<(Cell, Cell)>,
+    /// Compressed tables retained until the branch delta is available.
+    pub groups: Vec<fold::LookupGroup>,
+    /// Eight-byte trials across all tables, including rejections.
+    pub trials: usize,
+}
+
+/// Draw every registered table from the same child transcript and domain.
+/// On any failed draw the entire branch aborts.
+pub fn draw_tables(
+    slot: u64,
+    salt: super::Salt,
+    mut pre: Vec<u8>,
+    tables: &[LiveTable<'_>],
+    fuel: usize,
+    attempts: usize,
+) -> Option<BranchDraws> {
+    if fuel > (usize::MAX - 34) / 8 {
+        return None;
+    }
+    for table in tables {
+        table.start.checked_add(table.rows.len())?;
+    }
+    if !tables.is_empty() {
+        attempts
+            .checked_add(1)?
+            .checked_mul(fuel)?
+            .checked_mul(tables.len())?;
+        let growth = attempts.checked_mul(1368)?.checked_add(1356)?;
+        pre.try_reserve_exact(growth.checked_mul(tables.len())?)
+            .ok()?;
+    }
+    let domain = Domain::Online(slot, salt).shake();
+    let (post, pairs, groups, trials) = kernel::live_tables(
+        &domain,
+        pre,
+        include_bytes!("scalar.bin"),
+        fuel,
+        attempts,
+        tables,
+    )?;
+    Some(BranchDraws {
+        post,
+        pairs,
+        groups,
+        trials,
+    })
+}
+
 /// Registered group order and the challenge for one short column.
 #[derive(Clone, Copy)]
 pub struct LookupBatch<'a> {
@@ -449,6 +503,72 @@ mod tests {
         };
         assert_eq!(value.words, expected);
         value.input
+    }
+
+    #[test]
+    fn ordered_tables_match_individual_draws_and_columns() {
+        let tables = [
+            LiveTable {
+                start: 0,
+                rows: &[vec![1, 2], vec![]],
+            },
+            LiveTable {
+                start: 1,
+                rows: &[],
+            },
+            LiveTable {
+                start: 1,
+                rows: &[vec![3], vec![4, 5, 6]],
+            },
+        ];
+        let pre = vec![3, 7, 11];
+        for len in 0..=tables.len() {
+            let branch = draw_tables(7, [3; 32], pre.clone(), &tables[..len], 16, 4).unwrap();
+            let mut post = pre.clone();
+            let mut groups = vec![];
+            let mut trials = 0;
+            for (i, table) in tables[..len].iter().enumerate() {
+                let (next, y, z, group, used) = draw_table(
+                    7,
+                    [3; 32],
+                    post,
+                    LiveTable {
+                        start: table.start,
+                        rows: table.rows,
+                    },
+                    16,
+                    4,
+                )
+                .unwrap();
+                assert_eq!(branch.pairs[i], (y, z));
+                post = next;
+                groups.push(group);
+                trials += used;
+            }
+            assert_eq!((branch.post, branch.trials), (post, trials));
+            assert_eq!(branch.groups.len(), len);
+            assert_eq!(branch.pairs.len(), len);
+            let delta = [17, 5, 4, 2];
+            let mut br = [[0; 4]; 1534];
+            let mut ks = [[0; 4]; 255];
+            let columns = LookupColumns::build(
+                LookupBatch {
+                    groups: &branch.groups,
+                    delta,
+                },
+                LookupBatch {
+                    groups: &groups,
+                    delta,
+                },
+                &mut br,
+                &mut ks,
+            )
+            .unwrap();
+            assert_eq!(&columns.br[..255], columns.ks);
+        }
+        assert!(draw_tables(7, [3; 32], pre.clone(), &tables, 16, 0).is_none());
+        assert!(draw_tables(7, [3; 32], pre.clone(), &tables, 3, 4).is_none());
+        assert!(draw_tables(7, [3; 32], pre, &tables, 16, usize::MAX).is_none());
     }
 
     #[test]

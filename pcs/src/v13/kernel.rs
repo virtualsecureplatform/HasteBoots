@@ -2175,3 +2175,32 @@ pub fn live_table<S, D: LiveXof<S>, G, T: ShiftTest<G>>(
     };
     Some((post, y, z, group, spent))
 }
+
+/// Draw one ordered registration branch. Each table starts at the preceding
+/// receipt. The caller checks cumulative capacity and trial bounds.
+pub fn live_tables<S, D: LiveXof<S>, G, T: ShiftTest<G>>(
+    domain: &D,
+    mut input: Vec<u8>,
+    descriptor: &[u8; 1158],
+    fuel: usize,
+    attempts: usize,
+    tables: &[T],
+) -> Option<(Vec<u8>, Vec<([u64; 4], [u64; 4])>, Vec<G>, usize)> {
+    let mut pairs = Vec::with_capacity(tables.len());
+    let mut groups = Vec::with_capacity(tables.len());
+    let mut spent = 0;
+    let mut i = 0;
+    while i < tables.len() {
+        let Some((post, y, z, group, used)) =
+            live_table(domain, input, descriptor, fuel, attempts, &tables[i])
+        else {
+            return None;
+        };
+        input = post;
+        spent += used;
+        pairs.push((y, z));
+        groups.push(group);
+        i += 1;
+    }
+    Some((input, pairs, groups, spent))
+}
