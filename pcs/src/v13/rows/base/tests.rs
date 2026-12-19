@@ -653,7 +653,8 @@ fn prepared_from_one_job() {
         use algebra::{AbstractExtensionField, GoldilocksExtension4};
         GoldilocksExtension4::from_base_fn(|j| F::new(x[j]))
     };
-    let eta = ext(&mixed.shared().eta());
+    let verify_eta = mixed.shared().eta();
+    let eta = ext(&verify_eta);
     let mut dot = ext(&[0; 4]);
     for (i, cell) in mixed.polynomial().iter().enumerate() {
         let expected = rows
@@ -797,6 +798,7 @@ fn prepared_from_one_job() {
     let expected = positions(&mut child, &domain, nonce, 15, 106);
     let reply = mined.draw().unwrap();
     assert_eq!(reply.ordered().as_slice(), expected);
+    let mut responses = [Vec::new(), Vec::new(), Vec::new()];
     for (i, &pos) in expected.iter().enumerate() {
         let (x, y) = reply.response(i).unwrap();
         let mut point = domain_point(pos, 15);
@@ -810,6 +812,7 @@ fn prepared_from_one_job() {
             v.truncate(v.len() / 2);
         }
         assert_eq!(ext(&y), v[0]);
+        responses[0].push(v[0]);
     }
     assert!(reply.response(expected.len()).is_none());
     child = draw(child, b"WHIR shift gamma v1", reply.gamma(), &mut trials);
@@ -1046,12 +1049,14 @@ fn prepared_from_one_job() {
                 }
                 point *= point;
             }
+            let y = coeff
+                .iter()
+                .zip(&basis)
+                .fold(ext(&[0; 4]), |acc, (&a, &b)| acc + a * b);
             if index == 0 {
-                let y = coeff
-                    .iter()
-                    .zip(&basis)
-                    .fold(ext(&[0; 4]), |acc, (&a, &b)| acc + a * b);
                 assert_eq!(ext(&stage.ood), y);
+            } else {
+                responses[round as usize].push(y);
             }
             power *= ext(&gamma);
             for (w, v) in weights.iter_mut().zip(basis) {
@@ -1293,6 +1298,39 @@ fn prepared_from_one_job() {
     .unwrap();
     assert_eq!(last.reply.ordered, third_indices);
     assert_eq!(last.reply.post, final_start);
+    let powers = kernel::whir_powers(&math, verify_eta);
+    for (&pos, expected) in first_indices.iter().zip(&responses[0]) {
+        let slot = first_out.unique.binary_search(&pos).unwrap();
+        let block = kernel::whir_mix_leaf(&math, &powers, &p.first_path, slot);
+        let got = kernel::whir_fold(&math, block, 15, pos, &first_out.alphas).unwrap();
+        assert_eq!(ext(&got), *expected);
+    }
+    for (stage, ids, opening, order, alphas, bits) in [
+        (
+            1,
+            &middle.unique,
+            &p.second_path,
+            second_indices.as_slice(),
+            &middle.alphas,
+            13,
+        ),
+        (
+            2,
+            &last.unique,
+            &p.third_path,
+            third_indices.as_slice(),
+            &last.alphas,
+            12,
+        ),
+    ] {
+        assert_eq!(order.len(), responses[stage].len());
+        for (&pos, expected) in order.iter().zip(&responses[stage]) {
+            let slot = ids.binary_search(&pos).unwrap();
+            let got = kernel::whir_fold(&math, opening.blocks[slot], bits, pos, alphas).unwrap();
+            assert_eq!(ext(&got), *expected);
+        }
+    }
+
     let open_last = |last: &crate::v13::body::Final| {
         kernel::whir_open_last(&verifier_oracle, read.post.clone(), &third_root, last)
     };
@@ -2835,6 +2873,29 @@ fn terminal_field_boundaries() {
             let folded = kernel::whir_pair(&math, a, b, alpha, point);
             let slope = (ext(a) - ext(b)) * base(point);
             assert_eq!(base(2) * ext(folded), ext(a) + ext(b) + ext(alpha) * slope);
+        }
+    }
+}
+
+#[test]
+fn opened_block_width_and_domain_bounds() {
+    let math = crate::v13::gate::Arithmetic;
+    let row = [[u64::MAX; 4]; 8];
+    let alphas = [[u64::MAX; 4]; 3];
+    let run = |bits, i| kernel::whir_fold(&math, row, bits, i, &alphas);
+    assert!(run(15, 32767).is_some());
+    assert!(run(15, 32768).is_none());
+    assert!(run(16, 0).is_none());
+    assert!(run(usize::MAX, 0).is_none());
+    assert!(run(0, usize::MAX).is_none());
+    assert!(kernel::whir_fold(&math, row, 15, 0, &[[0; 4]; 2]).is_none());
+    assert!(kernel::whir_fold(&math, row, 15, 0, &[[0; 4]; 65]).is_none());
+    for bits in [12, 13, 14, 15, 16, 17] {
+        for i in [0, 1, 2, 17, (1 << bits) - 1] {
+            let x = crate::v13::fold::opening::coset_point(i, bits).unwrap();
+            let y = crate::v13::fold::opening::inverse_point(i, bits).unwrap();
+            assert_eq!(x, domain_point(i, bits as u32).value());
+            assert_eq!((F::new(x) * F::new(y)).value(), 1);
         }
     }
 }

@@ -3891,3 +3891,129 @@ pub fn whir_finish<D: ChallengeOracle + ForkOracle, M: WhirField + WhirScale + W
     }
     whir_dot64(math, &proof.poly, weights, claim)
 }
+
+fn whir_pair_layer<M: WhirField + WhirScale + WhirDomain, const W: usize>(
+    math: &M,
+    row: &mut [body::Scalar; W],
+    width: usize,
+    depth: usize,
+    position: usize,
+    alpha: body::Scalar,
+) -> bool {
+    let offset = position * width;
+    let half = width / 2;
+    let mut j = 0;
+    while j < half {
+        let left = 2 * j;
+        let Some(inv) = math.inverse(offset + left, depth) else {
+            return false;
+        };
+        row[j] = whir_pair(math, row[left], row[left + 1], alpha, inv);
+        j += 1;
+    }
+    true
+}
+
+/// Fold one authenticated block without expanding the whole codeword.
+/// Each layer consumes just the prefix produced by the previous layer.
+pub fn whir_fold<M: WhirField + WhirScale + WhirDomain, const W: usize, const K: usize>(
+    math: &M,
+    mut row: [body::Scalar; W],
+    bits: usize,
+    position: usize,
+    alphas: &[body::Scalar; K],
+) -> Option<body::Scalar> {
+    if K > 3 || W != 1 << K || bits > 15 || position >= 1 << bits {
+        return None;
+    }
+    let mut width = W;
+    let mut i = 0;
+    while i < K {
+        if !whir_pair_layer(math, &mut row, width, bits + (K - i), position, alphas[i]) {
+            return None;
+        }
+        width /= 2;
+        i += 1;
+    }
+    Some(row[0])
+}
+
+/// Accumulate one base-field word in all four lanes without an
+/// intermediate reduction to canonical representatives.
+pub trait WhirMix {
+    fn scaled_sum(&self, acc: body::Scalar, power: body::Scalar, word: u64) -> body::Scalar;
+}
+
+pub struct WhirPowers {
+    eta: body::Scalar,
+    square: body::Scalar,
+    cube: body::Scalar,
+    fourth: body::Scalar,
+}
+
+/// The powers are shared by every block of the base opening.
+pub fn whir_powers<M: WhirField>(math: &M, eta: body::Scalar) -> WhirPowers {
+    let square = math.mac(eta, eta, [0; 4]);
+    let cube = math.mac(square, eta, [0; 4]);
+    let fourth = math.mac(square, square, [0; 4]);
+    WhirPowers {
+        eta,
+        square,
+        cube,
+        fourth,
+    }
+}
+
+fn whir_column<M: WhirField + WhirMix>(
+    math: &M,
+    powers: &WhirPowers,
+    a: u64,
+    b: u64,
+    c: u64,
+    d: u64,
+    mask: body::Scalar,
+) -> body::Scalar {
+    let x = math.scaled_sum([a, 0, 0, 0], powers.eta, b);
+    let y = math.scaled_sum(x, powers.square, c);
+    let z = math.scaled_sum(y, powers.cube, d);
+    math.mac(powers.fourth, mask, z)
+}
+
+// A WHG1 leaf stores four symbols for each lane in sequence.
+fn whir_block<M: WhirField + WhirMix>(
+    math: &M,
+    powers: &WhirPowers,
+    a: &[u64; 4],
+    b: &[u64; 4],
+    c: &[u64; 4],
+    d: &[u64; 4],
+    mask: &[u64; 16],
+) -> [body::Scalar; 4] {
+    let mut row = [[0; 4]; 4];
+    let mut j = 0;
+    while j < 4 {
+        let m = [mask[j], mask[4 + j], mask[8 + j], mask[12 + j]];
+        row[j] = whir_column(math, powers, a[j], b[j], c[j], d[j], m);
+        j += 1;
+    }
+    row
+}
+
+/// Mix the authenticated base opening before folding. The caller has
+/// checked every row length and the mask length against the unique IDs.
+pub fn whir_mix_leaf<M: WhirField + WhirMix>(
+    math: &M,
+    powers: &WhirPowers,
+    opening: &body::Base,
+    i: usize,
+) -> [body::Scalar; 4] {
+    whir_block(
+        math,
+        powers,
+        &opening.rows[0][i],
+        &opening.rows[1][i],
+        &opening.rows[2][i],
+        &opening.rows[3][i],
+        &opening.masks[i],
+    )
+}

@@ -83,7 +83,7 @@ pub(crate) fn claims(
 // Each installed source contributes a base-field word. Defer reduction
 // to the one extension-field multiply-add for the mask.
 #[inline]
-fn scaled_sum(acc: Cell, power: Cell, word: u64) -> Cell {
+pub(crate) fn scaled_sum(acc: Cell, power: Cell, word: u64) -> Cell {
     [
         super::lane_mac(acc[0], power[0], word),
         super::lane_mac(acc[1], power[1], word),

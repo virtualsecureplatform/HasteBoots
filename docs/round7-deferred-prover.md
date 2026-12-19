@@ -15874,6 +15874,26 @@ bytes and 3177754 padded bytes. These are logical allowances
 at the registered stage sizes. They exclude pre-WHIR work
 and the prover's nonce search.
 
+#### Folding the authenticated responses
+
+`firstResponse` reconstructs each queried block from four raw
+rows and one lane-major mask. `oneFold` lets the implementation
+combine them first and evaluate one fold. The verifier shares
+the four powers of eta across all base blocks. `laterResponse`
+decodes the eight extension symbols at a requested position.
+Both accept arbitrary submitted u64 words, including values at
+least as large as the field modulus. `Aligned.opened`,
+`readBaseLengths` and `readExtLength` recover the necessary
+length checks from successful round verification.
+
+`foldBlock` follows the executable in-place array updates. It
+charges three pair evaluations in two layers per base block and
+seven in three layers per extension block, with inverse domain
+points computed by the same powering routine as the prover.
+The release test compares the resulting values at all 106, 78
+and 47 drawn positions with polynomial evaluations from the
+prover's coefficients.
+
 #### Witness-derived comparison branches
 
 Use `gate::Comparisons::prove` for the registered pair. Supply the slot,

@@ -65,6 +65,13 @@ impl kernel::WhirDomain for Arithmetic {
     }
 }
 
+impl kernel::WhirMix for Arithmetic {
+    #[inline]
+    fn scaled_sum(&self, acc: Cell, power: Cell, word: u64) -> Cell {
+        fold::opening::scaled_sum(acc, power, word)
+    }
+}
+
 impl kernel::ChallengeOracle for Shake256 {
     fn bytes<const N: usize>(&self, input: &[u8]) -> [u8; N] {
         let mut state = self.clone();
