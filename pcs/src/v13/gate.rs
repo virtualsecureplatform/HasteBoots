@@ -11,7 +11,7 @@ use sha3::{
     digest::{ExtendableOutput, Update, XofReader},
 };
 
-pub use kernel::ForkFinish;
+pub use kernel::{ForkFinish, WhirCounts, WhirReport};
 
 pub(super) static FORK: kernel::ForkFrames = kernel::ForkFrames {
     ask: *include_bytes!("ask.bin"),

@@ -1412,7 +1412,44 @@ fn prepared_from_one_job() {
     let saved_terminal = *poly;
     let saved_poly = finished.folded().0.to_vec();
     let terminal_weights: [[u64; 4]; 64] = finished.folded().1.try_into().unwrap();
-    let request = finished.into_request().unwrap();
+    let mut request = finished.into_request().unwrap();
+    // Reproduce the registered decoder from an independent execution
+    // of this deterministic fixture. Live proving uses fresh coins.
+    {
+        let mut fixture = StdRng::seed_from_u64(397);
+        let decoder = trace
+            .prepare(7, [3; 32], &mut fixture)
+            .unwrap()
+            .record(&packet)
+            .unwrap()
+            .install()
+            .unwrap();
+        let start = std::time::Instant::now();
+        let report = decoder.verify_response(&request).unwrap();
+        eprintln!(
+            "Installed response including reconstruction in {:?}",
+            start.elapsed()
+        );
+        assert!((104..=243).contains(&report.prefix));
+        let mut wrong = *output.words();
+        wrong[728] = if wrong[728] == 0 { 1 } else { 0 };
+        request.output = ClaimedOutput::new(wrong).unwrap();
+        assert!(decoder.verify_response(&request).is_none());
+        request.output = output.clone();
+        request.proof.prefix[39437] ^= 1;
+        assert!(decoder.verify_response(&request).is_none());
+        request.proof.prefix[39437] ^= 1;
+        request.proof.body.gates.y[0] ^= 1;
+        assert!(decoder.verify_response(&request).is_none());
+        request.proof.body.gates.y[0] ^= 1;
+        request.proof.body.cross[3][0] ^= 1;
+        assert!(decoder.verify_response(&request).is_none());
+        request.proof.body.cross[3][0] ^= 1;
+        request.proof.body.proof.last.poly[1][2] ^= 1;
+        assert!(decoder.verify_response(&request).is_none());
+        request.proof.body.proof.last.poly[1][2] ^= 1;
+        assert!(decoder.verify_response(&request).is_some());
+    }
     assert_eq!(request.output, output);
     let fields = request.proof;
     assert_eq!(fields.prefix, public);

@@ -1425,3 +1425,65 @@ impl Installed<'_> {
         })
     }
 }
+
+impl Installed<'_> {
+    /// Check a response against this specific, already installed job.
+    ///
+    /// The caller must retain the original private rows and completed
+    /// registration. This is a local check. Never construct the decoder
+    /// from a submitted witness or expose its rows over the wire.
+    /// The report counts trials and authenticated positions after replay.
+    pub fn verify_response(
+        &self,
+        request: &crate::v13::native::RegisteredRequest<super::body::Fields>,
+    ) -> Option<kernel::WhirReport> {
+        let record = self.recorded();
+        if !kernel::whir_matches(
+            record.output().words(),
+            record.prefix(),
+            request.output.words(),
+            &request.proof,
+        ) {
+            return None;
+        }
+        let prepared = record.prepared();
+        let (slot, salt) = prepared.registration();
+        let domain = Domain::Online(slot, salt).shake();
+        let mut br: Box<[Cell; 1534]> = vec![[0; 4]; 1534].into_boxed_slice().try_into().ok()?;
+        let mut ks: Box<[Cell; 255]> = vec![[0; 4]; 255].into_boxed_slice().try_into().ok()?;
+        let cols = prepared.comparisons().columns(&mut br, &mut ks)?;
+        let [aux, rotation, switching, gate] = self.rows();
+        let [left, right] = fold::lookup_claims(rotation, switching, cols.br, cols.ks);
+        let src = fold::ledger::RetainedCircuit {
+            circuit: self.public_circuit(cols.br, cols.ks, &[])?,
+            aux,
+            gate,
+        };
+        let column = || -> Option<Box<[Cell; 32768]>> {
+            vec![[0; 4]; 32768].into_boxed_slice().try_into().ok()
+        };
+        let mut a = column()?;
+        let mut g = column()?;
+        let mut prior = Vec::new();
+        prior
+            .try_reserve_exact(record.prefix().len().checked_add(578)?)
+            .ok()?;
+        prior.extend_from_slice(record.prefix());
+        kernel::whir_respond(
+            &domain,
+            &super::Arithmetic,
+            include_bytes!("../scalar.bin"),
+            &FORK,
+            prior,
+            &self.finish(),
+            &request.proof.body,
+            left,
+            right,
+            cols.br,
+            cols.ks,
+            &src,
+            &mut a,
+            &mut g,
+        )
+    }
+}

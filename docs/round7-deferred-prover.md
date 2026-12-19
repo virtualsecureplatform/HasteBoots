@@ -16238,6 +16238,34 @@ The comparison reads at most 729 words and 117,143 bytes
 for a registered record. It makes no oracle requests.
 This is a match against a specific installed job.
 
+#### Checking a response against an installed job
+
+`Installed::verify_response` accepts a borrowed registered
+request. It first compares its output and entire prefix to
+this job. It derives the short weights and claims from the
+registered banks, takes the domain from the installation and
+reconstructs both long columns. The result reports the
+sampling counts and authenticated positions of accepted
+responses. The caller cannot select an alternate arithmetic
+backend or column supplier.
+
+`registeredResponse` proves the source-level composition of
+these calls agrees with the header and installed response
+check on an arbitrary typed request for this job.
+`checkedSubmission` obtains an accepting report for the exact
+generated request. The response has at most 7,336 logical
+oracle commands after replay. The proof of this bound includes
+rejections. Prefix comparison and arithmetic on the four rows
+make no oracle calls. They still cost computation.
+
+This local verifier uses a valid retained job, including its
+private rows. It does not allow a remote party to choose
+those rows. Verification from a fresh registration packet and
+public fields alone would also require reconstructing the
+decoder and checking the preceding table proofs. The Rust
+driver is pinned by the source check. The component calls
+are extracted and their composition is modeled in Lean.
+
 #### Witness-derived comparison branches
 
 Use `gate::Comparisons::prove` for the registered pair. Supply the slot,

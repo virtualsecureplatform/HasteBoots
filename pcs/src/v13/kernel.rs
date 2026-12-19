@@ -4376,8 +4376,11 @@ pub fn whir_advance<
 /// Retain the work needed for the accepted stages without storing
 /// another transcript or the opened cells.
 pub struct WhirCounts {
+    /// Scalar sampling trials in the four groups of quadratic checks.
     pub checks: [usize; 4],
+    /// Sampling trials in each of the three shift exchanges.
     pub exchange: [usize; 3],
+    /// Distinct authenticated positions in each shift, after deduplication.
     pub distinct: [usize; 3],
 }
 
@@ -4867,8 +4870,11 @@ pub trait WhirColumns {
     ) -> Option<[body::Scalar; 3]>;
 }
 
+/// Work counters for an accepted response after parent replay.
 pub struct WhirReport {
+    /// Sampling trials in the gate and opening batches through eta.
     pub prefix: usize,
+    /// Checks, exchanges and positions in the continuation.
     pub rounds: WhirCounts,
 }
 
