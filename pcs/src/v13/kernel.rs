@@ -4696,3 +4696,32 @@ pub fn whir_batch<S, D: LiveXof<S> + ForkOracle, M: WhirField>(
         trials: first + gate.seeds + gate.checked.trials + middle + last,
     })
 }
+
+// A Goldilocks element has a second u64 representative precisely
+// when its canonical value is below 2^32 - 1.
+fn whir_represent(x: u64, upper: bool) -> u64 {
+    if upper && x < 4294967295 {
+        x + 18446744069414584321
+    } else {
+        x
+    }
+}
+
+fn whir_represent_row(x: &body::Scalar, flags: u16, i: usize) -> body::Scalar {
+    [
+        whir_represent(x[0], body::flag(flags, i, 0)),
+        whir_represent(x[1], body::flag(flags, i, 1)),
+        whir_represent(x[2], body::flag(flags, i, 2)),
+        whir_represent(x[3], body::flag(flags, i, 3)),
+    ]
+}
+
+/// Restore the submitted representatives before absorbing the instance.
+pub fn whir_represent_claims(x: &[body::Scalar; 4], flags: u16) -> [body::Scalar; 4] {
+    [
+        whir_represent_row(&x[0], flags, 0),
+        whir_represent_row(&x[1], flags, 1),
+        whir_represent_row(&x[2], flags, 2),
+        whir_represent_row(&x[3], flags, 3),
+    ]
+}

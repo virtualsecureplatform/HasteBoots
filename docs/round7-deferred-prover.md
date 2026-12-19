@@ -16053,6 +16053,15 @@ cross entries. No mask coefficients enter this computation.
 Representation flags act on the resulting canonical claims
 before transcript absorption.
 
+#### Instance representation flags
+
+`whir_represent_claims` restores the four-by-four flags from the
+body. For a canonical limb below 4294967295 the upper encoding
+adds 18446744069414584321. All other encodings retain the
+canonical value. `verifyClaimsRead` checks the full field of
+16 flags against `WhirClaimWords.combine`, including choices
+that cannot produce an additional 64-bit representative.
+
 #### Witness-derived comparison branches
 
 Use `gate::Comparisons::prove` for the registered pair. Supply the slot,

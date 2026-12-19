@@ -3480,3 +3480,28 @@ fn public_gate_diagonal_matches_the_six_openings() {
         }
     }
 }
+
+#[test]
+fn instance_claim_flags_restore_exactly_the_available_upper_limbs() {
+    const P: u64 = 0xffff_ffff_0000_0001;
+    let values = [0, 1, u64::MAX - P, u64::MAX - P + 1, P - 1];
+    for offset in 0..values.len() {
+        let claims = std::array::from_fn(|i| {
+            std::array::from_fn(|j| values[(4 * i + j + offset) % values.len()])
+        });
+        for flags in (0..16).map(|bit| 1u16 << bit).chain([0, 0xaaaa, 0xffff]) {
+            let got = kernel::whir_represent_claims(&claims, flags);
+            for (i, row) in claims.iter().enumerate() {
+                for (j, &x) in row.iter().enumerate() {
+                    let want = if flags & (1 << (4 * i + j)) != 0 {
+                        x.checked_add(P).unwrap_or(x)
+                    } else {
+                        x
+                    };
+                    assert_eq!(got[i][j], want);
+                    assert_eq!(got[i][j] % P, x);
+                }
+            }
+        }
+    }
+}
