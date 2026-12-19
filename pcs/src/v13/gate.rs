@@ -509,14 +509,7 @@ impl BranchLayers {
         if values.len() != layout.sources {
             return None;
         }
-        let rows = values
-            .into_iter()
-            .zip(aux[region].chunks_exact(4))
-            .map(|(folded, p)| kernel::TerminalSource {
-                folded,
-                pads: [p[0], p[1], p[2], p[3]],
-            })
-            .collect();
+        let rows = kernel::terminal_rows(&values, aux, region.start);
         let suffix = kernel::gkr_terminal(&rows);
         cursor.trials.checked_add(fuel)?;
         cursor

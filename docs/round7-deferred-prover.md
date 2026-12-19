@@ -14710,8 +14710,13 @@ registry uses increasing source indices without gaps. A row is byte
 `terminalNativeRegions` specializes it to the comparison tables and
 checks both frame sizes. `terminalFrameExact` and `terminalSendExact`
 prove the extracted mask and encoder agree with the native writer.
-`terminalSuffixExact` assumes the supplied folds and pads correspond
-to the table query and the registered memory. `terminalDeltaExact`
+`terminalRowsExact` proves the extracted row builder preserves source
+order and reads four consecutive pad words per source. It takes B
+loop iterations followed by one exit check, with 72 auxiliary reads
+for rotation and 100 for switching. `terminalInputsExact` derives
+the folded row and pad conditions for `terminalSuffixExact` given
+the evaluation vector, registered start, region bound and memory
+correspondence. `terminalDeltaExact` includes the row builder and
 joins a successful layer replay with this frame and the extracted
 delta draw. The successful path uses the accounting equations above
 with D + 1 draws, excluding the earlier table trials. A failed delta

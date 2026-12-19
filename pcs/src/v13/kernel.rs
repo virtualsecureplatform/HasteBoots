@@ -2302,3 +2302,22 @@ pub fn gkr_terminal(rows: &Vec<TerminalSource>) -> Vec<u8> {
         &rows.write_stage(Vec::new()),
     )
 }
+
+/// Pair each evaluation with four words from the checked terminal region.
+pub fn terminal_rows(
+    values: &Vec<[u64; 4]>,
+    aux: &[u64; 32768],
+    start: usize,
+) -> Vec<TerminalSource> {
+    let mut rows = Vec::with_capacity(values.len());
+    let mut i = 0;
+    while i < values.len() {
+        let j = start + 4 * i;
+        rows.push(TerminalSource {
+            folded: values[i],
+            pads: [aux[j], aux[j + 1], aux[j + 2], aux[j + 3]],
+        });
+        i += 1;
+    }
+    rows
+}
