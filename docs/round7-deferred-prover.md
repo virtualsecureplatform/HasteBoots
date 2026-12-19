@@ -14691,8 +14691,18 @@ query prefix. Both stream theorems expose the folded lanes alongside
 the masked stage. `routedBankExact` splits a routed table at the
 physical row boundary. `rotationBankExact` and `switchingBankExact`
 specialize this to the native depths given the matching query prefix
-and folded lanes. The correspondence of these tables to the live
-writer inputs still needs to be established.
+and folded lanes.
+
+`registeredPointExact` splits the registered terminal point into
+the first two lane coordinates and the remaining scalar query.
+`registeredFoldExact` identifies each registered pointer table fold
+with a fold over routed physical rows. It uses source membership and
+agreement of source words for slots sharing a root. Given the streamed
+bank, `registeredBankExact` reduces that fold to the high coordinates.
+`registeredValuesExact` then supplies the evaluation condition for
+`terminalDeltaExact` if each returned vector entry matches its high
+fold. Wiring the concrete vector construction and final challenges
+through the outer driver still needs a proof.
 
 The driver checks the count, pairs each row with four successive
 auxiliary words and calls `kernel::gkr_terminal`. Each lane is the
