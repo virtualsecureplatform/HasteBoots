@@ -14866,6 +14866,58 @@ recomputes every SHAKE256 request and receipt, checks both final
 transcripts against scalar replay and verifies the byte and block
 totals. Run the ignored tests explicitly for these large jobs.
 
+#### Writing and reopening the registered prefix
+
+`Prepared::record` consumes the prepared job and returns a
+`Recorded` value. Supply the registration packet for this key and
+slot. The saved evaluation borrows the input pair and keeps both
+1,024-word halves of the accumulator used for extraction. The
+public output and all 2,048 accumulator words come from that same
+evaluation. The packet supplies the registered roots. The caller
+still has to match this packet to the key, slot and salt.
+
+The first 39,437 bytes encode the public frames. The remaining
+payload has four 64-byte roots followed by the comparison and
+stage replies, including rejected words. `kernel::append_record`
+writes straight into the reserved destination. The comparison tape
+ends at or before payload offset 47,832. Only the stage tape can
+cross the 65,536-byte boundary. The last frame is omitted when
+the first holds the entire payload.
+
+Let T count all attempted words across comparisons and stages.
+On success 2,264 ≤ T ≤ 5,094. The table counts the four initial
+trees once. Their hash replies do not go on the replay tape.
+
+| Quantity | Count |
+| --- | ---: |
+| Starts on the two reply tapes | 1,140 |
+| Replay commands | 1,712 + T |
+| Total commands to issue the record | 263,852 + T |
+| Request bytes | 128,313,426 + 8T |
+| Answer bytes | 16,813,568 + 8T |
+| Padded input blocks at 136 bytes per block | ≤ 1,224,759 |
+| Replay payload bytes | 36,864 + 8T |
+| Complete prefix with one or two 45-byte headers | 94,458 to 117,143 bytes |
+
+These are logical transcript counts. The registration, public key
+evaluation, gate proof and subsequent openings have their own costs.
+
+`recordedHeaders` identifies the two saved heads with the ones
+selected by the native sender. `preparedRecord` and `registeredRecord`
+connect the successful Lean runs to the extracted writer, reader,
+the exact pair of decoded logs, and the header used by the gate fork.
+The latter takes a 39,437-byte public entry for the same statement.
+The proofs use the stream and fork specifications. Allocation, the
+Rust hash implementation and the callback scheduling remain outside
+these byte and cost proofs.
+
+`direct_record_agrees_at_split_boundary` checks both extrema,
+the three lengths around 65,536 and rejected overlong fields.
+`prepared_from_one_job` builds a full-size job with synthetic
+registration digests, independently evaluates the output and
+accumulator, and checks all bytes against the general frame writer
+and reader.
+
 #### Witness-derived comparison branches
 
 Use `gate::Comparisons::prove` for the registered pair. Supply the slot,

@@ -2703,3 +2703,34 @@ pub fn live_veil<S, D: LiveXof<S>, T: VeilSource>(
     };
     live_chain(domain, input, descriptor, plan)
 }
+
+#[inline]
+fn record_header(out: Vec<u8>, n: usize) -> Vec<u8> {
+    let out = emit_block(out, b"\x01\x1c\0\0\0\0\0\0\0HasteBoots v13 lookup replay");
+    emit_block(out, &(n as u64).to_le_bytes())
+}
+
+/// Emit the four roots and the two recorded phases directly into the
+/// registered prefix. Only the stage tape can straddle a frame boundary.
+pub fn append_record(
+    prior: Vec<u8>,
+    roots: &[[u8; 64]; 4],
+    comparisons: &[u8],
+    stages: &[u8],
+) -> Option<Vec<u8>> {
+    if prior.len() != 39437 || comparisons.len() > 47576 || stages.len() > 29784 {
+        return None;
+    }
+    let base = 256 + comparisons.len();
+    let total = base + stages.len();
+    let n = if total > 65536 { 65536 } else { total };
+    let (first, last) = stages.split_at(n - base);
+    let mut out = emit_roots(record_header(prior, n), roots, 0, 4);
+    out.extend_from_slice(comparisons);
+    out.extend_from_slice(first);
+    if !last.is_empty() {
+        out = record_header(out, last.len());
+        out.extend_from_slice(last);
+    }
+    Some(out)
+}

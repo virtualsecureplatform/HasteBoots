@@ -15,7 +15,7 @@ use sha3::{
 };
 
 mod base;
-pub use base::{BaseTree, Prepared};
+pub use base::{BaseTree, Prepared, Recorded};
 
 const N: usize = 1024;
 const D: usize = 728;
@@ -140,11 +140,15 @@ impl PublicKey {
         )
     }
 
-    /// Capture the native PBS trace once for both four-lane stages.
-    pub fn stage_trace(&self, pair: &Pair) -> StageTrace<'_> {
+    /// Share the saved rounds, final accumulator and input pair across
+    /// the two four-lane stages and the registered public transcript.
+    pub fn stage_trace<'a>(&'a self, pair: &'a Pair) -> StageTrace<'a> {
+        let (trace, accumulator) = self.trace_and_accumulator::<true>(pair);
         StageTrace {
             key: self,
-            trace: self.trace::<true>(pair),
+            pair,
+            trace,
+            accumulator,
         }
     }
 
@@ -287,7 +291,9 @@ struct Trace {
 /// Saved rotation and switching state for one input pair.
 pub struct StageTrace<'a> {
     key: &'a PublicKey,
+    pair: &'a Pair,
     trace: Trace,
+    accumulator: Cipher,
 }
 
 impl fold::StageRead for StageTrace<'_> {
@@ -827,7 +833,13 @@ mod tests {
             body: zero(),
         };
         trace.nonce[0] = F::new(MODULUS - 2);
-        let stage = StageTrace { key: &key, trace };
+        let pair = Pair::new([0; 1458]).unwrap();
+        let stage = StageTrace {
+            key: &key,
+            pair: &pair,
+            trace,
+            accumulator: empty(),
+        };
         let pads = std::array::from_fn(|j| j as u64);
         assert!(
             stage

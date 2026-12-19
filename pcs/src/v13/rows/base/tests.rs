@@ -213,7 +213,37 @@ fn prepared_from_one_job() {
     assert!(branches.record.commands() <= 4178);
     assert!(branches.record.rate_blocks() <= 482181);
     assert!(branches.record.replies().len() <= 47576);
-    let stages = job.stages().unwrap();
+    use crate::utils::hash::Digest512;
+    let digests = |i: usize| Digest512(std::array::from_fn(|j| (i + 11 * j) as u8));
+    let packet = Packet {
+        blind: std::array::from_fn(digests),
+        switch: std::array::from_fn(|i| digests(24 + i)),
+        rotation: std::array::from_fn(|i| digests(42 + i)),
+        switching: std::array::from_fn(|i| digests(65 + i)),
+        plan: std::array::from_fn(|i| digests(100 + i)),
+    };
+    let (words, acc) = key.evaluate_with_accumulator(&pair);
+    let output = ClaimedOutput::new(words).unwrap();
+    let mut public = packet.public_frames(&pair, &output, &acc).unwrap();
+    let recorded = job.record(&packet).unwrap();
+    let stages = recorded.stages();
+    assert_eq!(recorded.output(), &output);
+    assert_eq!(recorded.prepared().roots(), roots);
+    let mut payload = roots.concat();
+    payload.extend_from_slice(recorded.prepared().comparisons().record.replies());
+    payload.extend_from_slice(stages.record.replies());
+    crate::v13::replay::append(&mut public, &payload).unwrap();
+    assert_eq!(public, recorded.prefix());
+    let (got, roots2) = kernel::open_replay(&public, &public[..39437]).unwrap();
+    assert_eq!(roots2, roots);
+    assert_eq!(
+        crate::v13::replay::read(got)
+            .unwrap()
+            .flatten()
+            .copied()
+            .collect::<Vec<_>>(),
+        payload
+    );
     assert_eq!(
         (stages.rotation.1.len(), stages.switching.1.len()),
         (190, 29)
@@ -221,4 +251,42 @@ fn prepared_from_one_job() {
     assert_eq!(stages.record.starts(), 438);
     assert!(stages.record.commands() <= 2628);
     assert!(stages.record.replies().len() <= 29784);
+}
+
+#[test]
+fn direct_record_agrees_at_split_boundary() {
+    use crate::v13::replay;
+    let roots = std::array::from_fn(|i| std::array::from_fn(|j| (61 * i + j) as u8));
+    let comparisons: Vec<_> = (0..47577).map(|i| (i * 31) as u8).collect();
+    let stages: Vec<_> = (0..29785).map(|i| (i * 23) as u8).collect();
+    let prior = vec![99; 39437];
+    let emit = |n: usize, m: usize| {
+        kernel::append_record(prior.clone(), &roots, &comparisons[..n], &stages[..m])
+    };
+    for (n, m) in [
+        (33696, 21024),
+        (47576, 17703),
+        (47576, 17704),
+        (47576, 17705),
+        (47576, 29784),
+    ] {
+        let mut payload = roots.concat();
+        payload.extend_from_slice(&comparisons[..n]);
+        payload.extend_from_slice(&stages[..m]);
+        let mut wire = prior.clone();
+        replay::append(&mut wire, &payload).unwrap();
+        let compact = emit(n, m).unwrap();
+        assert_eq!(compact, wire);
+        let (frames, rs) = kernel::open_replay(&compact, &prior).unwrap();
+        assert_eq!(rs, roots);
+        let chunks: Vec<_> = replay::read(frames).unwrap().collect();
+        assert_eq!(chunks.len(), if payload.len() <= 65536 { 1 } else { 2 });
+        assert_eq!(chunks.concat(), payload);
+        assert_eq!(frames.len(), replay::encoded_len(256 + n + m).unwrap());
+    }
+    assert!(emit(47577, 29784).is_none());
+    assert!(emit(47576, 29785).is_none());
+    for n in [39436, 39438] {
+        assert!(kernel::append_record(vec![0; n], &roots, &[], &[]).is_none());
+    }
 }

@@ -8,6 +8,7 @@ use crate::v13::{
     fold::{self, Auxiliary},
     gate::{ComparisonRoots, Comparisons, StageSamples},
     kernel,
+    native::{ClaimedOutput, Packet},
     veil::ProofCoins,
 };
 use algebra::Field;
@@ -165,6 +166,26 @@ impl<'a> Prepared<'a> {
             .stages(self.slot, self.salt, &self.coins.stages.veil)
     }
 
+    /// Finish the registered replay prefix with the packet for this slot.
+    /// All variable PBS fields come from the original saved evaluation.
+    pub fn record(self, packet: &Packet) -> Option<Recorded<'a>> {
+        let output = ClaimedOutput::new(self.trace.trace.output())?;
+        let acc = std::array::from_fn(|i| self.trace.accumulator[i / 1024][i % 1024].value());
+        let mut prior = packet.public_frames(self.trace.pair, &output, &acc)?;
+        let stages = self.stages()?;
+        let comparisons = self.comparisons.record.replies();
+        let replies = stages.record.replies();
+        let extra = crate::v13::replay::encoded_len(256 + comparisons.len() + replies.len())?;
+        prior.try_reserve_exact(extra).ok()?;
+        let prefix = kernel::append_record(prior, &self.roots(), comparisons, replies)?;
+        Some(Recorded {
+            prepared: self,
+            stages,
+            output,
+            prefix,
+        })
+    }
+
     /// Private rows in the same order as the commitments.
     pub fn rows(&self) -> [&Auxiliary; 4] {
         [
@@ -188,6 +209,37 @@ impl<'a> Prepared<'a> {
     /// The same saved rows used for the two GKR branches.
     pub fn trace(&self) -> &'a StageTrace<'a> {
         self.trace
+    }
+}
+
+/// Private state through the registered public and replay frames.
+/// Continue the gate and opening rounds with this same job.
+pub struct Recorded<'a> {
+    prepared: Prepared<'a>,
+    stages: StageSamples,
+    output: ClaimedOutput,
+    prefix: Vec<u8>,
+}
+
+impl<'a> Recorded<'a> {
+    /// The complete public prefix used before the gate fork.
+    pub fn prefix(&self) -> &[u8] {
+        &self.prefix
+    }
+
+    /// Canonical output computed by this evaluation.
+    pub fn output(&self) -> &ClaimedOutput {
+        &self.output
+    }
+
+    /// Initial commitments, comparison branches and private witness.
+    pub fn prepared(&self) -> &Prepared<'a> {
+        &self.prepared
+    }
+
+    /// The two final transcripts and challenge lists.
+    pub fn stages(&self) -> &StageSamples {
+        &self.stages
     }
 }
 
