@@ -45,7 +45,11 @@ pub const SEGMENT_BYTES: usize = 35907;
 const Z: &[u8] = b"AuxZkBatch gate sc z";
 
 /// A successful gate segment, including the transcript for the next phase.
-pub struct Segment {
+pub struct Segment<'a> {
+    rows: [&'a Auxiliary; 4],
+    br: &'a [Cell; 1534],
+    ks: &'a [Cell; 255],
+    claims: [Cell; 2],
     factors: (fold::SparseColumn, fold::SparseColumn, fold::SparseColumn),
     product: fold::SparseColumn,
     masks: (fold::SparseColumn, fold::SparseColumn),
@@ -53,17 +57,17 @@ pub struct Segment {
     domain: Shake256,
     fuel: usize,
     /// Root folding challenge drawn after the gate terminal frame.
-    pub root: Cell,
+    root: Cell,
     /// Linear batching coefficient bound to the multiplicity claims.
-    pub lin: Cell,
+    lin: Cell,
     /// Wire fields in increasing round order.
-    pub proof: body::Gate,
+    proof: body::Gate,
     /// Transcript through the root folding receipt.
-    pub post: Vec<u8>,
+    post: Vec<u8>,
     /// Equality point, masking scalar and fold challenges.
-    pub challenges: ([Cell; 11], Cell, [Cell; 11]),
+    challenges: ([Cell; 11], Cell, [Cell; 11]),
     /// Number of eight-byte trials, including rejected words.
-    pub trials: usize,
+    trials: usize,
 }
 
 struct Streams {
@@ -141,23 +145,29 @@ pub struct Circuit<'a> {
     pub auxiliary: &'a [fold::SparseColumn],
     /// First word of the 34 quartic sumcheck masks.
     pub gm: usize,
-    /// Ordered multiplicity claims for this registered circuit.
-    pub claims: [Cell; 2],
+    /// Completed rotation multiplicity row.
+    pub rotation: &'a Auxiliary,
+    /// Completed switching multiplicity row.
+    pub switching: &'a Auxiliary,
+    /// Registered rotation coefficients before the two basis blocks.
+    pub br: &'a [Cell; 1534],
+    /// Registered switching coefficients before the two basis blocks.
+    pub ks: &'a [Cell; 255],
 }
 
 /// Prove the gate segment under the online registration domain. Fuel is
 /// per scalar. Retain the balanced row for the later opening on success.
 /// Discard scratch contents on failure.
-pub fn prove(
+pub fn prove<'a>(
     slot: u64,
     salt: super::Salt,
     mut prior: Vec<u8>,
     finish: &ForkFinish,
     fuel: usize,
-    circuit: Circuit<'_>,
-    row: &mut Auxiliary,
+    circuit: Circuit<'a>,
+    row: &'a mut Auxiliary,
     table: &mut GateTable,
-) -> Option<Segment> {
+) -> Option<Segment<'a>> {
     if fuel < 4 || fuel > (usize::MAX - 34) / 8 {
         return None;
     }
@@ -172,8 +182,12 @@ pub fn prove(
         equations,
         auxiliary,
         gm,
-        claims,
+        rotation,
+        switching,
+        br,
+        ks,
     } = circuit;
+    let claims = fold::lookup_claims(rotation, switching, br, ks);
     let (pre, lin, first) = kernel::gate_linear(
         &domain,
         pre,
@@ -229,6 +243,10 @@ pub fn prove(
     let masks = fold::sumcheck_columns(gm, &z)?;
     let ledgers = fold::ledger_columns(gates, equations, auxiliary, lin)?;
     Some(Segment {
+        rows: [aux, rotation, switching, row],
+        br,
+        ks,
+        claims,
         ledgers,
         masks,
         factors,
@@ -244,22 +262,18 @@ pub fn prove(
     })
 }
 
-/// Four rows and their weight columns, prepared using the gate challenges.
+/// Reusable scratch for the folded columns. The segment holds all four rows.
 pub struct Matrix<'a> {
-    /// Auxiliary, rotation, switching and balanced gate rows, in order.
-    pub rows: [&'a Auxiliary; 4],
-    /// Scratch holding the folded auxiliary weights on success.
+    /// Folded auxiliary weights on success.
     pub aux_out: &'a mut [Cell; 32768],
-    /// Rotation lookup column without the fixed blind entry.
-    pub rotation: &'a [Cell; 1534],
-    /// Switching lookup column without the fixed blind entry.
-    pub switching: &'a [Cell; 255],
-    /// Scratch holding the folded gate weights on success.
+    /// Folded gate weights on success.
     pub gate_out: &'a mut [Cell; 32768],
 }
 
 /// Completed cross openings and their batching challenge.
 pub struct Stage {
+    /// Canonical rotation and switching claims absorbed before linear batching.
+    pub claims: [Cell; 2],
     /// Gate wire fields.
     pub proof: body::Gate,
     /// Off-diagonal openings in row-major order.
@@ -274,10 +288,10 @@ pub struct Stage {
     pub trials: usize,
 }
 
-impl Segment {
+impl Segment<'_> {
     /// Compute the twelve openings and bind them before sampling beta.
     pub fn open(self, m: Matrix<'_>) -> Option<Stage> {
-        let [a, b, d, g] = m.rows;
+        let [a, b, d, g] = self.rows;
         let (eval, sum) = self.masks;
         let (left, right, mask) = self.factors;
         let (ledger, gate_ledger) = self.ledgers;
@@ -288,7 +302,7 @@ impl Segment {
         {
             return None;
         }
-        let cross = fold::matrix_cross(a, b, d, g, m.aux_out, m.rotation, m.switching, m.gate_out);
+        let cross = fold::matrix_cross(a, b, d, g, m.aux_out, self.br, self.ks, m.gate_out);
         let (post, beta, used) = kernel::gate_beta(
             &self.domain,
             self.post,
@@ -300,6 +314,7 @@ impl Segment {
             return None;
         }
         Some(Stage {
+            claims: self.claims,
             proof: self.proof,
             cross,
             batching: [self.lin, self.root, beta],
@@ -403,13 +418,28 @@ mod tests {
             equation(vec![(1, unit), (1, unit)]),
         ];
         let auxiliary = [vec![(9000, unit)], vec![], vec![(32263, unit)]];
+        let mut rotation = aux.clone();
+        let mut switching = aux.clone();
+        rotation[1533] = 17;
+        switching[254] = 31;
+        let mut br = [[0; 4]; 1534];
+        let mut ks = [[0; 4]; 255];
+        br[1533] = [1, 2, 3, 4];
+        ks[254] = [7, 5, 6, 2];
+        let claims = [
+            std::array::from_fn(|j| 1534 + 32268 + 2 * j as u64 + 17 * br[1533][j]),
+            std::array::from_fn(|j| 255 + 32272 + 2 * j as u64 + 31 * ks[254][j]),
+        ];
         let circuit = || Circuit {
             aux: &aux,
             gates: &gates,
             equations: &equations,
             auxiliary: &auxiliary,
             gm: 256,
-            claims: [[1, 2, 3, 4], [7, 5, 6, 2]],
+            rotation: &rotation,
+            switching: &switching,
+            br: &br,
+            ks: &ks,
         };
         let prior = vec![1, 2, 3];
         let finish = ForkFinish {
@@ -506,7 +536,7 @@ mod tests {
             &mut pre,
             b"HasteBoots AuxZkBatch mult tilde claims v1",
             None,
-            &circuit().claims,
+            &claims,
         );
         pre = check(pre, b"AuxZkBatch gamma_lin v1", result.lin, &mut trials);
         frame(
@@ -598,13 +628,15 @@ mod tests {
         assert_eq!(empty.1, g[..4]);
         let stage = result
             .open(Matrix {
-                rows: [&aux, &row, &aux, &row],
                 aux_out: &mut u,
-                rotation: &[[2; 4]; 1534],
-                switching: &[[3; 4]; 255],
                 gate_out: &mut v,
             })
             .unwrap();
+        assert_eq!(stage.claims, claims);
+        assert_eq!(
+            stage.cross,
+            fold::matrix_cross(&aux, &rotation, &switching, &row, &u, &br, &ks, &v)
+        );
         assert_eq!(u[9000], lin);
         let mut power = one;
         for _ in 0..4 {

@@ -14629,10 +14629,10 @@ The registered gate driver below supplies those challenges.
 
 Call `v13::gate::prove` with the slot and salt of the registration,
 the parent bytes before the finish frame, `ForkFinish`, per-scalar
-fuel, the registered circuit with its two ordered claims and the
-completed auxiliary bank. Supply a row for the balanced products and
-a reusable gate table. Retain the balanced row for subsequent openings
-on success. Discard both scratch outputs on failure.
+fuel and the registered circuit. Include the auxiliary bank, both
+completed multiplicity rows and the two short lookup columns in
+`Circuit`. Supply a row for the balanced products and a reusable
+gate table. Discard both scratch outputs on failure.
 
 `forkFinishExact` covers the three variable-length counters and four
 64-byte commitments in the finish frame. The driver reserves room for
@@ -14652,14 +14652,27 @@ transcript has 1,716 bytes before the multiplicity claims.
 
 #### Live gate transcript
 
+The driver computes rotation and switching claims with `lookup_claims`.
+The two weighted sums visit 1,534 and 255 entries respectively. Both
+include the row pad and blind block. `liveDiagonalsExact` connects these
+loops to the canonical words of `liveLookup`. The template supplies
+the registration and equation positions. Its claim fields are replaced.
+
+For a valid registration with separated lookup rows, `liveLookupCircuit`
+proves that this replacement preserves the circuit and the decoded values
+of both claims. The entire lookup record agrees with the original exactly
+when both original claims were canonical. Replay of an existing proof
+must use its actual claim bytes, since replacing a representative can
+change the linear challenge.
+
 The driver absorbs both claims in a single 125-byte frame and samples
 the linear batching coefficient. Its request and receipt add 1,342 bytes.
 The driver uses that coefficient to compute the initial gate claim and
-returns it in `Segment.lin` for the opening phase.
+retains it privately for the opening phase.
 
 The driver absorbs the initial gate claim, draws eleven equality coordinates
 and then draws ρ. A zero ρ aborts. Each cubic is absorbed with its
-zero-based ordinal before drawing its challenge. The driver returns the
+zero-based ordinal before drawing its challenge. The segment retains the
 wire fields, challenges, updated transcript and eight-byte trial count.
 Each draw uses one SHAKE stream for candidates and another for the
 receipt digest. The receipt covers rejected and accepted words in order.
@@ -14768,7 +14781,7 @@ output bytes to the bounds above.
 #### Root folding and matrix openings
 
 After the terminal frame, `gate::prove` draws the root coefficient and
-returns it in `Segment.root`. The child transcript now has 37,623 bytes.
+retains it in the segment. The child transcript now has 37,623 bytes.
 `rootExecutionExact` recovers the linear and root challenges in both
 the honest generator and verifier, together with the same gate batch
 and observation log. An exhausted root draw ends the prefix before the
@@ -14795,8 +14808,9 @@ the positive basis at four times its zero-based gate index. Then
 challenge raised to i + 1, starting with i = 0. An empty equation still
 advances the shared power.
 
-Pass `Segment::open` both short lookup columns and the four rows.
-The segment owns all eight sparse columns. The driver puts the three factor
+The segment borrows all four rows and both short lookup columns through
+`Segment::open`. This ensures that the diagonal and cross openings use
+the same inputs. It owns all eight sparse columns. The driver puts the three factor
 columns and then both sumcheck columns after the auxiliary ledger.
 The padded product follows the gate ledger.
 Supply two reusable 32,768-cell scratch buffers. On success these hold
@@ -14857,6 +14871,13 @@ and matching rows and columns.
 `stageExecutionExact` continues the successful root prefix. The verifier
 reads the Rust cross terms and the generator computes the honest cross
 terms. Both reach the same beta, final transcript and shared log.
+
+`liveStageExact` joins the claim calculation, fork, gate proof, root,
+matrix and beta proofs. `LiveStagePath` records the balanced row and
+the equality table retained from the gate proof. `liveStageUnique`
+proves the path fixes the returned stage or failure. `Stage.claims`
+contains the two canonical claim words used by the transcript.
+
 For T total eight-byte trials, the costs include the fork and receipts.
 
 | Through | Child bytes | Oracle commands | Output bytes |
@@ -14870,8 +14891,8 @@ The service checker extracts the scheduler and arithmetic separately and
 checks the Rust forwarding calls at the source boundary. The proofs
 assume successful allocation, matching profile constants and the shared
 oracle contracts. The caller supplies the registered circuit with unweighted
-equations, claims, completed memory rows, parent prefix, finish fields
-and short lookup columns.
+equations, completed auxiliary and multiplicity rows, parent prefix,
+finish fields and short lookup columns.
 Their construction, the concrete SHAKE adapter and the remaining WHIR
 opening phases are outside these theorems.
 
