@@ -2951,3 +2951,20 @@ pub fn quadratic_alpha<S, D: LiveXof<S>>(
     post.extend_from_slice(&stage_frame(b"WHIR sumcheck poly v1", &data));
     live_scalar(domain, post, descriptor, b"WHIR sumcheck alpha v1", fuel)
 }
+
+/// Header shared by all WHE1 leaves in the given WHIR round.
+pub fn extension_header(round: u8) -> ([u8; 4], [u8; 64], [u8; 4]) {
+    (*b"WHE1", base_header().1, [round, 0, 0, 0])
+}
+
+/// Each extension value in a WHE1 opening has a separate lane count.
+#[inline]
+pub fn extension_word(value: &[u64; 4]) -> [[u8; 8]; 5] {
+    [
+        4u64.to_le_bytes(),
+        value[0].to_le_bytes(),
+        value[1].to_le_bytes(),
+        value[2].to_le_bytes(),
+        value[3].to_le_bytes(),
+    ]
+}

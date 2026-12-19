@@ -80,6 +80,45 @@ impl MaskTree {
     }
 }
 
+/// A WHE1 opening carries W quartic symbols in increasing coset order.
+pub type ExtensionTree<const W: usize, const H: usize> = OpeningTree<[[u64; 4]; W], H>;
+
+impl<const W: usize, const H: usize> ExtensionTree<W, H> {
+    pub(in crate::v13) fn commit_extension(domain: &Shake256, round: u8, row: &[[u64; 4]]) -> Self {
+        let leaves = 1usize << H;
+        // Evaluate over a base-field coset. The four transforms are
+        // independent even though the input coefficients are quartic.
+        let lanes: Vec<_> = (0..4usize)
+            .into_par_iter()
+            .map(|lane| {
+                let raw = row.iter().map(|x| F::new(x[lane])).collect();
+                encode(raw, H as u32, W)
+            })
+            .collect();
+        let (tag, ctx, id) = kernel::extension_header(round);
+        let mut prefix = domain.clone();
+        prefix.update(&tag);
+        prefix.update(&ctx);
+        prefix.update(&id);
+        let (cells, hashes) = (0..leaves)
+            .into_par_iter()
+            .map(|i| {
+                let block =
+                    std::array::from_fn(|j| std::array::from_fn(|l| lanes[l][W * i + j].value()));
+                let (location, count) = kernel::leaf_words(i as u64, W as u64);
+                let data = block.map(|x| kernel::extension_word(&x));
+                let mut h = prefix.clone();
+                h.update(&location);
+                h.update(&count);
+                let bytes = data.as_flattened().as_flattened();
+                (block, digest(h, bytes).0)
+            })
+            .unzip();
+        drop(lanes);
+        Self::assemble(domain, cells, hashes)
+    }
+}
+
 impl<T: Copy, const HEIGHT: usize> OpeningTree<T, HEIGHT> {
     pub(in crate::v13) fn assemble(domain: &Shake256, cells: Vec<T>, leaves: Vec<Hash>) -> Self {
         debug_assert_eq!(leaves.len(), 1 << HEIGHT);

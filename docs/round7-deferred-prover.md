@@ -15514,6 +15514,31 @@ blocks. The trial count in this fork lies between 116 and 261.
 Including exhaustion, there are at most 400371 commands and
 25246936 output bytes.
 
+#### Commit the folded coefficients
+
+`FirstFold::commit` commits the active 8192 coefficients to the
+first WHE1 tree. The four Goldilocks transforms run independently.
+Each leaf contains eight quartic values in the registered order.
+The prover keeps the leaves and levels for opening. The test
+rebuilds the root and checks selected values by direct evaluation.
+
+`registeredFirstRoot` connects this tree to the successful first
+fold. `QuadReceipt.commit1`, `commit2` and `commit3` cover the three
+shapes. The arithmetic proofs use the same transform interface as
+the mask tree. Parallel scheduling, allocation, the digest backend
+and the Rust wrapper that assembles each leaf remain review points.
+
+| WHE1 round | Coefficients | Leaves × width | Hash calls | Input bytes | Output bytes | Rate blocks |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| 1 | 8192 | 8192 × 8 | 16383 | 4439930 | 1048512 | 49150 |
+| 2 | 1024 | 4096 × 8 | 8191 | 2219898 | 524224 | 24574 |
+| 3 | 128 | 8192 × 2 | 16383 | 2473850 | 1048512 | 32766 |
+
+Input bytes exclude the 42-byte domain per invocation. Rate blocks
+include the domain, padding and output. Through the first tree,
+the successful prefix uses 411399 + T commands and 26252608 + 8T
+output bytes with the same trial count T as at the end of the fold.
+
 #### Witness-derived comparison branches
 
 Use `gate::Comparisons::prove` for the registered pair. Supply the slot,

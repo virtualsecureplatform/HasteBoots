@@ -16,12 +16,7 @@ fn hash(data: &[u8]) -> Hash {
 }
 
 // Rebuild a path using independent framing and no prefix reuse.
-fn path<const N: usize>(
-    tree: &OpeningTree<[u64; N], 15>,
-    mut i: usize,
-    slot: u64,
-    salt: Salt,
-) -> Hash {
+fn path<const N: usize>(tree: &OpeningTree<[u64; N], 15>, i: usize, slot: u64, salt: Salt) -> Hash {
     let mut domain = vec![1];
     domain.extend(slot.to_le_bytes());
     domain.extend(salt);
@@ -38,10 +33,18 @@ fn path<const N: usize>(
         leaf.extend(x.to_le_bytes());
     }
     assert_eq!(leaf.len(), if N == 4 { 162 } else { 254 });
-    let mut current = hash(&leaf);
-    for height in 0..15 {
+    rebuild(tree, &domain, i, hash(&leaf))
+}
+
+fn rebuild<T: Copy, const H: usize>(
+    tree: &OpeningTree<T, H>,
+    domain: &[u8],
+    mut i: usize,
+    mut current: Hash,
+) -> Hash {
+    for height in 0..H {
         let sibling = tree.node(height, i ^ 1).unwrap();
-        let mut msg = domain.clone();
+        let mut msg = domain.to_vec();
         msg.extend([1, 1 + height as u8]);
         msg.extend(((i / 2) as u32).to_le_bytes());
         for child in if i % 2 == 0 {
@@ -709,6 +712,56 @@ fn prepared_from_one_job() {
         .zip(&weights)
         .fold(ext(&[0; 4]), |acc, (&a, &b)| acc + a * b);
     assert_eq!(ext(&folded.claim()), value);
+    let root = folded.commit();
+    assert_eq!(root.folded().transcript(), child);
+    check_extension(root.tree(), &domain, 1, &coeff);
+}
+
+fn check_extension<const W: usize, const H: usize>(
+    tree: &ExtensionTree<W, H>,
+    domain: &[u8],
+    round: u32,
+    coeff: &[algebra::GoldilocksExtension4],
+) {
+    use algebra::{AbstractExtensionField, GoldilocksExtension4 as K};
+    let bits = H as u32 + W.ilog2();
+    let mut root = F::new(1753635133440165772);
+    for _ in bits..32 {
+        root *= root;
+    }
+    for i in [0, 713, (1 << H) - 1] {
+        let mut leaf = domain.to_vec();
+        leaf.extend(b"WHE1");
+        leaf.extend(kernel::base_header().1);
+        leaf.extend(round.to_le_bytes());
+        leaf.extend((i as u64).to_le_bytes());
+        leaf.extend((W as u64).to_le_bytes());
+        for (j, cell) in tree.block(i).unwrap().into_iter().enumerate() {
+            leaf.extend(4u64.to_le_bytes());
+            for x in cell {
+                leaf.extend(x.to_le_bytes());
+            }
+            let mut point = F::new(1);
+            for bit in 0..bits {
+                point *= point;
+                if (W * i + j) & (1 << bit) != 0 {
+                    point *= root;
+                }
+            }
+            let mut v = coeff.to_vec();
+            while v.len() > 1 {
+                for k in 0..v.len() / 2 {
+                    v[k] = v[2 * k] + (v[2 * k + 1] - v[2 * k]) * point;
+                }
+                v.truncate(v.len() / 2);
+                point *= point;
+            }
+            assert_eq!(K::from_base_fn(|l| F::new(cell[l])), v[0]);
+        }
+        assert_eq!(leaf.len(), 42 + 88 + W * 40);
+        assert_eq!(tree.root(), rebuild(tree, domain, i, hash(&leaf)));
+    }
+    assert!(tree.block(1 << H).is_none());
 }
 
 fn check_batched<'a, 'm>(

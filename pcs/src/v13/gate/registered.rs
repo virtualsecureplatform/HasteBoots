@@ -1,6 +1,6 @@
 //! Start the registered gate proof using only data held by the installed job.
 use super::{Cell, Domain, FORK, SEGMENT_BYTES, fold, kernel};
-use crate::v13::rows::Installed;
+use crate::v13::rows::{ExtensionTree, Installed};
 
 /// A linear challenge bound to the recorded proof, its four response roots
 /// and the two lookup claims. Keep the short columns for the cross openings.
@@ -788,5 +788,41 @@ impl FirstFold<'_, '_> {
     /// Scalar trials in this fork, including rejections.
     pub fn trials(&self) -> usize {
         self.state.proof.batch.stage.trials
+    }
+}
+
+/// The first extension commitment. Keep the tree to answer the next
+/// stage's queries after its nonce has been fixed.
+pub struct FirstRoot<'a, 'm> {
+    folded: FirstFold<'a, 'm>,
+    tree: ExtensionTree<8, 13>,
+}
+
+impl<'a, 'm> FirstFold<'a, 'm> {
+    /// Commit to the active 8192 entries before drawing the evaluation point.
+    pub fn commit(self) -> FirstRoot<'a, 'm> {
+        let (slot, salt) = self
+            .state
+            .proof
+            .batch
+            .installed
+            .recorded()
+            .prepared()
+            .registration();
+        let domain = Domain::Online(slot, salt).shake();
+        let tree = ExtensionTree::commit_extension(&domain, 1, self.folded().0);
+        FirstRoot { folded: self, tree }
+    }
+}
+
+impl<'a, 'm> FirstRoot<'a, 'm> {
+    /// Private leaves and authentication nodes of the first WHE1 tree.
+    pub fn tree(&self) -> &ExtensionTree<8, 13> {
+        &self.tree
+    }
+
+    /// Sumcheck messages and transcript used to build the commitment.
+    pub fn folded(&self) -> &FirstFold<'a, 'm> {
+        &self.folded
     }
 }
