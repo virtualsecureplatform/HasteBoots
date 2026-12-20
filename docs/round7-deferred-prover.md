@@ -17660,6 +17660,31 @@ single-stream path has the same per-attempt sampler theorem. Using one
 stateful generator in arbitrary slot order needs its own distributional
 argument for a service-level theorem.
 
+#### Choosing a registry size and a remote budget
+
+For the indexed service `sampledNumerator n W` adds
+`n * 2334052 * 2^64` to the pooled numerator at denominator `2^256`.
+This pays for six unsuccessful word trials at any private address.
+`sampledIdealTest` checks the resulting integer budget for any target
+exponent. For a concrete provider, let `N = sampledNumerator n W`.
+`sampledReserved` checks `(N * 2^p + 2^256) * 2^k ≤ 2^256 * 2^p`
+and requires the **sum** of the hash and RNG losses to be at most
+`2^(-p)`. The following sufficient choices are checked in Lean.
+
+| Theorem | Slots | Prepaid W | Required sum of losses | Failure at most |
+| --- | --- | --- | --- | --- |
+| `sampledFixedOne128` | ≤ 1 | any u128 | 2⁻¹⁴⁰ | 2⁻¹²⁸ |
+| `sampledFixedPair128` | ≤ 2 | ≤ 3 · 2¹¹⁷ + 5 | 2⁻¹⁴¹ | 2⁻¹²⁸ |
+| `sampledFixedMany80` | ≤ 2⁴⁹ | any u128 | 2⁻⁹¹ | 2⁻⁸⁰ |
+| `sampledFixedModest80` | any fitting | ≤ 2⁵⁰ | 2⁻⁹¹ | 2⁻⁸⁰ |
+| `sampledFixedAny65` | any fitting | any u128 | 2⁻⁷⁶ | 2⁻⁶⁵ |
+
+Here the registry length must fit both the 64-bit index space and
+the machine's usize. These are conditional bounds on the joint
+service failure event under trusted installation. They do not
+establish the required losses for a particular hash or RNG, or
+a 128-bit bound at every registry size.
+
 #### Witness-derived comparison branches
 
 Use `gate::Comparisons::prove` for the registered pair. Supply the slot,
