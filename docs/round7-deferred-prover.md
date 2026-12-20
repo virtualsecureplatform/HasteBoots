@@ -18982,6 +18982,16 @@ mask and three folds together use 217,088 leaves and 217,079 joins.
 The nine passes require 434,167 hash commands and 892,910 blocks.
 The replacement row was already charged separately by the sender.
 
+#### Row recording and short returns
+
+The accounting trace begins with the first commitment. A failed
+histogram or initial gate row skips the other three commitments.
+Comparison failures stop before masking. The masking allowance
+comes from the two actual retained row counts. Gate installation
+charges the replacement only after a successful gate row, and
+the mask commitment has its own entry. Erasing these entries gives
+the same first-stage result and the same installed data.
+
 #### Witness-derived comparison branches
 
 Use `gate::Comparisons::prove` for the registered pair. Supply the slot,
