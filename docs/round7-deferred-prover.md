@@ -19899,6 +19899,89 @@ payload report as a single invocation with the combined u128 budget.
 `PayloadTrace.continuing` concatenates the actual contacts, also when the
 program has already halted. A denied call cannot be resumed.
 
+#### Balance and terminal tests
+
+The measured runners return a `Measurement` with read-only accessors for
+the original ticks, instruction decodes, admission credits and optional
+payload. The extracted runner reads the service balance before and after.
+`PayloadTrace.decodes` counts actual decoder invocations. A halt with
+unused fuel contributes one, zero fuel contributes none and a denial is
+already included in calls. `ServiceConfig.issuedReport` proves the closing
+calculation from the measured path, its tick bound and the balance debit.
+
+#### Combined measurements
+
+`Measurement::checked_sum` combines adjacent segments, preserving all
+observed halts and unavailable payloads. Lean proves the resulting tick,
+decode, debit and traffic totals and characterizes overflow in both
+directions. For representable traffic within the per-run bounds,
+`measuredPrice` proves that `Measurement::program_cost` charges the two
+payload directions once plus decodes, credit debits, advice bytes and
+explicit extra work. Combine segments before billing one-time inputs.
+The service's internal operations have their own resource weights.
+
+#### Charges on successful calls
+
+`issueChanges`, `clientChanges`, `submittedChanges` and `queriedChanges`
+prove the debit and byte bounds for each returning client call, including
+stopped or underfunded accounts. The proof covers arbitrary input meters
+and slot contents. It recovers the exact changes of the 192-bit raw and
+offered-byte counters from successful Rust updates. For reads, the
+primitive must fill a buffer of the requested length.
+
+#### Device debit and payload bounds
+
+`ServiceConfig.measuredDebit` derives the balance and tick inequalities
+for each measured path, given the sponge specification and the source's
+storage correspondence. The raw input, raw output and offered byte
+counters grow by at most the traffic on that path. The comparison also
+covers denied requests, typed submissions and preparation. Preparing a
+proof preserves the remote account.
+
+#### Measured execution correspondence
+
+`ServiceConfig.measurePortIff` covers resumed calls from arbitrary device
+states. `ServiceConfig.measuredProgramIff` connects fresh installation and
+measurement with the registered program, with a unique receipt for a
+returning execution. `ServiceConfig.measuredDeviceReport` supplies the
+unique sequence of visible payload sizes. `BilledTrace.priced` gives the
+exact price and proves coverage of the tick, credit, advice, extra work
+and service byte changes. `BilledTrace.missing` identifies unrepresentable
+structural lengths as the precise reason for an absent price.
+
+#### Repeated pauses and restarts
+
+`ServiceConfig.recoverCalls` lifts every segmented device run to actual
+receipts. `MeasuredCalls.combined` proves that the checked sums succeed
+when aggregate fuel fits in a 128-bit word. The final state, ticks,
+payload, prepaid credits and underlying sequence of transfers match a
+single run. Decodes are summed exactly. They cover the single call, with
+at most one terminal test per segment beyond the counted ticks. The
+combined receipt gives a single price including advice and extra work.
+
+#### Refining the machine charge
+
+`DeviceCoverage.measured` gives a measured receipt at every stopping
+budget for the same executions used by soundness and delivery.
+`TimeReceipt.calibrated` proves that prepaid credits agree with the
+remote report. The measured price equals the machine charge plus
+declared extra work, terminal checks and the payload bytes that have
+yet to be counted. For every resumed execution the only difference
+in price comes from additional decoder calls. Both quotes count advice
+once. The native controller and preprocessing work remain explicit
+caller inputs.
+
+#### Rates for the measured entry points
+
+`registeredMeasuredSerial` and `registeredMeasuredIndexed` give
+the registered service bounds for all measured budgets, including
+segmented runs and arbitrary unused entropy. `serialMeasuredWithAdvice`
+and `indexedMeasuredWithAdvice` apply the existing finite selection loss
+when a strategy is chosen using correlated information. These theorems
+retain the same hash and sampler comparison hypotheses. The quoted
+costs are logical units. The native callback implementations, allocator
+and compiler still have separate implementation obligations.
+
 #### Witness-derived comparison branches
 
 Use `gate::Comparisons::prove` for the registered pair. Supply the slot,

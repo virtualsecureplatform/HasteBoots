@@ -129,6 +129,22 @@ impl WeightedCost {
     }
 }
 
+// Internal controller charge for measurements. Each contact's raw or
+// proof payload is already present in the transfer totals.
+pub(crate) fn controller_cost(
+    decoded: u128,
+    prepaid: u128,
+    advice: &[u8],
+    additional: u128,
+) -> WeightedCost {
+    let mut sum = WeightedCost { low: 0, high: 0 };
+    sum.add(decoded, 1);
+    sum.add(prepaid, 1);
+    sum.add(advice.len() as u128, 1);
+    sum.add(additional, 1);
+    sum
+}
+
 // The program's contact count already includes each admitted request.
 // Only the prepaid term and transfer volumes need to be added here.
 pub(crate) fn program_cost(

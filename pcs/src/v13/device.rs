@@ -131,3 +131,9 @@ where
         clock::dispatch(self, pending)
     }
 }
+
+impl<C: Storage, P, O> Port<C, P, O> {
+    pub(crate) fn remaining(&mut self) -> u128 {
+        self.store.remote().0.remaining()
+    }
+}

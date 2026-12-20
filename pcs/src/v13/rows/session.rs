@@ -307,9 +307,10 @@ impl<R: CryptoRng> InstalledService<R> {
             kernel::device::Port::new(self, kernel::device::Indexed(streams), crate::v13::RawShake);
         clock::run(&mut port, state, fuel)
     }
+
     /// Run the serial clock and measure payloads on this segment. Counts
     /// include typed proof shapes and denied requests. A local proof
-    /// receipt includes its output and proof. The report is None for
+    /// receipt includes its output and proof. The payload is None for
     /// a structural encoding larger than usize. Counters, replies and
     /// stream updates are identical to `run_serial`.
     pub fn measure_serial<P, S, Q, T>(
@@ -317,7 +318,7 @@ impl<R: CryptoRng> InstalledService<R> {
         rng: &mut P,
         state: S,
         fuel: u128,
-    ) -> (Option<S>, clock::Ticks, Option<crate::v13::Transfers>)
+    ) -> (Option<S>, crate::v13::Measurement)
     where
         P: CryptoRng,
         S: clock::Machine<Q, clock::Request<T>>,
@@ -326,14 +327,12 @@ impl<R: CryptoRng> InstalledService<R> {
     {
         let port =
             kernel::device::Port::new(self, kernel::device::Serial(rng), crate::v13::RawShake);
-        let mut meter = kernel::traffic::Meter::new(port);
-        let (next, used) = clock::run(&mut meter, state, fuel);
-        (next, used, meter.log)
+        kernel::traffic::measure(port, state, fuel).0
     }
 
     /// Run the per-slot clock and measure payloads on this segment. Counts
     /// include typed proof shapes and denied requests. A local proof
-    /// receipt includes its output and proof. The report is None for
+    /// receipt includes its output and proof. The payload is None for
     /// a structural encoding larger than usize. Counters, replies and
     /// stream updates are identical to `run_indexed`.
     pub fn measure_indexed<P, S, Q, T>(
@@ -341,7 +340,7 @@ impl<R: CryptoRng> InstalledService<R> {
         streams: &mut [P],
         state: S,
         fuel: u128,
-    ) -> (Option<S>, clock::Ticks, Option<crate::v13::Transfers>)
+    ) -> (Option<S>, crate::v13::Measurement)
     where
         P: CryptoRng,
         S: clock::Machine<Q, clock::Request<T>>,
@@ -350,9 +349,7 @@ impl<R: CryptoRng> InstalledService<R> {
     {
         let port =
             kernel::device::Port::new(self, kernel::device::Indexed(streams), crate::v13::RawShake);
-        let mut meter = kernel::traffic::Meter::new(port);
-        let (next, used) = clock::run(&mut meter, state, fuel);
-        (next, used, meter.log)
+        kernel::traffic::measure(port, state, fuel).0
     }
 }
 
@@ -476,11 +473,21 @@ mod tests {
             let mut pool = [StdRng::from_seed([65; 32])];
             let mut run = |state, fuel| {
                 if measured {
-                    if indexed {
+                    let (next, report) = if indexed {
                         service.measure_indexed(&mut pool, state, fuel)
                     } else {
                         service.measure_serial(&mut pool[0], state, fuel)
-                    }
+                    };
+                    let t = report.ticks();
+                    (
+                        next,
+                        clock::Ticks {
+                            steps: t.steps,
+                            keys: t.keys,
+                            calls: t.calls,
+                        },
+                        Some(report),
+                    )
                 } else {
                     let (next, ticks) = if indexed {
                         service.run_indexed(&mut pool, state, fuel)
@@ -517,8 +524,12 @@ mod tests {
             let price = service.program_cost(&sum, b"code", 17);
             let expected = 4 + 17 + 10 + (3 * SUBMIT + 4) + (3 + 140) + bill.offered.low as u128;
             if measured {
-                let a = opened.unwrap();
-                let b = closed.unwrap();
+                let opened = opened.unwrap();
+                let closed = closed.unwrap();
+                assert_eq!((opened.decoded(), opened.prepaid()), (4, 4));
+                assert_eq!((closed.decoded(), closed.prepaid()), (6, 3 * SUBMIT));
+                let a = opened.payload().as_ref().unwrap();
+                let b = closed.payload().as_ref().unwrap();
                 // Both the typed and encoded submissions carry the same
                 // proof. A third submission is truncated to zero bytes.
                 let n = bill.offered.low as u128;
@@ -527,10 +538,19 @@ mod tests {
                 // The final denied read still sends its three input bytes.
                 assert_eq!(b.sent.low, 3 * 8 * (1458 + 729) + 2 * n + 3);
                 assert_eq!(b.received.low, 8 * 729 + n + 3);
-                let total = a.checked_sum(&b).unwrap();
+                let total = a.checked_sum(b).unwrap();
                 assert_eq!((total.sent.high, total.received.high), (0, 0));
                 assert_eq!(total.sent.low, a.sent.low + b.sent.low);
                 assert_eq!(total.received.low, a.received.low + b.received.low);
+                let combined = opened.checked_sum(&closed).unwrap();
+                assert_eq!(combined.ticks(), &sum);
+                let measured = combined.program_cost(b"code", 17).unwrap();
+                let exact = 10 + (3 * SUBMIT + 4) + 4 + 17 + total.sent.low + total.received.low;
+                assert_eq!((measured.high, measured.low), (0, exact));
+                assert_eq!(
+                    exact - expected,
+                    total.sent.low + total.received.low - 143 - n
+                );
             }
             assert_eq!(bill.offered.high, 0);
             assert_eq!((price.high, price.low), (0, expected));

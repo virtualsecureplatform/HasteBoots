@@ -168,7 +168,7 @@ fn append(
 /// without changing service behaviour or calling any continuation twice.
 pub(crate) struct Meter<E> {
     inner: E,
-    pub(crate) log: Option<Transfers>,
+    log: Option<Transfers>,
 }
 
 impl<E> Meter<E> {
@@ -228,9 +228,210 @@ where
     }
 }
 
+/// Evidence from one measured invocation or a sequence of resumptions.
+/// The report has no effect on the registry balance or later admissions.
+pub struct Measurement {
+    ticks: clock::Ticks,
+    decoded: u128,
+    prepaid: u128,
+    payload: Option<Transfers>,
+}
+
+impl Measurement {
+    /// Executed local steps, key callbacks and contacts, including denial.
+    pub fn ticks(&self) -> &clock::Ticks {
+        &self.ticks
+    }
+
+    /// All instruction decodes, including terminal halt checks. An empty
+    /// fuel allowance does not decode an instruction.
+    pub fn decoded(&self) -> u128 {
+        self.decoded
+    }
+
+    /// The observed drop in the remote service balance.
+    pub fn prepaid(&self) -> u128 {
+        self.prepaid
+    }
+
+    /// Payload totals, absent if a typed encoding exceeded usize.
+    pub fn payload(&self) -> &Option<Transfers> {
+        &self.payload
+    }
+
+    /// Combine adjacent segments from one session. Each observed Halt
+    /// remains a decode, even if the driver is run again after halting.
+    /// Returns None on counter overflow. A missing structural size leaves
+    /// the combined payload unavailable.
+    pub fn checked_sum(&self, next: &Self) -> Option<Self> {
+        let Some(ticks) = self.ticks.checked_sum(&next.ticks) else {
+            return None;
+        };
+        let Some(decoded) = self.decoded.checked_add(next.decoded) else {
+            return None;
+        };
+        let Some(prepaid) = self.prepaid.checked_add(next.prepaid) else {
+            return None;
+        };
+        let payload = match (&self.payload, &next.payload) {
+            (Some(a), Some(b)) => {
+                let Some(sum) = a.checked_sum(b) else {
+                    return None;
+                };
+                Some(sum)
+            }
+            _ => None,
+        };
+        Some(Self {
+            ticks,
+            decoded,
+            prepaid,
+            payload,
+        })
+    }
+
+    /// Charge each instruction decode, admission credit, advice byte and
+    /// payload byte once. Supply other work such as preprocessing or the
+    /// computation inside callbacks explicitly. When resuming, combine
+    /// measurements first and include the advice and extra costs once.
+    ///
+    /// A missing structural size produces None. This logical report does
+    /// not price the internal service algorithms or measure elapsed time.
+    pub fn program_cost(&self, advice: &[u8], additional: u128) -> Option<WeightedCost> {
+        let Some(payload) = &self.payload else {
+            return None;
+        };
+        let Some(volume) = payload.sent.checked_sum(&payload.received) else {
+            return None;
+        };
+        let charge =
+            super::resources::controller_cost(self.decoded, self.prepaid, advice, additional);
+        volume.checked_sum(&charge)
+    }
+}
+
+// Every executed instruction uses one unit of fuel. With a returned state
+// and unused fuel the driver must have observed Halt. A denial has already
+// been counted as a contact. Remote operations can only decrease credit.
+fn finish(
+    before: u128,
+    after: u128,
+    fuel: u128,
+    returned: bool,
+    ticks: clock::Ticks,
+    payload: Option<Transfers>,
+) -> Measurement {
+    let steps = ticks.steps + ticks.keys + ticks.calls;
+    let decoded = if returned && steps < fuel {
+        steps + 1
+    } else {
+        steps
+    };
+    Measurement {
+        ticks,
+        decoded,
+        prepaid: before - after,
+        payload,
+    }
+}
+
+/// Keep the final port explicit for the extracted transition. In the
+/// native adapter it contains only reborrows of the same live owners.
+pub(crate) fn measure<C, P, O, S, Q, T>(
+    mut port: Port<C, P, O>,
+    state: S,
+    fuel: u128,
+) -> ((Option<S>, Measurement), Port<C, P, O>)
+where
+    C: Storage,
+    P: Source<C>,
+    O: Oracle,
+    S: clock::Machine<Q, clock::Request<T>>,
+    Q: Inspect<C::Key, S>,
+    T: Resume<S, C::Packet>,
+{
+    let before = port.remaining();
+    let mut meter = Meter::new(port);
+    let (answer, ticks) = clock::run(&mut meter, state, fuel);
+    let after = meter.inner.remaining();
+    let report = finish(before, after, fuel, answer.is_some(), ticks, meter.log);
+    ((answer, report), meter.inner)
+}
+
 #[cfg(test)]
 mod tests {
     use super::Fields;
+
+    #[test]
+    fn measured_cost_separates_transfers_controller_and_external_work() {
+        use super::{Transfers, clock::Ticks, finish};
+        let single = |traffic| {
+            finish(
+                10,
+                0,
+                3,
+                true,
+                Ticks {
+                    steps: 0,
+                    keys: 1,
+                    calls: 1,
+                },
+                traffic,
+            )
+        };
+        let a = single(Some(Transfers::single(11, 17)));
+        let b = single(Some(Transfers::single(u128::MAX, u128::MAX)));
+        let c = a.checked_sum(&b).unwrap();
+        let charge = c.program_cost(b"init", u128::MAX).unwrap();
+        assert_eq!((charge.high, charge.low), (3, 6 + 20 + 4 + 11 + 17 - 3));
+        let missing = single(None);
+        assert!(
+            a.checked_sum(&missing)
+                .unwrap()
+                .program_cost(&[], 0)
+                .is_none()
+        );
+        assert!(
+            missing
+                .checked_sum(&a)
+                .unwrap()
+                .program_cost(&[], 0)
+                .is_none()
+        );
+        let full = finish(
+            u128::MAX,
+            0,
+            u128::MAX,
+            false,
+            Ticks {
+                steps: u128::MAX - 1,
+                keys: 0,
+                calls: 1,
+            },
+            Some(Transfers::single(0, 0)),
+        );
+        assert!(full.checked_sum(&a).is_none());
+    }
+
+    #[test]
+    fn only_a_return_with_spare_fuel_counts_a_halt() {
+        use super::{Transfers, clock::Ticks, finish};
+        let count = |fuel, returned, steps, keys, calls| {
+            let ticks = Ticks { steps, keys, calls };
+            let bill = finish(31, 5, fuel, returned, ticks, Some(Transfers::single(0, 0)));
+            assert_eq!(bill.prepaid(), 26);
+            assert_eq!(bill.ticks().calls, calls);
+            assert!(bill.payload().is_some());
+            bill.decoded()
+        };
+        assert_eq!(count(0, true, 0, 0, 0), 0);
+        assert_eq!(count(1, true, 0, 0, 0), 1);
+        assert_eq!(count(10, false, 1, 1, 1), 3);
+        assert_eq!(count(10, true, 1, 1, 1), 4);
+        assert_eq!(count(3, true, 1, 1, 1), 3);
+        assert_eq!(count(u128::MAX, true, u128::MAX - 1, 0, 0), u128::MAX);
+        assert_eq!(count(u128::MAX, true, u128::MAX - 1, 1, 0), u128::MAX);
+    }
 
     #[test]
     fn checked_cost_keeps_both_limbs() {
