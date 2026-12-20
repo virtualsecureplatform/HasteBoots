@@ -20142,6 +20142,44 @@ Under that map and the common hash specification, `SpongeSpec.baseCommit`,
 and parent passes in a single `HeldCommit`. Its `root` and `opening` results
 run the extracted readers on the tree produced by this driver.
 
+#### Build the final opening fields
+
+`opening_set` deduplicates the original draws, copies the indices into
+the bottom-up path routine, and emits the selected values and paths.
+The four installed rows appear in auxiliary, rotation, switching and
+installed order with one shared mask schedule. `BaseTreeReads.extracted`
+identifies the output with the modeled base opening. `extOpened.extracted`
+does the same for every extension width, using `foldedWords` to identify
+the packed Goldilocks words with the field representation.
+
+#### Read the complete proof from the saved trees
+
+`OpeningTrees.emit` uses the extracted base and extension routines for
+all four path fields of the final proof. `SpongeSpec.collectExact`
+identifies the eight trees in that writer with the results of their
+original commitments. `SpongeSpec.commitOutput` proves the whole body's
+equality to the service publisher for every retained cursor. It includes
+duplicate draws and propagates errors without a successful-opening
+premise. The extra recorded tree replaced during installation remains
+a separate commitment charge.
+
+#### Keep the tree alongside each transcript digest
+
+`takeBase`, `takeMask` and `takeFold` run the extracted commitment and
+root accessor, returning both the digest and the same tree. Their
+`SpongeSpec.Frame` equations use the domain of the registered session
+for both results. Constructing an opening later needs only the retained
+result and the selected indices.
+
+#### Retain the initial four trees through comparison proofs
+
+`recordTrees` constructs the upfront tree, reads the histogram and
+initial products, then constructs the next three trees. Each digest
+comes from its corresponding saved layers. `SpongeSpec.Frame.receiveTreesExact`
+relates this result to the service record step with the same proof coins,
+key material, ciphertexts and transcript. It preserves earlier stops and
+errors and gives the exact four private trees on success.
+
 #### Witness-derived comparison branches
 
 Use `gate::Comparisons::prove` for the registered pair. Supply the slot,

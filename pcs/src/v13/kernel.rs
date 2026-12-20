@@ -5171,3 +5171,6 @@ pub(crate) mod retained_tree;
 
 #[path = "leaf_pack.rs"]
 pub(crate) mod leaf_pack;
+
+#[path = "opening_set.rs"]
+pub(crate) mod opening_set;

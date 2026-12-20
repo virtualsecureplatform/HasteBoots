@@ -106,14 +106,8 @@ impl<T: Copy, const HEIGHT: usize> OpeningTree<T, HEIGHT> {
         self.tree.cells.get(index).copied()
     }
 
-    /// Select the published symbols and the corresponding sibling nodes.
-    /// The private caller derives both lists from the same registered draws.
-    pub(in crate::v13) fn opening(
-        &self,
-        indices: &Vec<usize>,
-        schedule: &Vec<Vec<usize>>,
-    ) -> (Vec<T>, Vec<Hash>) {
-        self.tree.opening(indices, schedule)
+    pub(in crate::v13) fn retained(&self) -> &retained_tree::Tree<T> {
+        &self.tree
     }
 
     /// Authentication node at a zero-based height above the leaves.

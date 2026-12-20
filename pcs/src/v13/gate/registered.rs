@@ -1326,10 +1326,7 @@ fn extension_opening<const W: usize, const H: usize, const T: usize>(
     tree: &ExtensionTree<W, H>,
     ordered: &[usize; T],
 ) -> super::body::Opening<W> {
-    let indices = kernel::whir_unique(ordered);
-    let plan = kernel::whir_path(indices.clone(), H);
-    let (blocks, path) = tree.opening(&indices, &plan);
-    super::body::Opening { blocks, path }
+    kernel::opening_set::extension(tree.retained(), ordered, H)
 }
 
 impl FinalRound<'_, '_> {
@@ -1346,22 +1343,16 @@ impl FinalRound<'_, '_> {
         let first = &self.rounds.first.reply;
         let initial = &first.previous.evaluation.root;
         let committed = &initial.folded.state.proof;
-        let indices = kernel::whir_unique(&first.draw.ordered);
-        let plan = kernel::whir_path(indices.clone(), 15);
-        let mut paths = Vec::with_capacity(4);
-        let rows = committed.batch.installed.trees().map(|tree| {
-            let (values, path) = tree.opening(&indices, &plan);
-            paths.push(path);
-            values
-        });
-        let (masks, mask_path) = committed.tree.opening(&indices, &plan);
+        let [aux, rotation, switching, installed] = committed.batch.installed.trees();
         (
-            super::body::Base {
-                rows,
-                masks,
-                paths,
-                mask_path,
-            },
+            kernel::opening_set::base(
+                aux.retained(),
+                rotation.retained(),
+                switching.retained(),
+                installed.retained(),
+                committed.tree.retained(),
+                &first.draw.ordered,
+            ),
             extension_opening(&initial.tree, &self.rounds.second.ordered),
             extension_opening(&self.rounds.second.tree, &self.rounds.third.ordered),
             extension_opening(&self.rounds.third.tree, &self.ordered),
