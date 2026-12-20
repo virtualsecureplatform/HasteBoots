@@ -19197,6 +19197,10 @@ For any returned verifier bit and a retained prefix of at most 117,143 bytes, th
 
 Both request formats reduce to the same dispatch, with the original byte count retained for encoded admission. Lean characterizes the active verifier call by the stop bit, available credit, slot range, registration, installed entry and a matching request. It recovers the local binding from the retained cache before replaying the request. Each selected entry gives the service’s actual decision bit and a bounded checker log. The number of entries is at most the number of charged submissions.
 
+#### Whole-run verifier traffic
+
+The instrumented host interpreter records selected checks in execution order, including the last action when the run stops. Projecting away the receipts gives the original interpreter result. Its proof tracks the cache and account across local work, public queries, typed and encoded commands. For each returned run, the checker logs concatenate to a traffic bound indexed by the final submission counter. The calculation rounds the padded byte bound separately for each checker invocation.
+
 #### Witness-derived comparison branches
 
 Use `gate::Comparisons::prove` for the registered pair. Supply the slot,
