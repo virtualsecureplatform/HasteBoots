@@ -18476,6 +18476,18 @@ For local preparations, including failed starts,
 `2777 * (installations + retry_cap)`. These counts exclude byte
 framing and allocator overhead.
 
+#### Raw registration rows
+
+Six typed readers select their own geometry and supply the cells
+to one extracted fill loop. Rayon can reuse the row allocation after
+each in-place interpolation. `rowLayout` checks depth, row count,
+width, hash tag, leaves and cells, including machine-word arithmetic.
+`gatherRow` proves one write per cell and the exact output of each
+read. `CopiedCells.unique` shows bit-for-bit independence from the
+prior buffer. The regression test passes the same dirty scratch
+through all six reader types. Allocation reuse depends on how Rayon
+splits the iteration.
+
 #### Witness-derived comparison branches
 
 Use `gate::Comparisons::prove` for the registered pair. Supply the slot,

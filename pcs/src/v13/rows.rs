@@ -2,7 +2,7 @@
 //! Use a local registered verifier or supply a trusted online program.
 
 use super::fold::{self, Weights};
-use super::kernel::{self, StagePlan, Tree};
+use super::kernel::{self, StagePlan, row_access};
 use super::native::{Contexts, Packet, Pair, Query, Registered, SessionRoots, Tables};
 use super::{Domain, Program};
 use crate::utils::hash::Digest512;
@@ -347,6 +347,7 @@ impl Trace {
         kernel::row_access::witness(self, row, pos)
     }
 
+    #[cfg(test)]
     fn flags(&self, row: usize, pos: usize) -> F {
         kernel::row_access::flags(self, row, pos)
     }
@@ -360,15 +361,18 @@ impl Trace {
     }
 }
 
-fn encode(row: Vec<F>, depth: u32, width: usize) -> Vec<F> {
-    let mut row = row;
-    evals_to_monomial_coeffs_serial(&mut row);
+fn encode(mut row: Vec<F>, depth: u32, width: usize) -> Vec<F> {
+    encode_in_place(&mut row, depth, width)
+}
+
+fn encode_in_place(row: &mut [F], depth: u32, width: usize) -> Vec<F> {
+    evals_to_monomial_coeffs_serial(row);
     let size = (1usize << depth) * width;
     let mut root = F::new(1753635133440165772);
     for _ in size.ilog2()..32 {
         root = root * root;
     }
-    fft_bit_reversed_ntt_serial_from_coeffs(&row, size, root)
+    fft_bit_reversed_ntt_serial_from_coeffs(row, size, root)
 }
 
 fn digest(mut hash: Shake256, bytes: &[u8]) -> Digest512 {
@@ -378,21 +382,25 @@ fn digest(mut hash: Shake256, bytes: &[u8]) -> Digest512 {
     d
 }
 
-fn tree(
-    domain: &Shake256,
-    ctx: Digest512,
-    kind: Tree,
-    at: impl Fn(usize, usize) -> F + Sync,
-) -> Digest512 {
-    let (depth, rows, width, tag) = kernel::geometry(&kind);
-    let leaves = 1usize << depth;
+fn tree(domain: &Shake256, ctx: Digest512, source: impl row_access::Rows<F> + Sync) -> Digest512 {
+    let row_access::Layout {
+        depth,
+        rows,
+        width,
+        tag,
+        leaves,
+        cells,
+    } = row_access::layout(&source);
     let prefix = kernel::merkle::seed(domain, &tag, &ctx.0);
     let symbols: Vec<_> = (0..rows)
         .into_par_iter()
-        .map(|i| {
-            let raw = (0..leaves * width / 4).map(|k| at(i, k)).collect();
-            encode(raw, depth, width)
-        })
+        .map_init(
+            || vec![zero(); cells],
+            |raw, i| {
+                row_access::gather(&source, i, raw);
+                encode_in_place(raw, depth, width)
+            },
+        )
         .collect();
     let mut layer: Vec<_> = (0..leaves)
         .into_par_iter()
@@ -460,12 +468,8 @@ impl PublicKey {
             plain: Digest512(plain),
         };
         let key = Domain::Key.shake();
-        let blind = tree(&key, contexts.lift, Tree::Blind, |j, k| {
-            self.blind_word(j, k)
-        });
-        let switch = tree(&key, contexts.plain, Tree::Switch, |i, k| {
-            kernel::row_access::switching(&self.switch, i, k)
-        });
+        let blind = tree(&key, contexts.lift, row_access::Blind(&self.blind));
+        let switch = tree(&key, contexts.plain, row_access::Switch(&self.switch));
         Registered::new(
             Native {
                 key: self,
@@ -483,18 +487,10 @@ impl<V> Native<V> {
     fn session_roots(&self, setup: &Shake256, inputs: &Pair) -> SessionRoots {
         let trace = self.key.trace::<true>(inputs);
         SessionRoots {
-            witness: tree(setup, self.contexts.lift, Tree::Witness, |i, k| {
-                trace.witness(i, k)
-            }),
-            flags: tree(setup, self.contexts.lift, Tree::Flags, |i, k| {
-                trace.flags(i, k)
-            }),
-            coefficients: tree(setup, self.contexts.plain, Tree::Coefficients, |i, k| {
-                trace.coefficients(i, k)
-            }),
-            borrows: tree(setup, self.contexts.plain, Tree::Borrows, |i, k| {
-                trace.borrows(i, k)
-            }),
+            witness: tree(setup, self.contexts.lift, row_access::Witness(&trace)),
+            flags: tree(setup, self.contexts.lift, row_access::Flags(&trace)),
+            coefficients: tree(setup, self.contexts.plain, row_access::Coefficients(&trace)),
+            borrows: tree(setup, self.contexts.plain, row_access::Borrows(&trace)),
         }
     }
 }
@@ -513,6 +509,7 @@ impl<V: Verifier<Q>, Q> Tables<Q> for Native<V> {
 
 #[cfg(test)]
 mod tests {
+    use super::kernel::Tree;
     use super::*;
 
     #[test]
@@ -983,6 +980,53 @@ mod tests {
     }
 
     #[test]
+    fn worker_buffer_is_fully_overwritten() {
+        use row_access::{Blind, Borrows, Coefficients, Flags, Switch, Witness, gather};
+
+        let mut key = vec![empty()];
+        let mut trace = Trace {
+            steps: vec![kernel::pbs::Step {
+                before: empty(),
+                delta: empty(),
+                product: empty(),
+            }],
+            nonce: [vec![zero(); N]],
+            increment: empty(),
+            body: zero(),
+        };
+        for j in 0..N {
+            key[0][0][j] = F::new(j as u64 + 7);
+            key[0][1][j] = F::new(j as u64 + 19);
+            trace.nonce[0][j] = F::new((j as u64) << 1);
+            trace.steps[0].delta[0][j] = F::new(if j % 2 == 0 { MODULUS - 1 } else { 5 });
+        }
+        let mut buf = vec![F::new(12345); 2 * N];
+        gather(&Switch(&key), 0, &mut buf);
+        assert_eq!(&buf[..N], &key[0][0]);
+        assert_eq!(&buf[N..], &key[0][1]);
+        gather(&Coefficients(&trace), 14, &mut buf);
+        for (j, word) in buf.iter().enumerate() {
+            assert_eq!(word.value(), 2 * (j % N) as u64);
+        }
+        gather(&Borrows(&trace), 0, &mut buf);
+        for (j, word) in buf.iter().enumerate() {
+            assert_eq!(word.value(), u64::from(j % 16 != 0));
+        }
+        // One complete control is enough to check the first polynomial.
+        let first = &mut buf[..N];
+        gather(&Blind(&key), 3, first);
+        assert_eq!(first, &key[0][1]);
+        gather(&Witness(&trace), 0, first);
+        for (j, word) in first.iter().enumerate() {
+            assert_eq!(word.value(), if j % 2 == 0 { 0 } else { 5 });
+        }
+        gather(&Flags(&trace), 0, first);
+        for (j, word) in first.iter().enumerate() {
+            assert_eq!(word.value(), u64::from(j % 2 == 0));
+        }
+    }
+
+    #[test]
     fn padded_rows_and_key_switch() {
         let mut trace = Trace {
             steps: vec![Step {
@@ -1273,9 +1317,10 @@ mod tests {
     #[test]
     fn switching_root_matches_constant_rows() {
         let ctx = Digest512([37; 64]);
-        let actual = tree(&Domain::Key.shake(), ctx, Tree::Switch, |r, _| {
-            F::new(r as u64)
-        });
+        let rows: Vec<Cipher> = (0..13)
+            .map(|r| std::array::from_fn(|_| vec![F::new(r); N]))
+            .collect();
+        let actual = tree(&Domain::Key.shake(), ctx, row_access::Switch(&rows));
         let hash = |bytes: &[u8]| {
             let mut h = Shake256::default();
             h.update(&[0]);
