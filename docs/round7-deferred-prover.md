@@ -17762,6 +17762,43 @@ choose preparation order. They do not cover interleaving unrelated
 draws on the same stream, revealing the private state or treating
 an untrusted installation as valid.
 
+#### PBS and row transform report
+
+`InstalledService::transform_work_bound(retry_cap)` uses the same
+public installation counter and external cap as `private_work_bound`.
+Let R be the number of fresh registrations and A = R + retry_cap.
+Each registration evaluates PBS once to construct its packet. Local
+preparation evaluates it again, including attempts that stop early.
+The report reserves R + A evaluations. The key contributes 23,322
+forward transforms plus one transform to check the order. Each
+evaluation adds 11,661 digit transforms, 1,458 inverse transforms
+and 23,881,728 pointwise multiply-adds.
+
+| Row model | Key | Fresh registration | Local attempt |
+| --- | ---: | ---: | ---: |
+| Input field elements | 25,192,448 | 23,648,256 | 332,288 |
+| Encoded field elements | 100,769,792 | 94,593,024 | 1,638,400 |
+| Möbius subtractions | 226,638,848 | 212,640,768 | 2,447,104 |
+| FFT butterflies, at most | 1,007,325,184 | 945,156,096 | 13,565,952 |
+
+The last column counts five base commitments, including the
+replacement gate row, four mask lanes and three groups of four
+extension lanes. Their raw lengths are 32,768 for base and mask,
+then 8,192, 1,024 and 128 for the extensions. Their encoded lengths
+are 131,072, then 65,536, 32,768 and 16,384.
+
+`ProofBatch.correct` connects the FFT charge to the row result for
+arbitrary inputs and backends. `BudgetFits.transforms` checks every
+integer operation in the extracted report. `HostExecution.workReports`
+covers both private drivers. It links the three reports to one
+execution and bounds the number of registrations by the slot count
+and prepaid balance. Charges reserve a complete schedule for each
+extra local attempt. This assumes the caller respects the extra
+attempt cap. These counts exclude arithmetic outside the listed
+transforms and external products, twiddle construction, data
+movement, memory and scheduling. Native callback wiring, including
+the number of encoder invocations, is source-reviewed.
+
 #### Witness-derived comparison branches
 
 Use `gate::Comparisons::prove` for the registered pair. Supply the slot,

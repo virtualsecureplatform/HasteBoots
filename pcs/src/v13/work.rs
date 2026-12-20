@@ -181,9 +181,110 @@ impl ServiceWork {
     }
 }
 
+/// Upper bounds for the registered PBS and commitment transforms.
+///
+/// Counts calls and field operations in the row model. Other prover and
+/// verification arithmetic, twiddle generation, allocation and copies are
+/// separate. A sparse FFT may execute fewer butterflies.
+pub struct TransformWork {
+    /// Forward 1024-point NTTs for the key, including one order check.
+    pub key_forwards: u128,
+    /// One PBS per registration and one per local preparation attempt.
+    pub evaluations: u128,
+    /// Forward 1024-point NTTs on decomposed digits.
+    pub digit_forwards: u128,
+    /// Inverse 1024-point NTTs on accumulated products.
+    pub inverses: u128,
+    /// Pointwise multiply-adds in the PBS external products.
+    pub multiply_adds: u128,
+    /// Base-field elements entering the commitment row encoders.
+    pub raw_elements: u128,
+    /// Base-field elements after expansion, including zero padding.
+    pub encoded_elements: u128,
+    /// Subtractions in the conversion to monomial coefficients.
+    pub differences: u128,
+    /// Radix-2 butterflies reserved for the commitment row FFTs.
+    pub butterflies: u128,
+}
+
+impl ServiceWork {
+    pub(crate) fn transform_bound(&self, retry_cap: u64) -> TransformWork {
+        let registrations = self.installations;
+        let attempts = self.private_bound(retry_cap).attempts;
+        let evaluations = registrations + attempts;
+        // Two key trees, four trees per registration. Per preparation
+        // allow five base rows, four mask lanes and three quartic rows.
+        TransformWork {
+            key_forwards: 1 + 23_322,
+            evaluations,
+            digit_forwards: 11_661 * evaluations,
+            inverses: 1_458 * evaluations,
+            multiply_adds: 23_881_728 * evaluations,
+            raw_elements: 25_192_448 + 23_648_256 * registrations + 332_288 * attempts,
+            encoded_elements: 100_769_792 + 94_593_024 * registrations + 1_638_400 * attempts,
+            differences: 226_638_848 + 212_640_768 * registrations + 2_447_104 * attempts,
+            butterflies: 1_007_325_184 + 945_156_096 * registrations + 13_565_952 * attempts,
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn transforms_follow_tree_geometry_and_folds() {
+        use super::super::{Tree, geometry};
+        let mut w = ServiceWork::new();
+        let setup = w.transform_bound(0);
+        assert_eq!(setup.key_forwards, 1 + 2 * (728 * 16 + 13));
+        assert_eq!(setup.evaluations, 0);
+        w.add_registration(true);
+        w.add_registration(false);
+        w.add_submission(None);
+        let b = w.transform_bound(2);
+        assert_eq!(b.evaluations, 4);
+        assert_eq!(b.digit_forwards, 4 * (728 * 16 + 13));
+        assert_eq!(b.inverses, 4 * (728 + 1) * 2);
+        assert_eq!(b.multiply_adds, b.digit_forwards * 2 * 1024);
+
+        let mut raw = 0;
+        let mut encoded = 0;
+        let mut differences = 0;
+        let mut butterflies = 0;
+        let mut rows = |count: u128, input: u128, output: u128| {
+            raw += count * input;
+            encoded += count * output;
+            differences += count * (input / 2) * input.ilog2() as u128;
+            butterflies += count * (output / 2) * output.ilog2() as u128;
+        };
+        for tree in [
+            Tree::Blind,
+            Tree::Switch,
+            Tree::Witness,
+            Tree::Flags,
+            Tree::Coefficients,
+            Tree::Borrows,
+        ] {
+            let (depth, count, width, _) = geometry(&tree);
+            let size = (width as u128) << depth;
+            rows(count as u128, size / 4, size);
+        }
+        for _ in 0..3 {
+            rows(5 + 4, 32768, 4 << 15);
+            rows(4, 32768 >> 2, 8 << 13);
+            rows(4, 32768 >> 5, 8 << 12);
+            rows(4, 32768 >> 8, 2 << 13);
+        }
+        assert_eq!(b.raw_elements, raw);
+        assert_eq!(b.encoded_elements, encoded);
+        assert_eq!(b.differences, differences);
+        assert_eq!(b.butterflies, butterflies);
+        w.installations = 1 << 64;
+        let max = w.transform_bound(u64::MAX);
+        assert_eq!(max.evaluations, (3 << 64) - 1);
+        assert!(max.butterflies < 1 << 96);
+    }
 
     #[test]
     fn private_work_includes_optional_retries() {

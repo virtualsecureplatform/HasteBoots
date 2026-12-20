@@ -106,6 +106,14 @@ impl<R: CryptoRng> InstalledService<R> {
         self.work().private_bound(retry_cap)
     }
 
+    /// Bound PBS and row encoding work for key setup, registrations and
+    /// one local preparation per fresh slot plus any allowed retries.
+    /// Use the same registry-wide retry cap as for `private_work_bound`.
+    /// Neither report observes private progress or enforces the cap.
+    pub fn transform_work_bound(&self, retry_cap: u64) -> crate::v13::TransformWork {
+        self.work().transform_bound(retry_cap)
+    }
+
     /// Register an input pair using the same registry and balance as
     /// both submission methods.
     pub fn register_pair(&mut self, index: usize, inputs: Pair) -> Option<Response<'_, Packet>> {
@@ -405,6 +413,10 @@ mod tests {
         assert_eq!(private.attempts, 2);
         assert_eq!(private.words, 28_008_624);
         assert_eq!(service.private_work_bound(1).candidate_bytes, 336_103_488);
+        let transforms = service.transform_work_bound(1);
+        assert_eq!(transforms.evaluations, 5);
+        assert_eq!(transforms.digit_forwards, 58_305);
+        assert_eq!(transforms.multiply_adds, 119_408_640);
         let b = service.work_bound();
         assert_eq!(b.commands, 566_254_792);
         assert_eq!((b.input_bytes.high, b.input_bytes.low), (0, 55_578_477_413));
