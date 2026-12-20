@@ -13,6 +13,41 @@ type Request = RegisteredRequest<body::Fields>;
 /// key, pair, salt and packet that registration placed in the service.
 pub struct PreparedVerifiers {
     entries: Vec<Option<Box<RegisteredVerifier>>>,
+    limit: Option<RetryLimit>,
+}
+
+struct RetryLimit {
+    cap: u64,
+    remaining: u64,
+    used: Vec<bool>,
+}
+
+impl PreparedVerifiers {
+    fn prepare<T: kernel::control::Installer<Pair, Packet, Request, Box<RegisteredVerifier>>>(
+        &mut self,
+        account: &kernel::control::Account,
+        slots: &[Option<(Pair, crate::v13::Salt, Packet)>],
+        index: usize,
+        mut inner: T,
+    ) -> Option<Request> {
+        use kernel::control::{Capped, prepare};
+        match &mut self.limit {
+            None => prepare(account, slots, &mut self.entries, index, &mut inner),
+            Some(limit) => {
+                // Move the buffer without copying it. If the prover unwinds
+                // the empty buffer prevents any later local call from starting.
+                let mut capped = Capped {
+                    used: std::mem::take(&mut limit.used),
+                    retries: limit.remaining,
+                    inner,
+                };
+                let result = prepare(account, slots, &mut self.entries, index, &mut capped);
+                limit.used = capped.used;
+                limit.remaining = capped.retries;
+                result
+            }
+        }
+    }
 }
 
 /// A reusable key and a single prepaid registry for all submissions.
@@ -27,9 +62,42 @@ impl PublicKey {
         count: usize,
         balance: u128,
     ) -> InstalledService<R> {
+        self.start_service(rng, count, balance, None)
+    }
+
+    /// Reserve one local proof attempt per fresh registration and share
+    /// `retries` additional attempts across the registry. The cap applies
+    /// across both proving methods. Use zero for a single try per slot.
+    /// Failed attempts spend their ticket. The remote credit is unchanged.
+    pub fn registered_service_with_retries<R: CryptoRng>(
+        self,
+        rng: R,
+        count: usize,
+        balance: u128,
+        retries: u64,
+    ) -> InstalledService<R> {
+        self.start_service(
+            rng,
+            count,
+            balance,
+            Some(RetryLimit {
+                cap: retries,
+                remaining: retries,
+                used: vec![false; count],
+            }),
+        )
+    }
+
+    fn start_service<R: CryptoRng>(
+        self,
+        rng: R,
+        count: usize,
+        balance: u128,
+        limit: Option<RetryLimit>,
+    ) -> InstalledService<R> {
         let entries = std::iter::repeat_with(|| None).take(count).collect();
         Service::new(
-            self.register(PreparedVerifiers { entries }),
+            self.register(PreparedVerifiers { entries, limit }),
             rng,
             count,
             balance,
@@ -100,6 +168,14 @@ impl<R: CryptoRng> InstalledService<R> {
         self.work().transform_bound(retry_cap)
     }
 
+    /// Private sampling and transform bounds under the configured retry
+    /// limit, including failed attempts. Return None in uncapped mode.
+    /// Only the original limit and public counters enter these bounds.
+    pub fn capped_work(&self) -> Option<(crate::v13::PrivateWork, crate::v13::TransformWork)> {
+        let cap = self.backend.tables().verifier.limit.as_ref()?.cap;
+        Some((self.private_work_bound(cap), self.transform_work_bound(cap)))
+    }
+
     /// Register an input pair using the same registry and balance as
     /// both submission methods.
     pub fn register_pair(&mut self, index: usize, inputs: Pair) -> Option<Response<'_, Packet>> {
@@ -135,15 +211,15 @@ impl<R: CryptoRng> InstalledService<R> {
     /// Trusted local proving operation outside the prepaid remote interface.
     /// Build and install once, returning only the public request. No proof,
     /// table, decoder, packet or salt is imported from a submitting peer.
-    /// A failed attempt leaves the slot available for a fresh attempt.
+    /// A failure keeps the slot empty. Retrying requires any configured
+    /// retry budget to have a ticket remaining.
     pub fn prove_registered<P: CryptoRng>(&mut self, index: usize, rng: &mut P) -> Option<Request> {
         let tables = self.backend.tables_mut();
-        kernel::control::prepare(
+        tables.verifier.prepare(
             &self.account,
             &self.slots,
-            &mut tables.verifier.entries,
             index,
-            &mut super::registered::LocalProver {
+            super::registered::LocalProver {
                 key: &tables.key,
                 rng,
             },
@@ -160,13 +236,15 @@ impl<R: CryptoRng> InstalledService<R> {
         index: usize,
         streams: &mut [P],
     ) -> Option<Request> {
+        if index >= streams.len() {
+            return None;
+        }
         let tables = self.backend.tables_mut();
-        kernel::control::prepare(
+        tables.verifier.prepare(
             &self.account,
             &self.slots,
-            &mut tables.verifier.entries,
             index,
-            &mut super::registered::IndexedProver {
+            super::registered::IndexedProver {
                 key: &tables.key,
                 streams,
             },
@@ -261,7 +339,9 @@ mod tests {
 
         const SUBMIT: u128 = 110_580_000_000_001;
         let key = PublicKey::new(vec![empty(); D * 16], vec![empty(); 13]).unwrap();
-        let mut service = key.registered_service(StdRng::from_seed([21; 32]), 3, 23 * SUBMIT + 8);
+        let mut service =
+            key.registered_service_with_retries(StdRng::from_seed([21; 32]), 3, 23 * SUBMIT + 8, 0);
+        assert_eq!(service.capped_work().unwrap().0.attempts, 0);
         let mut rng = StdRng::from_seed([65; 32]);
         let input = [0u64; 1458];
         let pair = Pair::new(input).unwrap();
@@ -396,7 +476,9 @@ mod tests {
             (w.offered.high, w.offered.low as u128),
             (0, w.eligible + 532010)
         );
-        let private = service.private_work_bound(0);
+        let (private, capped_transforms) = service.capped_work().unwrap();
+        assert_eq!(capped_transforms.evaluations, 4);
+        assert_eq!(private.words, service.private_work_bound(0).words);
         assert_eq!(private.attempts, 2);
         assert_eq!(private.words, 28_008_624);
         assert_eq!(service.private_work_bound(1).candidate_bytes, 336_103_488);
@@ -506,5 +588,109 @@ mod tests {
         );
         assert_eq!(entries, [None, Some(1), Some(5)]);
         assert_eq!(prover.0, 2);
+    }
+
+    #[test]
+    fn exhausted_retries_leave_first_attempts_on_other_slots() {
+        use kernel::control::{Capped, Installer, open, prepare};
+
+        struct Decline(Vec<u64>);
+        impl Installer<u8, u8, u8, u8> for Decline {
+            fn make(&mut self, i: u64, _: &u8, _: Salt, _: &u8) -> Option<(u8, u8)> {
+                self.0.push(i);
+                (i == 2).then_some((9, 8))
+            }
+        }
+        for cap in [0, 1, 3] {
+            let mut attempt = Capped {
+                used: vec![false; 4],
+                retries: cap,
+                inner: Decline(Vec::new()),
+            };
+            let mut account = open(9);
+            let slots = [
+                Some((5, [6; 32], 7)),
+                Some((5, [6; 32], 8)),
+                Some((6, [0; 32], 7)),
+                None,
+            ];
+            let mut entries = [None, None, None, None];
+            account.stopped = true;
+            assert_eq!(
+                prepare(&account, &slots, &mut entries, 1, &mut attempt),
+                None
+            );
+            account.stopped = false;
+            for i in [3, 4, usize::MAX] {
+                assert_eq!(
+                    prepare(&account, &slots, &mut entries, i, &mut attempt),
+                    None
+                );
+            }
+            assert_eq!(attempt.make(u64::MAX, &1, [0; 32], &1), None);
+            assert_eq!(attempt.used, [false; 4]);
+            for _ in 0..cap + 3 {
+                assert_eq!(
+                    prepare(&account, &slots, &mut entries, 0, &mut attempt),
+                    None
+                );
+            }
+            assert_eq!(attempt.retries, 0);
+            assert_eq!(attempt.inner.0, vec![0; cap as usize + 1]);
+            for _ in 0..2 {
+                assert_eq!(
+                    prepare(&account, &slots, &mut entries, 1, &mut attempt),
+                    None
+                );
+            }
+            assert_eq!(
+                prepare(&account, &slots, &mut entries, 2, &mut attempt),
+                Some(9)
+            );
+            assert_eq!(
+                prepare(&account, &slots, &mut entries, 2, &mut attempt),
+                None
+            );
+            assert_eq!(&attempt.inner.0[cap as usize + 1..], &[1, 2]);
+            assert_eq!(entries, [None, None, Some(8), None]);
+            assert_eq!(attempt.used, [true, true, true, false]);
+            assert_eq!(account.balance, 9);
+        }
+    }
+
+    #[test]
+    #[ignore = "force two early failures on a full registered slot in release mode"]
+    fn preparation_limit_is_shared_by_private_streams() {
+        use super::super::{D, empty};
+
+        struct Exhaust(usize);
+        impl CryptoRng for Exhaust {}
+        impl RngCore for Exhaust {
+            fn next_u64(&mut self) -> u64 {
+                self.0 += 1;
+                u64::MAX
+            }
+            fn next_u32(&mut self) -> u32 {
+                unreachable!()
+            }
+            fn fill_bytes(&mut self, _: &mut [u8]) {
+                unreachable!()
+            }
+        }
+
+        let key = PublicKey::new(vec![empty(); D * 16], vec![empty(); 13]).unwrap();
+        let mut s = key.registered_service_with_retries(StdRng::from_seed([29; 32]), 1, 2, 1);
+        s.register_pair(0, Pair::new([0; 1458]).unwrap()).unwrap();
+        let mut stream = Exhaust(0);
+        let mut bank = [Exhaust(0)];
+        for _ in 0..3 {
+            assert!(s.prove_indexed(0, &mut bank[..0]).is_none());
+            assert!(s.prove_registered(0, &mut stream).is_none());
+            assert!(s.prove_indexed(0, &mut bank).is_none());
+            assert_eq!((stream.0, bank[0].0), (6, 6));
+            let (private, transforms) = s.capped_work().unwrap();
+            assert_eq!((private.attempts, transforms.evaluations), (2, 3));
+            assert_eq!((s.work().installations, s.remaining()), (1, 0));
+        }
     }
 }

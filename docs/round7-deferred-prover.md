@@ -17959,6 +17959,25 @@ allowance. Duplicate attempts, reads and failed submissions cannot
 introduce an extra successful installation. The proof allows
 different FFT dispatches at setup and on each registration.
 
+#### Optional local retry limits
+
+The `registered_service_with_retries` constructor reserves a first
+attempt per fresh slot plus a shared pool of extra attempts. Both
+proving methods go through the same `control::Capped` installer.
+Missing streams, stopped services, occupied verifier entries and
+slots with no registration never reach the prover. An attempted
+proof consumes its ticket on success or failure. A caller who wants
+just the first try can use a zero limit.
+
+`ticketFirst`, `ticketAgain`, `ticketDenied` and `ticketOutside`
+cover the extracted installer with an arbitrary inner prover.
+`capped_work` uses the private and transform estimates at the
+original limit. Neither the remaining retry budget nor the
+per-slot attempt bits appear in the public work counters. The
+ordinary `registered_service` constructor retains its existing
+unrestricted local retry policy. Both modes share the same
+transcript, proof format and prepaid remote commands.
+
 #### Witness-derived comparison branches
 
 Use `gate::Comparisons::prove` for the registered pair. Supply the slot,

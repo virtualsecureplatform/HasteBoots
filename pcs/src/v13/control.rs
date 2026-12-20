@@ -454,3 +454,30 @@ pub(crate) fn indexed<R, P, D, Q, V, K: ProvingKey<R, P, D, Q, V>>(
     }
     key.produce(&mut streams[index], slot, pair, salt, packet)
 }
+
+/// Allow the first attempt on each slot independently of the shared
+/// retry counter. Only the installer sees this state. The eligibility
+/// checks in `prepare` run before an attempt can spend a ticket.
+pub(crate) struct Capped<T> {
+    pub(crate) used: Vec<bool>,
+    pub(crate) retries: u64,
+    pub(crate) inner: T,
+}
+
+impl<P, D, Q, V, T: Installer<P, D, Q, V>> Installer<P, D, Q, V> for Capped<T> {
+    fn make(&mut self, slot: u64, pair: &P, salt: Salt, packet: &D) -> Option<(Q, V)> {
+        let i = slot as usize;
+        if i as u64 != slot || i >= self.used.len() {
+            return None;
+        }
+        if self.used[i] {
+            if self.retries == 0 {
+                return None;
+            }
+            self.retries -= 1;
+        } else {
+            self.used[i] = true;
+        }
+        self.inner.make(slot, pair, salt, packet)
+    }
+}
