@@ -19433,6 +19433,16 @@ corresponding owner run, verifier state, and exact work snapshot whose
 remote field matches the machine invoice. This holds for any implementation
 satisfying the specified sponge interface.
 
+#### Apply the security rates to the owned API
+
+The serial and indexed failure events now ask directly for the owned
+machine execution at every finite horizon and every instruction cut.
+This includes canonical positive decisions, certified deliveries, the
+exact owner state and its weighted service quote. The original conditional
+probability bounds apply, including finite advice selection. These use the
+registered setup, total word callbacks, sponge contract and stated
+replacement losses.
+
 #### Witness-derived comparison branches
 
 Use `gate::Comparisons::prove` for the registered pair. Supply the slot,
