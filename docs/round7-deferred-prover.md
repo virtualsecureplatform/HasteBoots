@@ -20180,6 +20180,77 @@ relates this result to the service record step with the same proof coins,
 key material, ciphertexts and transcript. It preserves earlier stops and
 errors and gives the exact four private trees on success.
 
+#### Installing the gate row
+
+`SpongeSpec.Frame.installsTrees` proves which tree the installation
+replaces. The first three trees keep their blocks and layers. The
+fourth contains the installed row. Starting the gate, proving it and
+choosing an opening mode preserve these four trees whenever the
+corresponding computation succeeds.
+
+#### Carrying the mask tree into folding
+
+The mask commitment adds its saved tree to the installed rows.
+`SpongeSpec.Frame.committedMask` connects the root to that tree.
+`etaTrees`, `mixTrees` and `carryMixedTrees` preserve the same
+collection through challenge sampling, column mixing and the packed
+check, including early returns.
+
+#### Identifying a folded tree
+
+`shiftStoredExact` follows the fold through evaluation, nonce
+selection, reply and state transition. The saved tree belongs to
+the committed symbols of that round. Each successful intermediate
+result keeps the preceding round data.
+
+#### Saving the middle rounds
+
+`SpongeSpec.Frame.keepRoot` attaches the committed tree to the
+packed root. `SpongeSpec.Frame.storedMiddle` tracks it across the
+remaining steps of the round, preserving the original result on
+errors and unsuccessful attempts.
+
+#### Saving the first fold
+
+The first folded commitment starts in a separate stage of the
+prover. `SpongeSpec.Frame.storedFirst` identifies its tree.
+`heldEvaluate`, `heldMine`, `heldDraw` and `heldShift` prove
+that the prover carries it together with the earlier trees up to
+the next round.
+
+#### Publishing from the saved trees
+
+`SpongeSpec.Frame.storedTail` composes the remaining shifts.
+`finishTrees` retains their exact history through finalization.
+`publishedTrees` connects the emitter that reads the saved trees
+to the registered publication for the same output, index and salt.
+
+#### From private words through emission
+
+`SpongeSpec.Frame.treeStages` supplies the saved trees to the
+extracted Rust stage controller. `treeAttempt` gives the same result
+as the registered prover at every stage boundary, including early
+termination. `treeSample` lifts this equality through the sampler
+with the same remaining word source, even when sampling stops early.
+
+#### The record delivered to the service
+
+`sendTrees` returns the wire request and cached record directly.
+`SpongeSpec.Frame.sendSample` uses that emitter on the saved tree
+path. `ServiceConfig.treeKeyExact` proves equality at the sampled
+proving interface for every input pair, word source state, packet,
+index and salt. The service may therefore use the direct record in
+either scheduling mode.
+
+#### One ledger history with the saved trees
+
+`serialTreeEvent` and `indexedTreeEvent` identify the failure sets
+with their ledger counterparts. The direct port, the packet port
+and the source constructed after key admission all use the same
+tree-backed prover. This preserves the measurement, budget cuts
+and ceiling on the probability of failure. The finite advice
+variants allow the same selection of programs as before.
+
 #### Witness-derived comparison branches
 
 Use `gate::Comparisons::prove` for the registered pair. Supply the slot,
