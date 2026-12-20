@@ -18780,6 +18780,19 @@ absorbed bytes, 32 + 64T output bytes and
 by the size guard contributes no event. `SearchAmounts.fits`
 relates this reconstruction to the Rust reservations.
 
+#### Charging the selected private and online execution
+
+`ServiceConfig.serialMeasured` and `ServiceConfig.indexedMeasured`
+recover one chronological receipt from every returning capped
+service run. A sampler failure has no online searches. Otherwise
+`SearchPath` uses exactly the sampled pads and the actual
+guarded prover result. Each paid start has its own countdown.
+`MeasuredSearches` bounds all six search counters from that path,
+including failures. The search calls and totals are uniquely
+determined by the initial private state and ordered jobs.
+These fees cover mining. Other transcript traffic requires its
+own accounting.
+
 #### Witness-derived comparison branches
 
 Use `gate::Comparisons::prove` for the registered pair. Supply the slot,
