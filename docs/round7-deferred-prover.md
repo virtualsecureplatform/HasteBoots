@@ -19131,6 +19131,12 @@ The full interpreter now proves a 500,000-byte maximum pending input for every r
 
 `capped_work_bound()` combines that allowance with one key, registration commitments, all admitted raw traffic and a full online check per paid submission. It replaces the one-success allowance in `work_bound()`. Published proof size and salt counts still use the number of installations. Both capped reports return `None` in uncapped mode. Private randomness, arithmetic, memory and transport are separate from the oracle model.
 
+#### One oracle log per attempt
+
+The billed execution recovers one request log per local job. Failure in private sampling leaves an empty log. Other jobs retain all requests through their actual stopping point. Each row projects to the nonce-search calls already used by the mining report.
+
+The logs are unique for fixed jobs, starting streams and incremental sponge. Summing them uses the same private word tape and search events as the other reports. Lean bounds the totals first by the number of jobs and then by the public allowance in `capped_oracle_work()`.
+
 #### Witness-derived comparison branches
 
 Use `gate::Comparisons::prove` for the registered pair. Supply the slot,
