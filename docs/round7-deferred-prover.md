@@ -19019,6 +19019,15 @@ each have one scalar allowance. Each coset request records its actual
 pending length and reply size at the challenge call. A failure to
 decode the positions still pays for the bytes already requested.
 
+#### One trace for folding and search
+
+Filtering the combined trace keeps each guarded search request
+and the reply before the caller's countdown check. The projection
+agrees with the nonce observer on both middle rounds and on the
+terminal round, including early stops. The remaining counter is
+preserved. The three fold tags are indexed by the three actual
+round shapes so a receipt for one tree cannot pay for another.
+
 #### Witness-derived comparison branches
 
 Use `gate::Comparisons::prove` for the registered pair. Supply the slot,
