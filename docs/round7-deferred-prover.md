@@ -20526,6 +20526,79 @@ chooses the input from K supplied alternatives after sampling, the
 result charges the finite union bound. No extra loss is charged
 just for pausing or continuing one client.
 
+#### State the batch progress conditions
+
+A canonical batch contains one complete field encoding for each slot.
+Registration costs two credits and submission costs 110,580,000,000,001.
+Local preparation consumes no remote credit. The progress invariant
+tracks the remaining suffix and credit together with the phase of the
+current slot. A live state satisfying this invariant can halt only at
+the end of the input. An issued command is funded and an attempted
+preparation has a waiting pair.
+
+#### Advance exactly one instruction at a time
+
+A funded registration of the current canonical pair installs a
+previously vacant slot. The local preparation theorem gives the
+encoding and successful registered replay for the exact returned proof.
+The 532,009-byte bound fits both supported Rust pointer widths. The
+submission consumes that result, checks the original words and advances
+the input by one record. These steps preserve the untouched suffix and
+the exact debit equation.
+
+#### Distinguish completion from halt
+
+For a funded canonical input in a certified history, the client makes
+the smaller of the granted number of contacts and three per record.
+Every complete triple advances the accepted counter. A partial triple
+spends only the registration charge. The final submission finishes the
+input, and one further decode observes the halt. Extra grants and
+saturation at the lifetime limit do not add decodes after that.
+
+#### Keep the state and payload aligned
+
+Each service checkpoint returns a client whose pending proof has a
+known structural size between 100,140 and 532,009 bytes. This holds
+also when the caller has not funded the entire batch. On canonical
+funded inputs, the phase and slot identify the number of completed
+contacts. The checkpoint theorem supplies these facts for every
+shorter prefix of the same measured run.
+
+#### Reconcile sent and received bytes
+
+No certified batch checkpoint loses its structural traffic length.
+The upper bounds include rejected or denied calls. For canonical
+funded inputs, registration sends a pair and receives a salt and
+packet. Preparation receives the output and proof, then submission
+sends the pair, output and identical proof and receives a decision.
+The two-way byte formula also accounts for a result waiting in a
+suspended continuation.
+
+#### Priced completion
+
+For a canonical funded input with `n` pairs let `G` be the sum of all grants.
+The live journal reports `min(G, 3*n)` calls, the floor of a third of that many
+accepted slots and `min(G, 3*n+1)` decodes. The last submission completes the
+input. One more decode observes halt. Pending proofs already count as received.
+
+For `G ≥ 3*n`, let `B` be the sum of the submitted encoding lengths.
+`FundedBatch.invoice` identifies that number uniquely from the measurement.
+Sent and received bytes are `29160*n+B` and `11945*n+B`. Controller units are
+`127973*n+5*B` plus `13123` exactly when `G > 3*n`. The complete program adds
+`110580000000003*n` prepaid units and fits in 111 bits. Session pricing adds
+the selected operation charges to the controller once.
+
+#### A single certified return
+
+`JournalCoverage.certified` quantifies over every grant sequence on a
+width-admitted registered journal. One history gives the accepted input prefix,
+the launch and service invoices, the actual saved resources, a measured
+journal and a unique operation quote at every weight vector. Traffic lengths
+are available even for a denied or interrupted call. For canonical funded
+inputs the three-instructions-per-record condition characterizes completion.
+A completed journal gives a matching canonical verified request for every slot
+and the exact price formula on the same snapshot.
+
 #### Witness-derived comparison branches
 
 Use `gate::Comparisons::prove` for the registered pair. Supply the slot,
