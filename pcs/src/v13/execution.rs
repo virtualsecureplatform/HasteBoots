@@ -4,13 +4,14 @@
 use super::{
     batch_client::BatchState,
     body::Fields,
+    clock::{Machine, Request, Resume},
     control::{Entropy, Oracle, ProvingKey},
     device::Inspect,
     ledger::RunStatus,
     owner::Tables,
     resources::{ResourceWeights, WeightedCost},
     retained::{Pair, RegisteredRequest, Registry},
-    runner::Batch,
+    runner::Session,
     traffic::SessionCost,
 };
 
@@ -82,21 +83,43 @@ fn price(
     })
 }
 
-impl<'a, K, J, R, D, P> Accounted<Batch<'a, K, J, R, D, P>> {
-    pub(crate) fn advance<O: Oracle, Q: Inspect<K, BatchState<'a>>>(
+impl<'a, K, J, R, D, P, S> Accounted<Session<'a, K, J, R, D, P, S>> {
+    pub(crate) fn advance<O: Oracle, Q: Inspect<K, S>, T>(
         &mut self,
         oracle: O,
         fuel: u128,
     ) -> RunStatus
     where
+        S: Machine<Q, Request<T>>,
+        T: Resume<S, D>,
         R: Entropy,
         Tables<K, J>: Registry<Pair, D, Job = J>,
         K: ProvingKey<P, Pair, D, RegisteredRequest<Fields>, Box<J>>,
     {
         self.enter();
-        self.inner.advance::<O, Q>(oracle, fuel)
+        self.inner.advance::<O, Q, T>(oracle, fuel)
     }
 
+    pub(crate) fn program_quote(
+        &self,
+        weights: &ResourceWeights,
+        per_grant: u32,
+        external: u128,
+    ) -> Option<ExecutionCost> {
+        let Some(grants) = self.grants else {
+            return None;
+        };
+        let Some(program) = self.inner.program_cost(0) else {
+            return None;
+        };
+        let Some(allowance) = self.inner.session_cost(weights, 0) else {
+            return None;
+        };
+        price(grants, per_grant, external, program, allowance)
+    }
+}
+
+impl<'a, K, J, R, D, P> Accounted<Session<'a, K, J, R, D, P, BatchState<'a>>> {
     pub(crate) fn quote(
         &self,
         weights: &ResourceWeights,

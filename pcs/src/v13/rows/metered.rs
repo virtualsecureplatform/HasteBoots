@@ -2,7 +2,11 @@
 //! exposes no mutable access to its inner service or pending continuation.
 use super::{InstalledService, Packet, PublicKey, kernel};
 use crate::v13::{CappedResources, Measurement, ResourceWeights, SessionCost, WeightedCost, clock};
-use kernel::{device, execution::Accounted, journal::Journal, runner::Streams};
+use kernel::{
+    execution::Accounted,
+    journal::Journal,
+    runner::{Session, Streams},
+};
 use rand::CryptoRng;
 use std::marker::PhantomData;
 
@@ -31,9 +35,7 @@ impl<'a, S> ProgramInput<'a, S> {
 /// The program and callbacks must obey the registered machine model. This
 /// interface does not sandbox them or account for their internal work.
 pub struct MeasuredSession<'a, R, P, S, Q, T> {
-    service: InstalledService<R>,
-    streams: Streams<P>,
-    journal: Journal<'a, S>,
+    tracked: Accounted<Machine<'a, R, P, S>>,
     // Fix the instruction and callback types for all resumptions.
     program: PhantomData<fn() -> (Q, T)>,
 }
@@ -97,89 +99,83 @@ where
 {
     fn begin(service: InstalledService<R>, streams: Streams<P>, journal: Journal<'a, S>) -> Self {
         Self {
-            service,
-            streams,
-            journal,
+            tracked: Accounted::begin(Session::begin(journal, service, streams)),
             program: PhantomData,
         }
     }
 
     /// Run up to `fuel` more instructions. The lifetime horizon is bounded by
-    /// u128::MAX. Terminal states and zero fuel have no effect. If a callback
-    /// unwinds, no stale continuation or partial measurement can be reused.
+    /// u128::MAX. Zero fuel and terminal calls only count toward the host
+    /// grant total. If a callback unwinds, the owner and receipt are lost.
     pub fn advance(&mut self, fuel: u128) -> RunStatus {
-        let store = &mut self.service;
-        match &mut self.streams {
-            Streams::Serial(rng) => {
-                self.journal
-                    .advance(store, device::Serial(rng), crate::v13::RawShake, fuel)
-                    .0
-            }
-            Streams::Indexed(bank) => {
-                self.journal
-                    .advance(
-                        store,
-                        device::Indexed(bank.as_mut_slice()),
-                        crate::v13::RawShake,
-                        fuel,
-                    )
-                    .0
-            }
-        }
+        self.tracked.advance::<_, Q, T>(crate::v13::RawShake, fuel)
     }
 
     /// Current execution status without invoking the program.
     pub fn status(&self) -> RunStatus {
-        self.journal.status()
+        self.tracked.inner.status()
     }
 
     /// Remaining admission credit, including any balance left on denial.
+    /// An interrupted session has no usable credit.
     pub fn remaining(&self) -> u128 {
-        self.service.remaining()
+        self.tracked.inner.remaining()
     }
 
     /// Cumulative receipt for completed segments. Unavailable on interruption.
     pub fn measurement(&self) -> Option<&Measurement> {
-        self.journal.measurement()
+        self.tracked.inner.measurement()
     }
 
     /// Service allowance at this prefix, including a single key setup.
     pub fn resources(&self) -> Option<CappedResources> {
-        self.measurement()?;
-        self.service.capped_resources()
+        self.tracked.inner.resources()
     }
 
     /// Program cost including remote admission credits. Pass the cumulative
     /// external work, including preprocessing and callback computation.
     pub fn program_cost(&self, additional: u128) -> Option<WeightedCost> {
-        self.journal.program(additional)
+        self.tracked.inner.program_cost(additional)
     }
 
     /// Price the cumulative controller and one service snapshot together.
     /// Replaces the program's admission credits with weighted service work.
     /// The external work is cumulative and includes all preprocessing.
     pub fn session_cost(&self, weights: &ResourceWeights, additional: u128) -> Option<SessionCost> {
-        self.journal
-            .session(&self.resources()?, weights, additional)
+        self.tracked.inner.session_cost(weights, additional)
+    }
+
+    /// Quote both alternative totals, charging every entry to `advance`
+    /// even at zero fuel or after termination. Use `external` once for
+    /// preprocessing, callback execution and any other unmeasured work.
+    /// Returns None if measurement is unavailable or if the number of
+    /// grants has exceeded u128::MAX.
+    pub fn execution_cost(
+        &self,
+        weights: &ResourceWeights,
+        per_grant: u32,
+        external: u128,
+    ) -> Option<crate::v13::ExecutionCost> {
+        self.tracked.program_quote(weights, per_grant, external)
     }
 
     /// End the session and recover the final or suspended machine state.
     /// Denial or interruption leaves no state to recover.
     pub fn into_state(self) -> Option<S> {
-        self.journal.into_state()
+        self.tracked.inner.into_state()
     }
 }
 
 pub use kernel::batch_client::BatchState;
 
-type BatchMachine<'a, R, P> =
-    kernel::runner::Batch<'a, PublicKey, crate::v13::gate::RegisteredVerifier, R, Packet, P>;
+type Machine<'a, R, P, S> =
+    Session<'a, PublicKey, crate::v13::gate::RegisteredVerifier, R, Packet, P, S>;
 
 /// A measured sequence of registered pairs with no caller-supplied
 /// instructions. Each slot gets one preparation attempt, in input order.
 /// A halt is successful only if the final state reports `complete()`.
 pub struct BatchSession<'a, R, P> {
-    tracked: Accounted<BatchMachine<'a, R, P>>,
+    tracked: Accounted<Machine<'a, R, P, BatchState<'a>>>,
 }
 
 impl PublicKey {
@@ -218,7 +214,7 @@ impl PublicKey {
     ) -> Option<BatchSession<'a, R, P>> {
         let (count, journal) = streams.journal(pairs)?;
         let owner = self.registered_service_with_retries(salts, count, balance, 0);
-        let inner = kernel::runner::Batch::begin(journal, owner, streams);
+        let inner = Session::begin(journal, owner, streams);
         Some(BatchSession {
             tracked: Accounted::begin(inner),
         })
@@ -230,7 +226,10 @@ impl<'a, R: CryptoRng, P: CryptoRng> BatchSession<'a, R, P> {
     /// three calls. A final halt check takes one more decode.
     pub fn advance(&mut self, fuel: u128) -> RunStatus {
         self.tracked
-            .advance::<_, fn(&PublicKey) -> BatchState<'a>>(crate::v13::RawShake, fuel)
+            .advance::<_, fn(&PublicKey) -> BatchState<'a>, kernel::batch_client::Position<'a>>(
+                crate::v13::RawShake,
+                fuel,
+            )
     }
 
     /// Suspension, termination, denial, exhaustion or interruption.
@@ -381,6 +380,16 @@ mod tests {
         assert_eq!(billed.controller.low, 21);
         assert_eq!(billed.service.low, 22);
         assert_eq!((billed.total.high, billed.total.low), (0, 43));
+        let quote = session.execution_cost(&prices, 5, 7).unwrap();
+        assert_eq!(quote.grants, 5);
+        assert_eq!((quote.overhead.high, quote.overhead.low), (0, 32));
+        assert_eq!(quote.program.low, 23 + 25);
+        assert_eq!(quote.session.controller.low, 21 + 25);
+        assert_eq!(quote.session.service.low, 22);
+        assert_eq!(
+            (quote.session.total.high, quote.session.total.low),
+            (0, 43 + 25)
+        );
         assert!(matches!(session.into_state(), Some(Step::Done)));
     }
 
@@ -404,6 +413,16 @@ mod tests {
         );
         assert_eq!(session.remaining(), 1);
         assert_eq!(session.program_cost(0).unwrap().low, 4);
+        let weights = ResourceWeights::default();
+        let first = session.execution_cost(&weights, 3, u128::MAX).unwrap();
+        assert_eq!(first.grants, 2);
+        assert_eq!((first.program.high, first.program.low), (1, 9));
+        assert!(matches!(session.advance(0), RunStatus::Denied));
+        let again = session.execution_cost(&weights, 3, u128::MAX).unwrap();
+        assert_eq!(again.grants, 3);
+        assert_eq!((again.program.high, again.program.low), (1, 12));
+        assert_eq!((again.session.total.high, again.session.total.low), (1, 12));
+        assert_eq!(session.remaining(), 1);
         assert!(session.into_state().is_none());
     }
 
@@ -421,7 +440,13 @@ mod tests {
         );
         let caught = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| session.advance(1)));
         assert!(caught.is_err());
-        assert_eq!(session.remaining(), 3);
+        assert!(matches!(session.status(), RunStatus::Interrupted));
+        assert_eq!(session.remaining(), 0);
+        assert!(
+            session
+                .execution_cost(&ResourceWeights::default(), 1, 2)
+                .is_none()
+        );
         assert!(matches!(session.advance(10), RunStatus::Interrupted));
         assert!(session.measurement().is_none());
         assert!(session.resources().is_none());

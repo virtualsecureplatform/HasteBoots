@@ -20756,6 +20756,51 @@ criterion, service invoice and execution quote refer to the same
 history. Prices may depend on observed results. There is no additional
 union bound for reading a quote or choosing a prefix.
 
+#### One owner for both measured clients
+
+The programmable and standard clients now use the same extracted
+`runner::Session`. The generic transition keeps the installation,
+private sources and journal together across each grant. The native
+forwarding adapter remains in the lower-level service calls.
+`ServiceConfig.programExact` ties the programmable handler to the
+coefficient session. `ProgramRestores` preserves the successor registry
+and the private stream or bank, and checks the immediate status against
+the returned handle.
+
+An unwind in programmable code now leaves zero usable credits as well
+as no continuation or invoice. Ordinary denials retain the unspent
+balance. `closedProgramViews` and `ServiceConfig.closedProgram` cover
+the empty handle. Rust tests exercise the unwind itself.
+
+#### Pricing a programmable execution
+
+Use `execution_cost` for either measured client. Programmable sessions
+include every grant and a caller-supplied cumulative external charge.
+The program price pays admission debits, and the session price pays
+weighted service work from one snapshot. `ProgramViews.unavailable`
+characterizes missing quotes on certified live runs. An unavailable
+payload length or an unrepresentable grant count prevents the combined
+quote. An interruption closes the handle. `ProgramInvoice.boundedUse`
+covers every workload within the snapshot at the selected weights.
+
+#### Dispatch receipts from the returned session
+
+`ProgramReturn` gives the unique handle for a requested split of the
+fuel. The final source, response state, admitted work, traffic log,
+transform schedules and cumulative prices come from the same trace.
+`LedgerCoverage.program` supplies `ProgramCoverage` simultaneously for
+every finite list of grants. The list may depend on previous statuses
+and quotes. The indexed width agrees with the bank used in the run.
+
+#### Conditional rates for programmable execution
+
+`registeredProgramSerial` and `registeredProgramIndexed` transfer
+the existing hash and word-sampler tests to the actual session owner,
+including the retained tree. `serialProgramWithAdvice` and
+`indexedProgramWithAdvice` cover selection from a finite menu with
+the stated factor for the menu size. External computational work
+remains a caller-supplied bound.
+
 #### Witness-derived comparison branches
 
 Use `gate::Comparisons::prove` for the registered pair. Supply the slot,
