@@ -19193,6 +19193,10 @@ The replay derives column generation, the submitted claim matrix and the opening
 
 For any returned verifier bit and a retained prefix of at most 117,143 bytes, the proof gives a unique ordered oracle log. Its limits are 7,336 commands, 3,049,837 input bytes before domain separation, 443,928 output bytes and 29,446 rate blocks. A positive reply additionally carries the gate and continuation trial bounds. This covers malformed bodies and failed checks independently of whether the prover delivered its other jobs.
 
+#### Admission and checker selection
+
+Both request formats reduce to the same dispatch, with the original byte count retained for encoded admission. Lean characterizes the active verifier call by the stop bit, available credit, slot range, registration, installed entry and a matching request. It recovers the local binding from the retained cache before replaying the request. Each selected entry gives the service’s actual decision bit and a bounded checker log. The number of entries is at most the number of charged submissions.
+
 #### Witness-derived comparison branches
 
 Use `gate::Comparisons::prove` for the registered pair. Supply the slot,
