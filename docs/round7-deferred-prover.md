@@ -18432,6 +18432,16 @@ all four rounds, and recovers the same final draw and oracle costs.
 The limit applies only to local search. The verifier still checks
 a supplied nonce once, without imposing the prover's search range.
 
+#### Guarded attempts
+
+`guardedDriverExact` characterizes each successful run of the
+extracted attempt controller with the guarded search functions.
+`guardedDriverOutput` maps it to the same published output of the
+original packed driver. In the other direction `guardedAttemptFour`
+takes the recorded row, mixing, four search receipts and publication
+and reconstructs the guarded call. The two shifts performed by
+`remaining_shifts` consume the middle two slots.
+
 #### Witness-derived comparison branches
 
 Use `gate::Comparisons::prove` for the registered pair. Supply the slot,
