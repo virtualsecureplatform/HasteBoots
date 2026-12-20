@@ -1629,6 +1629,18 @@ impl RegisteredVerifier {
         ) {
             return None;
         }
+        self.verify_body(&request.proof.body)
+    }
+
+    /// Check a bounded transfer against this exact installation. The
+    /// caller supplies the output words and serialized Fields. For
+    /// remote clients use InstalledService::submit_bytes to prepay.
+    pub fn verify_bytes(&self, output: &[u64; 729], fields: &[u8]) -> Option<kernel::WhirReport> {
+        let body = kernel::transport::response(self.output.words(), &self.prefix, output, fields)?;
+        self.verify_body(&body)
+    }
+
+    fn verify_body(&self, body: &super::body::Body) -> Option<kernel::WhirReport> {
         let column = || -> Option<Box<[Cell; 32768]>> {
             vec![[0; 4]; 32768].into_boxed_slice().try_into().ok()
         };
@@ -1646,7 +1658,7 @@ impl RegisteredVerifier {
             &FORK,
             prior,
             &self.finish,
-            &request.proof.body,
+            body,
             self.claims[0],
             self.claims[1],
             &self.br,

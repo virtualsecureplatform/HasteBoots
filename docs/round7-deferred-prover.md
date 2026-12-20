@@ -16590,6 +16590,31 @@ dialogue. Timing, a malicious operator and independent
 verification using only a public packet remain outside this
 result.
 
+#### Prepaid decoding of a registered transfer
+
+`InstalledService::register_pair` and `submit_bytes` use the
+same slots, salts and allowance as the typed interface. Submit
+the borrowed input pair, output and `Fields::to_bytes()` result.
+The service charges before checking the slot contents, comparing
+words or parsing a length. The output and all prefix bytes must
+agree with the trusted installation. This saves allocating a
+second copy of the header and rechecking frame structure.
+
+An occupied slot gives a paid negative decision on a mismatch,
+a missing verifier or a malformed proof. The byte route also
+rejects transfers over 532,009 bytes, the registered profile
+ceiling. The host should limit incoming buffers before reading
+them into memory. The structural storage APIs still accept
+larger records and use fallible vector reservations.
+
+The service check extracts the structural reader from Rust.
+`ReadsAt` specifies normal termination and an equivalence for
+the consumed bytes and exact remaining slice. `wireChunk`,
+`wireFixed` and `wireVector` cover truncation, little-endian
+lengths, array updates and guarded vector allocation. The
+comparison uses the 64-bit count before narrowing. The Aeneas
+model assumes memory for bounded allocations.
+
 #### Witness-derived comparison branches
 
 Use `gate::Comparisons::prove` for the registered pair. Supply the slot,

@@ -1,9 +1,9 @@
 //! One trusted installation per registered slot. Only registration, public
-//! oracle reads and typed submissions belong to the remote interface.
+//! oracle reads and submissions belong to the remote interface.
 use super::{Native, Packet, Pair, PublicKey, Registered, kernel};
 use crate::v13::gate::RegisteredVerifier;
 use crate::v13::native::{RegisteredRequest, RegisteredSubmission};
-use crate::v13::{Backend, Domain, Salt, Service, body};
+use crate::v13::{Backend, Command, Domain, Response, Salt, Service, body};
 use rand::CryptoRng;
 
 type Request = RegisteredRequest<body::Fields>;
@@ -69,7 +69,72 @@ impl Backend<Pair, Packet, RegisteredSubmission> for Registered<Native<PreparedV
     }
 }
 
+// Borrow the caller's buffers all the way to the paid verification
+// branch. No proof or vector count is parsed while routing a command.
+struct Submitted<'a> {
+    inputs: &'a [u64; 1458],
+    output: &'a [u64; 729],
+    fields: &'a [u8],
+}
+
+impl kernel::InstalledVerifier<Submitted<'_>> for Box<RegisteredVerifier> {
+    fn binding(&self) -> (u64, Salt) {
+        self.registration()
+    }
+
+    fn accepts(&self, request: &Submitted<'_>) -> bool {
+        self.verify_bytes(request.output, request.fields).is_some()
+    }
+}
+
+impl Backend<Pair, Packet, Submitted<'_>> for Registered<Native<PreparedVerifiers>> {
+    fn packet(&self, domain: Domain, inputs: &Pair) -> Packet {
+        <Self as Backend<Pair, Packet, RegisteredSubmission>>::packet(self, domain, inputs)
+    }
+
+    fn matches_pair(&self, pair: &Pair, request: &Submitted<'_>) -> bool {
+        kernel::same_inputs(pair.words(), request.inputs)
+    }
+
+    fn verify(
+        &self,
+        domain: Domain,
+        _pair: &Pair,
+        _packet: &Packet,
+        submission: &Submitted<'_>,
+    ) -> bool {
+        kernel::verify_installed(domain, &self.tables().verifier.entries, submission)
+    }
+}
+
 impl<R: CryptoRng> InstalledService<R> {
+    /// Register an input pair using the same registry and balance as
+    /// both submission methods.
+    pub fn register_pair(&mut self, index: usize, inputs: Pair) -> Option<Response<'_, Packet>> {
+        self.execute::<RegisteredSubmission>(index, Command::Register(inputs))
+    }
+
+    /// Prepay one submission, then compare the two inputs and output
+    /// word for word and decode the registered Fields wire format.
+    /// A malformed or oversized proof on an occupied slot is a paid
+    /// negative decision. Missing slots are paid invalid operations.
+    pub fn submit_bytes(
+        &mut self,
+        index: usize,
+        inputs: &[u64; 1458],
+        output: &[u64; 729],
+        fields: &[u8],
+    ) -> Option<Response<'_, Packet>> {
+        self.execute(
+            index,
+            Command::Submit(Submitted {
+                inputs,
+                output,
+                fields,
+            }),
+        )
+    }
+
     /// Trusted local proving operation outside the prepaid remote interface.
     /// Build and install once, returning only the public request. No proof,
     /// table, decoder, packet or salt is imported from a submitting peer.
@@ -88,7 +153,6 @@ impl<R: CryptoRng> InstalledService<R> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::v13::{Command, Response};
     use rand::{RngCore, SeedableRng, rngs::StdRng};
 
     struct Bound(u64, Salt);
@@ -126,6 +190,45 @@ mod tests {
     }
 
     #[test]
+    fn prepaid_decoder_consumes_exactly_one_bounded_record() {
+        // Vary only the installed frame length across the admission limit.
+        let wire = |n: usize| {
+            let mut bytes = (n as u64).to_le_bytes().to_vec();
+            bytes.push(0);
+            bytes.extend(0u64.to_le_bytes());
+            bytes.extend(((n - 17) as u64).to_le_bytes());
+            bytes.resize(8 + n + 5674, 0);
+            bytes
+        };
+        let output = [7; 729];
+        let decode =
+            |prior: &[u8], data: &[u8]| kernel::transport::response(&output, prior, &output, data);
+        for n in [17, 532009 - 5682, 532010 - 5682] {
+            let bytes = wire(n);
+            let prior = &bytes[8..8 + n];
+            let fields = body::Fields::from_bytes(&bytes).unwrap();
+            let parsed = decode(prior, &bytes);
+            if bytes.len() > 532009 {
+                assert!(parsed.is_none());
+                continue;
+            }
+            assert_eq!(parsed.unwrap().to_bytes(), fields.body.to_bytes());
+            assert!(decode(&prior[1..], &bytes).is_none());
+            assert!(decode(prior, &bytes[..8 + n - 1]).is_none());
+            assert!(decode(prior, &bytes[..bytes.len() - 1]).is_none());
+            let mut invalid = bytes.clone();
+            invalid[8 + n - 1] ^= 1;
+            assert!(decode(prior, &invalid).is_none());
+            invalid[8 + n - 1] ^= 1;
+            invalid[8 + n + 3514..8 + n + 3522].fill(255);
+            assert!(decode(prior, &invalid).is_none());
+            let mut tail = bytes.clone();
+            tail.push(0);
+            assert!(decode(prior, &tail).is_none());
+        }
+    }
+
+    #[test]
     #[ignore = "two full registered jobs and adaptive submissions, run in release mode"]
     fn adaptive_submissions() {
         use super::super::{D, MODULUS, empty};
@@ -133,7 +236,7 @@ mod tests {
 
         const SUBMIT: u128 = 110_580_000_000_001;
         let key = PublicKey::new(vec![empty(); D * 16], vec![empty(); 13]).unwrap();
-        let mut service = key.registered_service(StdRng::from_seed([21; 32]), 3, 10 * SUBMIT + 8);
+        let mut service = key.registered_service(StdRng::from_seed([21; 32]), 3, 23 * SUBMIT + 8);
         let mut rng = StdRng::from_seed([65; 32]);
         let input = [0u64; 1458];
         let pair = Pair::new(input).unwrap();
@@ -146,7 +249,7 @@ mod tests {
 
         for i in 0..2 {
             assert!(matches!(
-                service.execute::<RegisteredSubmission>(i, Command::Register(pair.clone())),
+                service.register_pair(i, pair.clone()),
                 Some(Response::Issued(_, _))
             ));
         }
@@ -166,7 +269,42 @@ mod tests {
         assert!(RegisteredSubmission::from_fields(input, bad, &bytes).is_none());
         assert!(RegisteredSubmission::from_fields(input, output, &bytes[1..]).is_none());
         let submit = || RegisteredSubmission::from_fields(input, output, &bytes).unwrap();
-        assert_eq!(service.remaining(), 10 * SUBMIT + 2);
+        assert_eq!(service.remaining(), 23 * SUBMIT + 2);
+        assert!(matches!(
+            service.submit_bytes(2, &input, &bad, &[]),
+            Some(Response::Invalid)
+        ));
+        let raw = |s: &mut InstalledService<StdRng>,
+                   i,
+                   x: &[u64; 1458],
+                   y: &[u64; 729],
+                   data: &[u8],
+                   expected| {
+            let prior = s.remaining();
+            let reply = s.submit_bytes(i, x, y, data);
+            assert!(matches!(reply, Some(Response::Decision(value)) if value == expected));
+            assert_eq!(s.remaining(), prior - SUBMIT);
+        };
+        raw(&mut service, 1, &input, &output, &bytes, false);
+        raw(&mut service, 0, &input, &output, &bytes, true);
+        raw(&mut service, 0, &other, &output, &bytes, false);
+        raw(&mut service, 0, &input, &bad, &bytes, false);
+        raw(&mut service, 0, &input, &output, &[], false);
+        raw(&mut service, 0, &input, &output, &vec![0; 532010], false);
+        raw(
+            &mut service,
+            0,
+            &input,
+            &output,
+            &bytes[..bytes.len() - 1],
+            false,
+        );
+        for pos in [0, 8, 8 + first.proof.prefix.len()] {
+            let mut changed = bytes.clone();
+            changed[pos] ^= 1;
+            raw(&mut service, 0, &input, &output, &changed, false);
+        }
+        assert_eq!(service.remaining(), 12 * SUBMIT + 2);
         assert!(matches!(
             service.execute(2, Command::Submit(submit())),
             Some(Response::Invalid)
@@ -196,11 +334,14 @@ mod tests {
         let wire = second.proof.to_bytes().unwrap();
         let again =
             || RegisteredSubmission::from_fields(input, *second.output.words(), &wire).unwrap();
+        raw(&mut service, 0, &input, second.output.words(), &wire, false);
+        raw(&mut service, 1, &input, second.output.words(), &wire, true);
         decision(&mut service, 1, again(), true);
         decision(&mut service, 0, again(), false);
         decision(&mut service, 1, submit(), false);
         decision(&mut service, 0, submit(), true);
         assert_eq!(service.remaining(), 0);
+        assert!(service.submit_bytes(0, &input, &output, &bytes).is_none());
         assert!(service.execute(0, Command::Submit(submit())).is_none());
         assert!(service.proving_input(0).is_none());
         assert!(service.prove_registered(1, &mut rng).is_none());

@@ -1,16 +1,32 @@
 //! Canonical transfer encoding of the typed multiplicity body. The byte
 //! order here is independent of the verifier's domain-separated hash frames.
 use super::body::*;
+use super::kernel::transport::{self, Decode, Storage};
+
+struct Fallible;
+
+impl Storage for Fallible {
+    fn empty<T>(count: usize) -> Option<Vec<T>> {
+        let mut xs = Vec::new();
+        xs.try_reserve_exact(count).ok()?;
+        Some(xs)
+    }
+}
+
+fn count(bytes: &mut &[u8]) -> Option<usize> {
+    let (n, rest) = u64::take::<Fallible>(bytes)?;
+    *bytes = rest;
+    usize::try_from(n).ok()
+}
 
 trait Wire: Sized {
-    /// Lower bound used before reserving space for untrusted vector counts.
+    /// Size of the fixed fields and all mandatory vector lengths.
     const MIN: usize;
     const FIXED: bool = true;
     fn size(&self) -> usize {
         Self::MIN
     }
     fn write(&self, out: &mut Vec<u8>);
-    fn read(input: &mut &[u8]) -> Option<Self>;
 }
 
 macro_rules! integer {
@@ -19,11 +35,6 @@ macro_rules! integer {
             const MIN: usize = size_of::<Self>();
             fn write(&self, out: &mut Vec<u8>) {
                 out.extend_from_slice(&self.to_le_bytes());
-            }
-            fn read(input: &mut &[u8]) -> Option<Self> {
-                let (word, rest) = input.split_first_chunk()?;
-                *input = rest;
-                Some(Self::from_le_bytes(*word))
             }
         }
     };
@@ -36,11 +47,6 @@ impl Wire for Hash {
     const MIN: usize = 64;
     fn write(&self, out: &mut Vec<u8>) {
         out.extend_from_slice(self);
-    }
-    fn read(input: &mut &[u8]) -> Option<Self> {
-        let (hash, rest) = input.split_first_chunk()?;
-        *input = rest;
-        Some(*hash)
     }
 }
 
@@ -58,13 +64,6 @@ impl<T: Wire, const N: usize> Wire for [T; N] {
         for x in self {
             x.write(out);
         }
-    }
-    fn read(input: &mut &[u8]) -> Option<Self> {
-        let mut cells = [const { None }; N];
-        for x in &mut cells {
-            *x = Some(T::read(input)?);
-        }
-        Some(cells.map(Option::unwrap))
     }
 }
 
@@ -85,18 +84,6 @@ impl<T: Wire> Wire for Vec<T> {
             x.write(out);
         }
     }
-    fn read(input: &mut &[u8]) -> Option<Self> {
-        let count = usize::try_from(u64::read(input)?).ok()?;
-        if count > input.len() / T::MIN {
-            return None;
-        }
-        let mut xs = Vec::new();
-        xs.try_reserve_exact(count).ok()?;
-        for _ in 0..count {
-            xs.push(T::read(input)?);
-        }
-        Some(xs)
-    }
 }
 
 macro_rules! record {
@@ -110,25 +97,11 @@ macro_rules! record {
             fn write(&self, out: &mut Vec<u8>) {
                 $(self.$field.write(out);)+
             }
-            fn read(input: &mut &[u8]) -> Option<Self> {
-                Some(Self { $($field: <$ty as Wire>::read(input)?,)+ })
-            }
         }
     };
 }
 
-record!(Gate, y: Scalar, polys: [[Scalar; 4]; 11], sent: [Scalar; 4]);
-record!(Descriptor, tree: Hash, slot: u32, count: u32);
-record!(Stage<2>, checks: [Polynomial; 2], next_root: Hash, ood: Scalar, nonce: u64);
-record!(Stage<3>, checks: [Polynomial; 3], next_root: Hash, ood: Scalar, nonce: u64);
-record!(Base, rows: [Vec<[u64; 4]>; 4], masks: Vec<[u64; 16]>, paths: Vec<Vec<Hash>>, mask_path: Vec<Hash>);
-record!(Opening<8>, blocks: Vec<[Scalar; 8]>, path: Vec<Hash>);
-record!(Opening<2>, blocks: Vec<[Scalar; 2]>, path: Vec<Hash>);
-record!(Final, poly: [Scalar; 64], nonce: u64, opening: Opening<2>);
-record!(Proof, initial: Stage<2>, second: Stage<3>, third: Stage<3>, terminal: Polynomial,
-    first_path: Base, second_path: Opening<8>, third_path: Opening<8>, last: Final);
-record!(Body, gates: Gate, cross: [Scalar; 12], groups: [Descriptor; 4],
-    flags: u16, root: Hash, mask: Scalar, proof: Proof);
+transport::records!(record);
 
 impl Body {
     /// Exact number of bytes, counting nested path lengths without walking the nodes.
@@ -150,9 +123,7 @@ impl Body {
         if bytes.len() < Self::MIN {
             return None;
         }
-        let mut input = bytes;
-        let result = Self::read(&mut input)?;
-        input.is_empty().then_some(result)
+        transport::complete::<Fallible>(bytes)
     }
 }
 
@@ -164,7 +135,7 @@ fn valid_frames(mut bytes: &[u8]) -> bool {
         }
         bytes = rest;
         for _ in 0..2 {
-            let Some(n) = u64::read(&mut bytes).and_then(|n| usize::try_from(n).ok()) else {
+            let Some(n) = count(&mut bytes) else {
                 return false;
             };
             let Some(rest) = bytes.get(n..) else {
@@ -197,7 +168,7 @@ impl Fields {
 
     /// Parse the fixed-profile fields, requiring exact end of input.
     pub fn from_bytes(mut bytes: &[u8]) -> Option<Self> {
-        let size = usize::try_from(u64::read(&mut bytes)?).ok()?;
+        let size = count(&mut bytes)?;
         let (prefix, body) = bytes.split_at_checked(size)?;
         if !valid_frames(prefix) {
             return None;

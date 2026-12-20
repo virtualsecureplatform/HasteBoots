@@ -3,6 +3,8 @@
 
 #[path = "body.rs"]
 pub mod body;
+#[path = "transport.rs"]
+pub mod transport;
 
 /// Server-selected 256-bit salt in little-endian order.
 pub type Salt = [u8; 32];
