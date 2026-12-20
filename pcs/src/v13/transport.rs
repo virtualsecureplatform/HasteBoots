@@ -370,3 +370,38 @@ pub(crate) fn encode_body(message: &Body) -> Vec<u8> {
 pub(crate) fn encode_fields(fields: &Fields) -> Option<Vec<u8>> {
     fields_bytes(fields, fields_size(fields))
 }
+
+/// Parse one standalone body with the same field order and end-of-input
+/// check as the online decoder. This adapter has no service size ceiling.
+pub(crate) fn decode_body<S: Storage>(bytes: &[u8]) -> Option<Body> {
+    if bytes.len() < body_minimum() {
+        return None;
+    }
+    complete::<S>(bytes)
+}
+
+/// Offline structural decoding. Keep the input borrowed through framing
+/// and body checks, then reserve the exact prefix length before copying.
+pub(crate) fn decode_fields<S: Storage>(bytes: &[u8]) -> Option<Fields> {
+    let Some((size, rest)) = u64::take::<S>(bytes) else {
+        return None;
+    };
+    if size > rest.len() as u64 {
+        return None;
+    }
+    let (prefix, data) = rest.split_at(size as usize);
+    if !valid_frames(prefix) {
+        return None;
+    }
+    let Some(body) = decode_body::<S>(data) else {
+        return None;
+    };
+    let Some(mut owned) = S::empty::<u8>(prefix.len()) else {
+        return None;
+    };
+    owned.extend_from_slice(prefix);
+    Some(Fields {
+        prefix: owned,
+        body,
+    })
+}

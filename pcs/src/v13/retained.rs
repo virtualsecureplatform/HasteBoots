@@ -282,3 +282,76 @@ impl ClosingProof {
         self.request(&verifier.finish, ClaimedOutput(verifier.output), prefix)
     }
 }
+
+/// Two LWE inputs. Layout is left mask, left body, right mask, right body.
+#[derive(Clone, Debug)]
+pub struct Pair(super::Inputs);
+
+impl Pair {
+    /// Require a canonical field representative for each public word.
+    pub fn new(words: [u64; 1458]) -> Option<Self> {
+        if super::canonical(&words) {
+            Some(Self(words))
+        } else {
+            None
+        }
+    }
+
+    /// The two 729-word ciphertexts in registration order.
+    pub fn words(&self) -> &[u64; 1458] {
+        &self.0
+    }
+}
+
+/// A response to a specific, locally installed job. Neither the assignment
+/// nor the verifier is part of the submitted message.
+pub struct RegisteredSubmission {
+    /// Claimed pair in registration order.
+    pub inputs: Pair,
+    /// Public output and proof, including the full recorded prefix.
+    pub request: RegisteredRequest<body::Fields>,
+}
+
+impl Typed for RegisteredRequest<body::Fields> {
+    fn result(&self) -> &[u64; 729] {
+        self.output.words()
+    }
+
+    fn fields(&self) -> &body::Fields {
+        &self.proof
+    }
+}
+
+impl Offer for RegisteredSubmission {
+    type Request = RegisteredRequest<body::Fields>;
+
+    fn inputs(&self) -> &super::Inputs {
+        self.inputs.words()
+    }
+
+    fn request(&self) -> &Self::Request {
+        &self.request
+    }
+}
+
+impl RegisteredSubmission {
+    pub(crate) fn decode<S: super::transport::Storage>(
+        inputs: [u64; 1458],
+        output: [u64; 729],
+        bytes: &[u8],
+    ) -> Option<Self> {
+        let Some(inputs) = Pair::new(inputs) else {
+            return None;
+        };
+        let Some(output) = ClaimedOutput::new(output) else {
+            return None;
+        };
+        let Some(proof) = super::transport::decode_fields::<S>(bytes) else {
+            return None;
+        };
+        Some(Self {
+            inputs,
+            request: RegisteredRequest { output, proof },
+        })
+    }
+}

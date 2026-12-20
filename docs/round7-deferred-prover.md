@@ -19545,6 +19545,16 @@ indexed entry points agree with the two routes used in the machine
 theorems. Each returning capped run obtains both the public decision
 history and the unique ordered work record for its final owners.
 
+#### Registered inputs and typed requests
+
+The extracted kernel owns `Pair`, its canonical word check and `RegisteredSubmission` with its actual `Offer` and `Typed` implementations. The public reexports keep the same names. Every successfully constructed pair has a unique two-ciphertext interpretation, with exact equality of all 1,458 input words after re-encoding. Projecting an offer to the service request preserves its 729 output words and the complete proof fields. Both command branches preserve the reply and whole client state for the same registry representation. The input conversion at the register boundary is separate from this result about the request type.
+
+#### Receiving the public fields
+
+`Body::from_bytes`, `Fields::from_bytes` and `RegisteredSubmission::from_fields` now call the extracted decoder. The standalone adapter still allows records beyond the registered network limit. It reserves prefix storage fallibly after checking frames and the exact body. The online verifier still prepays before comparing or parsing and enforces its own cap.
+
+With successful empty reservations (`WireStorage`), `decodedSubmission` characterizes success and ordinary rejection on arbitrary inputs. Success requires canonical inputs and output, a complete frame sequence and exactly one body. `readsInverse` proves byte-for-byte re-encoding with the same size. `OwnedInvoice.transfers` covers every successful preparation in a returned history, including repeated attempts. The same counted byte string reconstructs the typed submission and delivers the same body to the capped decoder using the installed output and prefix. Allocation failure is outside the successful storage premise. A regression also forces the final prefix reservation to fail.
+
 #### Witness-derived comparison branches
 
 Use `gate::Comparisons::prove` for the registered pair. Supply the slot,

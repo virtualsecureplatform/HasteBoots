@@ -1,9 +1,9 @@
 //! Canonical transfer encoding of the typed multiplicity body. The byte
 //! order here is independent of the verifier's domain-separated hash frames.
 use super::body::*;
-use super::kernel::transport::{self, Decode, Storage};
+use super::kernel::transport::{self, Storage};
 
-struct Fallible;
+pub(super) struct Fallible;
 
 impl Storage for Fallible {
     fn empty<T>(count: usize) -> Option<Vec<T>> {
@@ -11,12 +11,6 @@ impl Storage for Fallible {
         xs.try_reserve_exact(count).ok()?;
         Some(xs)
     }
-}
-
-fn count(bytes: &mut &[u8]) -> Option<usize> {
-    let (n, rest) = u64::take::<Fallible>(bytes)?;
-    *bytes = rest;
-    usize::try_from(n).ok()
 }
 
 impl Body {
@@ -34,10 +28,7 @@ impl Body {
     /// Parse one complete body. This checks structure only. Authentication,
     /// query counts and polynomial relations belong to the verifier.
     pub fn from_bytes(bytes: &[u8]) -> Option<Self> {
-        if bytes.len() < transport::body_minimum() {
-            return None;
-        }
-        transport::complete::<Fallible>(bytes)
+        transport::decode_body::<Fallible>(bytes)
     }
 }
 
@@ -54,16 +45,7 @@ impl Fields {
     }
 
     /// Parse the fixed-profile fields, requiring exact end of input.
-    pub fn from_bytes(mut bytes: &[u8]) -> Option<Self> {
-        let size = count(&mut bytes)?;
-        let (prefix, body) = bytes.split_at_checked(size)?;
-        if !transport::valid_frames(prefix) {
-            return None;
-        }
-        let body = Body::from_bytes(body)?;
-        Some(Self {
-            prefix: prefix.to_vec(),
-            body,
-        })
+    pub fn from_bytes(bytes: &[u8]) -> Option<Self> {
+        transport::decode_fields::<Fallible>(bytes)
     }
 }

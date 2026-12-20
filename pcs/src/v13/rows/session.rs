@@ -61,16 +61,6 @@ impl PublicKey {
     }
 }
 
-impl kernel::retained::Typed for Request {
-    fn result(&self) -> &[u64; 729] {
-        self.output.words()
-    }
-
-    fn fields(&self) -> &body::Fields {
-        &self.proof
-    }
-}
-
 impl kernel::retained::Registry<Pair, Packet> for Registered<Native<PreparedVerifiers>> {
     type Job = RegisteredVerifier;
 
@@ -85,18 +75,6 @@ impl kernel::retained::Registry<Pair, Packet> for Registered<Native<PreparedVeri
 
     fn entries(&self) -> &[Option<Box<RegisteredVerifier>>] {
         self.tables().verifier.store.entries()
-    }
-}
-
-impl kernel::retained::Offer for RegisteredSubmission {
-    type Request = Request;
-
-    fn inputs(&self) -> &kernel::Inputs {
-        self.inputs.words()
-    }
-
-    fn request(&self) -> &Request {
-        &self.request
     }
 }
 
@@ -280,6 +258,42 @@ mod tests {
             &entries,
             &true
         ));
+    }
+
+    #[test]
+    fn typed_submission_checks_words_end_of_input_and_prefix_allocation() {
+        use super::super::MODULUS;
+        use kernel::transport::{Storage, decode_fields};
+
+        // One tag with an empty label and payload, then an empty body.
+        let mut bytes = vec![0; 17 + 5682];
+        bytes[0] = 17;
+        let mut pair = [0; 1458];
+        pair[1457] = MODULUS - 1;
+        let mut output = [0; 729];
+        output[728] = MODULUS - 1;
+        let q = RegisteredSubmission::from_fields(pair, output, &bytes).unwrap();
+        assert_eq!(q.inputs.words(), &pair);
+        assert_eq!(q.request.output.words(), &output);
+        assert_eq!(q.request.proof.to_bytes().unwrap(), bytes);
+
+        // All vector counts in this body are zero. Only the final prefix
+        // copy asks to reserve 17 elements.
+        struct NoPrefix;
+        impl Storage for NoPrefix {
+            fn empty<T>(count: usize) -> Option<Vec<T>> {
+                (count != 17).then(|| Vec::with_capacity(count))
+            }
+        }
+        assert!(decode_fields::<NoPrefix>(&bytes).is_none());
+        pair[1457] += 1;
+        assert!(RegisteredSubmission::from_fields(pair, output, &bytes).is_none());
+        pair[1457] -= 1;
+        output[728] += 1;
+        assert!(RegisteredSubmission::from_fields(pair, output, &bytes).is_none());
+        output[728] -= 1;
+        bytes.push(0);
+        assert!(RegisteredSubmission::from_fields(pair, output, &bytes).is_none());
     }
 
     #[test]

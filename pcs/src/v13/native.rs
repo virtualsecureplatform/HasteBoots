@@ -5,23 +5,7 @@ use crate::utils::hash::Digest512;
 use sha3::Shake256;
 use sha3::digest::{ExtendableOutput, Update, XofReader};
 
-/// Two LWE inputs. Layout is left mask, left body, right mask, right body.
-#[derive(Clone, Debug)]
-pub struct Pair(kernel::Inputs);
-
-impl Pair {
-    /// Require a canonical field representative for each public word.
-    pub fn new(words: [u64; 1458]) -> Option<Self> {
-        kernel::canonical(&words).then_some(Self(words))
-    }
-
-    /// The two 729-word ciphertexts in registration order.
-    pub fn words(&self) -> &[u64; 1458] {
-        &self.0
-    }
-}
-
-pub use kernel::retained::{ClaimedOutput, RegisteredRequest};
+pub use kernel::retained::{ClaimedOutput, Pair, RegisteredRequest, RegisteredSubmission};
 
 /// Proof inputs remaining after reconstructing the fixed commitment plan.
 pub struct Plan<D> {
@@ -56,27 +40,12 @@ pub struct Submission<Q> {
     pub payload: Q,
 }
 
-/// A response to a specific, locally installed job. Neither the assignment
-/// nor the verifier is part of the submitted message.
-pub struct RegisteredSubmission {
-    /// Claimed pair in registration order.
-    pub inputs: Pair,
-    /// Public output and proof, including the full recorded prefix.
-    pub request: RegisteredRequest<super::body::Fields>,
-}
-
 impl RegisteredSubmission {
     /// Validate the canonical public words and parse the proof framing.
     /// This is a transport adapter. Charge each typed attempt through
     /// `Service::execute`, including unsuccessful verification attempts.
     pub fn from_fields(inputs: [u64; 1458], output: [u64; 729], fields: &[u8]) -> Option<Self> {
-        Some(Self {
-            inputs: Pair::new(inputs)?,
-            request: RegisteredRequest {
-                output: ClaimedOutput::new(output)?,
-                proof: super::body::Fields::from_bytes(fields)?,
-            },
-        })
+        Self::decode::<super::body_bytes::Fallible>(inputs, output, fields)
     }
 }
 
@@ -191,7 +160,7 @@ impl<T: Tables<Q>, Q> Backend<Pair, Packet, Submission<Q>> for Registered<T> {
     }
 
     fn matches_pair(&self, inputs: &Pair, request: &Submission<Q>) -> bool {
-        kernel::same_inputs(&inputs.0, &request.inputs.0)
+        kernel::same_inputs(inputs.words(), request.inputs.words())
     }
 
     fn verify(
