@@ -16882,6 +16882,17 @@ space. No countability hypothesis is imposed on plans
 or the advice inside them. The conclusion concerns
 measurability. It provides no confidentiality guarantee.
 
+#### From an installed plan to observable responses
+
+`LocalSpec.delivered` identifies the public proof byte
+string from the unique successful decoding of the sender's
+plan. `ServiceConfig.readyView` identifies the decision
+of a prepared slot for any submitted fields. Agreement
+of the group descriptors is derived from the accepting
+installation and the ordered roots. The construction
+never needs to project the private verifier record to
+the client or to give the client a proof of acceptance.
+
 #### Witness-derived comparison branches
 
 Use `gate::Comparisons::prove` for the registered pair. Supply the slot,
