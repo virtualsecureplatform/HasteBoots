@@ -19372,6 +19372,14 @@ payload and salt bytes. It includes one initialization unit per configured
 slot. The native costs distinguish table canonicalization, butterflies
 and inverse scalings.
 
+#### Price the same operation history
+
+The returned snapshot covers work from the same ordered attempts, verifier
+calls, private tapes and PBS inputs as the saved service invoice. This
+holds for every permitted setup permutation, encoding batch and price
+vector. It bounds priced logical operations. Assigning physical costs and
+covering unmodeled runtime overhead remain separate tasks.
+
 #### Witness-derived comparison branches
 
 Use `gate::Comparisons::prove` for the registered pair. Supply the slot,
