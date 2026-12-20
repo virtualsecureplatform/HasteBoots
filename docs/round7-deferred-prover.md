@@ -18053,6 +18053,20 @@ transforms the result, then accumulates both halves. The two final
 inverse calls use the accumulated rows. `ProductReceipt` retains
 the actual scratch buffers and the inner and outer loop lengths.
 
+#### PBS output and recorded states
+
+`blindSum` splits sixteen physical key rows into two source halves
+and eight digit levels. `switchingSum` identifies the thirteen
+levels of the negated mask. These are equalities of the full
+field-valued products with the registered equations.
+
+`productPBSExact` runs the extracted rotation controller and
+product loops with the same scratch passed to every successive
+call. It returns the canonical PBS output and the same saved
+states as the registration recorder. This refinement keeps
+the transform adapters at the field interface. It permits both
+scalar and modeled vector dispatches.
+
 #### Witness-derived comparison branches
 
 Use `gate::Comparisons::prove` for the registered pair. Supply the slot,
