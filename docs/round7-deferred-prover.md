@@ -19504,6 +19504,16 @@ The other two emission modes use the same descriptor order and closing
 routine. Lean checks the output and retained job against the registered
 publication function, including its failure behavior and proof size.
 
+#### Recover every published request on the byte API
+
+Every successful local attempt recorded in a capped session has a
+corresponding response from the sealed verifier. Its prior is a valid
+frame stream, even when earlier attempts failed. The extracted byte
+counter gives the length of the encoder's output. The output fits the
+532,009-byte limit and the transport reader with the retained statement
+and prefix yields the very same proof body. This correspondence covers
+serialization and parsing independently of the cryptographic checks.
+
 #### Witness-derived comparison branches
 
 Use `gate::Comparisons::prove` for the registered pair. Supply the slot,
