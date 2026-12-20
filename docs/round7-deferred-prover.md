@@ -16940,6 +16940,20 @@ preserve this accounting for calls including repeated
 registration, submission before preparation, switched
 decoders and the actual return value of the prover.
 
+#### Complete host runs
+
+`ServiceConfig.completesOn` constructs a trace for
+every finite interaction on the covered tapes. The
+client can change slots, inspect the full local proof
+when released by the host, read the raw oracle and
+resubmit earlier proofs. Out-of-range, vacant and
+already prepared local requests return no proof and
+leave the session live. An unpaid remote call closes
+the session. The trace includes the actual command
+dispatch, the exact input to the local prover and its
+public request and cached verifier. There is no
+assumption that all future registrations succeed.
+
 #### Witness-derived comparison branches
 
 Use `gate::Comparisons::prove` for the registered pair. Supply the slot,
