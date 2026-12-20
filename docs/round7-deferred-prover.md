@@ -19157,6 +19157,12 @@ The serial and indexed histories carry a stable registry through every host inst
 
 This statement uses the sponge and private word-source contracts and the trusted local installation interface. It concerns output correctness and admission. The stronger full-plan and honest-delivery guarantees remain separate.
 
+#### Output size for each returning publication
+
+For each successful publication, the path planner sorts and merges the actual positions, and the extracted cell reads produce exactly the selected blocks and authentication nodes. Lean counts the four base rows, one mask and three extension openings. The variable sections occupy at most 409,184 bytes. Including the prior and fixed fields brings the proof fields to at most 532,009 bytes.
+
+This covers publications in both private-stream modes even when other attempts in the same execution fail. It counts the encoded fields only. The request header and the caller’s transport are separate.
+
 #### Witness-derived comparison branches
 
 Use `gate::Comparisons::prove` for the registered pair. Supply the slot,
