@@ -18256,6 +18256,20 @@ the earlier sufficient reserves. The `pooled` and `reserved` fields give
 the parameterized result. Generic transform dispatch and reviewed
 source adapters retain their own implementation contracts.
 
+#### Coefficient key shape and preparation
+
+`PublicKey::new` checks both matrices with the extracted
+`key_setup::dimensions` before the transform probe. `keyDimensions`
+covers malformed as well as accepted storage. Both accepted loops
+read the complete set of 11,648 and 13 two-polynomial rows.
+
+`keyNormalized` certifies the in-place worker on arbitrary 64-bit
+representatives of Goldilocks elements. All 1024 writes give the
+exact canonical coefficient slice. `prepareRow` uses this buffer in
+both calls to the forward plan and establishes the representation
+consumed by the PBS and registration readers. The worker reuses the
+two input vectors. The Rayon call site is source checked.
+
 #### Witness-derived comparison branches
 
 Use `gate::Comparisons::prove` for the registered pair. Supply the slot,

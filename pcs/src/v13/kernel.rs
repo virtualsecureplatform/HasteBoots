@@ -5129,3 +5129,6 @@ pub(crate) mod pbs;
 
 #[path = "row_access.rs"]
 pub(crate) mod row_access;
+
+#[path = "key_setup.rs"]
+pub(crate) mod key_setup;

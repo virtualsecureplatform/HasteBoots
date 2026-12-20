@@ -22,6 +22,7 @@ pub use registered::{ProvingInput, RegisteredTrace};
 pub use session::{InstalledService, PreparedVerifiers};
 
 const N: usize = 1024;
+#[cfg(test)]
 const D: usize = 728;
 #[cfg(test)]
 const ROW: usize = 1 << 18;
@@ -106,24 +107,14 @@ impl PublicKey {
         mut blind: Vec<[Vec<F>; 2]>,
         mut switch: Vec<[Vec<F>; 2]>,
     ) -> Result<Self, KeyError> {
-        if blind.len() != D * 16
-            || switch.len() != 13
-            || blind.iter().chain(&switch).flatten().any(|p| p.len() != N)
-        {
+        if !kernel::key_setup::dimensions(&blind, &switch) {
             return Err(KeyError::Dimensions);
         }
         let table = transform()?;
         blind
             .par_iter_mut()
             .chain(switch.par_iter_mut())
-            .for_each(|c| {
-                for p in c {
-                    for x in p.iter_mut() {
-                        *x = x.canonicalized();
-                    }
-                    table.transform_slice(p);
-                }
-            });
+            .for_each(|row| kernel::key_setup::prepare(&*table, row));
         Ok(Self {
             blind,
             switch,
@@ -532,6 +523,56 @@ impl<V: Verifier<Q>, Q> Tables<Q> for Native<V> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn coefficient_key_shape_is_exact() {
+        let row = || std::array::from_fn(|_| vec![(); N]);
+        let mut blind = vec![row(); 16 * D];
+        let mut switch = vec![row(); 13];
+        let fits = kernel::key_setup::dimensions;
+        assert!(fits(&blind, &switch));
+        assert!(!fits(&blind[1..], &switch));
+        assert!(!fits(&blind, &switch[1..]));
+        for half in 0..2 {
+            for i in [0, 16 * D - 1] {
+                blind[i][half].pop().unwrap();
+                assert!(!fits(&blind, &switch));
+                blind[i][half].push(());
+            }
+            for i in [0, 12] {
+                switch[i][half].push(());
+                assert!(!fits(&blind, &switch));
+                switch[i][half].pop().unwrap();
+            }
+        }
+        assert!(fits(&blind, &switch));
+    }
+
+    #[test]
+    fn key_worker_normalizes_in_place() {
+        let table = transform().unwrap();
+        let mut row = empty();
+        for (side, poly) in row.iter_mut().enumerate() {
+            for (i, x) in poly.iter_mut().enumerate() {
+                *x = F::new(match (i + side) % 5 {
+                    0 => MODULUS,
+                    1 => u64::MAX,
+                    2 => MODULUS - 1,
+                    3 => MODULUS + i as u64,
+                    _ => i as u64,
+                });
+            }
+        }
+        let before = row.each_ref().map(|p| p.as_ptr());
+        let expected = row.each_ref().map(|p| {
+            let mut canonical = p.iter().map(|x| x.canonicalized()).collect::<Vec<_>>();
+            table.transform_slice(&mut canonical);
+            canonical
+        });
+        kernel::key_setup::prepare(&*table, &mut row);
+        assert_eq!(before, row.each_ref().map(|p| p.as_ptr()));
+        assert_eq!(row, expected);
+    }
 
     #[test]
     fn every_registration_leaf_replaces_its_scratch() {
