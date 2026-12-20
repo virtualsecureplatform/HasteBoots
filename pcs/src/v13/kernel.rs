@@ -5123,3 +5123,6 @@ pub(crate) mod product;
 
 #[path = "accumulator.rs"]
 pub(crate) mod accumulator;
+
+#[path = "pbs.rs"]
+pub(crate) mod pbs;

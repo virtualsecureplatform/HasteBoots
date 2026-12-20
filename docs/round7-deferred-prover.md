@@ -18111,6 +18111,23 @@ sample extraction reverses the coefficient order and changes sign.
 The last word is the body. Both the canonicality check and unpacking
 succeed.
 
+#### Extracted PBS controller
+
+`kernel::pbs::evaluate` owns initialization, the 728-control loop,
+trace retention, the switch and its body adjustment. The plan
+supplies zero rows and the transform interface. Without retention
+the previous accumulator becomes the next difference workspace.
+The first round allocates this workspace and later rounds reuse it.
+With retention the service moves each prior accumulator, difference
+and product into the corresponding record.
+
+`pbsInitial`, `pbsDifferences` and `pbsCombine` execute the paired
+row operations. `pbsSelected` proves that the range for control
+`i` contains precisely the sixteen rows beginning at `16*i`.
+The release test `sparse_coefficient_reference` compares every
+saved step, the two final accumulators and the two outputs with
+a direct coefficient-domain evaluation on sparse monomial keys.
+
 #### Witness-derived comparison branches
 
 Use `gate::Comparisons::prove` for the registered pair. Supply the slot,

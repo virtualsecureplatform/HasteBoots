@@ -25,6 +25,7 @@ const N: usize = 1024;
 const D: usize = 728;
 #[cfg(test)]
 const ROW: usize = 1 << 18;
+#[cfg(test)]
 const MODULUS: u64 = 18446744069414584321;
 
 type Cipher = [Vec<F>; 2];
@@ -58,6 +59,8 @@ pub(super) fn sample_private<R: rand::CryptoRng, const N: usize>(
 fn zero() -> F {
     F::new(0)
 }
+
+#[cfg(test)]
 fn empty() -> Cipher {
     std::array::from_fn(|_| vec![zero(); N])
 }
@@ -169,45 +172,8 @@ impl PublicKey {
     }
 
     fn trace_and_accumulator<const SAVE: bool>(&self, pair: &Pair) -> (Trace, Cipher) {
-        let round = Blind::<SAVE> {
-            key: self,
-            words: pair.words(),
-        };
-        let mut acc = empty();
-        let scale = F::new(MODULUS / 8);
-        let body = kernel::accumulator::angle::<F>(pair.words(), D);
-        let shift = kernel::inverse_rotation(body);
-        kernel::accumulator::seed(scale, &mut acc[1], shift);
-        let steps = if SAVE {
-            Vec::with_capacity(D)
-        } else {
-            Vec::new()
-        };
-        // Each of the 11,661 decompositions writes every element before use.
-        let (acc, steps, mut digit) = kernel::blind_rounds(&round, (acc, steps, vec![zero(); N]));
-        let mut nonce = vec![zero(); N];
-        kernel::accumulator::nonce(&acc[0], &mut nonce);
-        let increment = multiply(
-            &self.table,
-            &self.switch,
-            std::slice::from_ref(&nonce),
-            5,
-            13,
-            &mut digit,
-        );
-        let trace = Trace {
-            steps,
-            nonce,
-            increment,
-            body: acc[1][0] + scale,
-        };
-        (trace, acc)
+        kernel::pbs::evaluate(&*self.table, &self.blind, &self.switch, pair.words(), SAVE)
     }
-}
-
-struct Blind<'a, const SAVE: bool> {
-    key: &'a PublicKey,
-    words: &'a [u64; 1458],
 }
 
 impl kernel::accumulator::Word for F {
@@ -233,41 +199,10 @@ impl kernel::accumulator::Word for F {
     }
 }
 
-type RoundState = (Cipher, Vec<Step>, Vec<F>);
-
-impl<const SAVE: bool> kernel::RotationRound<RoundState> for Blind<'_, SAVE> {
-    fn advance(&self, i: usize, (acc, mut steps, mut digit): RoundState) -> RoundState {
-        let e = kernel::accumulator::angle::<F>(self.words, i);
-        let mut delta = empty();
-        for h in 0..2 {
-            kernel::accumulator::difference(&acc[h], e, &mut delta[h]);
-        }
-        let product = multiply(
-            &self.key.table,
-            &self.key.blind[16 * i..16 * i + 16],
-            &delta,
-            8,
-            8,
-            &mut digit,
-        );
-        // Move the old accumulator into the trace. Without a trace
-        // the just-consumed difference is free to hold the next value.
-        let (mut next, saved) = if SAVE {
-            (empty(), Some(delta))
-        } else {
-            (delta, None)
-        };
-        for h in 0..2 {
-            kernel::accumulator::combine(&acc[h], &product[h], &mut next[h]);
-        }
-        if let Some(delta) = saved {
-            steps.push(Step {
-                before: acc,
-                delta,
-                product,
-            });
-        }
-        (next, steps, digit)
+impl kernel::pbs::Plan<F> for Transform {
+    #[inline]
+    fn zero_row(&self) -> Vec<F> {
+        vec![zero(); N]
     }
 }
 
@@ -300,6 +235,7 @@ impl kernel::product::Plan<F> for Transform {
     }
 }
 
+#[cfg(test)]
 fn multiply(
     table: &Transform,
     key: &[Cipher],
@@ -311,17 +247,9 @@ fn multiply(
     kernel::product::multiply(table, key, source, bits, levels, empty(), digit)
 }
 
-struct Step {
-    before: Cipher,
-    delta: Cipher,
-    product: Cipher,
-}
-struct Trace {
-    steps: Vec<Step>,
-    nonce: Vec<F>,
-    increment: Cipher,
-    body: F,
-}
+#[cfg(test)]
+type Step = kernel::pbs::Step<F>;
+type Trace = kernel::pbs::Trace<F>;
 
 /// Saved rotation and switching state for one input pair.
 pub struct StageTrace<'a> {
@@ -355,7 +283,7 @@ impl kernel::LookupTrace for StageTrace<'_> {
     }
 
     fn mask(&self, column: usize) -> u64 {
-        self.trace.nonce[column].value()
+        self.trace.nonce[0][column].value()
     }
 }
 
@@ -435,7 +363,7 @@ impl StageTrace<'_> {
 impl kernel::SwitchingTrace for Trace {
     #[inline]
     fn nonce(&self, j: usize) -> u64 {
-        self.nonce[j].value()
+        self.nonce[0][j].value()
     }
 
     #[inline]
@@ -757,6 +685,127 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "full 728-control key and saved trace, run in release mode"]
+    fn sparse_coefficient_reference() {
+        // Each key polynomial below is zero or a single monomial. Evaluate
+        // the negacyclic products in the coefficient domain, without NTTs.
+        fn add_monomial(
+            dst: &mut [F],
+            src: &[F],
+            bits: usize,
+            level: usize,
+            degree: usize,
+            factor: u64,
+        ) {
+            for (i, x) in src.iter().enumerate() {
+                let digit = (x.value() >> (bits * level)) & ((1 << bits) - 1);
+                let term = F::new(digit) * F::new(factor);
+                let k = i + degree;
+                dst[k % N] += if k >= N { -term } else { term };
+            }
+        }
+        fn shift(src: &[F], e: usize) -> Vec<F> {
+            let mut dst = vec![zero(); N];
+            for (i, &x) in src.iter().enumerate() {
+                let k = (i + e) % (2 * N);
+                dst[k % N] = if k >= N { -x } else { x };
+            }
+            dst
+        }
+        fn check(a: &Cipher, b: &Cipher) {
+            for h in 0..2 {
+                assert_eq!(a[h].len(), N);
+                for (x, y) in a[h].iter().zip(&b[h]) {
+                    assert_eq!(x.value(), y.value());
+                }
+            }
+        }
+
+        // Control, input half and byte, output half, degree, coefficient.
+        let taps = [
+            (0, 8, 0, 0, 73),
+            (0, 15, 1, N - 1, MODULUS - 91),
+            (1, 0, 1, 512, 101),
+            (1, 7, 0, 19, 149),
+            (31, 13, 0, 127, MODULUS / 4),
+            (D - 1, 1, 1, 1, MODULUS - 31),
+            (D - 1, 9, 0, 727, 1039),
+        ];
+        let switching = [
+            (0, 0, 957, 123),
+            (2, 0, 89, 71),
+            (7, 1, 512, 5),
+            (12, 1, 1, 23),
+        ];
+        let mut blind = vec![empty(); D * 16];
+        let mut switch = vec![empty(); 13];
+        for &(i, t, h, j, x) in &taps {
+            blind[i * 16 + t][h][j] = F::new(x);
+        }
+        for &(t, h, j, x) in &switching {
+            switch[t][h][j] = F::new(x);
+        }
+        let key = PublicKey::new(blind, switch).unwrap();
+        let words = std::array::from_fn(|i| {
+            (((i as u128 + 11) * 733_912_301_040_291_417) % MODULUS as u128) as u64
+        });
+        let angle = |i: usize| {
+            let x = (words[i] as u128 + words[729 + i] as u128) % MODULUS as u128;
+            ((2048 * x + (MODULUS / 2) as u128) / MODULUS as u128) as usize % 2048
+        };
+        let pair = Pair::new(words).unwrap();
+        let (saved, actual) = key.trace_and_accumulator::<true>(&pair);
+        let (plain, final_acc) = key.trace_and_accumulator::<false>(&pair);
+        assert_eq!(saved.steps.len(), D);
+        assert!(plain.steps.is_empty());
+        let bias = F::new(MODULUS / 8);
+        let lut = (0..N)
+            .map(|j| if j < 768 { bias } else { -bias })
+            .collect::<Vec<_>>();
+        let mut acc = [vec![zero(); N], shift(&lut, 2048 - angle(D))];
+        for (i, step) in saved.steps.iter().enumerate() {
+            check(&step.before, &acc);
+            let delta = std::array::from_fn(|h| {
+                let mut d = shift(&acc[h], angle(i));
+                for (x, y) in d.iter_mut().zip(&acc[h]) {
+                    *x -= *y;
+                }
+                d
+            });
+            check(&step.delta, &delta);
+            let mut product = empty();
+            for &(control, t, h, degree, factor) in &taps {
+                if control == i {
+                    add_monomial(&mut product[h], &delta[t / 8], 8, t % 8, degree, factor);
+                }
+            }
+            check(&step.product, &product);
+            for h in 0..2 {
+                for (x, y) in acc[h].iter_mut().zip(&product[h]) {
+                    *x += *y;
+                }
+            }
+        }
+        check(&actual, &acc);
+        check(&final_acc, &acc);
+        let nonce = acc[0].iter().map(|&x| -x).collect::<Vec<_>>();
+        let mut increment = empty();
+        for &(t, h, degree, factor) in &switching {
+            add_monomial(&mut increment[h], &nonce, 5, t, degree, factor);
+        }
+        let expected = std::array::from_fn(|i| match i {
+            0 => increment[0][0].value(),
+            D => (acc[1][0] + bias + increment[1][0]).value(),
+            _ => (-increment[0][N - i]).value(),
+        });
+        assert!(expected[..D].iter().any(|&x| x != 0));
+        for trace in [saved, plain] {
+            check(&trace.increment, &increment);
+            assert_eq!(trace.output(), expected);
+        }
+    }
+
+    #[test]
     fn rotation_and_gadgets() {
         for e in 0..2 * N {
             assert_eq!((kernel::inverse_rotation(e) + e) % (2 * N), 0);
@@ -885,12 +934,12 @@ mod tests {
         }
         let mut trace = Trace {
             steps: vec![],
-            nonce: vec![zero(); N],
+            nonce: [vec![zero(); N]],
             increment: empty(),
             body: zero(),
         };
         for j in 0..N {
-            trace.nonce[j] = F::new(match j {
+            trace.nonce[0][j] = F::new(match j {
                 0 => 0,
                 1 => MODULUS - 1,
                 2 => MODULUS - 2,
@@ -901,7 +950,7 @@ mod tests {
             }
         }
         for k in 0..2 * N {
-            let x = trace.nonce[k % N].value();
+            let x = trace.nonce[0][k % N].value();
             assert_eq!(trace.coefficients(13, k).value(), k as u64);
             assert_eq!(trace.coefficients(14, k).value(), x);
             for row in 0..13 {
@@ -923,13 +972,13 @@ mod tests {
                 delta: empty(),
                 product: empty(),
             }],
-            nonce: vec![zero(); N],
+            nonce: [vec![zero(); N]],
             increment: empty(),
             body: F::new(11),
         };
         trace.steps[0].delta[1][0] = F::new(MODULUS - 1);
         trace.increment[0][N - 1] = F::new(2);
-        trace.nonce[0] = F::new(33);
+        trace.nonce[0][0] = F::new(33);
         assert_eq!(trace.flags(3, 0).value(), 1);
         assert_eq!(trace.witness(36, 0).value(), 255);
         assert_eq!(trace.witness(83, ROW - 1).value(), 0);
@@ -1028,11 +1077,11 @@ mod tests {
         };
         let mut trace = Trace {
             steps: vec![],
-            nonce: (0..N).map(|j| F::new((j as u64 + 1) * 123456789)).collect(),
+            nonce: [(0..N).map(|j| F::new((j as u64 + 1) * 123456789)).collect()],
             increment: empty(),
             body: zero(),
         };
-        trace.nonce[0] = F::new(MODULUS - 2);
+        trace.nonce[0][0] = F::new(MODULUS - 2);
         let pair = Pair::new([0; 1458]).unwrap();
         let stage = StageTrace {
             key: &key,
@@ -1146,7 +1195,7 @@ mod tests {
             .into_iter()
             .enumerate()
         {
-            for word in &stage.trace.nonce {
+            for word in &stage.trace.nonce[0] {
                 let x = word.value();
                 let radix = 32u64.pow(i as u32);
                 let digit = (x / radix % 32) as usize;
