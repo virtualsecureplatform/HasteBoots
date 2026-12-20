@@ -16965,6 +16965,21 @@ The result tracks the final controller state, including
 whether the service has stopped and the complete
 contents of the verifier cache.
 
+#### A single execution with both work accounts
+
+`HostRun.certified` yields `HostExecution` for the
+translated host loop. Its private history has an entry
+for each successful local installation as well as each
+paid public call. Erasing the local entries preserves
+the credit debit, response and raw query totals and
+the precise work reported by the Rust account. The
+number of delivered proofs is bounded by the number
+of distinct successful registrations. That number is
+also the exact number of salts consumed. The proof
+preserves all ten counters without wraparound and
+checks every accepted typed or byte submission against
+the final registry.
+
 #### Witness-derived comparison branches
 
 Use `gate::Comparisons::prove` for the registered pair. Supply the slot,
