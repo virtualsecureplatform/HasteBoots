@@ -20324,6 +20324,60 @@ from a successful `combine`. Both `treeAttempt` and `sendAttempt`
 derive the required starting length for any run that reaches this
 point. The serial and indexed rates use the resulting prover.
 
+#### Charge each WHIR transform that the prover reaches
+
+The ordered request log records one primary mark for each base row,
+including the installed replacement. Each mask and each of the three
+fold marks accounts for four lanes. A failed draw adds no row marks.
+Stopping before a commitment leaves its cost unused. Per complete
+attempt the dense limits are 332288 input words, 1638400 encoded symbols,
+2447104 subtractions and 13565952 butterfly slots.
+
+The proof charges the key and registered packets once. It uses the
+actual request log for each attempt, allows any occupied butterfly
+count within its geometric ceiling, and preserves the selected PBS
+schedule and native calls. Every price is covered by the same public
+snapshot and session receipt through resumptions. This refinement does
+not publish private per-attempt timing or change the reserved quote.
+
+#### Butterfly counts for a fixed cache schedule
+
+Lean computes the overlap at each sparse split from the active length.
+A missing plan charges the fallback at the dense rate. The theorem for
+the recursive FFT fixes this count without inspecting the row values.
+It applies to every supported scalar or vector kernel and every refresh
+schedule. The charged slots of a completed four-column batch are invariant
+under the execution order. The same equations apply to the key and
+registered packet commitments.
+
+These are logical butterfly slots. They exclude timing, data-dependent
+cache effects in other code, memory traffic and scheduler decisions.
+
+#### Price every reached registered WHIR call
+
+Each base buffer has an exact price under its selected backend. The mask
+and three extension stages have exact four-column prices under every
+assignment of lanes to execution order. The fold proof uses the live
+buffer length and the actual expansion depth of each round.
+
+Summing over a request log uses a choice of base backend at each request
+offset. The bound covers all such choices, including the first and final
+gate commitments. Scalar challenges, mining and other requests get zero
+transform slots. Their other costs remain in the ledger. The price is
+additive when a resumed suffix starts at the next request offset.
+
+#### A dispatch price for the measured Rust session
+
+For every list of fuel requests with the same horizon, the ledger
+returns the same snapshot and receipt as the replay. Successful pricing
+bounds the controller plus the explicitly dispatched operations. The
+quantity on the left uses the ordered setup and native calls, selected
+PBS evaluations, exact private word and payload logs, and the reached
+WHIR schedule. The theorem includes the exact condition for missing
+payload lengths and the 230-bit bound. The caller need not supply a
+bound on the butterfly count. External program work and any mapping
+from these units to hardware cycles still require independent justification.
+
 #### Witness-derived comparison branches
 
 Use `gate::Comparisons::prove` for the registered pair. Supply the slot,
