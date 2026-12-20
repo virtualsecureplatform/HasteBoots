@@ -1,33 +1,23 @@
 //! Registered VEIL data, sampled once and shared with the other computations of a job.
 
-use super::fold::{self, Auxiliary};
+use super::fold;
+pub use super::kernel::control::{MaskedJob, ProofCoins, VeilJob};
 use super::kernel::{VeilPlan, VeilSource, VeilWords};
 use super::rows::StageTrace;
 use algebra::{AbstractExtensionField, Field, Goldilocks as F, GoldilocksExtension4 as K};
 
-/// Field samples needed at the end of the two registered row folds.
-/// The other private streams belong to the surrounding prover. Use a fresh
-/// job per proof. Reuse within that proof keeps stage masking and VEIL in sync.
-pub struct VeilJob {
-    /// Stream zero, also used for masking the stage values.
-    pub auxiliary: Box<Auxiliary>,
-    /// Stream four, in coefficient order with four coordinates each.
-    pub rotation: Box<[u64; 912]>,
-    /// Stream six, in coefficient order with four coordinates each.
-    pub switching: Box<[u64; 912]>,
-    /// Stream seven, 25 rows of 228 base-field coefficients.
-    pub rows: Box<[u64; 5700]>,
+struct Source<'a, R>(&'a mut R);
+
+impl<R: rand::CryptoRng> super::kernel::control::CoinSource for Source<'_, R> {
+    fn take<const N: usize>(&mut self) -> Option<Box<[u64; N]>> {
+        super::rows::sample_private(self.0)
+    }
 }
 
 impl VeilJob {
     /// Abort the entire job on exhaustion of any private stream.
     pub fn sample<R: rand::CryptoRng>(rng: &mut R) -> Option<Self> {
-        Some(Self {
-            auxiliary: super::rows::sample_private(rng)?,
-            rotation: super::rows::sample_private(rng)?,
-            switching: super::rows::sample_private(rng)?,
-            rows: super::rows::sample_private(rng)?,
-        })
+        super::kernel::control::veil_buffers(&mut Source(rng))
     }
 
     /// Start both registered plans using these same samples.
@@ -47,23 +37,10 @@ impl VeilJob {
     }
 }
 
-/// Private data shared by registered row folds and their masked openings.
-/// Sample once per proof. Discard the entire job if any draw exhausts its budget.
-pub struct MaskedJob {
-    /// The same auxiliary memory and tails used to generate the stage suffixes.
-    pub veil: VeilJob,
-    rotation_mask: Box<fold::MaskWords>,
-    switching_mask: Box<fold::MaskWords>,
-}
-
 impl MaskedJob {
     /// Fill the VEIL buffers first, then streams three and five in order.
     pub fn sample<R: rand::CryptoRng>(rng: &mut R) -> Option<Self> {
-        Some(Self {
-            veil: VeilJob::sample(rng)?,
-            rotation_mask: super::rows::sample_private(rng)?,
-            switching_mask: super::rows::sample_private(rng)?,
-        })
+        super::kernel::control::masked_buffers(&mut Source(rng))
     }
 
     /// Return the four canonical coordinates for an index below 2^18.
@@ -77,28 +54,10 @@ impl MaskedJob {
     }
 }
 
-/// All nine private field streams for one registered proof.
-/// The first two arrays supply the tails after the lookup histograms.
-/// The last mask has 2^15 quartic coefficients.
-pub struct ProofCoins {
-    /// Stream one, indexed by the absolute rotation multiplicity position.
-    pub first: Box<Auxiliary>,
-    /// Stream two, indexed by the absolute switching multiplicity position.
-    pub second: Box<Auxiliary>,
-    final_mask: Box<[u64; 131072]>,
-    /// Stage masks, auxiliary memory and VEIL buffers for this same proof.
-    pub stages: MaskedJob,
-}
-
 impl ProofCoins {
     /// Attempt each buffer once, propagating any exhaustion to the caller.
     pub fn sample<R: rand::CryptoRng>(rng: &mut R) -> Option<Self> {
-        Some(Self {
-            first: super::rows::sample_private(rng)?,
-            second: super::rows::sample_private(rng)?,
-            final_mask: super::rows::sample_private(rng)?,
-            stages: MaskedJob::sample(rng)?,
-        })
+        super::kernel::control::proof_buffers(&mut Source(rng))
     }
 
     pub(in crate::v13) fn final_words(&self) -> &[u64; 131072] {
@@ -255,11 +214,52 @@ mod tests {
             Some([2334048, 2334049, 2334050, 2334051])
         );
         for stop in [
-            0, 32768, 65536, 196608, 229376, 230288, 231200, 236900, 1285476,
+            0, 32768, 65536, 196608, 229376, 230288, 231200, 236900, 1285476, 2334051,
         ] {
             let mut broken = Counter { next: 0, stop };
             assert!(ProofCoins::sample(&mut broken).is_none());
             assert_eq!(broken.next, stop + 6);
+        }
+    }
+
+    #[test]
+    fn private_stream_cap_includes_discarded_candidates() {
+        // Five noncanonical words followed by the chosen value. Exercise
+        // every final permitted trial, including all buffer boundaries.
+        struct LastTrial(u64);
+        impl rand::CryptoRng for LastTrial {}
+        impl RngCore for LastTrial {
+            fn next_u64(&mut self) -> u64 {
+                let i = self.0;
+                self.0 += 1;
+                if i % 6 == 5 { i / 6 } else { P as u64 }
+            }
+
+            fn next_u32(&mut self) -> u32 {
+                unreachable!()
+            }
+
+            fn fill_bytes(&mut self, _: &mut [u8]) {
+                unreachable!()
+            }
+        }
+        let mut rng = LastTrial(0);
+        let job = ProofCoins::sample(&mut rng).unwrap();
+        assert_eq!(rng.0, 14_004_312);
+        let v = &job.stages.veil;
+        let arrays: [&[u64]; 9] = [
+            &job.first[..],
+            &job.second[..],
+            &job.final_mask[..],
+            &v.auxiliary[..],
+            &v.rotation[..],
+            &v.switching[..],
+            &v.rows[..],
+            &job.stages.rotation_mask[..],
+            &job.stages.switching_mask[..],
+        ];
+        for (i, &x) in arrays.into_iter().flatten().enumerate() {
+            assert_eq!(i as u64, x);
         }
     }
 

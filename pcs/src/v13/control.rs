@@ -301,3 +301,134 @@ pub(crate) fn attempt<T: ProofStages>(start: T) -> Option<T::Output> {
     };
     T::emit(final_round, mode)
 }
+
+/// Allocate and fill each field buffer on demand. Stop at the first
+/// exhausted coefficient, preserving the state of the word source.
+pub(crate) trait CoinSource {
+    fn take<const N: usize>(&mut self) -> Option<Box<[u64; N]>>;
+}
+
+/// Keep each array length concrete at the interface with the sampler.
+/// Both stage tails and both stage masks use the same allocation routine.
+#[inline]
+fn sample_auxiliary<S: CoinSource>(source: &mut S) -> Option<Box<[u64; 32768]>> {
+    source.take()
+}
+
+#[inline]
+fn sample_final_mask<S: CoinSource>(source: &mut S) -> Option<Box<[u64; 131072]>> {
+    source.take()
+}
+
+#[inline]
+fn sample_tail<S: CoinSource>(source: &mut S) -> Option<Box<[u64; 912]>> {
+    source.take()
+}
+
+#[inline]
+fn sample_rows<S: CoinSource>(source: &mut S) -> Option<Box<[u64; 5700]>> {
+    source.take()
+}
+
+#[inline]
+fn sample_stage_mask<S: CoinSource>(source: &mut S) -> Option<Box<MaskWords>> {
+    source.take()
+}
+
+/// Field samples needed at the end of the two registered row folds.
+/// The other private streams belong to the surrounding prover. Use a fresh
+/// job per proof. Reuse within that proof keeps stage masking and VEIL in sync.
+pub struct VeilJob {
+    /// Stream zero, also used for masking the stage values.
+    pub auxiliary: Box<[u64; 32768]>,
+    /// Stream four, in coefficient order with four coordinates each.
+    pub rotation: Box<[u64; 912]>,
+    /// Stream six, in coefficient order with four coordinates each.
+    pub switching: Box<[u64; 912]>,
+    /// Stream seven, 25 rows of 228 base-field coefficients.
+    pub rows: Box<[u64; 5700]>,
+}
+
+pub(crate) fn veil_buffers<S: CoinSource>(source: &mut S) -> Option<VeilJob> {
+    let Some(auxiliary) = sample_auxiliary(source) else {
+        return None;
+    };
+    let Some(rotation) = sample_tail(source) else {
+        return None;
+    };
+    let Some(switching) = sample_tail(source) else {
+        return None;
+    };
+    let Some(rows) = sample_rows(source) else {
+        return None;
+    };
+    Some(VeilJob {
+        auxiliary,
+        rotation,
+        switching,
+        rows,
+    })
+}
+
+/// Base-field coordinates of a degree-bounded registered mask.
+pub(crate) type MaskWords = [u64; 1048576];
+
+/// Private data shared by registered row folds and their masked openings.
+/// Sample once per proof. Discard the entire job if any draw exhausts its budget.
+pub struct MaskedJob {
+    /// The same auxiliary memory and tails used to generate the stage suffixes.
+    pub veil: VeilJob,
+    pub(crate) rotation_mask: Box<MaskWords>,
+    pub(crate) switching_mask: Box<MaskWords>,
+}
+
+pub(crate) fn masked_buffers<S: CoinSource>(source: &mut S) -> Option<MaskedJob> {
+    let Some(veil) = veil_buffers(source) else {
+        return None;
+    };
+    let Some(rotation_mask) = sample_stage_mask(source) else {
+        return None;
+    };
+    let Some(switching_mask) = sample_stage_mask(source) else {
+        return None;
+    };
+    Some(MaskedJob {
+        veil,
+        rotation_mask,
+        switching_mask,
+    })
+}
+
+/// All nine private field streams for one registered proof.
+/// The first two arrays supply the tails after the lookup histograms.
+/// The last mask has 2^15 quartic coefficients.
+pub struct ProofCoins {
+    /// Stream one, indexed by the absolute rotation multiplicity position.
+    pub first: Box<[u64; 32768]>,
+    /// Stream two, indexed by the absolute switching multiplicity position.
+    pub second: Box<[u64; 32768]>,
+    pub(crate) final_mask: Box<[u64; 131072]>,
+    /// Stage masks, auxiliary memory and VEIL buffers for this same proof.
+    pub stages: MaskedJob,
+}
+
+pub(crate) fn proof_buffers<S: CoinSource>(source: &mut S) -> Option<ProofCoins> {
+    let Some(first) = sample_auxiliary(source) else {
+        return None;
+    };
+    let Some(second) = sample_auxiliary(source) else {
+        return None;
+    };
+    let Some(final_mask) = sample_final_mask(source) else {
+        return None;
+    };
+    let Some(stages) = masked_buffers(source) else {
+        return None;
+    };
+    Some(ProofCoins {
+        first,
+        second,
+        final_mask,
+        stages,
+    })
+}

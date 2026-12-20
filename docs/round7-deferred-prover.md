@@ -17537,6 +17537,28 @@ conditional bounds in the table. These results use the trusted
 local preparation and expected output check. They give no
 permissionless proof guarantee for a verifier that omits that check.
 
+#### Extracted private buffer assembly
+
+The public names `VeilJob`, `MaskedJob` and `ProofCoins` now re-export
+the records used by the extracted controller. `veil_buffers`,
+`masked_buffers` and `proof_buffers` allocate through a single typed
+callback. Each callback allocates one zeroed buffer and calls
+`fill_private`. A failed coefficient stops the batch immediately.
+
+`coinOrder` identifies the complete typed controller with the list
+of calls used in `PrivateBatch`. `PrivateBatch.control` retains the
+final state even on exhaustion. `sampledCoins` supplies the exact
+extracted result and the word trace for any total word source.
+`SampledCoins.aligned` recovers the nine finite memories, both
+masked openings and the same job and final mask for every pair.
+
+The ceiling of 14,004,312 calls includes every discarded candidate.
+The test `private_stream_cap_includes_discarded_candidates` reaches
+it by succeeding on the sixth trial at every coordinate, then
+checks every stored word. Heap allocation, the word provider and
+the short adapter to the separate lane translation remain explicit
+boundaries.
+
 #### Witness-derived comparison branches
 
 Use `gate::Comparisons::prove` for the registered pair. Supply the slot,
