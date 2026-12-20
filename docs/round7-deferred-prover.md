@@ -18578,6 +18578,22 @@ charge for the clocked implementation or its cost identity. These
 remain conditional statements about the registered service and the
 specified logical instruction costs.
 
+#### Preprocessing and online execution
+
+`ScheduledRun.unique` fixes the whole history and ending states
+from the starting states, program, configuration, installer and
+interaction allowance. This includes frozen verification jobs and
+the result of each local request. `contactSlice` relates a suffix
+of a prefix read to a direct oracle read at the requested offset,
+including an empty suffix.
+
+`ScheduledRun.charges` cuts the history at any interaction allowance.
+The first part is a certified execution with the same salt prefix.
+The second inherits the registry, credit, private state and machine
+memory, or stays closed after terminal denial. `PhaseCharges` gives
+exact differences in paid requests, credits, offered fields and
+resources. No phase receives a fresh budget or a fresh oracle.
+
 #### Witness-derived comparison branches
 
 Use `gate::Comparisons::prove` for the registered pair. Supply the slot,
