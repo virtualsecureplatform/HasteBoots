@@ -17559,6 +17559,24 @@ checks every stored word. Heap allocation, the word provider and
 the short adapter to the separate lane translation remain explicit
 boundaries.
 
+#### A single stopped private trace
+
+`WhirNativeFractionPrivateCut.cut` splits a sequential vector draw at
+a chosen length, discarding the continuation on exhaustion. Applying
+that cut at each buffer boundary, `trialRealizes` shows that the
+extracted controller consumes exactly the chunks of one sequential
+program for 2,334,052 coefficients. The unused suffix is unchanged
+on success and on exhaustion.
+
+`privateJointLaw` proves the joint distribution of all stored
+coefficients on success, including the exact completion factor,
+against uniform 64-bit candidates. `padSuspension` bounds the
+exception for one entire proof attempt by
+`2334052 * (1 / 2^32)^6`, at most `2^-170`. It includes all nine
+buffers and obtains this bound without assuming independent buffer
+failure events. This is the reference word law used for comparison
+with private RNGs.
+
 #### Witness-derived comparison branches
 
 Use `gate::Comparisons::prove` for the registered pair. Supply the slot,
