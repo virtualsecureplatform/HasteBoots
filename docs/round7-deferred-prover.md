@@ -17513,6 +17513,30 @@ These estimates concern the registered service's joint preparation
 event. Replacement allowances are hypotheses. A bit threshold in this
 table is not a standalone cryptographic security rating.
 
+#### From first exposures to the metered Rust driver
+
+`monitorWithin` checks each continuation of every admitted action,
+including raw queries and replies after an installation. First
+activation has the registered price regardless of the previous
+observations. `Interaction.streamRisk` transports the resulting
+bound to sequential draws. `Interaction.allRisk` covers all finite
+stopping times on a common input space without a union cost per
+horizon. The setup key and adaptive script may be randomized as in
+`streamSecurity`.
+
+`meteredRisk` applies the fraction above to the event
+`meteredFailure` for the reused, instrumented driver. Its ideal
+corollaries are `meteredOne128`, `meteredPair128`, `meteredMany80`,
+`meteredModest80` and `meteredAny65`.
+
+For a fixed oracle implementation and sampler, `meteredRiskHybrid`
+adds both replacement losses. `meteredReserved` accepts an integer
+certificate, and `meteredFixedOne128`, `meteredFixedPair128`,
+`meteredFixedMany80` and `meteredFixedModest80` give the concrete
+conditional bounds in the table. These results use the trusted
+local preparation and expected output check. They give no
+permissionless proof guarantee for a verifier that omits that check.
+
 #### Witness-derived comparison branches
 
 Use `gate::Comparisons::prove` for the registered pair. Supply the slot,
