@@ -17876,6 +17876,27 @@ switching entries. `planPrefixAccess` covers the actual Rust slice
 and `planPrefixAgrees` proves that it is the correct rotation prefix.
 These counts apply to the binding stage alone.
 
+#### Grouped commitments in service calls
+
+`bindKeyExact` identifies both reusable arrays for a key produced
+by the profile setup. The key constructor takes no ciphertext.
+`boundOnce` proves that even an auxiliary pair used to describe
+the key trees cannot affect the result. `ServiceConfig.groupKey`
+and `ServiceConfig.groupPacket` place the calls on the key and
+salted setup tapes. The four live tree roots use the existing
+framed Merkle semantics.
+
+`ServiceConfig.boundInvokeExact` gives equality as a function of the
+index, command, installed jobs and account memory. Both transports
+use the same packet-producing registry. `KeyWork.charge` and
+`JobWork.charge` reconcile per-read prices with the commitment
+terms in the service report. Including domain bytes, the group
+bindings cost 5,284 input bytes and 58 logical SHAKE blocks once,
+then 11,150 input bytes and 100 blocks per fresh registration.
+Tree construction is charged separately within those same terms.
+This is a source-level result with the stated hash and tree
+interfaces. It does not time the machine or verify the compiler.
+
 #### Witness-derived comparison branches
 
 Use `gate::Comparisons::prove` for the registered pair. Supply the slot,
