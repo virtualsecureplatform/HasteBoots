@@ -17592,6 +17592,24 @@ entry for any callback result, including a failed proof. The shared
 `prove_registered` entry point remains available. Its argument is
 one mutable RNG and the caller controls which slots use it.
 
+#### Stateful private draw refinement
+
+`ServiceConfig.provingKey` feeds the extracted private job to the same
+verifier-producing controller that reuses the linear draw.
+`ServiceConfig.emptySample` and `ServiceConfig.indexedRun` prove the
+writeback on sampler exhaustion and on completion of the draw phase.
+
+`Supplied` records complete private traces whose contents match the
+modeled pads. Under that relation `HostRun.indexed` proves that local
+installation advances the corresponding stream exactly once. Client
+steps and skipped local attempts preserve all streams. The final
+array takes its state from the end of each installed trace and from
+the initial state everywhere else. `HostExecution.indexed` transfers
+the full execution, including the same ordered ledger, exact work
+counters, final verifier database, public replies and balance. The
+next bounds charge private draws and discharge the complete-trace
+precondition in the ideal word model.
+
 #### Witness-derived comparison branches
 
 Use `gate::Comparisons::prove` for the registered pair. Supply the slot,
