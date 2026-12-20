@@ -578,4 +578,32 @@ mod tests {
         assert!(f.to_bytes().is_none());
         assert_eq!(f.payload_size(), Some(n + 70));
     }
+
+    #[test]
+    fn batch_prices_charge_received_work_once_across_resumption() {
+        use super::super::batch_price::{program, reserve};
+        use super::{Transfers, empty};
+        let mut a = empty();
+        a.decoded = 1;
+        a.payload = Some(Transfers::single(42, 9));
+        let mut b = empty();
+        b.decoded = 2;
+        b.payload = Some(Transfers::single(2, 41));
+        let x = reserve(&a).unwrap();
+        let y = reserve(&b).unwrap();
+        let sum = reserve(&a.checked_sum(&b).unwrap()).unwrap();
+        assert_eq!(sum.high, 0);
+        assert_eq!(sum.low, 3 * 13122 + 3 * 50);
+        assert_eq!(sum.low, x.low + y.low);
+
+        a.decoded = u128::MAX;
+        a.payload = Some(Transfers::single(0, u128::MAX));
+        let full = reserve(&a).unwrap();
+        assert_eq!((full.high, full.low), (13124, u128::MAX - 13124));
+        let cost = program(&a, b"abc").unwrap();
+        assert_eq!((cost.high, cost.low), (13126, u128::MAX - 13123));
+        a.payload = None;
+        assert!(reserve(&a).is_none());
+        assert!(program(&a, b"").is_none());
+    }
 }

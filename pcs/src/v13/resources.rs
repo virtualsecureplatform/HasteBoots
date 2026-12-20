@@ -118,7 +118,7 @@ impl WeightedCost {
         self.low = ((center as u64 as u128) << 64) + bottom as u64 as u128;
     }
 
-    fn add(&mut self, value: u128, price: u32) {
+    pub(crate) fn add(&mut self, value: u128, price: u32) {
         self.add_volume(
             &super::work::Volume {
                 high: value >> 64,

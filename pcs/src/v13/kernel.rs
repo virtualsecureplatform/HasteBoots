@@ -5180,3 +5180,6 @@ pub(crate) mod transform_input;
 
 #[path = "batch_client.rs"]
 pub(crate) mod batch_client;
+
+#[path = "batch_price.rs"]
+pub(crate) mod batch_price;

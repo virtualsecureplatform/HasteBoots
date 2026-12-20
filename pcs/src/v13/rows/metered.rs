@@ -270,6 +270,31 @@ impl<'a, R: CryptoRng, P: CryptoRng> BatchSession<'a, R, P> {
     pub fn resources(&self) -> Option<CappedResources> {
         self.inner.resources()
     }
+
+    /// Additional controller work reserved for pair decoding and proof
+    /// handling. This amount is already included in both cost reports.
+    pub fn controller_reserve(&self) -> Option<WeightedCost> {
+        kernel::batch_price::reserve(self.measurement()?)
+    }
+
+    /// Advice, decoded instructions, payloads, controller reserve and the
+    /// credits spent on remote requests. Excludes external preparation of
+    /// the input pairs and any work by observers of the service.
+    pub fn program_cost(&self) -> Option<WeightedCost> {
+        kernel::batch_price::program(self.measurement()?, self.inner.advice)
+    }
+
+    /// Price the same client with a weighted service reserve, including
+    /// key setup once. The controller includes one full record scan and
+    /// validation allowance per decode, plus three passes over received bytes.
+    pub fn session_cost(&self, weights: &ResourceWeights) -> Option<SessionCost> {
+        kernel::batch_price::session(
+            self.measurement()?,
+            &self.resources()?,
+            weights,
+            self.inner.advice,
+        )
+    }
 }
 
 #[cfg(test)]
@@ -436,6 +461,19 @@ mod tests {
         assert_eq!((receipt.decoded(), receipt.ticks().calls), (4, 3));
         assert_eq!(receipt.prepaid(), 2 + FEE);
         assert_eq!(session.resources().unwrap().slots, 2);
+        let bytes = receipt.payload().as_ref().unwrap();
+        let fixed = 4 * 13122 + 3 * bytes.received.low;
+        let controller = input.len() as u128 + 4 + bytes.sent.low + bytes.received.low + fixed;
+        let bill = session
+            .session_cost(&ResourceWeights {
+                slot: 37,
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(session.controller_reserve().unwrap().low, fixed);
+        assert_eq!((bill.controller.high, bill.controller.low), (0, controller));
+        assert_eq!((bill.total.high, bill.total.low), (0, controller + 74));
+        assert_eq!(session.program_cost().unwrap().low, controller + 2 + FEE);
     }
 
     #[test]

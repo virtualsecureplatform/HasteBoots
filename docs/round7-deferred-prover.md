@@ -20429,6 +20429,57 @@ encoded transfer, canonical PBS output and an accepted reattached proof.
 The result also covers silence, failed preparation and denial. The
 client cannot report completion while an input record remains.
 
+#### Charge the measured batch client
+
+The standard client uses a conservative logical reserve of 13122 units
+per decode and three units per received byte. Each decode can parse
+one 1458-word record and check its field representation. The response
+allowance covers structural inspection, prefix framing and emission of
+a prepared proof. The program report includes admission credits. The
+session report includes one weighted service quote. The combined cost
+is below 2^231, including both limbs.
+
+These charges cover the built-in client. Key and input generation,
+external observers, allocation, runtime overhead and actual hardware
+costs are separate concerns.
+
+#### Bound inspection along the measured execution
+
+The structural bill includes the two pair decoding branches and the
+registration scan. Each submission also reserves one output, all path
+lengths, the framing prefix and a full proof encoding. Replaying the
+actual contacts bounds the work even when a decode halts or a request
+is denied. The service pays for a pending submission when its prepared
+reply arrives. A segment that resumes that proof can use the saved
+allowance. Every fresh cumulative prefix covers completed work and any
+pending submission from the same measured counters.
+
+The bound counts structural units. A failed early scan can cost less.
+Only a complete traffic report supports the numeric prices.
+
+#### Use one execution for the batch receipt and both bills
+
+All fuel grants with a common saturated horizon give the same
+measurement and resource snapshot. The controller reserve and
+dispatch charges together fit below 2^230 for every weight vector.
+The theorem keeps the selected evaluations, private tape and rows
+from that execution. The controller reserve also covers the next
+pending proof.
+
+The accepted count describes a prefix of the original records. Each
+entry has a positive submission and a canonical wire for its slot.
+Completion covers every record at the installed width. These statements
+do not promise progress with insufficient entropy, fuel or budget.
+
+#### Keep the serial and indexed probability statements
+
+The whole batch depends only on the supplied advice bytes and key
+coins. It uses the registered tree prover. The same tests for the
+host hash and the chosen sampler suffice for a single certified
+history containing all fuel partitions, accepted prefixes and work
+reports. The serial sampler and indexed sampler hypotheses are
+distinct. The two methods make no additional independence claim.
+
 #### Witness-derived comparison branches
 
 Use `gate::Comparisons::prove` for the registered pair. Supply the slot,
