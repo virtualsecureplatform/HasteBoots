@@ -18848,6 +18848,18 @@ and column builders and has no validity hypothesis on the body.
 rejection, exhaustion and arithmetic failure. All authentication
 levels and the final report use the same world.
 
+#### A single service world
+
+`SpongeSpec.stored` identifies the extracted retained
+verifier dictionary for both outcomes of each allocation.
+`ServiceConfig.spongeBeginExact` replaces the raw reader, the
+packet binding and both verifier transports together. It
+holds for every input state, host, installer and step limit.
+`HostExecution.sponge` specializes this replacement to the
+certified history, including the unconsumed salt suffix and
+exact final work report. The installer and tree construction
+are separate obligations.
+
 #### Witness-derived comparison branches
 
 Use `gate::Comparisons::prove` for the registered pair. Supply the slot,
