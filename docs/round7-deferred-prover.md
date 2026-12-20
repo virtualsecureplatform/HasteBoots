@@ -18318,6 +18318,18 @@ Local branches, public key access and proof transport are separate.
 In particular, admitted proof bytes are available in `work().offered`
 for the borrowed encoding. There is no extra admission charge.
 
+#### Comparing classical and service resource measures
+
+`HostExecution.remote` identifies the prepaid report with the
+chronological list of paid client operations. In particular, it
+counts each admitted request once. `HostExecution.classical` compares
+a classical run whose paid operations have the same kinds and raw
+read sizes. Its bill is exactly the reported debit. Its resources
+equal the Rust total plus internal transitions and public key reads.
+This bounds both classical work and classical time in the respective
+units of the game. It does not assign a CPU cost to a local transition
+or identify executions merely from their prices.
+
 #### Witness-derived comparison branches
 
 Use `gate::Comparisons::prove` for the registered pair. Supply the slot,
