@@ -18688,6 +18688,18 @@ every permitted enumeration of the rotation and switching rows.
 Each `NativeVisit` includes the extracted adapter, its canonical
 input, paired butterfly evaluations and the stored result.
 
+#### Charging the native plan through one evaluation
+
+`ProductReceipt.visits` starts in the actual scratch and ties
+each decomposed digit to the same forward transform and two
+multiply-adds. Its two inverse transforms consume the accumulated
+rows. `PbsEvaluation.visits` keeps the selected rotation block,
+delta, combined accumulator and updated scratch in all 728 rounds
+and includes the final switching product on the recorded nonce.
+The resulting list contains exactly 11,661 forwards and 1,458
+inverses. `MeasuredEvaluations.visits` concatenates these lists
+in request order, including repeated input pairs, on one prepared key.
+
 #### Witness-derived comparison branches
 
 Use `gate::Comparisons::prove` for the registered pair. Supply the slot,
