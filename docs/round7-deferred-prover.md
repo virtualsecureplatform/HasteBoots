@@ -16435,6 +16435,37 @@ This is a completeness result for one registration. Reusing
 the resulting verifier on arbitrary candidate bodies does
 not introduce an independent registration per submission.
 
+#### A single registry for the prover and remote checks
+
+`PublicKey::registered_service` starts a prepaid service with
+two equally sized empty arrays. `execute::<RegisteredSubmission>`
+binds a pair and returns the registration packet. Only a
+trusted local caller can run `prove_registered` on that slot.
+A success installs the retained verifier once and releases
+the output and proof. Failed preparation leaves the entry empty.
+Preparation uses its own private randomness and work budget.
+It does not debit a remote submission. The verifier depends
+on local data from that preparation. The public packet alone
+does not reconstruct it.
+
+`RegisteredSubmission::from_fields` takes the two input
+ciphertexts, claimed output and proof bytes. A registered
+slot with no prepared verifier returns a negative decision.
+The extracted `verify_installed` requires the online domain
+with both the stored slot number and all 32 salt bytes.
+`installedCall` uses that binding to recover the online tape
+of the selected slot. `LocalSpec.test` gives the acceptance
+criterion for a replacement and the `responseCap` bound on
+a matching verifier call, including a negative response.
+`installedSpecBound` specializes joint issuance to the
+evidence needed to run this check.
+
+The build audits source digests for the ownership, installation
+and command wrappers. The extracted selector and the
+instantiated Lean backend model the resulting calls. This
+leaves the wrapper translation, private RNG, external libraries,
+compiler and machine execution in the trusted boundary.
+
 #### Witness-derived comparison branches
 
 Use `gate::Comparisons::prove` for the registered pair. Supply the slot,

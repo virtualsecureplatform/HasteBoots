@@ -1,5 +1,5 @@
 //! Canonical Protocol 13 row production from coefficient-domain evaluation keys.
-//! Only the online proof program is supplied by the caller.
+//! Use a local registered verifier or supply a trusted online program.
 
 use super::fold::{self, Weights};
 use super::kernel::{self, StagePlan, Tree};
@@ -16,8 +16,10 @@ use sha3::{
 
 mod base;
 mod registered;
+mod session;
 pub use base::{BaseTree, ExtensionTree, Installed, MaskTree, Prepared, Recorded};
 pub use registered::{ProvingInput, RegisteredTrace};
+pub use session::{InstalledService, PreparedVerifiers};
 
 const N: usize = 1024;
 const D: usize = 728;
@@ -577,10 +579,8 @@ impl PublicKey {
     }
 }
 
-impl<V: Verifier<Q>, Q> Tables<Q> for Native<V> {
-    type Verifier = V::State;
-
-    fn roots(&self, setup: &Shake256, inputs: &Pair) -> SessionRoots {
+impl<V> Native<V> {
+    fn session_roots(&self, setup: &Shake256, inputs: &Pair) -> SessionRoots {
         let trace = self.key.trace::<true>(inputs);
         SessionRoots {
             witness: tree(setup, self.contexts.lift, Tree::Witness, |i, k| {
@@ -596,6 +596,14 @@ impl<V: Verifier<Q>, Q> Tables<Q> for Native<V> {
                 trace.borrows(i, k)
             }),
         }
+    }
+}
+
+impl<V: Verifier<Q>, Q> Tables<Q> for Native<V> {
+    type Verifier = V::State;
+
+    fn roots(&self, setup: &Shake256, inputs: &Pair) -> SessionRoots {
+        self.session_roots(setup, inputs)
     }
 
     fn program(&self, inputs: &Pair, packet: &Packet, payload: &Q) -> V::State {

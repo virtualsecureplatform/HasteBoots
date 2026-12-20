@@ -78,6 +78,30 @@ pub struct Submission<Q> {
     pub payload: Q,
 }
 
+/// A response to a specific, locally installed job. Neither the assignment
+/// nor the verifier is part of the submitted message.
+pub struct RegisteredSubmission {
+    /// Claimed pair in registration order.
+    pub inputs: Pair,
+    /// Public output and proof, including the full recorded prefix.
+    pub request: RegisteredRequest<super::body::Fields>,
+}
+
+impl RegisteredSubmission {
+    /// Validate the canonical public words and parse the proof framing.
+    /// This is a transport adapter. Charge each typed attempt through
+    /// `Service::execute`, including unsuccessful verification attempts.
+    pub fn from_fields(inputs: [u64; 1458], output: [u64; 729], fields: &[u8]) -> Option<Self> {
+        Some(Self {
+            inputs: Pair::new(inputs)?,
+            request: RegisteredRequest {
+                output: ClaimedOutput::new(output)?,
+                proof: super::body::Fields::from_bytes(fields)?,
+            },
+        })
+    }
+}
+
 /// Tree roots before binding to public group positions.
 pub struct SessionRoots {
     /// Twenty-three witness tables.
@@ -188,12 +212,12 @@ impl<T> Registered<T> {
             switch: contexts.group(&key, || Section::Switch, &[], roots),
         }
     }
-}
 
-impl<T: Tables<Q>, Q> Backend<Pair, Packet, Submission<Q>> for Registered<T> {
-    fn packet(&self, domain: Domain, inputs: &Pair) -> Packet {
-        let setup = domain.shake();
-        let roots = self.tables.roots(&setup, inputs);
+    pub(super) fn tables_mut(&mut self) -> &mut T {
+        &mut self.tables
+    }
+
+    pub(super) fn packet_from_roots(&self, setup: &Shake256, roots: SessionRoots) -> Packet {
         let tree = |k| match k {
             Tree::Witness => roots.witness,
             Tree::Flags => roots.flags,
@@ -201,18 +225,23 @@ impl<T: Tables<Q>, Q> Backend<Pair, Packet, Submission<Q>> for Registered<T> {
             Tree::Borrows => roots.borrows,
             _ => unreachable!("registration section"),
         };
-        let plan: [Digest512; 23] = self.contexts.group(&setup, || Section::Plan, &[], tree);
+        let plan: [Digest512; 23] = self.contexts.group(setup, || Section::Plan, &[], tree);
         Packet {
             blind: self.blind,
             switch: self.switch,
             rotation: self
                 .contexts
-                .group(&setup, || Section::Rotation, &plan[..16], tree),
-            switching: self
-                .contexts
-                .group(&setup, || Section::Switching, &[], tree),
+                .group(setup, || Section::Rotation, &plan[..16], tree),
+            switching: self.contexts.group(setup, || Section::Switching, &[], tree),
             plan,
         }
+    }
+}
+
+impl<T: Tables<Q>, Q> Backend<Pair, Packet, Submission<Q>> for Registered<T> {
+    fn packet(&self, domain: Domain, inputs: &Pair) -> Packet {
+        let setup = domain.shake();
+        self.packet_from_roots(&setup, self.tables.roots(&setup, inputs))
     }
 
     fn matches_pair(&self, inputs: &Pair, request: &Submission<Q>) -> bool {

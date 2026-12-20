@@ -5015,3 +5015,42 @@ pub fn whir_matches(
     }
     same_prefix(&fields.prefix, prior)
 }
+
+/// Trusted verifier state prepared on the same recorded installation as
+/// the prover. This trait is supplied by the service, never by a request.
+pub trait InstalledVerifier<Q> {
+    /// Slot and salt copied at installation time.
+    fn binding(&self) -> (u64, Salt);
+    /// Check a candidate with fresh scratch.
+    fn accepts(&self, request: &Q) -> bool;
+}
+
+/// Select exactly one verifier. In particular, a repeated salt on another
+/// slot does not authorize the other installation.
+pub fn verify_installed<Q, V: InstalledVerifier<Q>>(
+    domain: Domain,
+    entries: &[Option<V>],
+    request: &Q,
+) -> bool {
+    let Domain::Online(index, salt) = domain else {
+        return false;
+    };
+    if index >= entries.len() as u64 {
+        return false;
+    }
+    let Some(verifier) = &entries[index as usize] else {
+        return false;
+    };
+    let (bound, recorded) = verifier.binding();
+    if index != bound {
+        return false;
+    }
+    let mut i = 0;
+    while i < 32 {
+        if salt[i] != recorded[i] {
+            return false;
+        }
+        i += 1;
+    }
+    verifier.accepts(request)
+}
