@@ -17860,6 +17860,22 @@ The independent wire test compares all positions against fixed
 integer serialization. The call-count test uses a different reply
 on every read so that replacing a copy with a second hash is visible.
 
+#### Exact registration hash counts
+
+`BindingWalk` follows the extracted writes, cursor increments and
+exit. A hit copies an indexed cached digest. A miss includes the
+exact emitted bytes, their length, the single oracle reply and the
+result of the extracted group operation. `BindingWalk.counters`
+derives the count from the unused suffix of the destination.
+
+`KeyWork.built` and `JobWork.built` prove success of the fixed
+schedules. Key setup reads 16 lift and 13 plain digests. A new
+registration reads 23 lift plan entries, copies positions 0 through
+15 of that plan into the rotation array, and reads two flag and 25
+switching entries. `planPrefixAccess` covers the actual Rust slice
+and `planPrefixAgrees` proves that it is the correct rotation prefix.
+These counts apply to the binding stage alone.
+
 #### Witness-derived comparison branches
 
 Use `gate::Comparisons::prove` for the registered pair. Supply the slot,
