@@ -18565,6 +18565,19 @@ streams, salt suffix, proof replies, credit and accounting produce a
 sampling or a bank of indexed streams. The separate private ledgers
 still cover the actual reads and the cap-dependent reservations.
 
+#### Joint security and metering for programs
+
+`registeredMachineSerial` and `registeredMachineIndexed` lift the
+conditional service bounds to programs with explicit advice and an
+instruction for reading the configured key. The program and input
+can depend on the external seed. The serial theorem covers every
+finite stopping point and every shared retry allowance. Indexed
+sampling also covers every initial scratch buffer. The same hash
+and sampler comparisons suffice. There is no independent probability
+charge for the clocked implementation or its cost identity. These
+remain conditional statements about the registered service and the
+specified logical instruction costs.
+
 #### Witness-derived comparison branches
 
 Use `gate::Comparisons::prove` for the registered pair. Supply the slot,
