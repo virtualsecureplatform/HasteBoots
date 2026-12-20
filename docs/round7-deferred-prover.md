@@ -18128,6 +18128,21 @@ The release test `sparse_coefficient_reference` compares every
 saved step, the two final accumulators and the two outputs with
 a direct coefficient-domain evaluation on sparse monomial keys.
 
+#### Representing the key and states
+
+`PbsKey` relates the two flat slices to the prepared field values.
+`pbsKeyReady` constructs concrete witnesses. `blindData` and
+`switchData` work for every representation satisfying this relation,
+using the actual selected key block, computed difference and
+negated mask as the two product inputs.
+
+`PbsState` follows the digit buffer and both trace modes. In
+retained mode every pushed step corresponds to a Lean step
+in the same position. With retention disabled the list stays empty
+and the prior accumulator supplies the next workspace. The
+invariant provides the full geometry even when that workspace
+still contains nonzero values.
+
 #### Witness-derived comparison branches
 
 Use `gate::Comparisons::prove` for the registered pair. Supply the slot,
