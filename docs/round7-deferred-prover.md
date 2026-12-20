@@ -19076,6 +19076,15 @@ nonce encoding adds at most nine bytes. The following transcript
 has length at most 69,753 after the positions and at most 72,000
 after gamma, including the first round's largest output.
 
+#### Folding prefixes on every path
+
+Starting from the checked 41,668-byte batch transcript, the two
+first folds reach at most 72,000 bytes. Each middle round returns
+to this same bound on success. Position requests and scalar
+pending inputs stay within 80,000 bytes across the entire folding
+path. The nonce observer separately enforces its 68,672-byte limit
+on each search prefix, including the final one.
+
 #### Witness-derived comparison branches
 
 Use `gate::Comparisons::prove` for the registered pair. Supply the slot,
