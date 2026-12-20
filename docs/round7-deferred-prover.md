@@ -18700,6 +18700,18 @@ The resulting list contains exactly 11,661 forwards and 1,458
 inverses. `MeasuredEvaluations.visits` concatenates these lists
 in request order, including repeated input pairs, on one prepared key.
 
+#### Initial setup, retries and unused transform capacity
+
+`HostExecution.native` and `LocalCharges.native` combine the
+coefficient key, one preparation schedule and both prepared
+matrices with the Rust transform reports. For every admitted batch,
+`NativeAllowance` reconciles the three public counters with the
+recorded list. Each unused evaluation reserves 13,119 transforms
+at 1,024 canonicalizations and 5,120 butterflies apiece and
+1,458 inverse passes at 1,024 scalings apiece. `FitsNative`
+bounds each result on the service meter. These are lane operations.
+They do not estimate machine cycles, cache effects or parallel latency.
+
 #### Witness-derived comparison branches
 
 Use `gate::Comparisons::prove` for the registered pair. Supply the slot,
