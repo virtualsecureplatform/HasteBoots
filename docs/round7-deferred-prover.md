@@ -18372,6 +18372,25 @@ prepaid amount bounds classical work. These are the game units.
 To use one sufficient size test, `meteredFits` compares the total
 raw volume including skipped bytes against the slice limit.
 
+#### Stopping and resuming the classical machine
+
+`measuredViolationExact` identifies a completed bad prefix, a
+non-runnable registry or an unavailable report with the classical
+violation on a funded trace whose buffers fit. `measuredSecurity`
+bounds the ideal probability at **any** finite prefix by
+`balance / 2^128`. `measuredAdvice` covers correlated selection among
+`K` strategies with a factor of `K`. `familyCharges` proves exact
+increments at an arbitrary split. Both phases use the same machine,
+oracle, registry, account and meter.
+
+For a fixed provider, `meteredFinite` uses the classical pooled
+`HashBound` and a one-sided `MeterSamplerBound` for the finite
+stopping event. `measuredCoupling` gives a sufficient condition for
+the latter. `meteredAnytime` needs uniform bounds at all finite
+horizons and adds both losses once. Unfunded continuations need
+no cost promise. The alarm used for hash replacement can inspect
+the ideal tape. Its concrete loss remains an assumption.
+
 #### Witness-derived comparison branches
 
 Use `gate::Comparisons::prove` for the registered pair. Supply the slot,
