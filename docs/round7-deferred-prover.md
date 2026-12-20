@@ -18723,6 +18723,17 @@ actual installer return (including failure), updated private state,
 ticket consumption and cache action. An empty reply alone cannot
 distinguish these paths.
 
+#### One ordered list for capped execution
+
+`ServiceConfig.orderedIff` characterizes the extracted host run by
+a unique chronological list of registrations and local calls.
+Each step uses the same reply, memory and continuation. The
+registration projection contains exactly the activation count.
+The other projection satisfies `LocalCharges` for the same final
+bank and ledger, retaining failures even when the caller cannot
+distinguish them from a skipped request. Logical reconstruction
+of the list adds no runtime recording requirement.
+
 #### Witness-derived comparison branches
 
 Use `gate::Comparisons::prove` for the registered pair. Supply the slot,
