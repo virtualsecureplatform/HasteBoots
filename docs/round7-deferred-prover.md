@@ -17294,6 +17294,20 @@ prefix, response or verifier.
 unsuccessful phase on that path. Rust allocation failures, compiler
 correctness and the primitive backend contracts remain separate.
 
+#### From a registered packet to the local verifier
+
+`installedAttempt` shows that every ready installation under a fixed
+public key runs the registered driver to an exact pair. The request
+contains the packed public pair, the native evaluation output and the
+response fields. The local job carries the slot, salt and verifier
+certified for those fields. The theorem covers arbitrary scratch
+contents and transform implementations satisfying their contracts.
+
+`packetEvents` describes observations on the registered domain. Its
+consistency condition is a proof device for interpreting the recorded
+calls. The network verifier does not evaluate it. The proof uses the
+same base roots, comparison results and prefix at all 18 methods.
+
 #### Witness-derived comparison branches
 
 Use `gate::Comparisons::prove` for the registered pair. Supply the slot,
