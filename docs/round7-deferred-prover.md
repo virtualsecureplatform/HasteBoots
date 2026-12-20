@@ -18734,6 +18734,18 @@ bank and ledger, retaining failures even when the caller cannot
 distinguish them from a skipped request. Logical reconstruction
 of the list adds no runtime recording requirement.
 
+#### Concrete operations in call order
+
+`ServiceConfig.orderedReport` uses the canonical coefficient
+matrices and recovers the remote debit, mining and local reports
+and a transform log in execution order. For every row-worker order
+the same prepared matrices serve the whole run. `NativeEntry`
+relates one recorded PBS to its transforms, public encoding, lookup
+inputs and the six available registration workers. Availability
+of the outputs does not charge unused consumers as executed. The
+bound reserves a full PBS for every start, including calls that
+fail before publication.
+
 #### Witness-derived comparison branches
 
 Use `gate::Comparisons::prove` for the registered pair. Supply the slot,
