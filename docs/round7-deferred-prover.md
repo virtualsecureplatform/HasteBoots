@@ -19555,6 +19555,46 @@ The extracted kernel owns `Pair`, its canonical word check and `RegisteredSubmis
 
 With successful empty reservations (`WireStorage`), `decodedSubmission` characterizes success and ordinary rejection on arbitrary inputs. Success requires canonical inputs and output, a complete frame sequence and exactly one body. `readsInverse` proves byte-for-byte re-encoding with the same size. `OwnedInvoice.transfers` covers every successful preparation in a returned history, including repeated attempts. The same counted byte string reconstructs the typed submission and delivers the same body to the capped decoder using the installed output and prefix. Allocation failure is outside the successful storage premise. A regression also forces the final prefix reservation to fail.
 
+#### The client across representations
+
+`BackendImage` requires equal packet production, pair comparisons and checking on the represented inputs. It transports the extracted client constructor, registration reads, typed operations and byte submissions through a change in the type of the stored pair. The proof follows the single mutable slice write and the decision to draw a salt, and relates the whole returned owner, including its work counters, remaining balance, stopped bit and random source. Failure and divergence are also preserved. The proof does not require injectivity of the representation or validity of an incoming message.
+
+#### Client with the public Rust types
+
+`wordRegistry` supplies the extracted pair accessor and the existing packet operation on the interpreted pair. The client stores the canonical word arrays. A typed register command uses the public constructor invariant. Other commands are covered for arbitrary claims, proof fields and encoded byte strings. `PublicCall.recover` and `wordCallValid` give both directions of the command translation. `ServiceConfig.publicClient` preserves an arbitrary continuation on the public Rust response, including the salt bytes and packet returned together, with a separate continuation for oracle answers.
+
+#### The prepared owner across representations
+
+`InstallerImage` changes a local installer's input and outgoing message while keeping the same verifier. `KeyImage` lifts this through the extracted serial and indexed API. The result tracks empty and occupied entries, the optional retry policy, ticket consumption on failure, short stream banks and writeback to the selected stream. Its output map acts only on the public request. The final verifier table, policy and source states agree exactly.
+
+#### Direct output of the registered prover
+
+`ServiceConfig.recordKey` uses the extracted sample-and-attempt control flow with `Pair` words and ends by emitting the actual public `RegisteredRequest<Fields>` and sealed record. `recordProduce` proves that this agrees with the richer proof-side message after dropping its input field and taking the record of the installed job. It covers the advanced source on every return and preserves failure and divergence. `wordKey` uses the inverse record view to instantiate `KeyImage` at this prover.
+
+#### Retaining sealed records
+
+`CacheImage` relabels private verifier values throughout the extracted mutable cache, including the one-slot update, unchanged entries after rejection, policy state and stream update. `KeyCache` carries this to the serial and indexed key methods. `publicViewCache` specializes the result to the actual retained record with its two claims and cached columns. The map from interpreted jobs to these records has an inverse on every record.
+
+#### Direct cache reads
+
+`directRecordContext` reads the retained record in place. `CheckerImage.installed` transports verification across the element map for every domain, including wrong indices, empty entries and mismatched salts. `directOffers` and `directRequests` instantiate this for the typed and byte backends. At the allocated width `ServiceConfig.directRemote` uses the actual slice returned by the prepared owner, preserving the response, salt exposure, new client and continuation. The proof-side function from indices to optional jobs is eliminated from the call.
+
+#### Stable verifier slots
+
+`CacheGrowth` states that the width is unchanged and every already occupied index still contains its original verifier. `serialGrowth` and `indexedGrowth` establish this directly for the extracted owner methods and any proving key on a returning call, including rejection, with and without retry caps. The constructors fix the width to the supplied count.
+
+#### Direct public service
+
+`DirectService` has a client with word-array pairs, the actual retained records and a separate prover source. The remote callback receives a Rust response or oracle bytes. The local callback receives only the optional public request. `directBeginExact` relates the full extracted calls and their returned owners to the registered service at every finite fuel, with either retry policy. `directReturned` gives both directions for any returned state. The projection uses no extra hash or sampler calls. Client salt and private proof sources may have different types.
+
+#### Observable submissions and decisions
+
+`DirectReach` follows actual public actions from the two constructors through all earlier replies. `DirectHistory` states the exact continuation, work update and debit of 110,580,000,000,001 on every positive or negative decision. For a positive decision, `DirectAcceptance` identifies the canonical input and trusted output words in the actual typed or byte submission, the exact fields including the prefix, the public registration and the sealed verifier read at that index. The same registration and record remain in the final owner. This uses the trusted preparation interface with private installation. It gives no authority to import a verifier from the submitting party.
+
+#### Public receipts and complete returning histories
+
+`ServiceConfig.serialPublic` and `indexedPublic` give `DirectHistory` and a unique event history with a `DirectInvoice` for every returned direct service at its allocated width under the sponge and private word contracts. The indexed theorem starts with one source per slot. The invoice identifies remaining balance, public work counters and the live record slice. It contains the unique `DirectQuote`, verifier traffic, operation prices and the schedule of jobs that reached evaluation. The same public resource weights apply to both the complete conservative schedule and the selected work.
+
 #### Witness-derived comparison branches
 
 Use `gate::Comparisons::prove` for the registered pair. Supply the slot,
