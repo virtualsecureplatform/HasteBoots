@@ -16907,6 +16907,21 @@ from the selected key, pair, salt and packet remains
 source-pinned. Its prover callback is a separate proof
 obligation from the controller's slot update.
 
+#### Successful prover calls
+
+`ServiceConfig.availableOn` turns joint success of
+setup and online generation into an installable job.
+`ServiceConfig.preparedBy` carries such a job through
+the translated controller for any prover satisfying the
+local callback specification. `ServiceConfig.productive`
+supplies a single specification witness across all
+registrations on the given tapes. It is noncomputable.
+`ServiceConfig.sameRequest` shows that all such choices
+return the same plan, fields and public request. The
+witness establishes realizability in the model. The
+actual private producer still requires correspondence
+to this interface.
+
 #### Witness-derived comparison branches
 
 Use `gate::Comparisons::prove` for the registered pair. Supply the slot,
