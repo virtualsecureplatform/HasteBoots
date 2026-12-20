@@ -17154,6 +17154,19 @@ covers each registered domain. Only the active
 prefix participates even after shorter folds reuse a
 larger allocation.
 
+#### Replay from a packed cursor
+
+`RoundResult.middleRun` composes the packed fold,
+commitment, evaluation, seed, ordered nonce search,
+query positions, gamma and shift. Each shift looks
+up its symbols in the code from the preceding
+commitment. The output includes the original draw
+order and the exact updated coefficient buffer,
+weights, claim, size, post and trial count.
+`FinalReply.finalRun` uses one more check, tests the
+64-coefficient length, absorbs the polynomial and
+executes the last nonce search and 34 ordered draws.
+
 #### Witness-derived comparison branches
 
 Use `gate::Comparisons::prove` for the registered pair. Supply the slot,
