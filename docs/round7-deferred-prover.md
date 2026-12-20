@@ -18421,6 +18421,17 @@ consumes a full search. This bound is independent of the driver's
 choice of transcripts and the number of failed local preparations
 within the retry policy.
 
+#### Preserving the four proof rounds
+
+`PostRun.room` derives the transcript prefix bounds from the
+registered lengths, including variable-width nonce encodings.
+`WrittenPost.protected` uses the same retained final state for the
+original four stages, the four newly extracted searches, and the
+emitted proof. `FourSearches.certificate` starts at four, consumes
+all four rounds, and recovers the same final draw and oracle costs.
+The limit applies only to local search. The verifier still checks
+a supplied nonce once, without imposing the prover's search range.
+
 #### Witness-derived comparison branches
 
 Use `gate::Comparisons::prove` for the registered pair. Supply the slot,
