@@ -16615,6 +16615,25 @@ lengths, array updates and guarded vector allocation. The
 comparison uses the 64-bit count before narrowing. The Aeneas
 model assumes memory for bounded allocations.
 
+#### Exactly one registered transfer
+
+`wireGetBody` proves the extracted reader consumes exactly
+`bodyBytes (bodyRep.read b)`, preserving all raw scalar words
+and the sixteen flag bits. This covers every fixed array,
+query block, authentication path, descriptor and nonce.
+`wireComplete` requires an empty suffix. `fieldsSpelling`
+gives uniqueness for every encoding that fits a Rust slice.
+
+`wireResponse` covers every borrowed byte slice, including
+malformed input. Under bounded allocation it returns a body
+exactly when the output agrees, the transfer fits the limit
+and the bytes equal the little-endian installed prefix length,
+the prefix itself and that complete body. `wireTyped` and
+`wireMalformed` specialize this result to the public
+`fieldsBytes` encoding. A prefix copied from an installation
+needs no second frame scan by the verifier. These are structural
+and binding checks. The gate and WHIR equations run afterwards.
+
 #### Witness-derived comparison branches
 
 Use `gate::Comparisons::prove` for the registered pair. Supply the slot,
