@@ -19297,6 +19297,14 @@ any unused salt suffix preserves the history and its unique sequence of
 charged jobs. This works for both stream layouts under their stated
 sponge and word-source contracts.
 
+#### Keep the machine invoice fixed through service replay
+
+A machine with a certified history retains one schedule, ordered public
+events, counter record and remote invoice. Both its unclocked and
+sufficiently funded finite schedules now carry the stored service proof
+for every local retry cap, salt suffix and implementation of the specified
+sponge. The clock threshold is the instruction count of this history.
+
 #### Witness-derived comparison branches
 
 Use `gate::Comparisons::prove` for the registered pair. Supply the slot,
