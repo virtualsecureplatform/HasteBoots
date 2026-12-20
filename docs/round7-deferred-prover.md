@@ -18608,6 +18608,17 @@ the generated part of a read hidden by the suffix adapter. This
 statement measures the abstract program, whose instruction transition
 is a parameter, in units of steps, tariffs and bytes.
 
+#### Auxiliary information correlated with the sampled world
+
+Initial advice supplied with the external seed is accounted for
+by length. A separate selection bound applies when arbitrary
+auxiliary information chooses one of `K` programs after sampling
+the world. `serialWithAdvice` and `indexedWithAdvice` require the
+hash and sampling comparisons for each fixed program. The selector
+itself need not be measurable or efficient. `SelectionRates`
+multiplies the complete bound by `K`, including the two provider
+losses, and gives an integer test for the resulting security level.
+
 #### Witness-derived comparison branches
 
 Use `gate::Comparisons::prove` for the registered pair. Supply the slot,
