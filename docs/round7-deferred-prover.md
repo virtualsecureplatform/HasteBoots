@@ -19137,6 +19137,12 @@ The billed execution recovers one request log per local job. Failure in private 
 
 The logs are unique for fixed jobs, starting streams and incremental sponge. Summing them uses the same private word tape and search events as the other reports. Lean bounds the totals first by the number of jobs and then by the public allowance in `capped_oracle_work()`.
 
+#### Whole-session reconciliation
+
+The serial and indexed programs supply one ordered execution and one list of attempt logs on any returning run, assuming a total private word source and the sponge contract. The combined bill covers those attempts together with the setup and raw traffic, any checker log under the per-submission limits, and any published payload under the per-installation limit.
+
+For a certified host execution Lean obtains those checker and payload limits from the execution itself. The combined report covers the original successful-delivery account and the account built from the individual attempt logs. Each is a complete estimate of the same session, so do not add them together.
+
 #### Witness-derived comparison branches
 
 Use `gate::Comparisons::prove` for the registered pair. Supply the slot,
