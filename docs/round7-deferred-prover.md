@@ -18330,6 +18330,19 @@ This bounds both classical work and classical time in the respective
 units of the game. It does not assign a CPU cost to a local transition
 or identify executions merely from their prices.
 
+#### Replaying classical requests on the metered controller
+
+`replayMeasured` runs a funded classical prefix from any funded
+initial account with matching balance. The controller uses the slot
+salt only on a first registration and charges every typed decision
+and raw call. Reading a nonempty range at offset `i` uses the
+prefix interface and discards `i` bytes. A zero-length read needs
+no prefix. Every message and requested prefix must fit a slice.
+The proof covers every output buffer of the necessary length.
+The backend here supplies the registered Lean semantics on typed
+messages. The installation and byte-level histories have their own
+implementation obligations.
+
 #### Witness-derived comparison branches
 
 Use `gate::Comparisons::prove` for the registered pair. Supply the slot,
