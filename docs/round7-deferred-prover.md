@@ -17196,6 +17196,16 @@ its root, the evaluation and the nonce. These are value and call-order
 properties. The transform and primitive implementations retain their
 separate contracts.
 
+#### The emitted WHIR body
+
+`WrittenProof.realized` uses the three recorded stage executions and
+the final query execution from one proof. It identifies the live result
+of each shift with the input of the next. `WrittenPost.realized` then
+provides a single retained cursor satisfying both the packed driver and
+the writer, down to the terminal check, 64 coefficients, nonce and last
+opening. The intermediate cursor is internal. The result takes the
+existing public proof type and field order as given.
+
 #### Witness-derived comparison branches
 
 Use `gate::Comparisons::prove` for the registered pair. Supply the slot,
