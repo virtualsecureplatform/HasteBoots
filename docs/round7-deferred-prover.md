@@ -19010,6 +19010,15 @@ and reading the matrix. The shared mask challenge follows both
 framing calls. Length checks and trial accumulation remain in the
 projection, including returns that discard an earlier draw.
 
+#### Batched folding and positions
+
+The metered combine stage projects onto the extracted controller,
+including the two first folds. The quadratic recursion charges one
+scalar per reached challenge, up to its round count. Point and gamma
+each have one scalar allowance. Each coset request records its actual
+pending length and reply size at the challenge call. A failure to
+decode the positions still pays for the bytes already requested.
+
 #### Witness-derived comparison branches
 
 Use `gate::Comparisons::prove` for the registered pair. Supply the slot,
