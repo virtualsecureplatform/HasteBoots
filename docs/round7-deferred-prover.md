@@ -17844,6 +17844,22 @@ the successful Lean check. It leaves the slots unchanged and costs
 110,580,000,000,001 credits. For bytes the result also supplies the
 corresponding complete decoded transfer.
 
+#### Extracted group binding
+
+The registered packet builder uses the fixed group schedules in
+`pcs/src/v13/groups.rs`. Each fresh position makes one `read64`
+on a stack buffer. The lift message is 183 bytes and the plain
+message is 179 bytes before the domain. `groupPut` and `groupFrame`
+prove complete in-bounds assembly in length, tag, context, root,
+slot and count order. `groupHeaderBytes` recovers both profile
+contexts from the extracted constants. Given the selected root
+and a valid recipe, `groupMember` proves the result equals the
+registered digest under the domain oracle specification.
+
+The independent wire test compares all positions against fixed
+integer serialization. The call-count test uses a different reply
+on every read so that replacing a copy with a second hash is visible.
+
 #### Witness-derived comparison branches
 
 Use `gate::Comparisons::prove` for the registered pair. Supply the slot,

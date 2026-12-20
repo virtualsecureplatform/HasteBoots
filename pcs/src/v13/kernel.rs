@@ -186,7 +186,7 @@ fn plain_group(tree: Tree, slot: u32, count: u32) -> Binding {
 }
 
 /// Select the tree and the complete descriptor of a public digest.
-pub fn binding(section: Section, index: u32) -> Option<Binding> {
+pub fn binding(section: &Section, index: u32) -> Option<Binding> {
     match section {
         Section::Blind if index < 16 => Some(lift_group(Tree::Blind, index, 16)),
         Section::Switch if index < 13 => Some(plain_group(Tree::Switch, index, 13)),
@@ -5117,3 +5117,6 @@ pub mod control;
 
 #[path = "retained.rs"]
 pub(crate) mod retained;
+
+#[path = "groups.rs"]
+pub(crate) mod groups;

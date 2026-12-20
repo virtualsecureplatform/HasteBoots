@@ -1,6 +1,6 @@
 //! Public inputs and grouped commitments of the registered Goldilocks profile.
 
-use super::kernel::{self, Backend, Binding, Domain, Section, Tree};
+use super::kernel::{self, Backend, Domain, groups};
 use crate::utils::hash::Digest512;
 use sha3::Shake256;
 use sha3::digest::{ExtendableOutput, Update, XofReader};
@@ -138,39 +138,11 @@ pub struct Contexts {
 }
 
 impl Contexts {
-    fn group<const N: usize>(
-        &self,
-        domain: &Shake256,
-        section: fn() -> Section,
-        cached: &[Digest512],
-        root: impl Fn(Tree) -> Digest512,
-    ) -> [Digest512; N] {
-        std::array::from_fn(|i| {
-            if let Some(digest) = cached.get(i) {
-                return *digest;
-            }
-            let mut h = domain.clone();
-            let (ctx, tree, slot, count) =
-                match kernel::binding(section(), i as u32).expect("fixed v13 section length") {
-                    Binding::Lift(k, len, tag, slot, count) => {
-                        h.update(&len);
-                        h.update(&tag);
-                        (self.lift, root(k), slot, count)
-                    }
-                    Binding::Plain(k, len, tag, slot, count) => {
-                        h.update(&len);
-                        h.update(&tag);
-                        (self.plain, root(k), slot, count)
-                    }
-                };
-            h.update(&ctx.0);
-            h.update(&tree.0);
-            h.update(&slot);
-            h.update(&count);
-            let mut digest = Digest512::default();
-            h.finalize_xof().read(&mut digest.0);
-            digest
-        })
+    fn headers(&self) -> groups::Contexts {
+        groups::Contexts {
+            lift: self.lift.0,
+            plain: self.plain.0,
+        }
     }
 }
 
@@ -200,16 +172,13 @@ impl<T> Registered<T> {
     /// Supply trusted unslotted tree roots computed in the key domain.
     pub fn new(tables: T, contexts: Contexts, blind: Digest512, switch: Digest512) -> Self {
         let key = Domain::Key.shake();
-        let roots = |k| match k {
-            Tree::Blind => blind,
-            Tree::Switch => switch,
-            _ => unreachable!("key section"),
-        };
+        let groups = groups::key(&key, &contexts.headers(), blind.0, switch.0)
+            .expect("fixed v13 key schedule");
         Self {
             tables,
             contexts,
-            blind: contexts.group(&key, || Section::Blind, &[], roots),
-            switch: contexts.group(&key, || Section::Switch, &[], roots),
+            blind: groups.blind.map(Digest512),
+            switch: groups.switch.map(Digest512),
         }
     }
 
@@ -218,22 +187,21 @@ impl<T> Registered<T> {
     }
 
     pub(super) fn packet_from_roots(&self, setup: &Shake256, roots: SessionRoots) -> Packet {
-        let tree = |k| match k {
-            Tree::Witness => roots.witness,
-            Tree::Flags => roots.flags,
-            Tree::Coefficients => roots.coefficients,
-            Tree::Borrows => roots.borrows,
-            _ => unreachable!("registration section"),
-        };
-        let plan: [Digest512; 23] = self.contexts.group(setup, || Section::Plan, &[], tree);
+        let groups = groups::job(
+            setup,
+            &self.contexts.headers(),
+            roots.witness.0,
+            roots.flags.0,
+            roots.coefficients.0,
+            roots.borrows.0,
+        )
+        .expect("fixed v13 registration schedule");
         Packet {
             blind: self.blind,
             switch: self.switch,
-            rotation: self
-                .contexts
-                .group(setup, || Section::Rotation, &plan[..16], tree),
-            switching: self.contexts.group(setup, || Section::Switching, &[], tree),
-            plan,
+            rotation: groups.rotation.map(Digest512),
+            switching: groups.switching.map(Digest512),
+            plan: groups.plan.map(Digest512),
         }
     }
 }
@@ -351,6 +319,42 @@ mod tests {
         fn answer(&self, _: ()) {
             self.0.set(self.0.get() + 1);
         }
+    }
+
+    #[test]
+    fn group_hash_calls() {
+        // Use unique replies to distinguish cache hits from recomputation.
+        struct Calls(Cell<u8>);
+
+        impl kernel::ForkOracle for Calls {
+            fn read64(&self, input: &[u8]) -> [u8; 64] {
+                let ordinal = self.0.get() + 1;
+                self.0.set(ordinal);
+                let lift = matches!(ordinal, 1..=16 | 30..=54);
+                assert_eq!(input.len(), if lift { 183 } else { 179 });
+                [ordinal; 64]
+            }
+
+            fn start(&self, _: &[u8]) {
+                panic!("group commitments use fixed digests")
+            }
+        }
+
+        let oracle = Calls(Cell::new(0));
+        let ctx = groups::Contexts {
+            lift: [1; 64],
+            plain: [2; 64],
+        };
+        let key = groups::key(&oracle, &ctx, [3; 64], [4; 64]).unwrap();
+        assert_eq!(oracle.0.get(), 29);
+        assert_eq!(key.blind, std::array::from_fn(|i| [1 + i as u8; 64]));
+        assert_eq!(key.switch, std::array::from_fn(|i| [17 + i as u8; 64]));
+        let job = groups::job(&oracle, &ctx, [5; 64], [6; 64], [7; 64], [8; 64]).unwrap();
+        assert_eq!(oracle.0.get() - 29, 50);
+        assert_eq!(job.plan, std::array::from_fn(|i| [30 + i as u8; 64]));
+        assert_eq!(job.rotation[..16], job.plan[..16]);
+        assert_eq!(job.rotation[16..], [[53; 64], [54; 64]]);
+        assert_eq!(job.switching, std::array::from_fn(|i| [55 + i as u8; 64]));
     }
 
     #[test]
