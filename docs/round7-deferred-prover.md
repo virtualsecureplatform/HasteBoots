@@ -18746,6 +18746,18 @@ of the outputs does not charge unused consumers as executed. The
 bound reserves a full PBS for every start, including calls that
 fail before publication.
 
+#### From private draws to the actual prover return
+
+`ServiceConfig.serialOrdered` and `ServiceConfig.indexedOrdered`
+recover the same ordered report with the exact stream of private
+candidate chunks. `AttemptWords` links the sampled arrays to the
+registered slot, salt, packet and shared oracle. Each outcome is a
+sampling failure, a stopped online attempt, or a guarded issue
+of the recorded result. The per-stream projection reaches the
+returned private state. These functional statements need total
+word calls. Replacement by uniform independent words is a separate
+probabilistic assumption.
+
 #### Witness-derived comparison branches
 
 Use `gate::Comparisons::prove` for the registered pair. Supply the slot,
