@@ -172,7 +172,7 @@ macro_rules! reader {
     };
 }
 
-// One field order for the reader, writer and size calculation.
+// One field order for the reader and writer.
 macro_rules! records {
     ($record:ident) => {
         $record!(Gate, y: Scalar, polys: [[Scalar; 4]; 11], sent: [Scalar; 4]);
@@ -189,7 +189,6 @@ macro_rules! records {
             flags: u16, root: Hash, mask: Scalar, proof: Proof);
     };
 }
-pub(crate) use records;
 records!(reader);
 
 pub(crate) fn complete<S: Storage>(bytes: &[u8]) -> Option<Body> {
@@ -321,4 +320,53 @@ pub(crate) fn fields_bytes(fields: &Fields, capacity: usize) -> Option<Vec<u8>> 
     out.extend_from_slice(&fields.prefix);
     fields.body.write(&mut out);
     Some(out)
+}
+
+// Count the variable data without traversing authentication nodes. The
+// minimum includes the fixed arrays, records and outer vector lengths.
+pub(crate) fn body_minimum() -> usize {
+    5674
+}
+
+fn cells_in<T>(items: &[Vec<T>]) -> usize {
+    let mut n = 0;
+    let mut i = 0;
+    while i < items.len() {
+        n += items[i].len();
+        i += 1;
+    }
+    n
+}
+
+fn base_size(base: &Base) -> usize {
+    32 * cells_in(&base.rows)
+        + 128 * base.masks.len()
+        + 8 * base.paths.len()
+        + 64 * cells_in(&base.paths)
+        + 64 * base.mask_path.len()
+}
+
+fn opening_size<const N: usize>(opening: &Opening<N>) -> usize {
+    32 * N * opening.blocks.len() + 64 * opening.path.len()
+}
+
+pub(crate) fn body_size(message: &Body) -> usize {
+    let proof = &message.proof;
+    body_minimum()
+        + base_size(&proof.first_path)
+        + opening_size(&proof.second_path)
+        + opening_size(&proof.third_path)
+        + opening_size(&proof.last.opening)
+}
+
+pub(crate) fn fields_size(fields: &Fields) -> usize {
+    8 + fields.prefix.len() + body_size(&fields.body)
+}
+
+pub(crate) fn encode_body(message: &Body) -> Vec<u8> {
+    body_bytes(message, body_size(message))
+}
+
+pub(crate) fn encode_fields(fields: &Fields) -> Option<Vec<u8>> {
+    fields_bytes(fields, fields_size(fields))
 }

@@ -16652,6 +16652,19 @@ registered payload passes the frame check and the size limit.
 Submitting those bytes with the same prefix and output returns
 the original Rust body from the bounded reader.
 
+#### Exact allocation size
+
+`wireBodySize` and `wireFieldsSize` prove the checked arithmetic
+in the Rust lengths for every body and record that fits in a
+machine-word length. The count reads the four row lengths and
+one length per base authentication path. The remaining fields
+use fixed widths or vector lengths. No node digest is read by
+the count. `wireEncodeBody` and `wireEncodeFields` use the
+actual size calculation as the capacity hint. `PayloadCost.send`
+gives the complete writer, count and bounded reader round trip
+for issued fields. This proves the requested capacity and the
+emitted length. Allocator success remains a runtime assumption.
+
 #### Witness-derived comparison branches
 
 Use `gate::Comparisons::prove` for the registered pair. Supply the slot,
