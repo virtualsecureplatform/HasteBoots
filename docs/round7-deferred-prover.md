@@ -16810,6 +16810,28 @@ controller. The client has a separate u128 starting balance
 and can activate new slots. This particular bound covers
 local preparation of the slots occupied at the chosen prefix.
 
+#### First registrations after adaptive observations
+
+`WhirNativeFractionActivationGame.Schedule` separates first
+registration from later observations. A client may probe an
+arbitrary salt and use the full history of past replies to
+choose its next index and pair. A reveal can be any countable
+observation with measurable fibers from an already registered
+slot. Opening an unregistered slot directly gives up coverage
+at that index. The simulation therefore has to check that
+every reveal is preceded by registration.
+
+The proof freezes all slots except one. Before activation a
+matching premature probe has probability at most w / 2^256.
+Without that match, the selected setup and online tapes remain
+fresh at first use. The proof charges the joint issuance bound
+only on paths that actually activate the index. Summing over
+slots costs at most w / 2^128 plus n w / 2^256 for w tickets.
+`ActivationTransfer.security` transfers this calculation to the
+shared raw oracle, giving W / 2^128 when w = floor(W / 2) and
+n ≤ 2^64. `ActivationIssue.preparation` instantiates the failure
+event with the two tapes of the registered prover.
+
 #### Witness-derived comparison branches
 
 Use `gate::Comparisons::prove` for the registered pair. Supply the slot,
