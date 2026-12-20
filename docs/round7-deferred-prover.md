@@ -17044,6 +17044,23 @@ a submission and a local proof job consume no salt.
 The statement applies to both response encodings,
 including failed parses, and to every finite prefix.
 
+#### Execution from a sequential supply
+
+`ServiceConfig.orderedRun` takes a certificate for a
+slot-indexed sample and gives a run of `beginHost`
+from the permuted stream. The execution consumes
+only its prefix and leaves the exact suffix, with
+any extra supplied bytes, untouched. The indexed
+assignment is a proof witness. Changing it has no
+effect on execution with a fixed input stream.
+
+A callback must satisfy `streamProducer` for every
+assignment. The logical witness `byInput` uses only
+the supplied salt at that step. This proves the
+contract is inhabited. It does not identify the
+private Rust prover with that witness. Truncating
+a certified run preserves the same supplied stream.
+
 #### Witness-derived comparison branches
 
 Use `gate::Comparisons::prove` for the registered pair. Supply the slot,
