@@ -19364,6 +19364,14 @@ full-width Rust sum with a natural-number expression on these counts
 and proves monotonicity in every operation. Callers can charge only the
 categories of interest and avoid overlapping prices.
 
+#### Bound the operations in a schedule
+
+The resource bound covers the chosen row-encoding model, observed private
+words, PBS multiply-adds, native table visits, logical oracle use, public
+payload and salt bytes. It includes one initialization unit per configured
+slot. The native costs distinguish table canonicalization, butterflies
+and inverse scalings.
+
 #### Witness-derived comparison branches
 
 Use `gate::Comparisons::prove` for the registered pair. Supply the slot,
