@@ -18143,6 +18143,20 @@ and the prior accumulator supplies the next workspace. The
 invariant provides the full geometry even when that workspace
 still contains nonzero values.
 
+#### Through the last blind rotation
+
+`PbsKey.rounds` executes the translated `blind_rounds` loop with
+the actual `Blind::advance` implementation. Its 728 transitions
+are in ascending control order. Every transition includes the
+selected flat key rows, two signed difference passes, the
+sixteen-row product, both coefficient additions and the branch
+for saving or recycling. The same Rust state appears as the
+output of one transition and input to the next one.
+
+The last state represents `capturedTrace` in both modes. Its log
+is empty for evaluation alone. When retention is requested the
+log corresponds entry by entry to the saved Lean rounds.
+
 #### Witness-derived comparison branches
 
 Use `gate::Comparisons::prove` for the registered pair. Supply the slot,
