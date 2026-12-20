@@ -19226,6 +19226,16 @@ agree for any two policies, even after failures and spent retries.
 The uncapped policy returns no capped report. Rust tests exercise zero,
 one and the maximum 64-bit allowance across repeated failed installations.
 
+#### Check stored work reports against the run
+
+For either private stream layout, a returning capped service determines
+one controller state and one ordered execution. The proof relates that
+state to the saved retry policy and all four public capped reports. It
+uses the same preparation attempts and checker calls for the draw, search,
+oracle and cumulative bounds, including partial work before failure.
+The accompanying transform and remote reports cover the ordered PBS
+inputs and reconcile the final balance.
+
 #### Witness-derived comparison branches
 
 Use `gate::Comparisons::prove` for the registered pair. Supply the slot,
