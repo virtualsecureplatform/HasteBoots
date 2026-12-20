@@ -18826,6 +18826,18 @@ reservation opens the same request directly and preserves
 all cache state. The proof needs no byte-at-a-time model
 of the incremental hash and no equality of equivalent states.
 
+#### Cache accounting on recorded requests
+
+`SpongeSpec.recordings` permits independent per-occurrence
+choices for both recordings. A direct call, a failed
+reservation and a successful cache operation are distinguished.
+For every receipt tag the request opens the same stream and the
+saved state is independent of the tag. Comparison work is bounded
+by 95,062,426 input bytes. The two tapes retain all 1,140 starts
+and every logical charge. Subtracting and adding back the saved
+blocks recovers the original upper bound of 1,224,759 rate blocks
+including the roots.
+
 #### Witness-derived comparison branches
 
 Use `gate::Comparisons::prove` for the registered pair. Supply the slot,
