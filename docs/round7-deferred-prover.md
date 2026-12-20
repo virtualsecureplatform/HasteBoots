@@ -19279,6 +19279,15 @@ or the caller uses one shared stream, the requested actions stay unchanged.
 The proof uses the actual cache width from initialization and allows
 adaptive continuation after a missing stream.
 
+#### Reconcile each returned session with its saved reports
+
+For a fixed full private bank or shared stream, the service harness
+connects the extracted constructors and guarded dispatch to a unique
+execution and invoice. The result covers arbitrary returns including
+failed local attempts, short entropy tapes and early closure, under the
+sponge contract and a total private word source. The stored reports use
+the same checker decisions and preparation events as that execution.
+
 #### Witness-derived comparison branches
 
 Use `gate::Comparisons::prove` for the registered pair. Supply the slot,
