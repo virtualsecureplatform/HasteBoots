@@ -17978,6 +17978,20 @@ ordinary `registered_service` constructor retains its existing
 unrestricted local retry policy. Both modes share the same
 transcript, proof format and prepaid remote commands.
 
+#### Complete executions under a retry limit
+
+`HostExecution.capped` lifts an entire certified history through
+the Rust installer. The generator, salts, verifier table, replies,
+work and host states are unchanged. In such histories a zero
+retry limit suffices because each successful call uses a first
+ticket. This reasoning applies to either private generator API.
+
+`FundedPrefix`, `issueBook` and `queryBook` track debits and
+registrations separately from that success argument. They apply
+to the returning controller methods for any backend and decisions.
+A retry changes neither the prepaid balance nor the count of
+fresh registrations.
+
 #### Witness-derived comparison branches
 
 Use `gate::Comparisons::prove` for the registered pair. Supply the slot,
