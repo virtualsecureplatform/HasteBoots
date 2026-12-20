@@ -19595,6 +19595,56 @@ With successful empty reservations (`WireStorage`), `decodedSubmission` characte
 
 `ServiceConfig.serialPublic` and `indexedPublic` give `DirectHistory` and a unique event history with a `DirectInvoice` for every returned direct service at its allocated width under the sponge and private word contracts. The indexed theorem starts with one source per slot. The invoice identifies remaining balance, public work counters and the live record slice. It contains the unique `DirectQuote`, verifier traffic, operation prices and the schedule of jobs that reached evaluation. The same public resource weights apply to both the complete conservative schedule and the selected work.
 
+#### Public machine
+
+`DirectProgram` takes the public key coins, advice, initial loader and a transition function. Its execution callback receives the actual response and its preparation callback receives an optional public request. `pollDirectExact` preserves the next issued operation and both local-step and public-key counts for every clock bound. `ScheduledRun.direct` supplies this correspondence at each recorded contact of a timed history.
+
+#### Instruction interpreter
+
+`runClock` consumes one transition per local step, public-key read or service invocation. A halted state has no outgoing transition. A denied request consumes its transition with no resumable caller state. `FirstContact.advance` proves the execution through the first call. `SilentTail.advance` accounts for the remaining local steps and key reads even if no further call is made. `billTicksTotal` recovers the instruction total from the three independent counters.
+
+#### Exact instruction replay
+
+`ScheduledRun.executed` follows each transition including denial, skipped preparation and a trailing segment of local work. `TimeReceipt.executed` uses the same salt consumption and final work counters for every retry cap. If `t` is the sum of the three interpreter counters, `TimeReceipt.tickCost` proves that `t` fits the supplied clock, and that machine charge plus paid contact count equals advice bytes plus `t`, the remote total and offered proof bytes. This prevents another charge for an invocation that already appears in the remote total. This counts abstract machine instructions. CPU timing is outside this equation.
+
+#### Direct calls through the instruction clock
+
+`ServiceConfig.runProgram` constructs the two empty owners, then dispatches instructions over
+actual pair words, submissions, cache cells and request handles. Under the sponge, installer
+and stream capacity contracts, `replayProgram` preserves the exact return option, all three
+counters and the image of both final owners. The step argument propagates cache width and
+available stream capacity across every contact. It covers a stopped return with no continuation
+as well as clock exhaustion, without a hypothesis about future instructions.
+
+#### Public machine receipts
+
+`TimeReceipt.raw` and `OwnedCut.direct` replay every budget cut with any retry cap,
+representable session count and unused salt suffix. Each reached contact has a matching
+direct instruction. The final machine state includes local and public key steps after
+the last contact. Every paid submission has the decision debit and acceptance implication
+of `DirectHistory`. The direct client and cache return one quote with the same remote bill
+and the same local usage witness. The charge identity subtracts the overlap between
+instruction calls and requests already billed remotely.
+
+#### A single schedule for every cut
+
+`DirectCoverage` uses the same salt supply, execution and remote invoice for all clock
+budgets through the requested horizon. Each shorter run has the instruction trace, raw service
+return and measured resource witnesses of `DirectCut`. `ServiceConfig.serialDirect`
+instantiates the retained proving key with one advancing word source.
+`ServiceConfig.indexedDirect` uses a fixed bank and proves its capacity from the session
+count. The sponge and word contracts remain explicit.
+
+#### Rates for direct programs
+
+`registeredDirectSerial` and `registeredDirectIndexed` apply the existing service
+rates to `DirectProgram` inputs. Projecting the raw machine preserves the initial
+state, public coins and key, and a priced execution of that projection supplies
+`DirectCoverage`. This step uses inclusion of failure events under the existing hash
+and word source hypotheses. `serialDirectWithAdvice` and `indexedDirectWithAdvice`
+charge correlated selection from a finite family separately from reading advice bytes.
+The trusted registration requirement is unchanged.
+
 #### Witness-derived comparison branches
 
 Use `gate::Comparisons::prove` for the registered pair. Supply the slot,
