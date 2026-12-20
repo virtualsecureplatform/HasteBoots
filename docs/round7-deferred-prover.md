@@ -19312,6 +19312,15 @@ certificates hold exactly when the earlier machine certificates hold.
 They retain the original private ledgers and event order, adding the
 guarded service run, final state and work reports to every replay.
 
+#### Preserve the registered security rates with stored work certificates
+
+The full service failure events equal the corresponding machine failure
+events for both private stream models under total word generation.
+The probability bounds therefore carry over with the same hash and
+sampler terms, including the finite selection penalty for correlated
+program choice. These statements concern the registered service with
+trusted local installation and the specified logical resource model.
+
 #### Witness-derived comparison branches
 
 Use `gate::Comparisons::prove` for the registered pair. Supply the slot,
