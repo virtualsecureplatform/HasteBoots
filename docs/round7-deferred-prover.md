@@ -18452,6 +18452,17 @@ and carries the unchanged retained payload through publication.
 returns. This specializes both private randomness modes and the host
 probability statements without adding an assumption about nonce sizes.
 
+#### Canonical public arrays
+
+The generic PBS kernel now writes the 729 output words and both
+1,024-word accumulator halves. Evaluation and local recording share
+the same writers. `PbsEvaluation.packed` proves every word and the
+two exact loop lengths. `PbsEvaluation.publicEncoding` connects them
+to `publicCall` for every set of 23 packet digests, including the
+39,437-byte frame length. A small test checks all positions using
+noncanonical field representatives, the negated tail and a wrapping
+biased body.
+
 #### Witness-derived comparison branches
 
 Use `gate::Comparisons::prove` for the registered pair. Supply the slot,

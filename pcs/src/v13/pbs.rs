@@ -22,6 +22,31 @@ pub(crate) struct Trace<T> {
     pub(crate) body: T,
 }
 
+impl<T: accumulator::Word> Trace<T> {
+    /// Canonical LWE coefficients followed by the biased body.
+    pub(crate) fn output(&self) -> [u64; 729] {
+        let mut words = [0; 729];
+        let mut i = 0;
+        while i < 729 {
+            words[i] = accumulator::output(self.body, &self.increment, i);
+            i += 1;
+        }
+        words
+    }
+}
+
+/// The two pre-bias polynomials in transcript order.
+pub(crate) fn accumulator_words<T: accumulator::Word>(acc: &Cipher<T>) -> [u64; 2048] {
+    let mut words = [0; 2048];
+    let mut i = 0;
+    while i < 2048 {
+        let (half, pos) = super::switch_position(i);
+        words[i] = acc[half][pos].to_word();
+        i += 1;
+    }
+    words
+}
+
 struct State<T> {
     acc: Cipher<T>,
     steps: Vec<Step<T>>,

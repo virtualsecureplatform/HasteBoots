@@ -130,10 +130,7 @@ impl PublicKey {
     /// polynomials for the registered transcript in one evaluation.
     pub fn evaluate_with_accumulator(&self, pair: &Pair) -> ([u64; 729], [u64; 2048]) {
         let (trace, acc) = self.trace_and_accumulator::<false>(pair);
-        (
-            trace.output(),
-            std::array::from_fn(|i| acc[i / N][i % N].value()),
-        )
+        (trace.output(), kernel::pbs::accumulator_words(&acc))
     }
 
     /// Share the saved rounds, final accumulator and input pair across
@@ -346,10 +343,6 @@ impl StageTrace<'_> {
 }
 
 impl Trace {
-    fn output(&self) -> [u64; 729] {
-        std::array::from_fn(|i| kernel::accumulator::output(self.body, &self.increment, i))
-    }
-
     fn witness(&self, row: usize, pos: usize) -> F {
         kernel::row_access::witness(self, row, pos)
     }
@@ -629,6 +622,32 @@ mod tests {
                 digest(state, &right).0,
             );
         }
+    }
+
+    #[test]
+    fn canonical_public_arrays() {
+        let mut acc = empty();
+        for j in 0..N {
+            acc[0][j] = F::new(MODULUS + j as u64);
+            acc[1][j] = F::new(MODULUS - j as u64 - 1);
+        }
+        let packed = kernel::pbs::accumulator_words(&acc);
+        for j in 0..N {
+            assert_eq!(packed[j], j as u64);
+            assert_eq!(packed[N + j], MODULUS - j as u64 - 1);
+        }
+        let trace = Trace {
+            steps: Vec::new(),
+            nonce: [vec![zero(); N]],
+            increment: acc,
+            body: F::new(3),
+        };
+        let out = trace.output();
+        assert_eq!(out[0], 0);
+        for i in 1..D {
+            assert_eq!(out[i], MODULUS - (N - i) as u64);
+        }
+        assert_eq!(out[D], 2);
     }
 
     #[test]
