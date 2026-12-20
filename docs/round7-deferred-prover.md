@@ -18640,6 +18640,17 @@ dispatches implement the forward and inverse maps for arbitrary
 valid input representatives. The bytemuck representation, machine
 instructions and compiler remain outside the extraction.
 
+#### Native butterfly counts
+
+`tablePair_at` and `tablePair_bounded` account for both outputs of
+every lane pair, with valid data and twiddle offsets. Forwards use
+a shared weighted high word. Inverse stages multiply the difference
+of the pair. `tablePass_exact` identifies the 1,024 output cells with
+the original native stage after 512 pair computations. The two
+`tableForward_run` and `tableInverse_run` theorems count exactly
+5,120 lane butterflies across the ten stages, with opposite execution
+orders. Vector instructions can perform several lanes together.
+
 #### Witness-derived comparison branches
 
 Use `gate::Comparisons::prove` for the registered pair. Supply the slot,
