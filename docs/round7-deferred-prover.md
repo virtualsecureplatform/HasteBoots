@@ -18509,6 +18509,20 @@ once, 23,648,256 per fresh pair and the existing 332,288-cell
 allowance per local start. The Rayon schedule and the concrete
 transform callbacks retain their stated contracts.
 
+#### Running a classical program at the registered interface
+
+`ServiceMachine` can compute privately, inspect the public key, read a
+suffix of a bounded oracle reply, request local preparation and make typed
+or encoded calls. It sees previous answers through continuations. The
+private installer state is never a continuation argument.
+`FirstContact.unique` fixes the next interaction and the number of
+private steps and key lookups before it. An infinite private loop has no
+next interaction. `ScheduledRun.host` and `HostRun.scheduled` relate the
+compiled host and machine histories in both directions, including denial,
+unavailable slots and successful local preparation. They preserve credit,
+registry, private installer state and all paid replies. The schedule is a
+mathematical projection, with fuel counting interactions.
+
 #### Witness-derived comparison branches
 
 Use `gate::Comparisons::prove` for the registered pair. Supply the slot,
