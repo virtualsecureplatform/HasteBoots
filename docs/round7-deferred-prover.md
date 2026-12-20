@@ -18860,6 +18860,16 @@ certified history, including the unconsumed salt suffix and
 exact final work report. The installer and tree construction
 are separate obligations.
 
+#### Framed key and registration trees
+
+`ServiceConfig.installation` constructs the reusable key
+commitments and one setup state per slot. It gives the six
+tree builds for any chosen pair, using the same saved PBS
+trace as the service packet and both verifier routes.
+`ServiceConfig.spongeKeyTrees` and
+`ServiceConfig.SpongePacket.charged` supply the corresponding
+work certificates with the extracted sponge dictionaries.
+
 #### Witness-derived comparison branches
 
 Use `gate::Comparisons::prove` for the registered pair. Supply the slot,
