@@ -18937,6 +18937,15 @@ including the returned private state. Their report theorems include
 early returns and failed preparations. The registered trace is still
 evaluated before the first draw, as charged by the transform report.
 
+#### Recovering charged scalar calls
+
+The charge interpreter counts reached operations, including returns
+of `None`. Its loop rule carries a decreasing rank and requires an
+empty receipt at a zero-budget exit. `chargedScalarHistory` recovers
+the stream and receipt byte counts, command count and trial count from
+the extracted scalar call itself. It needs no input-size hypothesis on
+returning calls. The receipt updates include rejected words.
+
 #### Witness-derived comparison branches
 
 Use `gate::Comparisons::prove` for the registered pair. Supply the slot,
