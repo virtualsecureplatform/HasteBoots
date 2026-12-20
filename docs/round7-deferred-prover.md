@@ -18185,6 +18185,19 @@ prefixes with failed starts. The extracted work report covers
 pointwise multiply-adds per reserved evaluation. Key transforms
 and commitment encoding have separate charges.
 
+#### Retained trace readers
+
+`kernel::row_access` reads the recorded steps, negated mask and
+switch increment directly. `PbsEvaluation.switchingRows` proves
+the fifteen coefficient and twelve borrow rows agree with the
+registered definitions for every position. `lookupInputs` passes
+the actual Rust trace to the comparison readers.
+
+`PbsEvaluation.comparisons` carries that representation through
+both weighted histograms. The existing work counts apply to the
+same returned Rust vectors, including the two logical copies and
+the aggregate zero padding.
+
 #### Witness-derived comparison branches
 
 Use `gate::Comparisons::prove` for the registered pair. Supply the slot,

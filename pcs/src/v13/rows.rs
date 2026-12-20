@@ -160,11 +160,7 @@ impl PublicKey {
     }
 
     fn blind_word(&self, row: usize, column: usize) -> F {
-        let Some((control, pos)) = kernel::row_position(row, column) else {
-            return zero();
-        };
-        let (entry, half) = kernel::blind_entry(control, row);
-        self.blind[entry][half][pos]
+        kernel::row_access::blind(&self.blind, row, column)
     }
 
     fn trace<const SAVE: bool>(&self, pair: &Pair) -> Trace {
@@ -279,11 +275,11 @@ impl fold::StageRead for StageTrace<'_> {
 
 impl kernel::LookupTrace for StageTrace<'_> {
     fn delta(&self, round: usize, half: usize, column: usize) -> u64 {
-        self.trace.steps[round].delta[half][column].value()
+        kernel::LookupTrace::delta(&self.trace, round, half, column)
     }
 
     fn mask(&self, column: usize) -> u64 {
-        self.trace.nonce[0][column].value()
+        kernel::LookupTrace::mask(&self.trace, column)
     }
 }
 
@@ -294,11 +290,11 @@ impl StageTrace<'_> {
         coins: &super::veil::ProofCoins,
     ) -> Option<(Box<fold::Auxiliary>, Box<fold::Auxiliary>)> {
         let mut rotation = coins.rotation_multiplicity().finish();
-        if !kernel::lookup_histogram(self, true, &mut rotation) {
+        if !kernel::lookup_histogram(&self.trace, true, &mut rotation) {
             return None;
         }
         let mut switching = coins.switching_multiplicity().finish();
-        if !kernel::lookup_histogram(self, false, &mut switching) {
+        if !kernel::lookup_histogram(&self.trace, false, &mut switching) {
             return None;
         }
         Some((rotation, switching))
@@ -360,52 +356,17 @@ impl StageTrace<'_> {
     }
 }
 
-impl kernel::SwitchingTrace for Trace {
-    #[inline]
-    fn nonce(&self, j: usize) -> u64 {
-        self.nonce[0][j].value()
-    }
-
-    #[inline]
-    fn increment(&self, half: usize, j: usize) -> u64 {
-        self.increment[half][j].value()
-    }
-}
-
 impl Trace {
     fn output(&self) -> [u64; 729] {
         std::array::from_fn(|i| kernel::accumulator::output(self.body, &self.increment, i))
     }
 
     fn witness(&self, row: usize, pos: usize) -> F {
-        use kernel::RowSource;
-        let Some((i, j)) = kernel::row_position(row, pos) else {
-            return zero();
-        };
-        let step = &self.steps[i];
-        match kernel::row_source(row) {
-            RowSource::Digit(h, level) => {
-                F::new(kernel::gadget_digit(step.delta[h][j].value(), 8, level))
-            }
-            RowSource::Difference(h) => step.delta[h][j],
-            RowSource::Flag(h) => F::new(kernel::top_flag(step.delta[h][j].value()) as u64),
-            RowSource::Accumulator(h, kind) => {
-                let a = step.before[h][j];
-                let d = step.delta[h][j];
-                let e = step.product[h][j];
-                match kind {
-                    0 => e,
-                    1 => a,
-                    2 => d + a,
-                    3 => d,
-                    _ => a + e,
-                }
-            }
-        }
+        kernel::row_access::witness(self, row, pos)
     }
 
     fn flags(&self, row: usize, pos: usize) -> F {
-        self.witness(180 + row, pos)
+        kernel::row_access::flags(self, row, pos)
     }
 
     fn coefficients(&self, row: usize, k: usize) -> F {
@@ -521,8 +482,7 @@ impl PublicKey {
             self.blind_word(j, k)
         });
         let switch = tree(&key, contexts.plain, Tree::Switch, |i, k| {
-            let (half, pos) = kernel::switch_position(k);
-            self.switch[i][half][pos]
+            kernel::row_access::switching(&self.switch, i, k)
         });
         Registered::new(
             Native {

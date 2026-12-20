@@ -5126,3 +5126,6 @@ pub(crate) mod accumulator;
 
 #[path = "pbs.rs"]
 pub(crate) mod pbs;
+
+#[path = "row_access.rs"]
+pub(crate) mod row_access;
