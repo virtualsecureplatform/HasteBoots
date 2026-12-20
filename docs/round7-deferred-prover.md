@@ -17926,6 +17926,22 @@ initial contents. The total message length before the domain is
 six layouts dirties the buffer before revisiting indices in a
 different order.
 
+#### Registration trees from the recorded evaluation
+
+`columnAlignment` connects the contiguous Rust slice at a leaf
+to the Lean fold layout. `matrixBuilt` proves the scratch
+initialization, every leaf callback and every parent pass.
+`sixTreeBuilds` supplies each layout directly from the extracted
+geometry, the coefficient key and the saved blind-rotation trace.
+The per-row transform backend may choose any supported cache path.
+
+`ServiceConfig.packetBuilt` connects a single recorded evaluation
+to the four new trees, the key trees on their own tape and the
+exact packet on the salted setup tape. `modelCommitments` supplies
+the key and all possible registrations for the modeled family.
+This statement quantifies over the next pair and index. A new
+registration does not require another evaluation of the key trees.
+
 #### Witness-derived comparison branches
 
 Use `gate::Comparisons::prove` for the registered pair. Supply the slot,
