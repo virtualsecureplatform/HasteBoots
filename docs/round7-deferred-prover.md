@@ -18882,6 +18882,20 @@ suffix. `SpongeSpec.baseLeaves`, `maskLeaves` and
 registered frame, including the tree tag, context, round
 where applicable, location and count.
 
+#### Tree costs for recording, masking and folding
+
+`StandaloneTree` covers one shared seed, the hash call at
+every leaf position and the complete sequence of parent
+layers. `SpongeSpec.basePass`, `maskPass` and `extensionPass`
+use the rows produced by the transform model. The eight
+commitments together have 184,320 leaves and 184,312 parents.
+`proofTreeCounts` gives 69,245,568 logical input bytes with the
+42-byte domain, 23,592,448 output bytes and 761,840 rate blocks.
+`registeredTreeBill` recovers the existing prover charges. Count
+the four recorded roots once. The additional installed gate tree
+is accounted for separately by `InstalledMeter`. Shared hash prefixes can reduce
+the number of bytes absorbed by the underlying implementation.
+
 #### Witness-derived comparison branches
 
 Use `gate::Comparisons::prove` for the registered pair. Supply the slot,
