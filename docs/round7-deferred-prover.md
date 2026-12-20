@@ -19213,6 +19213,10 @@ The registered wrapper uses the extracted installer for both capped and uncapped
 
 The differential Rust test covers disabled, zero, finite and maximum retry caps. A separate unwind test checks that an interrupted local proof leaves further capped preparations disabled. The Lean statement concerns the translated return semantics.
 
+#### Saved state across the whole service
+
+The host interpreter now has a version using the extracted persistent retry installer and its constructor. For a registry whose slot count agrees with the runtime vector length, each host call preserves the same result, public account, verifier cache and private stream under the storage mapping. Lean lifts the one-step equality through arbitrary adaptive stopping and recovers the final live retry state uniquely from the stored one.
+
 #### Witness-derived comparison branches
 
 Use `gate::Comparisons::prove` for the registered pair. Supply the slot,
