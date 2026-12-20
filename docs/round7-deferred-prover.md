@@ -18651,6 +18651,17 @@ the original native stage after 512 pair computations. The two
 5,120 lane butterflies across the ten stages, with opposite execution
 orders. Vector instructions can perform several lanes together.
 
+#### Product transform inputs and outputs
+
+A product receipt retains the exact input lengths of every digit
+transform and both inverse calls. For every 1,024-word input,
+`ProductRow.dispatchedForward` and `ProductRow.dispatchedInverse`
+give the normalization loop, canonical input, intermediate word
+buffers and callback equations for the extracted table wrappers.
+The same receipts identify the final field values with the specified
+maps. No assumption about a probe vector is used to derive correctness
+on the other inputs.
+
 #### Witness-derived comparison branches
 
 Use `gate::Comparisons::prove` for the registered pair. Supply the slot,
