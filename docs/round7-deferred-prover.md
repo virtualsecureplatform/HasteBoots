@@ -19143,6 +19143,10 @@ The serial and indexed programs supply one ordered execution and one list of att
 
 For a certified host execution Lean obtains those checker and payload limits from the execution itself. The combined report covers the original successful-delivery account and the account built from the individual attempt logs. Each is a complete estimate of the same session, so do not add them together.
 
+#### Binding after retries
+
+Every successful attempt in the capped history has a public request with the original pair and canonical PBS output. The verifier stores the same expected output, slot, salt and prefix. The proof starts at the extracted blind rotation and follows the recorded state through the gates, mix, sealing and final publication. It needs neither a first-attempt success assumption nor a probability estimate. This establishes output binding only. Agreement with the full verification plan still uses the delivery result.
+
 #### Witness-derived comparison branches
 
 Use `gate::Comparisons::prove` for the registered pair. Supply the slot,
