@@ -1,6 +1,7 @@
 //! Start the registered gate proof using only data held by the installed job.
 use super::{Cell, Domain, FORK, SEGMENT_BYTES, fold, kernel};
 use crate::v13::rows::{ExtensionTree, Installed};
+use kernel::retained::VerifierInputs;
 
 /// A linear challenge bound to the recorded proof, its four response roots
 /// and the two lookup claims. Keep the short columns for the cross openings.
@@ -14,15 +15,6 @@ pub struct GateStart<'a> {
     y: Cell,
     column: fold::SparseColumn,
     trials: usize,
-}
-
-// Determined entirely by the installed job before the first gate message.
-// Keep these values private to this attempt. They never come from a request.
-struct VerifierInputs {
-    br: Box<[Cell; 1534]>,
-    ks: Box<[Cell; 255]>,
-    claims: [Cell; 2],
-    lin: Cell,
 }
 
 struct LinearDraw {
@@ -1590,34 +1582,25 @@ impl Installed<'_> {
     }
 
     fn seal(self, inputs: VerifierInputs) -> Option<RegisteredVerifier> {
-        let VerifierInputs {
-            br,
-            ks,
-            claims,
-            lin,
-        } = inputs;
         let installed = self;
-        let (slot, salt) = installed.recorded().prepared().registration();
+        let registration = installed.recorded().prepared().registration();
         let finish = installed.finish();
         let [aux, _, _, gate] = installed.rows();
         let source = fold::ledger::RetainedCircuit {
-            circuit: installed.public_circuit(&br, &ks, &[])?,
+            circuit: installed.public_circuit(&inputs.br, &inputs.ks, &[])?,
             aux,
             gate,
         };
-        let ledger = fold::ledger::ledger_at(lin, &source)?;
+        let ledger = fold::ledger::ledger_at(inputs.lin, &source)?;
         let (output, prefix, gates) = installed.into_verifier_parts();
-        Some(RegisteredVerifier(kernel::retained::Record {
-            slot,
-            salt,
-            output: *output.words(),
+        Some(RegisteredVerifier(kernel::retained::Record::seal(
+            registration,
+            output,
             prefix,
             finish,
-            br,
-            ks,
-            claims,
-            source: super::CachedColumns { gates, ledger },
-        }))
+            inputs,
+            super::CachedColumns { gates, ledger },
+        )))
     }
 }
 

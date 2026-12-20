@@ -19486,6 +19486,15 @@ encoded message must represent that same request. The registration and
 verifier are still present at the final cut even if the client later
 closed. This result uses the trusted local verifier installation.
 
+#### Freeze the job at the retained draw
+
+The typed output constructor accepts exactly the canonical field words.
+The public type and request retain their existing paths. The registered
+verifier moves the original output and prefix, the slot and salt, both
+short columns and the claims into one record. The ledger uses the linear
+challenge retained from that draw. Lean recovers the same frozen job
+from every successful construction, and both paths agree on failures.
+
 #### Witness-derived comparison branches
 
 Use `gate::Comparisons::prove` for the registered pair. Supply the slot,
