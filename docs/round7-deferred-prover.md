@@ -17144,6 +17144,16 @@ identifies this relation with execution of the
 composed functions. It reaches the sum cursor from
 the receipt, for any initial fourth-row buffer.
 
+#### Packed folds and retained trees
+
+`RoundChecks.cells` derives the active coefficient
+range after a round from the packed sumcheck cursor.
+`foldedCommit` and `foldedSlice` recover the root and
+lookup slice from that buffer. The same argument
+covers each registered domain. Only the active
+prefix participates even after shorter folds reuse a
+larger allocation.
+
 #### Witness-derived comparison branches
 
 Use `gate::Comparisons::prove` for the registered pair. Supply the slot,
