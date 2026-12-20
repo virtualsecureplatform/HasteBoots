@@ -17017,6 +17017,22 @@ This result covers integrity and honest delivery. It
 makes no claim about hiding, quantum security or the
 performance of an unrestricted fixed-hash attacker.
 
+#### An ordered stream of registration salts
+
+`WhirNativeFractionSaltPublic.preserved` proves that
+assigning independent salts in adaptive first-use
+order preserves the joint law with the oracle. At
+each step the next slot can depend on earlier replies.
+The schedule cannot use the salt of a fresh slot to
+select that slot. A walk appends unvisited indices in
+increasing order to form a permutation. If two salt
+streams coincide, induction forces the same visited
+indices and then equality of all salt coordinates.
+This argument permits repeats of the same salt value
+at different indices. The permutation and its inverse
+are measurable, including when the key chooses the
+schedule.
+
 #### Witness-derived comparison branches
 
 Use `gate::Comparisons::prove` for the registered pair. Supply the slot,
