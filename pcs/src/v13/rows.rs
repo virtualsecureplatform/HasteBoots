@@ -82,19 +82,17 @@ pub struct PublicKey {
     table: std::sync::Arc<Transform>,
 }
 
+impl kernel::key_setup::Permutation for Transform {
+    #[inline]
+    fn reverse10(index: usize) -> usize {
+        index.reverse_bits() >> (usize::BITS - 10)
+    }
+}
+
 fn transform() -> Result<std::sync::Arc<Transform>, KeyError> {
     let table = F::get_ntt_table(10).map_err(|_| KeyError::Transform)?;
-    let mut x = vec![zero(); N];
-    x[1] = F::new(1);
-    table.transform_slice(&mut x);
-    let psi = F::new(455906449640507599);
-    let mut expected = psi;
-    for i in 0..N {
-        let j = i.reverse_bits() >> (usize::BITS - 10);
-        if x[j].value() != expected.value() {
-            return Err(KeyError::Transform);
-        }
-        expected *= psi * psi;
+    if !kernel::key_setup::probe(&*table) {
+        return Err(KeyError::Transform);
     }
     Ok(table)
 }

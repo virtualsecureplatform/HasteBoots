@@ -18287,6 +18287,22 @@ registration and PBS work report. `HostExecution.setup` supplies a
 canonical input witness. The model requires an exact once-only
 parallel traversal and the transform contract.
 
+#### Table probe and key setup cost
+
+The Rust probe transforms the unit monomial and compares its
+1024 evaluation points in bit-reversed order, using a single
+precomputed power step. `probePosition` handles both 32-bit and
+64-bit words. `probeAgreement` proves that the loop accepts exactly
+the expected vector. `probeRun` discharges the successful probe for
+the calibrated forward plan.
+
+`TransformReceipt.initialize` accounts for the probe, dimension
+check and both matrices under a single `key_forwards` allowance
+of 23,323. It carries the prepared matrices into every registration.
+Accepting one vector alone would be insufficient to establish the
+full transform contract. The implementation of the word permutation
+and table fetch is checked at the source boundary.
+
 #### Witness-derived comparison branches
 
 Use `gate::Comparisons::prove` for the registered pair. Supply the slot,
