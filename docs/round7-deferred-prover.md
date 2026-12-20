@@ -16507,6 +16507,35 @@ sender and verifier equalities and the interpreter run.
 state retaining this slot. Each submission reserves its own
 full price.
 
+#### A history with separate work totals
+
+`SessionHistory` composes funded reads and commands with
+successful trusted preparations. Replies may influence later
+events. `registry` attributes every positive decision to a
+prepared slot in the final registry. `capacity` limits successful
+preparations to the number of first registrations, at most the
+slot count. `append` composes histories without resetting state.
+
+For R raw reads or registrations and A submissions,
+`resources` gives the balance difference
+2R + 110,580,000,000,001A exactly. It also bounds the
+concatenated verifier logs for K matching, prepared requests,
+where K ≤ A. The limits are 7,336K commands, 3,049,837K
+message bytes, 443,928K output bytes and 29,446K rate blocks.
+The block limit accounts for the 42-byte online domain. It
+rounds down per response, before adding the bounds.
+
+`shared` counts raw read inputs and returned bytes separately.
+For each length L after a message of size M, the logical
+SHAKE256 charge is 1 + floor(M/136) + floor(max(L−1,0)/136)
+rate blocks. The two-unit read price alone cannot bound
+unrestricted byte traffic. `delivery` adds each successful
+prover's four-root-through-final-query bill, including the
+exact number of searches and scalar draws, and the sizes of
+its fields. These ledgers exclude CPU cycles, allocation,
+failed local proving attempts, PBS and setup costs. The logs
+are mathematical records kept out of the caller's view.
+
 #### Witness-derived comparison branches
 
 Use `gate::Comparisons::prove` for the registered pair. Supply the slot,
