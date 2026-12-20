@@ -184,6 +184,94 @@ where
     }
 }
 
+pub use kernel::batch_client::BatchState;
+
+type BatchMachine<'a, R, P> = MeasuredSession<
+    'a,
+    R,
+    P,
+    BatchState<'a>,
+    fn(&PublicKey) -> BatchState<'a>,
+    kernel::batch_client::Position<'a>,
+>;
+
+/// A measured sequence of registered pairs with no caller-supplied
+/// instructions. Each slot gets one preparation attempt, in input order.
+/// A halt is successful only if the final state reports `complete()`.
+pub struct BatchSession<'a, R, P> {
+    inner: BatchMachine<'a, R, P>,
+}
+
+impl PublicKey {
+    /// Register, prepare and check each pair under one key, using a
+    /// chronological private stream. Each pair consists of 1458 little-endian
+    /// u64 words. A partial record prevents installation. A noncanonical word
+    /// halts at its slot, preserving all earlier decisions and charges.
+    pub fn batch_serial<'a, R: CryptoRng, P: CryptoRng>(
+        self,
+        salts: R,
+        balance: u128,
+        prover: P,
+        pairs: &'a [u8],
+    ) -> Option<BatchSession<'a, R, P>> {
+        let count = kernel::batch_client::width(pairs)?;
+        let program = ProgramInput::load(pairs, BatchState::begin);
+        let inner = self.metered_serial(salts, count, balance, 0, prover, program);
+        Some(BatchSession { inner })
+    }
+
+    /// As in `batch_serial`, with exactly one independent private stream
+    /// per pair. Check the stream count before allocating the registry.
+    pub fn batch_indexed<'a, R: CryptoRng, P: CryptoRng>(
+        self,
+        salts: R,
+        balance: u128,
+        provers: Vec<P>,
+        pairs: &'a [u8],
+    ) -> Option<BatchSession<'a, R, P>> {
+        if kernel::batch_client::width(pairs)? != provers.len() {
+            return None;
+        }
+        let program = ProgramInput::load(pairs, BatchState::begin);
+        let inner = self.metered_indexed(salts, balance, 0, provers, program);
+        Some(BatchSession { inner })
+    }
+}
+
+impl<'a, R: CryptoRng, P: CryptoRng> BatchSession<'a, R, P> {
+    /// Grant up to `fuel` additional instructions. A successful pair takes
+    /// three calls. A final halt check takes one more decode.
+    pub fn advance(&mut self, fuel: u128) -> RunStatus {
+        self.inner.advance(fuel)
+    }
+
+    /// Suspension, termination, denial, exhaustion or interruption.
+    pub fn status(&self) -> RunStatus {
+        self.inner.status()
+    }
+
+    /// Read the current prefix and any pending result. Denial and
+    /// interruption erase the continuation.
+    pub fn state(&self) -> Option<&BatchState<'a>> {
+        self.inner.ledger.as_ref()?.state.as_ref()
+    }
+
+    /// Remote credits available to the rest of the batch.
+    pub fn remaining(&self) -> u128 {
+        self.inner.remaining()
+    }
+
+    /// One cumulative receipt across all resumptions.
+    pub fn measurement(&self) -> Option<&Measurement> {
+        self.inner.measurement()
+    }
+
+    /// Service reserve for the current prefix, including setup.
+    pub fn resources(&self) -> Option<CappedResources> {
+        self.inner.resources()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -318,5 +406,55 @@ mod tests {
                 .is_none()
         );
         assert!(session.into_state().is_none());
+    }
+
+    #[test]
+    #[ignore = "checks a complete registered pair and an invalid successor"]
+    fn standard_batch_prices_and_resumes() {
+        const FEE: u128 = 110_580_000_000_001;
+        let mut input = vec![0; 2 * 1458 * 8];
+        input[1458 * 8..1459 * 8].copy_from_slice(&u64::MAX.to_le_bytes());
+        let mut session = key()
+            .batch_serial(
+                StdRng::seed_from_u64(5),
+                2 + FEE,
+                StdRng::seed_from_u64(6),
+                &input,
+            )
+            .unwrap();
+        assert!(matches!(session.advance(0), RunStatus::Running));
+        assert!(matches!(session.advance(2), RunStatus::Running));
+        assert!(session.state().unwrap().pending().is_some());
+        assert_eq!(session.remaining(), FEE);
+        assert!(matches!(session.advance(1), RunStatus::Running));
+        assert_eq!(session.state().unwrap().accepted(), 1);
+        assert_eq!(session.remaining(), 0);
+        assert!(matches!(session.advance(1), RunStatus::Halted));
+        assert!(!session.state().unwrap().complete());
+        assert!(matches!(session.advance(10), RunStatus::Halted));
+        let receipt = session.measurement().unwrap();
+        assert_eq!((receipt.decoded(), receipt.ticks().calls), (4, 3));
+        assert_eq!(receipt.prepaid(), 2 + FEE);
+        assert_eq!(session.resources().unwrap().slots, 2);
+    }
+
+    #[test]
+    #[ignore = "checks a complete indexed registration"]
+    fn standard_indexed_batch_checks_all_words() {
+        let input = vec![0; 1458 * 8];
+        let mut session = key()
+            .batch_indexed(
+                StdRng::seed_from_u64(7),
+                110_580_000_000_003,
+                vec![StdRng::seed_from_u64(8)],
+                &input,
+            )
+            .unwrap();
+        assert!(matches!(session.advance(u128::MAX), RunStatus::Halted));
+        let end = session.state().unwrap();
+        assert!(end.complete());
+        assert_eq!(end.accepted(), 1);
+        assert!(end.pending().is_none());
+        assert_eq!(session.measurement().unwrap().decoded(), 4);
     }
 }

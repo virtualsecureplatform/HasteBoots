@@ -5177,3 +5177,6 @@ pub(crate) mod opening_set;
 
 #[path = "transform_input.rs"]
 pub(crate) mod transform_input;
+
+#[path = "batch_client.rs"]
+pub(crate) mod batch_client;

@@ -9,7 +9,7 @@ pub(crate) trait Storage {
     fn empty<T>(count: usize) -> Option<Vec<T>>;
 }
 
-struct Bounded;
+pub(crate) struct Bounded;
 
 impl Storage for Bounded {
     fn empty<T>(count: usize) -> Option<Vec<T>> {

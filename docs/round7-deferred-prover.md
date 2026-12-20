@@ -20378,6 +20378,57 @@ payload lengths and the 230-bit bound. The caller need not supply a
 bound on the butterfly count. External program work and any mapping
 from these units to hardware cycles still require independent justification.
 
+#### Closed client for an ordered sequence of input pairs
+
+The standard client takes a byte slice of complete little-endian records.
+Each record contains the two 729-word ciphertexts. A partial record or
+an indexed stream count mismatch prevents installation. Each pair is
+registered, prepared locally once and submitted through the wire
+verifier. Only a positive verification advances the cursor. The caller
+can observe the pending result after the preparation step.
+
+The cursor theorem identifies the unread suffix and proves that the
+complete flag requires every record to have been consumed. A halt alone
+does not establish completion.
+
+#### Decoding a batch instruction
+
+The input reader shares the wire decoder for fixed arrays. Every
+registration goes through the canonical pair constructor. To submit, the
+client reads the same record and writes the prepared fields with their
+exact measured capacity. The proof characterizes successful serialization
+by the registered encoder and the allocation limit. The registered service
+checks its own proof size limit during verification. The instruction
+correspondence includes each halt branch.
+
+#### A concrete measured machine
+
+The continuation proof handles every kind of registration or decision
+reply and both preparation results. The decoder and continuations are
+those extracted from the Rust client. For any list of additional fuel
+grants, the resulting coefficient session is equal to the checked
+array program, with the exact public advice as the initial input and
+zero additional retry tickets.
+
+#### Which messages can advance the cursor
+
+The extracted batch machine can only halt, register the current pair,
+prepare for its slot or submit the encoded returned fields. Its first
+contact has zero intervening local steps and no key callback. Lean
+checks directly against the extracted service dispatcher that a
+registration cannot produce a positive verification decision. Neither
+receipt of a packet nor a local preparation advances the accepted count.
+
+#### Exact meaning of the accepted prefix
+
+The successful byte submissions in each scheduled prefix form the
+consecutive range from zero through the reported count, in order and
+without duplicates. Each successful slot uses precisely its original
+11664-byte pair. The service acceptance theorem supplies a properly
+encoded transfer, canonical PBS output and an accepted reattached proof.
+The result also covers silence, failed preparation and denial. The
+client cannot report completion while an input record remains.
+
 #### Witness-derived comparison branches
 
 Use `gate::Comparisons::prove` for the registered pair. Supply the slot,

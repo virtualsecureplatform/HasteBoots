@@ -20,7 +20,7 @@ mod metered;
 mod registered;
 mod session;
 pub use base::{BaseTree, ExtensionTree, Installed, MaskTree, Prepared, Recorded};
-pub use metered::{MeasuredSession, ProgramInput, RunStatus};
+pub use metered::{BatchSession, BatchState, MeasuredSession, ProgramInput, RunStatus};
 pub use registered::{ProvingInput, RegisteredTrace};
 pub use session::{InstalledService, PreparedVerifiers};
 
