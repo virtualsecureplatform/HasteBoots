@@ -18223,6 +18223,22 @@ report covers both the ordered PBS executions and the butterflies
 of the corresponding registration batches, with room for the
 specified local preparations and retries.
 
+#### One history under every local retry allowance
+
+`HostExecution.price` fixes the transform report for all admissible
+dispatches with the actual key and activation order. For a certified
+run, `HostExecution.prefixReport` replays the extracted capped service
+using the original salt sequence and any untouched suffix. It connects
+the returned balance, public work bound, transform report, installed
+state and submission decisions to the same chronological history.
+
+`ServiceConfig.checkSerial` and `ServiceConfig.checkIndexed` include the
+private word ledger and the actual capped invocation log. The proof
+covers every local retry cap, even zero, with the same replies on a
+successful history. On other returning histories the separate
+`ServiceConfig.cappedSerial` and `ServiceConfig.cappedIndexed` work
+guarantees still cover failed starts.
+
 #### Witness-derived comparison branches
 
 Use `gate::Comparisons::prove` for the registered pair. Supply the slot,
