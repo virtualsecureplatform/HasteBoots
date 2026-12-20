@@ -175,12 +175,9 @@ impl PublicKey {
         };
         let mut acc = empty();
         let scale = F::new(MODULUS / 8);
-        let shift = kernel::inverse_rotation(round.rotation(D));
-        for j in 0..N {
-            let (source, negate) = kernel::rotation_source(j, shift);
-            let value = if source < 768 { scale } else { -scale };
-            acc[1][j] = if negate { -value } else { value };
-        }
+        let body = kernel::accumulator::angle::<F>(pair.words(), D);
+        let shift = kernel::inverse_rotation(body);
+        kernel::accumulator::seed(scale, &mut acc[1], shift);
         let steps = if SAVE {
             Vec::with_capacity(D)
         } else {
@@ -188,7 +185,8 @@ impl PublicKey {
         };
         // Each of the 11,661 decompositions writes every element before use.
         let (acc, steps, mut digit) = kernel::blind_rounds(&round, (acc, steps, vec![zero(); N]));
-        let nonce = acc[0].iter().map(|v| -*v).collect::<Vec<_>>();
+        let mut nonce = vec![zero(); N];
+        kernel::accumulator::nonce(&acc[0], &mut nonce);
         let increment = multiply(
             &self.table,
             &self.switch,
@@ -212,24 +210,37 @@ struct Blind<'a, const SAVE: bool> {
     words: &'a [u64; 1458],
 }
 
-impl<const SAVE: bool> Blind<'_, SAVE> {
-    fn rotation(&self, i: usize) -> usize {
-        kernel::rotation((F::new(self.words[i]) + F::new(self.words[729 + i])).value()) as usize
+impl kernel::accumulator::Word for F {
+    #[inline]
+    fn from_word(x: u64) -> Self {
+        F::new(x)
+    }
+    #[inline]
+    fn to_word(self) -> u64 {
+        self.value()
+    }
+    #[inline]
+    fn plus(self, rhs: Self) -> Self {
+        self + rhs
+    }
+    #[inline]
+    fn minus(self, rhs: Self) -> Self {
+        self - rhs
+    }
+    #[inline]
+    fn negated(self) -> Self {
+        -self
     }
 }
 
 type RoundState = (Cipher, Vec<Step>, Vec<F>);
 
 impl<const SAVE: bool> kernel::RotationRound<RoundState> for Blind<'_, SAVE> {
-    fn advance(&self, i: usize, (mut acc, mut steps, mut digit): RoundState) -> RoundState {
-        let e = self.rotation(i);
+    fn advance(&self, i: usize, (acc, mut steps, mut digit): RoundState) -> RoundState {
+        let e = kernel::accumulator::angle::<F>(self.words, i);
         let mut delta = empty();
         for h in 0..2 {
-            for j in 0..N {
-                let (source, negate) = kernel::rotation_source(j, e);
-                let value = acc[h][source];
-                delta[h][j] = (if negate { -value } else { value }) - acc[h][j];
-            }
+            kernel::accumulator::difference(&acc[h], e, &mut delta[h]);
         }
         let product = multiply(
             &self.key.table,
@@ -239,21 +250,24 @@ impl<const SAVE: bool> kernel::RotationRound<RoundState> for Blind<'_, SAVE> {
             8,
             &mut digit,
         );
-        // Evaluation alone can update the accumulator in place.
-        let before = SAVE.then(|| acc.clone());
+        // Move the old accumulator into the trace. Without a trace
+        // the just-consumed difference is free to hold the next value.
+        let (mut next, saved) = if SAVE {
+            (empty(), Some(delta))
+        } else {
+            (delta, None)
+        };
         for h in 0..2 {
-            for j in 0..N {
-                acc[h][j] += product[h][j];
-            }
+            kernel::accumulator::combine(&acc[h], &product[h], &mut next[h]);
         }
-        if let Some(before) = before {
+        if let Some(delta) = saved {
             steps.push(Step {
-                before,
+                before: acc,
                 delta,
                 product,
             });
         }
-        (acc, steps, digit)
+        (next, steps, digit)
     }
 }
 
@@ -432,11 +446,7 @@ impl kernel::SwitchingTrace for Trace {
 
 impl Trace {
     fn output(&self) -> [u64; 729] {
-        std::array::from_fn(|i| match i {
-            0 => self.increment[0][0].value(),
-            D => (self.body + self.increment[1][0]).value(),
-            _ => (-self.increment[0][N - i]).value(),
-        })
+        std::array::from_fn(|i| kernel::accumulator::output(self.body, &self.increment, i))
     }
 
     fn witness(&self, row: usize, pos: usize) -> F {
@@ -691,6 +701,58 @@ mod tests {
                 kernel::merkle::join(&domain, level, index, &left, &right),
                 digest(state, &right).0,
             );
+        }
+    }
+
+    #[test]
+    fn accumulator_rows_and_extraction() {
+        use kernel::accumulator;
+        let mut inputs = [0; 1458];
+        for (i, word) in inputs.iter_mut().enumerate() {
+            *word = ((i as u128 * 982_319_221_555_182_707) % MODULUS as u128) as u64;
+        }
+        for i in 0..=D {
+            let sum = (inputs[i] as u128 + inputs[729 + i] as u128) % MODULUS as u128;
+            let e = (2048 * sum + (MODULUS / 2) as u128) / MODULUS as u128;
+            assert_eq!(accumulator::angle::<F>(&inputs, i), e as usize % 2048);
+        }
+        let scale = F::new(MODULUS / 8);
+        let before: Vec<_> = inputs[..N].iter().map(|&w| F::new(w)).collect();
+        let mut seeded = vec![zero(); N];
+        let mut delta = vec![zero(); N];
+        let mut rotated = vec![zero(); N];
+        for shift in [0, 1, 255, 256, 767, 768, N - 1, N, N + 1, 2 * N - 1] {
+            accumulator::seed(scale, &mut seeded, shift);
+            accumulator::difference(&before, shift, &mut delta);
+            accumulator::combine(&before, &delta, &mut rotated);
+            // Check by sending each source forward through X^shift.
+            for (j, &x) in before.iter().enumerate() {
+                let dest = j + shift;
+                let negative = dest / N % 2 == 1;
+                let lut = if j < 768 { scale } else { -scale };
+                assert_eq!(
+                    seeded[dest % N].value(),
+                    (if negative { -lut } else { lut }).value()
+                );
+                assert_eq!(
+                    rotated[dest % N].value(),
+                    (if negative { -x } else { x }).value()
+                );
+            }
+        }
+        let mut nonce = vec![scale; N];
+        accumulator::nonce(&before, &mut nonce);
+        for (x, y) in before.iter().zip(&nonce) {
+            assert_eq!((*x + *y).value(), 0);
+        }
+        let product = [before, nonce];
+        for i in 0..=D {
+            let expected = match i {
+                0 => product[0][0],
+                D => scale + product[1][0],
+                _ => -product[0][N - i],
+            };
+            assert_eq!(accumulator::output(scale, &product, i), expected.value());
         }
     }
 

@@ -18083,6 +18083,20 @@ list of actual starts plus at most one evaluation per installation.
 These are operation counts at the transform interface. They exclude
 memory allocation, scheduling and machine instructions.
 
+#### Initializing the PBS accumulator
+
+`accBodyAngle` and `accMaskAngle` read the two ciphertexts at
+their packed Rust indices. The translated Goldilocks operations
+reduce their sum and convert it to a canonical word before rounding.
+`seedWritten` proves all 1024 writes to the body polynomial using
+the inverse body angle. The lookup table changes sign at 768.
+
+The retained path moves the old accumulator into the corresponding
+step and writes the new one directly. When no trace is requested
+the consumed difference buffer becomes the next accumulator.
+The independent Rust row test checks the inverse lookups against
+forward monomial shifts and tests every output position.
+
 #### Witness-derived comparison branches
 
 Use `gate::Comparisons::prove` for the registered pair. Supply the slot,

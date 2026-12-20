@@ -5120,3 +5120,6 @@ pub(crate) mod merkle;
 
 #[path = "product.rs"]
 pub(crate) mod product;
+
+#[path = "accumulator.rs"]
+pub(crate) mod accumulator;
