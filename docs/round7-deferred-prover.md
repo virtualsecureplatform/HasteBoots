@@ -16634,6 +16634,24 @@ the prefix itself and that complete body. `wireTyped` and
 needs no second frame scan by the verifier. These are structural
 and binding checks. The gate and WHIR equations run afterwards.
 
+#### Sending the issued record
+
+`wireValidFrames` proves agreement of the extracted frame
+scanner and `TranscriptFrame.decodeAll` on arbitrary bytes.
+It covers every tag, both 64-bit sizes, short headers and
+truncated payloads. The scanner reads headers and skips the
+two payloads without allocating them.
+
+`wireSerialize` proves that, for encodings fitting a Rust
+slice, the extracted writer rejects exactly invalid header
+streams and emits `fieldsBytes` otherwise. `wireBodyRoundtrip`
+also covers structural bodies independently of registration.
+The size hint can be any machine word in the functional memory
+model. `PayloadCost.transfer` proves that every completed
+registered payload passes the frame check and the size limit.
+Submitting those bytes with the same prefix and output returns
+the original Rust body from the bounded reader.
+
 #### Witness-derived comparison branches
 
 Use `gate::Comparisons::prove` for the registered pair. Supply the slot,

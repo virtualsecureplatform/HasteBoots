@@ -221,3 +221,104 @@ pub fn response(
     }
     complete::<Bounded>(rest.split_at(prior.len()).1)
 }
+
+// The frame tag is followed by a label and a payload. Both lengths are
+// unsigned little-endian byte counts, independent of the proof vectors.
+fn skip_string(bytes: &[u8]) -> Option<&[u8]> {
+    let Some((n, rest)) = u64::take::<Bounded>(bytes) else {
+        return None;
+    };
+    if n > rest.len() as u64 {
+        return None;
+    }
+    Some(rest.split_at(n as usize).1)
+}
+
+pub(crate) fn valid_frames(mut bytes: &[u8]) -> bool {
+    while !bytes.is_empty() {
+        if bytes[0] >= 9 {
+            return false;
+        }
+        let Some(rest) = skip_string(bytes.split_at(1).1) else {
+            return false;
+        };
+        let Some(tail) = skip_string(rest) else {
+            return false;
+        };
+        bytes = tail;
+    }
+    true
+}
+
+pub(crate) trait Emit {
+    fn write(&self, out: &mut Vec<u8>);
+}
+
+macro_rules! emit_integer {
+    ($t:ty) => {
+        impl Emit for $t {
+            fn write(&self, out: &mut Vec<u8>) {
+                out.extend_from_slice(&self.to_le_bytes());
+            }
+        }
+    };
+}
+emit_integer!(u16);
+emit_integer!(u32);
+emit_integer!(u64);
+
+impl Emit for Hash {
+    fn write(&self, out: &mut Vec<u8>) {
+        out.extend_from_slice(self);
+    }
+}
+
+fn sequence<T: Emit>(items: &[T], out: &mut Vec<u8>) {
+    let mut i = 0;
+    while i < items.len() {
+        items[i].write(out);
+        i += 1;
+    }
+}
+
+impl<T: Emit, const N: usize> Emit for [T; N] {
+    fn write(&self, out: &mut Vec<u8>) {
+        sequence(self, out);
+    }
+}
+
+impl<T: Emit> Emit for Vec<T> {
+    fn write(&self, out: &mut Vec<u8>) {
+        (self.len() as u64).write(out);
+        sequence(self, out);
+    }
+}
+
+macro_rules! emit_record {
+    ($t:ty, $($field:ident : $ty:ty),+ $(,)?) => {
+        impl Emit for $t {
+            fn write(&self, out: &mut Vec<u8>) {
+                $(self.$field.write(out);)+
+            }
+        }
+    };
+}
+
+records!(emit_record);
+
+pub(crate) fn body_bytes(message: &Body, capacity: usize) -> Vec<u8> {
+    let mut out = Vec::with_capacity(capacity);
+    message.write(&mut out);
+    out
+}
+
+pub(crate) fn fields_bytes(fields: &Fields, capacity: usize) -> Option<Vec<u8>> {
+    if !valid_frames(&fields.prefix) {
+        return None;
+    }
+    let mut out = Vec::with_capacity(capacity);
+    (fields.prefix.len() as u64).write(&mut out);
+    out.extend_from_slice(&fields.prefix);
+    fields.body.write(&mut out);
+    Some(out)
+}
