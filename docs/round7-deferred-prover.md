@@ -19173,6 +19173,10 @@ The serial and indexed statements apply the Rust work report to this total and t
 
 The extracted fork appends the actual seven finish fields to the retained byte vector. Its size limit follows from the registered prefix bound. Lean reproduces the child transcript directly from those bytes, accounting for all seven commands. It then follows the verifier through the linear challenge, gate checks, folding and batching challenges. A malformed proof may stop early. The same traffic limit applies to both branches, without assuming that the prover completed its other jobs.
 
+#### Verifier work at the opening challenge
+
+For any submission that reaches the opening challenge, Lean uses the actual values returned by the extracted matrix computation and the actual masked claim and root. The registered layout supplies the group table. The replay checks the appended bytes, the challenge draw, the scalar used in the next round, the 41,668-byte transcript length and the 243-trial bound. This step requires no successful prover transcript.
+
 #### Witness-derived comparison branches
 
 Use `gate::Comparisons::prove` for the registered pair. Supply the slot,
