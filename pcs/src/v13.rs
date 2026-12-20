@@ -87,11 +87,12 @@ pub struct Service<B, R, P, D> {
 impl<B, R: CryptoRng, P, D> Service<B, R, P, D> {
     /// `count` and `balance` are trusted configuration. Use a private independent RNG.
     pub fn new(backend: B, rng: R, count: usize, balance: u128) -> Self {
+        let (slots, account) = kernel::control::start(count, balance);
         Self {
             backend,
             rng,
-            slots: std::iter::repeat_with(|| None).take(count).collect(),
-            account: kernel::control::open(balance),
+            slots,
+            account,
         }
     }
 

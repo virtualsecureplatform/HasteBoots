@@ -63,7 +63,7 @@ impl PublicKey {
         balance: u128,
         retries: u64,
     ) -> InstalledService<R> {
-        self.start_service(rng, count, balance, Some(RetryLimit::new(count, retries)))
+        self.start_service(rng, count, balance, Some(retries))
     }
 
     fn start_service<R: CryptoRng>(
@@ -71,9 +71,9 @@ impl PublicKey {
         rng: R,
         count: usize,
         balance: u128,
-        limit: Option<RetryLimit>,
+        retries: Option<u64>,
     ) -> InstalledService<R> {
-        let entries = std::iter::repeat_with(|| None).take(count).collect();
+        let (entries, limit) = retry::initialize(count, retries);
         Service::new(
             self.register(PreparedVerifiers { entries, limit }),
             rng,
@@ -590,6 +590,25 @@ mod tests {
         );
         assert_eq!(entries, [None, Some(1), Some(5)]);
         assert_eq!(prover.0, 2);
+    }
+
+    #[test]
+    fn start_aligns_empty_registry_and_cache() {
+        struct Packet;
+        for count in [0, 1, 65, 4097] {
+            let (slots, account) = kernel::control::start::<u64, Packet>(count, u128::MAX);
+            assert_eq!(slots.len(), count);
+            assert!(slots.iter().all(Option::is_none));
+            assert_eq!(account.balance, u128::MAX);
+            assert!(!account.stopped);
+            assert_eq!(account.work.installations, 0);
+            for cap in [None, Some(0), Some(u64::MAX)] {
+                let (cache, policy) = retry::initialize::<Packet>(count, cap);
+                assert_eq!(cache.len(), slots.len());
+                assert!(cache.iter().all(Option::is_none));
+                assert_eq!(retry::allowance(&policy), cap);
+            }
+        }
     }
 
     #[test]

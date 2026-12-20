@@ -19236,6 +19236,15 @@ oracle and cumulative bounds, including partial work before failure.
 The accompanying transform and remote reports cover the ordered PBS
 inputs and reconcile the final balance.
 
+#### Start the registry and verifier cache at the same width
+
+The two initializers now allocate through the extracted controller.
+Both tables start with one empty entry per configured slot. The Lean
+loop relation counts exactly that many pushes in each table. The
+registration balance starts untouched and the optional retry policy
+uses the same width for its flags. As elsewhere, the vector model
+assumes successful allocation.
+
 #### Witness-derived comparison branches
 
 Use `gate::Comparisons::prove` for the registered pair. Supply the slot,

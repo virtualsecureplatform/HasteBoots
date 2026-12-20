@@ -21,6 +21,18 @@ impl RetryLimit {
     }
 }
 
+/// Allocate the verifier cache and optional retry flags at the same width.
+pub(crate) fn initialize<V>(
+    count: usize,
+    retries: Option<u64>,
+) -> (Vec<Option<V>>, Option<RetryLimit>) {
+    let policy = match retries {
+        None => None,
+        Some(cap) => Some(RetryLimit::new(count, cap)),
+    };
+    (super::control::vacant(count), policy)
+}
+
 pub(crate) fn allowance(policy: &Option<RetryLimit>) -> Option<u64> {
     match policy {
         None => None,

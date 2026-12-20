@@ -17,6 +17,20 @@ pub(crate) fn open(balance: u128) -> Account {
     }
 }
 
+/// Allocate the table once. Empty slots require no Clone bound on T.
+pub(crate) fn vacant<T>(count: usize) -> Vec<Option<T>> {
+    let mut entries = Vec::with_capacity(count);
+    while entries.len() < count {
+        entries.push(None);
+    }
+    entries
+}
+
+/// A public registry and its starting account share one constructor.
+pub(crate) fn start<P, D>(count: usize, balance: u128) -> (Vec<Option<(P, Salt, D)>>, Account) {
+    (vacant(count), open(balance))
+}
+
 pub(crate) trait Entropy {
     fn draw(&mut self) -> Salt;
 }
