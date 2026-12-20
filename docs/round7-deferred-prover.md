@@ -19169,6 +19169,10 @@ A successful publication populates a previously empty cache slot with an existin
 
 The serial and indexed statements apply the Rust work report to this total and the measured attempt histories. The checker traffic premise is separate.
 
+#### Verifier work through the gate checks
+
+The extracted fork appends the actual seven finish fields to the retained byte vector. Its size limit follows from the registered prefix bound. Lean reproduces the child transcript directly from those bytes, accounting for all seven commands. It then follows the verifier through the linear challenge, gate checks, folding and batching challenges. A malformed proof may stop early. The same traffic limit applies to both branches, without assuming that the prover completed its other jobs.
+
 #### Witness-derived comparison branches
 
 Use `gate::Comparisons::prove` for the registered pair. Supply the slot,
