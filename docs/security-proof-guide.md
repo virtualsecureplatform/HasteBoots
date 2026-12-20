@@ -1,5 +1,9 @@
 # Security proof guide
 
+The [registered Protocol 13 guide](registered-v13.md)
+shows how to run a measured batch or a programmable exchange under one
+key. It explains trusted local installation and how to read a work receipt.
+
 This is the starting point for a mathematical review of the experimental
 classical complete-PBS protocol. The implementation has correctness and trace
 controls, but no complete 128-bit security theorem. Keep the protocol definition,

@@ -1,5 +1,9 @@
 # Artifact for HasteBoots
 
+The [registered Protocol 13 guide](docs/registered-v13.md)
+shows how to run a measured batch or a programmable exchange under one
+key. It explains trusted local installation and how to read a work receipt.
+
 For mathematical security work, start with the
 [security proof guide](docs/security-proof-guide.md) and the
 [review findings](docs/security-review.md). They distinguish the implemented
