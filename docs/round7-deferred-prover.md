@@ -17435,6 +17435,21 @@ adds the same hash and sampler terms. The report gives resource
 bounds on covered histories. A compiler or a machine-time model
 is outside this result.
 
+#### Pooling hidden-salt probes
+
+The prior union bound allows every index to use the entire query
+budget. `WhirNativeFractionExposureProbes.probes` counts only raw
+probes directed at one still-hidden slot. It continues the count even
+on equality with the hidden salt. Until disclosure or activation, the
+charged sequence then depends on the bank and the other slots, with
+no dependence on that slot's hidden salt.
+
+`WhirNativeFractionExposureAvg.targeted` integrates the resulting
+probability over all banks and other slots. `ExposureSum.capacity`
+bounds the sum of targeted probes and first activations by one shared
+ticket budget on each realized path. The number of activations is
+also bounded by the number of slots.
+
 #### Witness-derived comparison branches
 
 Use `gate::Comparisons::prove` for the registered pair. Supply the slot,
