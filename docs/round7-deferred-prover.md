@@ -19046,6 +19046,18 @@ order. The trace therefore uses at most 2,120 bytes for positions.
 This bound covers every early exit. The width comes from the
 challenge call, before positions are decoded or used in a shift.
 
+#### Attempt prices including optional failure
+
+The combined receipt bounds logical commands by 436,028 plus
+the observed trials and nonce tests. It bounds output bytes by
+27,828,424 plus eight per trial and 64 per test. This gives the
+same maxima of 280,411,292 and 17,945,938,888 as for a successful
+proof. Input and rate prices count the 42-byte domains. They keep
+the actual sum of scalar and position pending lengths plus twice
+the fork parent lengths. This sum is bounded by 618 times the
+longest such input. The address-space fallback is conservative.
+There is no additional mining fee on top of the combined receipt.
+
 #### Witness-derived comparison branches
 
 Use `gate::Comparisons::prove` for the registered pair. Supply the slot,
