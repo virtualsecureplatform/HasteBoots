@@ -19514,6 +19514,19 @@ counter gives the length of the encoder's output. The output fits the
 and prefix yields the very same proof body. This correspondence covers
 serialization and parsing independently of the cryptographic checks.
 
+#### Skip the prover PBS when the sampler stops
+
+A registered attempt now waits for the complete private draw before
+evaluating the pair. The reusable trace API still borrows its existing
+evaluation. Sampling failure spends the attempt and preserves consumed
+words. It allocates no proof scratch and starts no prover PBS. The change
+does not affect the separate evaluation during registration.
+
+The selected schedule is a subsequence of the reserved evaluations in
+chronological order. It retains all fresh registrations and exactly the
+local starts with a complete draw, including later proof failures.
+Each selected local start accounts for at least 2,334,052 private words.
+
 #### Witness-derived comparison branches
 
 Use `gate::Comparisons::prove` for the registered pair. Supply the slot,

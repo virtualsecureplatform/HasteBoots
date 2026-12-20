@@ -99,7 +99,7 @@ impl RegisteredTrace<'_> {
         kernel::control::sampled_attempt(
             &mut crate::v13::veil::Source(rng),
             Attempt {
-                input: self,
+                input: || self,
                 scratch: &mut scratch,
                 finish,
             },
@@ -112,15 +112,18 @@ use crate::v13::{fold, gate};
 type Column = Box<[fold::Cell; 32768]>;
 type Scratch = Option<(Column, Column)>;
 
-struct Attempt<'a, 'm, F> {
-    input: &'a RegisteredTrace<'a>,
+// Start a fresh evaluation only after the last private draw. For the
+// reusable trace API this just borrows the existing evaluation.
+struct Attempt<'m, I, F> {
+    input: I,
     scratch: &'m mut Scratch,
     finish: F,
 }
 
-impl<'a, 'm, F, T> kernel::control::ProofStages
-    for (Attempt<'a, 'm, F>, kernel::control::ProofCoins)
+impl<'a, 'm, I, F, T> kernel::control::ProofStages
+    for (Attempt<'m, I, F>, kernel::control::ProofCoins)
 where
+    I: FnOnce() -> &'a RegisteredTrace<'a>,
     F: FnOnce(gate::FinalRound<'a, 'm>) -> Option<T>,
 {
     type Recorded = Recorded<'a>;
@@ -146,7 +149,7 @@ where
 
     fn record(self) -> Option<(Self::Recorded, Self::Work)> {
         let (start, coins) = self;
-        let input = start.input;
+        let input = (start.input)();
         let record = input
             .trace
             .prepare_draw(input.slot, input.salt, coins)?
@@ -250,7 +253,17 @@ impl<R: rand::CryptoRng> kernel::control::ProvingKey<R, Pair, Packet, Request, V
             salt,
             packet,
         };
-        let (request, verifier) = input.evaluate().prove_with_verifier(rng)?;
+        let mut trace = None;
+        let target = &mut trace;
+        let mut scratch = None;
+        let (request, verifier) = kernel::control::sampled_attempt(
+            &mut crate::v13::veil::Source(rng),
+            Attempt {
+                input: move || &*target.insert(input.evaluate()),
+                scratch: &mut scratch,
+                finish: gate::FinalRound::into_request_with_verifier,
+            },
+        )?;
         Some((request, Box::new(verifier)))
     }
 }
@@ -391,6 +404,28 @@ mod tests {
                 },
             );
             assert_eq!((source.taken, last.get(), result), (stop, 0, None));
+        }
+    }
+
+    #[test]
+    fn exhausted_private_buffers_skip_the_registered_trace() {
+        fn unexpected() -> &'static super::RegisteredTrace<'static> {
+            panic!("no PBS evaluation is due before the final draw")
+        }
+        for stop in 1..=9 {
+            let mut source = Draws { taken: 0, stop };
+            let mut scratch = None;
+            let result = sampled_attempt(
+                &mut source,
+                super::Attempt {
+                    input: unexpected,
+                    scratch: &mut scratch,
+                    finish: super::gate::FinalRound::into_request_with_verifier,
+                },
+            );
+            assert!(result.is_none());
+            assert_eq!(source.taken, stop);
+            assert!(scratch.is_none());
         }
     }
 
