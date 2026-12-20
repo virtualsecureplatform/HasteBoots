@@ -459,13 +459,14 @@ impl PublicKey {
         let key = Domain::Key.shake();
         let blind = tree(&key, contexts.lift, row_access::Blind(&self.blind));
         let switch = tree(&key, contexts.plain, row_access::Switch(&self.switch));
-        Registered::new(
+        Registered::with_key(
             Native {
                 key: self,
                 contexts,
                 verifier,
             },
             contexts,
+            &key,
             blind,
             switch,
         )

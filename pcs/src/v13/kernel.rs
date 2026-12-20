@@ -5150,3 +5150,6 @@ pub(crate) mod resources;
 
 #[path = "clock.rs"]
 pub mod clock;
+
+#[path = "commitments.rs"]
+pub(crate) mod commitments;

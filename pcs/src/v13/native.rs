@@ -1,6 +1,6 @@
 //! Public inputs and grouped commitments of the registered Goldilocks profile.
 
-use super::kernel::{self, Backend, Domain, groups};
+use super::kernel::{self, Backend, Domain, commitments, groups};
 use crate::utils::hash::Digest512;
 use sha3::Shake256;
 use sha3::digest::{ExtendableOutput, Update, XofReader};
@@ -49,30 +49,24 @@ impl RegisteredSubmission {
     }
 }
 
-/// Tree roots before binding to public group positions.
-pub struct SessionRoots {
-    /// Twenty-three witness tables.
-    pub witness: Digest512,
-    /// Two flag tables.
-    pub flags: Digest512,
-    /// Fifteen switching coefficient tables.
-    pub coefficients: Digest512,
-    /// Twelve borrow tables.
-    pub borrows: Digest512,
-}
+/// Four tree roots before binding to public group positions.
+pub type SessionRoots = commitments::SessionRoots<Digest512>;
 
-/// Packet released by a successful registration.
-pub struct Packet {
-    /// Reusable blind rotation key commitments.
-    pub blind: [Digest512; 16],
-    /// Reusable switching key commitments.
-    pub switch: [Digest512; 13],
-    /// Registered blind rotation sources.
-    pub rotation: [Digest512; 18],
-    /// Registered switching sources.
-    pub switching: [Digest512; 25],
-    /// Honest plan in the original table order.
-    pub plan: [Digest512; 23],
+/// Fixed public key and registration commitments in the original table order.
+pub type Packet = commitments::Packet<Digest512>;
+
+impl commitments::Digest for Digest512 {
+    fn bytes(self) -> [u8; 64] {
+        self.0
+    }
+
+    fn pack<const N: usize>(hashes: [[u8; 64]; N]) -> [Self; N] {
+        hashes.map(Digest512)
+    }
+
+    fn unpack<const N: usize>(digests: &[Self; N]) -> [[u8; 64]; N] {
+        digests.map(|d| d.0)
+    }
 }
 
 /// Parameter digests from the Protocol 13 profile.
@@ -106,9 +100,7 @@ pub trait Tables<Q> {
 /// Instantiates the registry with canonical inputs and the concrete group schedule.
 pub struct Registered<T> {
     tables: T,
-    contexts: Contexts,
-    blind: [Digest512; 16],
-    switch: [Digest512; 13],
+    bound: commitments::BoundKey,
 }
 
 impl<T> Registered<T> {
@@ -118,15 +110,19 @@ impl<T> Registered<T> {
 
     /// Supply trusted unslotted tree roots computed in the key domain.
     pub fn new(tables: T, contexts: Contexts, blind: Digest512, switch: Digest512) -> Self {
-        let key = Domain::Key.shake();
-        let groups = groups::key(&key, &contexts.headers(), blind.0, switch.0)
+        Self::with_key(tables, contexts, &Domain::Key.shake(), blind, switch)
+    }
+
+    pub(super) fn with_key(
+        tables: T,
+        contexts: Contexts,
+        key: &Shake256,
+        blind: Digest512,
+        switch: Digest512,
+    ) -> Self {
+        let bound = commitments::bind(key, contexts.headers(), blind.0, switch.0)
             .expect("fixed v13 key schedule");
-        Self {
-            tables,
-            contexts,
-            blind: groups.blind.map(Digest512),
-            switch: groups.switch.map(Digest512),
-        }
+        Self { tables, bound }
     }
 
     pub(super) fn tables_mut(&mut self) -> &mut T {
@@ -134,22 +130,9 @@ impl<T> Registered<T> {
     }
 
     pub(super) fn packet_from_roots(&self, setup: &Shake256, roots: SessionRoots) -> Packet {
-        let groups = groups::job(
-            setup,
-            &self.contexts.headers(),
-            roots.witness.0,
-            roots.flags.0,
-            roots.coefficients.0,
-            roots.borrows.0,
-        )
-        .expect("fixed v13 registration schedule");
-        Packet {
-            blind: self.blind,
-            switch: self.switch,
-            rotation: groups.rotation.map(Digest512),
-            switching: groups.switching.map(Digest512),
-            plan: groups.plan.map(Digest512),
-        }
+        self.bound
+            .packet(setup, roots)
+            .expect("fixed v13 registration schedule")
     }
 }
 

@@ -19726,6 +19726,79 @@ programs separately. The rates use the hash and sampler hypotheses on the corres
 projected interaction. Trusted local installation, correct native adapters and a
 faithful cost for callback work remain deployment obligations.
 
+#### Raw public commitments
+
+`commitments::BoundKey` keeps the two profile contexts and both groups of reusable
+digests. A registration binds its four tree roots in order and constructs the five
+public arrays. `savedGroupsExact`, `savedPacketExact` and `ServiceConfig.packetDirect`
+connect this assembly to the registered key, packet and registry operation. The maps
+between fixed arrays and the Lean packet are mutual inverses. The digest adapter
+wraps and unwraps each 64-byte array without changing its order. Public-key setup
+uses the same initial key-domain state for the trees and group binding.
+
+#### From the packet to the public frame
+
+`PublicEncoding.packetBytes` connects the PBS result and accumulator to the checked
+output constructor, the five packet arrays and both grouping maps. The extracted
+encoder returns the exact 39,437-byte public frame, and rejects a noncanonical
+accumulator. The two extracted layouts resolve repeated roots under the existing
+comparison budgets of 153 and 300. The constant byte sequences are still compared
+to the generated Lean fixtures on each audit.
+
+#### Arrays in the live client
+
+`packetClient` converts the packets in all occupied entries and preserves the
+entropy state, balance, work counters, inputs and salts. The transport proof
+covers each client constructor, lookup, replacement and callback. The backend
+uses the extracted key and packet assembly. `ServiceConfig.packetCallExact` and
+`packetQuery` show that the typed and encoded paths and raw reads produce the
+same answers and updates under this representation.
+
+#### Fixed packet arrays at proof issuance
+
+`serialArraysExact` and `indexedArraysExact` cover the private side of the
+same conversion. Each key sees the original packet fields at the selected
+slot. These equalities include failure, the retry cap, the record preserved
+by the verifier, the public request and the exact updated random streams.
+No additional cache read or random draw is charged for a logical conversion.
+
+#### Packet callbacks
+
+`ArrayService` uses fixed packet fields for both client and prover.
+`ServiceConfig.compactDispatch` equates one extracted Rust dispatch with
+the registered transition under that representation. The response callback
+receives the fixed array packet, with the same salt. The proof also covers
+both forms of submission, arbitrary read buffers and preparation. Refusals,
+execution errors and the post-call state are preserved.
+
+#### Whole executions with array storage
+
+`ServiceConfig.runArraysExact` commutes with the extracted Rust loop at
+every initial budget and every stopping point. This includes construction
+of fresh client and private state. No program step or work counter changes.
+`ServiceConfig.runArraysIff` gives both directions for arbitrary final
+array storage, reconstructing the logical state by the proved inverse.
+`ArrayProgram` exposes raw responses to the strategy and retains its
+initial byte advice and key selection.
+
+#### Resumed array clients
+
+`ArrayCoverage` uses the same random streams, command log, and paid work
+for every clock budget and retry cap. Within each prefix, `ArrayReturn`
+retains the logical history and identifies the unique extracted tick record
+for the array-backed implementation. `ArraySegments` covers fresh starts
+and arbitrary resumptions at the same combined horizon. The returned
+`program_cost` is exact for any declared extra work on that execution.
+
+#### Conditional rates with packet arrays
+
+`registeredArraySerial` and `registeredArrayIndexed` give the registered
+rates for the packet-array callbacks and both sources of private words.
+`serialArrayWithAdvice` and `indexedArrayWithAdvice` also cover selection
+from a finite family of such programs. Each reduction is by event inclusion
+with the same seed, public key, working memory, oracle and program.
+These conversions incur no further probability term.
+
 #### Witness-derived comparison branches
 
 Use `gate::Comparisons::prove` for the registered pair. Supply the slot,

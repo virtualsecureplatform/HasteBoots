@@ -19,20 +19,7 @@ impl Packet {
         output: &ClaimedOutput,
         accumulator: &[u64; 2048],
     ) -> Option<Vec<u8>> {
-        if !kernel::canonical(accumulator) {
-            return None;
-        }
-        Some(kernel::public_bytes(
-            LEAD,
-            MIDDLE,
-            ROLES,
-            &self.blind.map(|d| d.0),
-            &self.switch.map(|d| d.0),
-            &self.plan.map(|d| d.0),
-            inputs.words(),
-            output.words(),
-            accumulator,
-        ))
+        kernel::commitments::frames(self, LEAD, MIDDLE, ROLES, inputs, output, accumulator)
     }
 }
 

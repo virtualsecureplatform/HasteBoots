@@ -263,13 +263,14 @@ impl<'a> Prepared<'a> {
         let extra = crate::v13::replay::encoded_len(256 + comparisons.len() + replies.len())?;
         prior.try_reserve_exact(extra).ok()?;
         let prefix = kernel::append_record(prior, &self.roots(), comparisons, replies)?;
+        let (rotation, switching) = kernel::commitments::layouts(packet);
         Some(Recorded {
             prepared: self,
             stages,
             output,
             prefix,
-            rotation: kernel::root_layout(&packet.rotation.map(|d| d.0)),
-            switching: kernel::root_layout(&packet.switching.map(|d| d.0)),
+            rotation,
+            switching,
         })
     }
 
