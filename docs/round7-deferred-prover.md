@@ -17265,6 +17265,18 @@ then stage order. The equality in `RecordIssued.same` uses the complete
 encoding to identify the prefix independently of the choice of proof
 witness. No second oracle sampling is required for this bookkeeping.
 
+#### Initial commitments and public frames
+
+The recorder saves the accumulator and blind rotation trace.
+`commitRowsExact` initializes both histograms, looks up entries in that
+trace, balances the two results, computes the initial gate products and
+commits in the four designated slots. `recoverHistogram` preserves the
+original pad outside the 32768-address Rust array when it constructs a
+total Lean memory. `capturedOutputExact` and `capturedFramesExact` use
+the recorded accumulator for the claimed output and public frames.
+The equality covers the values on the registered path and allows the
+evaluation to be shared without running a second PBS.
+
 #### Witness-derived comparison branches
 
 Use `gate::Comparisons::prove` for the registered pair. Supply the slot,
