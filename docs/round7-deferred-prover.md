@@ -19103,6 +19103,14 @@ a budget of 120,000 bytes covers every pending scalar and position
 request and every fork parent through the end of the attempt.
 The comparison and veil loops supply the earlier source budget.
 
+#### Entry to both comparison branches
+
+Each lookup parent contains 295 bytes. The fixed child framing
+produces a transcript of 1,730 bytes. Each table adds at most
+2,800 bytes, including the one permitted reciprocal candidate.
+A loop invariant gives at most 16,000 bytes at the end of the
+three- or five-table scan and bounds pending calls on early exits.
+
 #### Witness-derived comparison branches
 
 Use `gate::Comparisons::prove` for the registered pair. Supply the slot,
