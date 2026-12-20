@@ -17061,6 +17061,19 @@ contract is inhabited. It does not identify the
 private Rust prover with that witness. Truncating
 a certified run preserves the same supplied stream.
 
+#### Adaptive runs with sequential salts
+
+`streamSecurity` bounds the probability of a failure
+at any finite stopping point by `W / 2^128` for
+independent salts, an ideal oracle and a countable
+mixture of private inputs. For a fixed horizon, the
+preimage of failure under the adaptive permutation
+is contained in the indexed failure event. The
+permutation may change with the horizon. The events
+on the common input streams are increasing because
+a successful run truncates with its supplied bytes
+unchanged. Taking the union costs no extra factor.
+
 #### Witness-derived comparison branches
 
 Use `gate::Comparisons::prove` for the registered pair. Supply the slot,
