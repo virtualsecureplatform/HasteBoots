@@ -17992,6 +17992,22 @@ to the returning controller methods for any backend and decisions.
 A retry changes neither the prepaid balance nor the count of
 fresh registrations.
 
+#### Work across failed preparations
+
+`ServiceConfig.localCharges` applies to every returning finite
+`beginHost` run through the capped installer. It allows arbitrary
+installer results. It recovers the ordered calls including failures,
+counts successful installations against occupied verifier entries
+and identifies the spent first tickets with the slots actually
+tried. The number of starts is at most the smaller of the slot
+count and half the initial remote credit, plus the retry cap.
+
+Both reports use the actual final public counters. Their derivations
+include the exact total number of started jobs. The successful
+protocol I/O estimate in `work_bound` still has its own scope.
+This result does not assign a full successful trace to an aborted
+job or count machine instructions.
+
 #### Witness-derived comparison branches
 
 Use `gate::Comparisons::prove` for the registered pair. Supply the slot,
