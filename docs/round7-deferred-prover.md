@@ -19163,6 +19163,12 @@ For each successful publication, the path planner sorts and merges the actual po
 
 This covers publications in both private-stream modes even when other attempts in the same execution fail. It counts the encoded fields only. The request header and the caller’s transport are separate.
 
+#### Cumulative bytes for arbitrary returning runs
+
+A successful publication populates a previously empty cache slot with an existing registration. Each such slot persists. The final cache occupancy equals the number of successful publications and cannot exceed the paid installation count. Summing the actual field lengths therefore gives at most 532,009 bytes per paid installation in aggregate, with zero emitted bytes for failed attempts.
+
+The serial and indexed statements apply the Rust work report to this total and the measured attempt histories. The checker traffic premise is separate.
+
 #### Witness-derived comparison branches
 
 Use `gate::Comparisons::prove` for the registered pair. Supply the slot,
