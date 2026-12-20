@@ -17277,6 +17277,23 @@ the recorded accumulator for the claimed output and public frames.
 The equality covers the values on the registered path and allows the
 evaluation to be shared without running a second PBS.
 
+#### Constructing the private record
+
+`recordSource` runs the captured evaluation, initial row commitments,
+two comparison proofs, public frame builder, stage samplers, reply
+recorder and root layout on the registered input. `recordReady` gives
+its exact output on a successful honest invocation, including the
+private rows and expected output consumed by the rest of the attempt.
+The history input models the two lists recorded during those calls.
+It is constrained at the actual roots. It does not supply a precomputed
+prefix, response or verifier.
+
+`nativeDriver` specializes all 18 operations of the extracted
+`control::attempt` to the path that retains a local verifier.
+`nativeExhausted` relates an ordinary empty return to the first
+unsuccessful phase on that path. Rust allocation failures, compiler
+correctness and the primitive backend contracts remain separate.
+
 #### Witness-derived comparison branches
 
 Use `gate::Comparisons::prove` for the registered pair. Supply the slot,
