@@ -16980,6 +16980,27 @@ preserves all ten counters without wraparound and
 checks every accepted typed or byte submission against
 the final registry.
 
+#### Every finite prefix of an adaptive host
+
+`hostSecurity` bounds failure of the registered service
+by W/2¹²⁸ in the ideal experiment, where W is the initial
+remote credit, a Rust u128. The event includes inability
+to give a certified execution for any finite stopping
+point. The host may depend on the public key, coins,
+earlier results, published proofs and arbitrary local
+state. It can register new pairs after any such result.
+The proof uses monotonicity under trace truncation.
+There is no factor for the number of possible stopping
+times or for the number of installations.
+
+The bound quantifies over single-use provisioning on
+each slot's realized prover tapes. It applies to the
+registered controller with an implementation of the
+specified prover callback. `ServiceConfig.instantiate`
+also gives an unconditional execution for the
+specification witness. Remote credit is a protocol
+charge, distinct from local CPU time or wall time.
+
 #### Witness-derived comparison branches
 
 Use `gate::Comparisons::prove` for the registered pair. Supply the slot,
