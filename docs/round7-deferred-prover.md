@@ -17371,6 +17371,32 @@ event agree. `reuseSecurity`, `reuseLifetime` and `reuseEndToEnd`
 retain the same bounds. The Rust source check pins the private
 ownership adapter outside the translated kernel.
 
+#### Session work from public counters
+
+`HostExecution.budget` combines the key, registration trees, raw
+oracle reads, verifier observations and successful local proofs from
+the same run. `commitmentTraffic` evaluates the tree weights with
+the input length and a 64-byte output per commitment command.
+
+| Component | Key once | New slot | One delivery | Paid submission |
+| --- | ---: | ---: | ---: | ---: |
+| Oracle commands | 1,052,699 | 2,105,390 | 280,411,292 | 7,336 |
+| Input bytes | 921,957,270 | 1,074,661,582 | 14,437,707,805 | 3,049,837 |
+| Output bytes | 67,372,736 | 134,744,960 | 17,945,938,888 | 443,928 |
+| Rate blocks | 6,826,040 | 8,939,612 | 281,578,751 | 29,446 |
+
+The first two columns include domain bytes. For the last two, add
+42 input bytes per command as a conservative allowance for the
+online domain. The block prices already include padding and domains.
+Raw reads add their own counts, bytes and rate blocks. The public
+bound allows one delivery per installed slot. No private trial count,
+failure location or verifier history is needed to compute it.
+
+A command can be one operation on an existing stream. These are
+logical oracle charges. They exclude random pads, arithmetic, memory,
+transport and failed local attempts. The service debit and the
+security budget keep their original units.
+
 #### Witness-derived comparison branches
 
 Use `gate::Comparisons::prove` for the registered pair. Supply the slot,
