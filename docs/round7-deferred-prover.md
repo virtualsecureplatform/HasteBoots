@@ -18497,6 +18497,18 @@ committed matrix. It derives the machine-word reads, the cast from
 the borrow bit, the field interpretation of each coefficient and the
 exact length of the overwritten buffer for every row.
 
+#### Committed matrix from raw scratch
+
+`FilledTree.matrix` starts with the selected Rust layout and accepts
+arbitrary prior buffer contents. It passes the overwritten cells to
+the existing row-transform proof, uses those same transformed rows
+in the extracted leaf and parent hashes and carries the row charges.
+`TransformReceipt.gathered` covers setup, each activation in order
+and the serialization allowance. It charges 25,192,448 raw cells
+once, 23,648,256 per fresh pair and the existing 332,288-cell
+allowance per local start. The Rayon schedule and the concrete
+transform callbacks retain their stated contracts.
+
 #### Witness-derived comparison branches
 
 Use `gate::Comparisons::prove` for the registered pair. Supply the slot,
