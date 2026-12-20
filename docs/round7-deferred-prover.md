@@ -16847,6 +16847,18 @@ key roots and independent outside tape, then transports
 the result to the single oracle used by the protocol.
 The paid ticket count is the integer part of W / 2.
 
+#### Observability of the main openings
+
+`WhirNativeFractionObserveStable.Stable` uses the product
+topology on oracle bytes. At each world the returned value
+is fixed by a finite set of coordinates. That set can
+depend on the world. This proves measurable fibers even
+for a result type with no chosen measurable structure.
+The proof covers adaptive oracle programs, Merkle roots
+and paths, ordered queries, table and coset openings, and
+the grouped and switching payloads. It never assumes that
+the entire infinite oracle has the discrete sigma algebra.
+
 #### Witness-derived comparison branches
 
 Use `gate::Comparisons::prove` for the registered pair. Supply the slot,
