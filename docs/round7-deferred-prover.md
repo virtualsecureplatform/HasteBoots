@@ -17610,6 +17610,29 @@ counters, final verifier database, public replies and balance. The
 next bounds charge private draws and discharge the complete-trace
 precondition in the ideal word model.
 
+#### Private work report
+
+`service.private_work_bound(retry_cap)` reserves one draw attempt
+per successful registration plus a caller-supplied number of
+additional attempts across the registry. Each attempt can request
+2,334,052 coefficients and return at most 14,004,312 words or
+112,034,496 candidate bytes. The calculation excludes generator
+internals and seeding. Public salts appear separately in
+`service.work_bound()`. Neither method reads a private RNG.
+
+`BudgetFits.privateReport` checks the extracted arithmetic up to the
+maximum slot count and `u64` retry allowance. `HostExecution.privateLedger`
+connects both the lower and upper draw counts to the exact number of
+successful installations in the prover ledger. `Additional.cost`
+bounds any supplied sequence of extra attempts, including partial
+and exhausted ones. The retry allowance estimates private sampling
+only. It does not limit local retries or charge their other work.
+
+`ServiceConfig.provision` joins the stateful private execution and
+both work reports with the observed service execution for every
+unused salt suffix. Its supplied-trace premise is handled by the
+private word experiment.
+
 #### Witness-derived comparison branches
 
 Use `gate::Comparisons::prove` for the registered pair. Supply the slot,

@@ -153,9 +153,55 @@ impl ServiceWork {
     }
 }
 
+/// Logical private sampling allowance. This report is independent of
+/// actual rejection counts and of how many local jobs have started.
+pub struct PrivateWork {
+    /// One potential prover attempt per fresh slot, plus the retry cap.
+    pub attempts: u128,
+    /// Coefficients requested across all nine buffers, at most.
+    pub coefficients: u128,
+    /// Upper bound on calls to the private RNG's next_u64.
+    pub words: u128,
+    /// Candidate bytes returned by the RNG, including rejected words.
+    /// Excludes RNG initialization, internal refills and public salts.
+    pub candidate_bytes: u128,
+}
+
+impl ServiceWork {
+    pub(crate) fn private_bound(&self, retry_cap: u64) -> PrivateWork {
+        let attempts = self.installations + retry_cap as u128;
+        let coefficients = 2_334_052 * attempts;
+        let words = 6 * coefficients;
+        PrivateWork {
+            attempts,
+            coefficients,
+            words,
+            candidate_bytes: 8 * words,
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn private_work_includes_optional_retries() {
+        let mut w = ServiceWork::new();
+        assert_eq!(w.private_bound(0).words, 0);
+        w.add_registration(true);
+        w.add_registration(false);
+        w.add_submission(None);
+        let bound = w.private_bound(2);
+        assert_eq!(bound.attempts, 3);
+        assert_eq!(bound.coefficients, 3 * 2_334_052);
+        assert_eq!(bound.words, 3 * 14_004_312);
+        assert_eq!(bound.candidate_bytes, 3 * 112_034_496);
+        w.installations = 1 << 64;
+        let max = w.private_bound(u64::MAX);
+        assert_eq!(max.attempts, (1 << 65) - 1);
+        assert_eq!(max.candidate_bytes, ((1 << 65) - 1) * 112_034_496);
+    }
 
     #[test]
     fn volume_carries_into_the_next_word() {

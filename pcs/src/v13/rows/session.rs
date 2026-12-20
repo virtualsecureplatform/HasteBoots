@@ -98,6 +98,14 @@ impl<R: CryptoRng> InstalledService<R> {
         self.work().bound()
     }
 
+    /// Bound private sampler traffic for one local attempt per fresh
+    /// registration plus a caller-specified allowance for extra attempts
+    /// across all slots. This is an estimate. It does not enforce a retry
+    /// policy or reveal the number of private draws or failures.
+    pub fn private_work_bound(&self, retry_cap: u64) -> crate::v13::PrivateWork {
+        self.work().private_bound(retry_cap)
+    }
+
     /// Register an input pair using the same registry and balance as
     /// both submission methods.
     pub fn register_pair(&mut self, index: usize, inputs: Pair) -> Option<Response<'_, Packet>> {
@@ -393,6 +401,10 @@ mod tests {
             (w.offered.high, w.offered.low as u128),
             (0, w.eligible + 532010)
         );
+        let private = service.private_work_bound(0);
+        assert_eq!(private.attempts, 2);
+        assert_eq!(private.words, 28_008_624);
+        assert_eq!(service.private_work_bound(1).candidate_bytes, 336_103_488);
         let b = service.work_bound();
         assert_eq!(b.commands, 566_254_792);
         assert_eq!((b.input_bytes.high, b.input_bytes.low), (0, 55_578_477_413));
