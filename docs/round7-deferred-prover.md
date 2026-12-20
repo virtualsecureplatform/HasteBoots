@@ -19456,6 +19456,15 @@ The public key still implements proof production in the native code.
 The slice adapter forwards a reborrow to the kernel. Both thin type
 adapters are checked for source changes.
 
+#### Run whole histories through the selected public key
+
+The service host can now call the extracted serial and indexed proving
+methods directly. The routing theorem covers any width and retry setting,
+including early returns. With the registered key model, total word source
+and sponge specification, every returning capped history has a unique
+ordered work record for the same final owners. This includes histories in
+which a local proof failed or a submission was rejected.
+
 #### Witness-derived comparison branches
 
 Use `gate::Comparisons::prove` for the registered pair. Supply the slot,
