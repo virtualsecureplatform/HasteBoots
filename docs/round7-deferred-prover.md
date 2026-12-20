@@ -19645,6 +19645,87 @@ and word source hypotheses. `serialDirectWithAdvice` and `indexedDirectWithAdvic
 charge correlated selection from a finite family separately from reading advice bytes.
 The trusted registration requirement is unchanged.
 
+#### Extracted clock loop
+
+`clock::run` checks fuel before decoding and returns the state for an exhausted
+or halted computation. It consumes a tick for a denied call and returns no state
+on that branch. `rustClock` proves exact agreement with the logical interpreter
+for every representable horizon and returning trace, including the unique three
+counters, returned program and updated device. Each checked addition and subtraction
+is justified from the unspent fuel and previous counts. The number of loop back edges
+plus the final denial indicator equals the charged transition count. The cost of
+work inside an arbitrary callback is separate.
+
+#### Registered instruction dispatcher
+
+`InstalledService::run_serial` and `run_indexed` bind the clock to the same key and
+service as the ordinary methods. `ServiceConfig.dispatchDirect` proves that the
+extracted `clock::dispatch` invokes the matching endpoint and continuation for each
+available request. This includes arbitrary contents of the initial oracle destination,
+invalid slot replies, negative decisions, denials, and failed local preparations.
+A preparation returning no proof still resumes the program. A denied remote operation
+does not. The native port that forwards the endpoint methods and key reference is
+source pinned. The full-size test resumes a run and checks both submission forms.
+
+#### From a registered schedule to the extracted driver
+
+A `RustProgram` carries advice, a loader, a decoder into Rust instructions, and public
+callbacks on key observations and service replies. Its only request invariant is the
+private representation of a canonical input pair. `ServiceConfig.simulateClock` checks
+all instruction branches against the direct projection. `DirectReturn.rust` supplies
+the two empty owner constructors and a returning execution of the extracted clock
+for every representable cut. The unique Rust counters equal the logical instruction
+counts and fit in the chosen fuel. The callback functions are modeled extensionally.
+
+#### Combined program charge
+
+Combine disjoint tick reports with `Ticks::checked_sum`, which returns `None` exactly
+on overflow of a component. For an interaction driven from a fresh service, pass the
+combined report, initial advice and declared additional work to `program_cost`.
+`TimeReceipt.programCost` proves equality with the logical machine charge plus that
+additional work. This includes every instruction, paid credits, both raw oracle byte
+streams and encoded proof bytes offered on paid submissions. The total is an exact
+two-limb value. The user-supplied counters and additional work must describe the
+execution. This accounting interface does not measure the body of a callback.
+
+#### Exact clock correspondence
+
+`unrollClock` unfolds the extracted mutable loop one instruction at a time and
+preserves every result after converting its counters to natural numbers. This includes
+device errors and divergence in the extraction semantics. `ServiceConfig.runRustIff`
+identifies the returned program, all three counters and final memory in both directions.
+The finite horizon includes zero and the full u128 range. Key observations, resumptions
+and the sponge are interpreted under the same contracts as forward replay.
+
+#### Pausing and resuming an interaction
+
+`resumeRust` proves that a returning prefix and its continuation on the updated
+device give the same answer and memory as a single run with the combined horizon.
+`Segmented.combined` applies this to any nonempty finite list of segments whose
+total fuel fits in u128, with no requirement to fix cut points beforehand.
+The checked sums of segment receipts succeed and count each transition once.
+A halt can be observed again without a transition. A denial ends the interaction.
+
+#### Certified histories for the Rust program interface
+
+`RustCoverage` specializes the common schedule to the full u128 instruction horizon.
+Every shorter horizon shares that history, including cuts in the middle of local
+computation. `RustReturn` and `SegmentedReceipt` link the extracted execution to direct
+acceptance and delivery, the returned service quote and the program charge.
+Any actual sequence of resumptions with that total fuel gives the same final owners,
+answer and measured counters. Advice is supplied as a byte slice. No union bound over
+horizons, resumptions or retry allowances is required.
+
+#### Probability bound for the measured Rust interface
+
+`registeredRustSerial` and `registeredRustIndexed` give the service rates for the
+extracted clock, request dispatcher, constructors and price computation. The initial
+advice slice reaches the loader unchanged. The finite-selection results
+`serialRustWithAdvice` and `indexedRustWithAdvice` bound choice among correlated
+programs separately. The rates use the hash and sampler hypotheses on the corresponding
+projected interaction. Trusted local installation, correct native adapters and a
+faithful cost for callback work remain deployment obligations.
+
 #### Witness-derived comparison branches
 
 Use `gate::Comparisons::prove` for the registered pair. Supply the slot,

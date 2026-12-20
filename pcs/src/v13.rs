@@ -17,6 +17,7 @@ pub mod native;
 pub mod replay;
 pub mod rows;
 pub mod veil;
+pub use kernel::clock;
 pub use kernel::control::Response;
 pub use kernel::mining::MiningWork;
 pub use kernel::resources::{CappedResources, ResourceWeights, WeightedCost};

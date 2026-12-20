@@ -4,7 +4,7 @@ use super::kernel::Submitted;
 use super::{Native, Packet, Pair, PublicKey, Registered, kernel};
 use crate::v13::gate::RegisteredVerifier;
 use crate::v13::native::{RegisteredRequest, RegisteredSubmission};
-use crate::v13::{Command, Domain, Response, Service, body};
+use crate::v13::{Command, Domain, Response, Service, body, clock};
 use rand::CryptoRng;
 
 type Request = RegisteredRequest<body::Fields>;
@@ -219,12 +219,276 @@ impl<R: CryptoRng> InstalledService<R> {
     }
 }
 
+enum Sources<'a, P> {
+    Serial(&'a mut P),
+    Indexed(&'a mut [P]),
+}
+
+struct Port<'a, R, P> {
+    service: &'a mut InstalledService<R>,
+    private: Sources<'a, P>,
+}
+
+impl<R: CryptoRng, P: CryptoRng> clock::Endpoint<Packet> for Port<'_, R, P> {
+    fn read(&mut self, input: &[u8], output: &mut [u8]) -> Option<()> {
+        self.service.read(input, output)
+    }
+
+    fn execute(
+        &mut self,
+        index: usize,
+        command: Command<Pair, RegisteredSubmission>,
+    ) -> Option<Response<'_, Packet>> {
+        self.service.execute(index, command)
+    }
+
+    fn submit(&mut self, index: usize, request: Submitted<'_>) -> Option<Response<'_, Packet>> {
+        self.service
+            .submit_bytes(index, request.inputs, request.output, request.fields)
+    }
+
+    fn prepare(&mut self, index: usize) -> Option<Request> {
+        match &mut self.private {
+            Sources::Serial(rng) => self.service.prove_registered(index, *rng),
+            Sources::Indexed(streams) => self.service.prove_indexed(index, streams),
+        }
+    }
+}
+
+impl<R: CryptoRng, P: CryptoRng, S, Q, T> clock::Access<S, Q, clock::Request<T>> for Port<'_, R, P>
+where
+    Q: FnOnce(&PublicKey) -> S,
+    T: clock::Resume<S, Packet>,
+{
+    fn public_key(&self, pending: Q) -> S {
+        pending(&self.service.backend.tables().key)
+    }
+
+    fn issue(&mut self, pending: clock::Request<T>) -> Option<S> {
+        clock::dispatch(self, pending)
+    }
+}
+
+impl<R: CryptoRng> InstalledService<R> {
+    /// Calculate the logical classical charge for a clock-driven
+    /// interaction from a fresh registry. Supply the combined ticks of
+    /// all its segments, the initial advice, and any separately counted
+    /// work such as preprocessing or computation inside callbacks.
+    ///
+    /// This adds admitted credits, raw oracle traffic and offered proof
+    /// bytes to the program charge. Calls are counted once, including
+    /// local preparations and a final denial. Counts supplied by the
+    /// caller are unauthenticated. This report does not debit credit.
+    pub fn program_cost(
+        &self,
+        used: &clock::Ticks,
+        advice: &[u8],
+        additional: u128,
+    ) -> crate::v13::WeightedCost {
+        kernel::resources::program_cost(self.client.work(), used, advice, additional)
+    }
+
+    /// Run a trusted adaptive driver on this registry using one persistent
+    /// private stream. The tick allowance applies to this call. Pass the
+    /// returned state and the same stream to resume after fuel exhaustion.
+    /// A denied contact returns no state and ends the interaction.
+    pub fn run_serial<P, S, Q, T>(
+        &mut self,
+        rng: &mut P,
+        state: S,
+        fuel: u128,
+    ) -> (Option<S>, clock::Ticks)
+    where
+        P: CryptoRng,
+        S: clock::Machine<Q, clock::Request<T>>,
+        Q: FnOnce(&PublicKey) -> S,
+        T: clock::Resume<S, Packet>,
+    {
+        let mut port = Port {
+            service: self,
+            private: Sources::Serial(rng),
+        };
+        clock::run(&mut port, state, fuel)
+    }
+
+    /// Run the same instruction driver with a private stream per slot.
+    /// Keep each stream at its original index on resumption. Local attempts
+    /// and remote contacts use the existing registry limits across runs.
+    pub fn run_indexed<P, S, Q, T>(
+        &mut self,
+        streams: &mut [P],
+        state: S,
+        fuel: u128,
+    ) -> (Option<S>, clock::Ticks)
+    where
+        P: CryptoRng,
+        S: clock::Machine<Q, clock::Request<T>>,
+        Q: FnOnce(&PublicKey) -> S,
+        T: clock::Resume<S, Packet>,
+    {
+        let mut port = Port {
+            service: self,
+            private: Sources::Indexed(streams),
+        };
+        clock::run(&mut port, state, fuel)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::kernel::retry::{self, RetryLimit};
     use super::*;
     use crate::v13::Salt;
     use rand::{RngCore, SeedableRng, rngs::StdRng};
+
+    #[test]
+    #[ignore = "one full registered proof in each clocked execution mode, run in release mode"]
+    fn clocked_registration() {
+        use super::super::{D, empty};
+        use clock::{Instruction, Request as Call};
+        use sha3::digest::{ExtendableOutput, Update, XofReader};
+        use std::rc::Rc;
+
+        const SUBMIT: u128 = 110_580_000_000_001;
+
+        // Each step is enabled only by the expected reply to its predecessor.
+        #[derive(Clone)]
+        enum State {
+            Start,
+            Key,
+            Read,
+            Register,
+            Prepare,
+            Bytes(Rc<Request>),
+            Typed(Rc<Request>),
+            Truncated,
+            Retry,
+            Denied,
+        }
+        use State::*;
+
+        type Lookup = fn(&PublicKey) -> State;
+        impl clock::Machine<Lookup, Call<State>> for State {
+            fn decode(&self) -> Instruction<Self, Lookup, Call<State>> {
+                use Instruction::*;
+                let pair = || Pair::new([0; 1458]).unwrap();
+                Issue(match self {
+                    Start => return Local(Key),
+                    Key => return PublicKey(|_| Read),
+                    Read | Denied => Call::Read(self.clone(), vec![1, 2, 3], vec![0xff; 140]),
+                    Register => Call::Execute(Register, 0, Box::new(Command::Register(pair()))),
+                    Prepare | Retry => Call::Prepare(self.clone(), 0),
+                    Bytes(q) => Call::Submit(
+                        self.clone(),
+                        0,
+                        Box::new([0; 1458]),
+                        Box::new(*q.output.words()),
+                        q.proof.to_bytes().unwrap(),
+                    ),
+                    Typed(q) => {
+                        let proof = RegisteredSubmission::from_fields(
+                            [0; 1458],
+                            *q.output.words(),
+                            &q.proof.to_bytes().unwrap(),
+                        )
+                        .unwrap();
+                        Call::Execute(self.clone(), 0, Box::new(Command::Submit(proof)))
+                    }
+                    Truncated => Call::Submit(
+                        Truncated,
+                        0,
+                        Box::new([0; 1458]),
+                        Box::new([0; 729]),
+                        vec![],
+                    ),
+                })
+            }
+        }
+
+        impl clock::Resume<State, Packet> for State {
+            fn read(self, output: Vec<u8>) -> Self {
+                assert!(matches!(self, Read));
+                let mut hash = sha3::Shake256::default();
+                hash.update(&[1, 2, 3]);
+                let mut expected = [0; 140];
+                hash.finalize_xof().read(&mut expected);
+                assert_eq!(output, expected);
+                Register
+            }
+            fn response(self, reply: Response<'_, Packet>) -> Self {
+                match (self, reply) {
+                    (Register, Response::Issued(_, _)) => Prepare,
+                    (Bytes(q), Response::Decision(true)) => Typed(q),
+                    (Typed(_), Response::Decision(true)) => Truncated,
+                    (Truncated, Response::Decision(false)) => Retry,
+                    _ => panic!("unexpected registration or submission response"),
+                }
+            }
+            fn prepared(self, request: Option<Request>) -> Self {
+                match (self, request) {
+                    (Prepare, Some(q)) => Bytes(Rc::new(q)),
+                    (Retry, None) => Denied,
+                    _ => panic!("unexpected local attempt result"),
+                }
+            }
+        }
+
+        for indexed in [false, true] {
+            let key = PublicKey::new(vec![empty(); D * 16], vec![empty(); 13]).unwrap();
+            let mut service = key.registered_service_with_retries(
+                StdRng::from_seed([21; 32]),
+                1,
+                3 * SUBMIT + 4,
+                0,
+            );
+            let mut pool = [StdRng::from_seed([65; 32])];
+            let mut run = |state, fuel| {
+                if indexed {
+                    service.run_indexed(&mut pool, state, fuel)
+                } else {
+                    service.run_serial(&mut pool[0], state, fuel)
+                }
+            };
+            let (state, used) = run(Start, 4);
+            assert!(matches!(state, Some(Prepare)));
+            assert_eq!(
+                used,
+                clock::Ticks {
+                    steps: 1,
+                    keys: 1,
+                    calls: 2
+                }
+            );
+            let first = used;
+            let (state, used) = run(state.unwrap(), u128::MAX);
+            assert!(state.is_none());
+            assert_eq!(
+                used,
+                clock::Ticks {
+                    steps: 0,
+                    keys: 0,
+                    calls: 6
+                }
+            );
+            assert_eq!(service.remaining(), 0);
+            let bill = service.work();
+            let sum = first.checked_sum(&used).unwrap();
+            let price = service.program_cost(&sum, b"code", 17);
+            let expected = 4 + 17 + 10 + (3 * SUBMIT + 4) + (3 + 140) + bill.offered.low as u128;
+            assert_eq!(bill.offered.high, 0);
+            assert_eq!((price.high, price.low), (0, expected));
+            assert_eq!(
+                (
+                    bill.reads,
+                    bill.registrations,
+                    bill.installations,
+                    bill.submissions
+                ),
+                (1, 1, 1, 3)
+            );
+            assert_eq!(service.capped_resources().unwrap().private.attempts, 1);
+        }
+    }
 
     struct Bound(u64, Salt);
 

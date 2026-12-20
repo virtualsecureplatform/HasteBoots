@@ -129,6 +129,28 @@ impl WeightedCost {
     }
 }
 
+// The program's contact count already includes each admitted request.
+// Only the prepaid term and transfer volumes need to be added here.
+pub(crate) fn program_cost(
+    counters: &ServiceWork,
+    used: &super::clock::Ticks,
+    advice: &[u8],
+    additional: u128,
+) -> WeightedCost {
+    let mut sum = WeightedCost { low: 0, high: 0 };
+    let remote = counters.remote();
+    sum.add(advice.len() as u128, 1);
+    sum.add(additional, 1);
+    sum.add(used.steps, 1);
+    sum.add(used.keys, 1);
+    sum.add(used.calls, 1);
+    sum.add(remote.prepaid, 1);
+    sum.add_volume(&counters.raw_input, 1);
+    sum.add_volume(&counters.raw_output, 1);
+    sum.add_volume(&counters.offered, 1);
+    sum
+}
+
 impl CappedResources {
     /// Price the service bounds using the provided nonnegative weights.
     /// The combined oracle totals already include local work and mining.
@@ -164,6 +186,40 @@ impl CappedResources {
 mod tests {
     use super::*;
     use crate::v13::Volume;
+
+    #[test]
+    fn wide_classical_charge_and_checked_resumption() {
+        use super::super::{clock::Ticks, work::Volume};
+        let largest = || Volume {
+            high: u128::MAX,
+            low: u64::MAX,
+        };
+        let mut work = ServiceWork::new();
+        work.raw_input = largest();
+        work.raw_output = largest();
+        work.offered = largest();
+        let steps = |s, k, c| Ticks {
+            steps: s,
+            keys: k,
+            calls: c,
+        };
+        let all = steps(u128::MAX, u128::MAX, u128::MAX);
+        let price = program_cost(&work, &all, b"1234567", u128::MAX);
+        assert_eq!((price.high, price.low), ((3 << 64) + 4, 0));
+        assert!(all.checked_sum(&steps(1, 0, 0)).is_none());
+        assert!(all.checked_sum(&steps(0, 1, 0)).is_none());
+        assert!(all.checked_sum(&steps(0, 0, 1)).is_none());
+        assert_eq!(all.checked_sum(&steps(0, 0, 0)), Some(all));
+        work = ServiceWork::new();
+        work.reads = 2;
+        work.registrations = 1;
+        work.submissions = 1;
+        let cost = program_cost(&work, &steps(2, 3, 5), b"xyz", 7);
+        assert_eq!(
+            (cost.high, cost.low),
+            (0, 110_580_000_000_001 + 6 + 10 + 3 + 7)
+        );
+    }
 
     fn snapshot() -> CappedResources {
         let mut counters = ServiceWork::new();
