@@ -17182,6 +17182,20 @@ statement concerns function results. Native ownership,
 allocation, compiler transformations and parallel
 execution are separate obligations.
 
+#### Recovering openings from retained prover state
+
+The registered writer follows the retained arrays of query indices. The
+`OpeningOrder` proof connects their sorted unique positions to the plan
+used by the path builder. The first opening reads the three source rows,
+the recovered fourth row and the mask. For each subsequent opening,
+`RoundResult.opening` identifies the packed coefficient buffer from the
+previous fold with the mathematical row used in the opening certificate.
+The proof uses the live prefix of that buffer at the specified height.
+`StageWritten.emits` checks the calls which encode each set of sum checks,
+its root, the evaluation and the nonce. These are value and call-order
+properties. The transform and primitive implementations retain their
+separate contracts.
+
 #### Witness-derived comparison branches
 
 Use `gate::Comparisons::prove` for the registered pair. Supply the slot,
