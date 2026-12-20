@@ -184,6 +184,23 @@ impl<R: CryptoRng> InstalledService<R> {
         Some(self.work().mining_bound(cap))
     }
 
+    /// Bound all local proof oracle traffic, including failed attempts.
+    /// This includes `capped_mining_work`. Returns None without an enforced cap.
+    pub fn capped_oracle_work(&self) -> Option<crate::v13::OracleWork> {
+        let cap = self.backend.tables().verifier.limit.as_ref()?.cap;
+        Some(self.work().oracle_bound(cap))
+    }
+
+    /// Bound the whole session through the current public counters. Charge
+    /// one key, all remote work and the full local attempt allowance, even
+    /// when every attempt fails. Count at most one published proof per
+    /// installed slot. This includes `capped_oracle_work` and returns None
+    /// without an enforced retry cap.
+    pub fn capped_work_bound(&self) -> Option<crate::v13::WorkBound> {
+        let cap = self.backend.tables().verifier.limit.as_ref()?.cap;
+        Some(self.work().capped_bound(cap))
+    }
+
     /// Register an input pair using the same registry and balance as
     /// both submission methods.
     pub fn register_pair(&mut self, index: usize, inputs: Pair) -> Option<Response<'_, Packet>> {
@@ -350,6 +367,8 @@ mod tests {
         let mut service =
             key.registered_service_with_retries(StdRng::from_seed([21; 32]), 3, 23 * SUBMIT + 8, 0);
         assert_eq!(service.capped_work().unwrap().0.attempts, 0);
+        assert_eq!(service.capped_oracle_work().unwrap().commands, 0);
+        assert_eq!(service.capped_work_bound().unwrap().commands, 1_052_699);
         assert_eq!(service.capped_mining_work().unwrap().searches, 0);
         let mut rng = StdRng::from_seed([65; 32]);
         let input = [0u64; 1458];
@@ -668,6 +687,19 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "commit a full registered key in release mode"]
+    fn uncapped_service_has_no_finite_retry_report() {
+        use super::super::{D, empty};
+        let key = PublicKey::new(vec![empty(); D * 16], vec![empty(); 13]).unwrap();
+        let service = key.registered_service(StdRng::from_seed([37; 32]), 1, 2);
+        assert!(service.capped_work().is_none());
+        assert!(service.capped_mining_work().is_none());
+        assert!(service.capped_oracle_work().is_none());
+        assert!(service.capped_work_bound().is_none());
+        assert_eq!(service.work_bound().commands, 1_052_699);
+    }
+
+    #[test]
     #[ignore = "force two early failures on a full registered slot in release mode"]
     fn preparation_limit_is_shared_by_private_streams() {
         use super::super::{D, empty};
@@ -701,6 +733,14 @@ mod tests {
             assert_eq!((private.attempts, transforms.evaluations), (2, 3));
             let mining = s.capped_mining_work().unwrap();
             assert_eq!((mining.searches, mining.nonce_tests), (8, 559_939_584));
+            let oracle = s.capped_oracle_work().unwrap();
+            assert_eq!(
+                (oracle.attempts, oracle.nonce_tests),
+                (private.attempts, mining.nonce_tests)
+            );
+            let full = s.capped_work_bound().unwrap();
+            assert_eq!(full.commands, 1_052_699 + 2_105_390 + oracle.commands);
+            assert_eq!(full.scalar_trials, private.attempts * 5_472);
             assert_eq!((s.work().installations, s.remaining()), (1, 0));
         }
     }

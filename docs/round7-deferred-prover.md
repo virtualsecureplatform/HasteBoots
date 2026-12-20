@@ -19125,6 +19125,12 @@ The masking loop starts from at most 21,000 bytes and charges its remaining mess
 
 The full interpreter now proves a 500,000-byte maximum pending input for every returning attempt, including failure. Applying that bound to the same log as the search receipt gives at most 280,411,292 logical commands, 26,426,908,934 absorbed bytes, 17,945,938,888 output bytes and 283,138,884 sponge blocks. These limits include the four searches. They model oracle traffic and make no timing claim.
 
+#### Capped oracle reports
+
+`capped_oracle_work()` allows one local attempt per installed slot plus the original shared retry cap. It covers the work in `capped_mining_work()`. The fees use the public counter and the immutable limit. They reveal no failure index.
+
+`capped_work_bound()` combines that allowance with one key, registration commitments, all admitted raw traffic and a full online check per paid submission. It replaces the one-success allowance in `work_bound()`. Published proof size and salt counts still use the number of installations. Both capped reports return `None` in uncapped mode. Private randomness, arithmetic, memory and transport are separate from the oracle model.
+
 #### Witness-derived comparison branches
 
 Use `gate::Comparisons::prove` for the registered pair. Supply the slot,

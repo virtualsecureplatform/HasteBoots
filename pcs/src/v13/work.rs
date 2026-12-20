@@ -93,10 +93,10 @@ impl ServiceWork {
 
 /// Upper bounds in the registered service's logical work model.
 ///
-/// Charge the key once, one local proof per fresh installation and a full
-/// online check per paid submission. Only the public counters affect these
-/// bounds. They exclude failed local prover attempts, random pad generation,
-/// arithmetic, allocation and transport overhead.
+/// Charge the key once and one online check per paid submission.
+/// `work_bound` covers one successful proof per fresh installation.
+/// `capped_work_bound` also covers failed local attempts. Both exclude
+/// private sampling, arithmetic, allocation and transport overhead.
 pub struct WorkBound {
     /// Logical oracle commands. A stream can involve several commands.
     pub commands: u128,
@@ -302,9 +302,122 @@ impl ServiceWork {
     }
 }
 
+/// Logical oracle traffic for local attempts under a shared retry cap.
+///
+/// Includes all nonce searches and covers failures at any stage. The
+/// allowance uses public counters, independent of how many jobs ran.
+/// Includes neither key setup nor paid remote operations.
+pub struct OracleWork {
+    /// One first attempt per installed slot plus the shared retry cap.
+    pub attempts: u128,
+    /// Logical oracle commands including stream operations.
+    pub commands: u128,
+    /// Absorbed bytes, including framing and domain separation.
+    pub input_bytes: u128,
+    /// Requested bytes, including rejected draws.
+    pub output_bytes: u128,
+    /// SHAKE256 rate blocks including padding.
+    pub rate_blocks: u128,
+    /// All candidate nonce tests, including winners.
+    pub nonce_tests: u128,
+    /// Scalar trials, including rejected candidates.
+    pub scalar_trials: u128,
+}
+
+impl ServiceWork {
+    pub(crate) fn oracle_bound(&self, retry_cap: u64) -> OracleWork {
+        let attempts = self.installations + retry_cap as u128;
+        OracleWork {
+            attempts,
+            commands: 280_411_292 * attempts,
+            input_bytes: 26_426_908_934 * attempts,
+            output_bytes: 17_945_938_888 * attempts,
+            rate_blocks: 283_138_884 * attempts,
+            nonce_tests: 279_969_792 * attempts,
+            scalar_trials: 5_472 * attempts,
+        }
+    }
+
+    // Combine the local allowance with setup and remote work. The local
+    // allowance already includes the 42-byte domain where applicable.
+    pub(crate) fn capped_bound(&self, retry_cap: u64) -> WorkBound {
+        let local = self.oracle_bound(retry_cap);
+        let commands = self.allowance(1_052_699, 2_105_390, 0, 7_336);
+        let input = self.allowance(921_957_270, 1_074_661_582, 0, 3_049_837 + 42 * 7_336);
+        let output = self.allowance(67_372_736, 134_744_960, 0, 443_928);
+        let blocks = self.allowance(6_826_040, 8_939_612, 0, 29_446);
+        WorkBound {
+            commands: self.reads + commands + local.commands,
+            input_bytes: self.raw_input.increased(input + local.input_bytes),
+            output_bytes: self.raw_output.increased(output + local.output_bytes),
+            rate_blocks: self.raw_blocks.increased(blocks + local.rate_blocks),
+            nonce_tests: local.nonce_tests,
+            scalar_trials: local.scalar_trials,
+            proof_bytes: 532_009 * self.installations,
+            salt_bytes: 32 * self.installations,
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn capped_oracle_limits_fit_full_counter_ranges() {
+        let mut w = ServiceWork::new();
+        w.installations = 1 << 64;
+        w.submissions = (1 << 82) - 1;
+        w.reads = u128::MAX / 2;
+        w.raw_input.high = u128::MAX / 2;
+        w.raw_input.low = u64::MAX;
+        let a = w.oracle_bound(u64::MAX);
+        assert_eq!(a.attempts, (1 << 65) - 1);
+        assert_eq!(a.scalar_trials, 608 * 9 * a.attempts);
+        assert_eq!(a.nonce_tests, w.mining_bound(u64::MAX).nonce_tests);
+        let b = w.capped_bound(u64::MAX);
+        let input = a.input_bytes
+            + 921_957_270
+            + 1_074_661_582 * w.installations
+            + 3_357_949 * w.submissions;
+        assert_eq!(b.input_bytes.high, (1 << 127) + ((input - 1) >> 64));
+        assert_eq!(b.input_bytes.low, (input - 1) as u64);
+        assert_eq!(
+            b.commands,
+            w.reads + 1_052_699 + 2_105_390 * w.installations + 7_336 * w.submissions + a.commands
+        );
+        assert_eq!(b.salt_bytes, 32 * w.installations);
+        assert_eq!(b.proof_bytes, 532_009 * w.installations);
+    }
+
+    #[test]
+    fn local_oracles_replace_the_success_only_allowance() {
+        let mut w = ServiceWork::new();
+        w.add_read(136, 137);
+        w.add_registration(true);
+        w.add_registration(false);
+        w.add_submission(None);
+        let local = w.oracle_bound(2);
+        let session = w.capped_bound(2);
+        assert_eq!(local.attempts, 3);
+        assert_eq!(local.commands, 3 * 280_411_292);
+        assert_eq!(local.input_bytes, 3 * (26_117_908_934 + 618 * 500_000));
+        assert_eq!(
+            local.rate_blocks,
+            3 * ((38_197_888_253 + 618 * 500_000) / 136)
+        );
+        assert_eq!(
+            session.output_bytes.low as u128,
+            137 + 67_372_736 + 134_744_960 + 443_928 + local.output_bytes
+        );
+        assert_eq!(
+            session.rate_blocks.low as u128,
+            3 + 6_826_040 + 8_939_612 + 29_446 + local.rate_blocks
+        );
+        assert_eq!(session.nonce_tests, w.mining_bound(2).nonce_tests);
+        assert_eq!(session.scalar_trials, local.scalar_trials);
+        assert_eq!(session.proof_bytes, w.bound().proof_bytes);
+    }
 
     #[test]
     fn resource_total_above_192_bits() {
