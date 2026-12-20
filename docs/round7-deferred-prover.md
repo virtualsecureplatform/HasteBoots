@@ -17206,6 +17206,24 @@ the writer, down to the terminal check, 64 coefficients, nonce and last
 opening. The intermediate cursor is internal. The result takes the
 existing public proof type and field order as given.
 
+#### Publishing a response with a local verifier
+
+`publishRegistered` models the successful
+`FinalRound::into_request_with_verifier` path. It reconstructs the
+opening sources, selects the descriptors from the installed finish and
+uses the batch and mask root carried by the cursor. It runs
+`prepareVerifier` on the private installation and calls `whir_fields`
+with the prefix from that verifier. The output snapshot travels through
+the model as an immutable value. Rust keeps it inside the moved job.
+Only the request crosses the public interface.
+
+`SourceCache.fromRecord` proves successful execution of the extracted
+attempt from that private record, including the final publication and the
+same frozen job used in the verification proof. The record is still an
+input to this lemma. Its preparation and the slot and salt supplied by
+the surrounding service require separate connections. `runAttemptNone`
+also checks the early return for ordinary record exhaustion.
+
 #### Witness-derived comparison branches
 
 Use `gate::Comparisons::prove` for the registered pair. Supply the slot,
