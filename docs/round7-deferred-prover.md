@@ -19474,6 +19474,18 @@ The bridge recovers the decision bit exposed to the caller from the
 typed or encoded method, even when the caller uses the same continuation
 for both bits.
 
+#### Check the public decision before the host resumes
+
+For each reached submission that returned a decision, the two keyed
+service runs expose the exact updated registry and continuation. Both
+answers debit 110,580,000,000,001 public units and record the submission,
+including its offered length on the byte API. Acceptance identifies the
+active registration through the client getter, the installed verifier,
+the expected PBS output and the original prefix. The typed fields or
+encoded message must represent that same request. The registration and
+verifier are still present at the final cut even if the client later
+closed. This result uses the trusted local verifier installation.
+
 #### Witness-derived comparison branches
 
 Use `gate::Comparisons::prove` for the registered pair. Supply the slot,
