@@ -19058,6 +19058,15 @@ the fork parent lengths. This sum is bounded by 618 times the
 longest such input. The address-space fallback is conservative.
 There is no additional mining fee on top of the combined receipt.
 
+#### Prefix lengths at each scalar request
+
+The extracted encoders extend the incoming transcript by 1,199 bytes
+plus one label before a scalar call. A returned scalar extends the
+original input by 1,296 bytes plus two labels. These identities follow
+from the actual slice appends, final receipt and loop exits. The
+size proof can pass an invariant through ordinary and nested loops
+and retains the largest length reached on early failure.
+
 #### Witness-derived comparison branches
 
 Use `gate::Comparisons::prove` for the registered pair. Supply the slot,
