@@ -19187,6 +19187,12 @@ The verifier uses the registered profiles and evaluation generators throughout t
 
 The replay uses the submitted proof, installed roots, computed weights and the actual transcript and scalar returned by the opening challenge. It includes rejection paths and the terminal check.
 
+#### Receipts for all returning verifier calls
+
+The replay derives column generation, the submitted claim matrix and the opening weights from the eight relevant fields of the verified gate transcript. It runs the exact envelope and layout checks and stops on the same branch as the extracted retained verifier.
+
+For any returned verifier bit and a retained prefix of at most 117,143 bytes, the proof gives a unique ordered oracle log. Its limits are 7,336 commands, 3,049,837 input bytes before domain separation, 443,928 output bytes and 29,446 rate blocks. A positive reply additionally carries the gate and continuation trial bounds. This covers malformed bodies and failed checks independently of whether the prover delivered its other jobs.
+
 #### Witness-derived comparison branches
 
 Use `gate::Comparisons::prove` for the registered pair. Supply the slot,
