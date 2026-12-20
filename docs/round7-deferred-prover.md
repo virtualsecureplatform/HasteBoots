@@ -18270,6 +18270,23 @@ both calls to the forward plan and establishes the representation
 consumed by the PBS and registration readers. The worker reuses the
 two input vectors. The Rayon call site is source checked.
 
+#### Disjoint key workers and the service
+
+`coefficientAdmission` reconstructs a unique coefficient key from the
+accepted matrices. This fixes the rotation control, source half and
+digit order even for lazy field representatives. It makes no claim
+about how the caller obtained this key.
+
+`PreparedKey.orders` handles every permutation of each matrix.
+Each projected task reads and writes its own address. For a fixed
+transform callback the final physical slices are unique, including
+their representatives. The workers run 23,322 forward transforms
+and 23,881,728 normalization writes. `TransformReceipt.load` adds
+the table probe and feeds both prepared slices to the service's same
+registration and PBS work report. `HostExecution.setup` supplies a
+canonical input witness. The model requires an exact once-only
+parallel traversal and the transform contract.
+
 #### Witness-derived comparison branches
 
 Use `gate::Comparisons::prove` for the registered pair. Supply the slot,
