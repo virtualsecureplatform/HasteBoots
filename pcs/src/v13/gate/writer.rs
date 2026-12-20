@@ -13,7 +13,7 @@ use crate::v13::{
     rows::StageTrace,
 };
 use rayon::prelude::*;
-use sha3::{Shake256, digest::Update};
+use sha3::Shake256;
 
 pub use crate::v13::fold::chain::LayerProof;
 
@@ -82,16 +82,6 @@ impl ComparisonRecord {
     }
 }
 
-impl kernel::PrefixState for Shake256 {
-    fn reset_to(&mut self, domain: &Self) {
-        self.clone_from(domain);
-    }
-
-    fn extend(&mut self, bytes: &[u8]) {
-        self.update(bytes);
-    }
-}
-
 // Only the serial transcript callbacks touch the tape. Parallel tree
 // workers have no reference to the oracle or its answers.
 struct Recording {
@@ -155,12 +145,8 @@ impl kernel::LiveXof<super::Streams> for Recording {
         self.log.borrow_mut().request(pending.len());
         let mut cache = self.cache.borrow_mut();
         let extra = pending.len().saturating_sub(cache.input.len());
-        if cache.input.try_reserve(extra).is_err() {
-            // Caching is optional. No saved state has changed yet.
-            return self.domain.open(pending, tag);
-        }
-        kernel::cache_request(&self.domain, &mut cache, pending);
-        kernel::xof::from_request(&self.domain, cache.saved.clone(), tag)
+        let available = cache.input.try_reserve(extra).is_ok();
+        kernel::xof::cached(&self.domain, &mut cache, pending, tag, available)
     }
 
     fn trial(&self, state: &mut super::Streams) -> [u8; 8] {

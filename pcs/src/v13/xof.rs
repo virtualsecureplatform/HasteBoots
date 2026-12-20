@@ -107,9 +107,35 @@ impl<H: Sponge> LiveXof<Stream<H>> for H {
     }
 }
 
+impl<H: Sponge> super::PrefixState for H {
+    fn reset_to(&mut self, domain: &Self) {
+        *self = domain.snapshot();
+    }
+
+    fn extend(&mut self, bytes: &[u8]) {
+        self.push(bytes);
+    }
+}
+
+/// Reuse an exact request prefix only when the caller has storage
+/// for the new request. A failed reservation leaves the cache intact.
+pub(crate) fn cached<H: Sponge>(
+    domain: &H,
+    cache: &mut super::PrefixCache<H>,
+    pending: &[u8],
+    tag: &[u8; 34],
+    available: bool,
+) -> Stream<H> {
+    if !available {
+        return domain.open(pending, tag);
+    }
+    super::cache_request(domain, cache, pending);
+    from_request(domain, cache.saved.snapshot(), tag)
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{ChallengeOracle, Domain, ForkOracle, LiveXof, framed, from_request, raw};
+    use super::{ChallengeOracle, Domain, ForkOracle, LiveXof, cached, framed, from_request, raw};
     use sha3::{
         Shake256,
         digest::{ExtendableOutput, Update, XofReader},
@@ -183,5 +209,57 @@ mod tests {
         let digest = reference::<64>(&[&[1], &[255; 8], &salt, &[1], &receipt]);
         assert_eq!(domain.digest(a), digest);
         assert_eq!(domain.digest(b), digest);
+    }
+
+    #[test]
+    fn cache_hits_resets_and_reservation_failures_match_fresh_requests() {
+        let domain = Domain::Online(777, [101; 32]).shake();
+        let mut cache = super::super::PrefixCache {
+            saved: domain.clone(),
+            input: Vec::new(),
+            reused: 0,
+            blocks: 0,
+            compared: 0,
+        };
+        let mut previous = Vec::new();
+        let (mut reused, mut blocks, mut compared) = (0, 0, 0);
+        for (byte, size, available) in [
+            (8, 94, true),
+            (8, 136, true),
+            (6, 100, false),
+            (8, 136, true),
+            (2, 141, true),
+            (2, 304, true),
+            (7, 813, false),
+            (2, 1, true),
+            (0, 0, true),
+            (5, 2, false),
+        ] {
+            let msg = vec![byte; size];
+            let tag = [byte + 2; 34];
+            let mut fresh = domain.open(&msg, &tag);
+            let mut actual = cached(&domain, &mut cache, &msg, &tag, available);
+            if available {
+                if previous.len() <= msg.len() {
+                    compared += previous.len();
+                }
+                if msg.starts_with(&previous) {
+                    reused += previous.len();
+                    blocks += (42 + previous.len()) / 136;
+                }
+                previous = msg;
+            }
+            assert_eq!(cache.input, previous);
+            assert_eq!(cache.reused, reused);
+            assert_eq!(cache.blocks, blocks);
+            assert_eq!(cache.compared, compared);
+            for _ in 0..36 {
+                let next = domain.trial(&mut fresh);
+                assert_eq!(domain.trial(&mut actual), next);
+                domain.absorb(&mut fresh, &next);
+                domain.absorb(&mut actual, &next);
+            }
+            assert_eq!(domain.digest(actual), domain.digest(fresh));
+        }
     }
 }

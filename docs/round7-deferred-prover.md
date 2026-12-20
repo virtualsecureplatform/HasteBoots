@@ -18815,6 +18815,17 @@ The diagnostic length saturates exactly at the target's usize
 limit. `SpongeSpec.fromRequest` accepts a saved request whenever
 its absorbed input agrees with the pending bytes.
 
+#### Saved prefixes and reservation failure
+
+`SpongeSpec.cached` covers the checked branch in
+`kernel::xof::cached`. On a successful reservation it shows
+that the new saved state has absorbed precisely the pending
+request after the domain. `CacheDelta` counts prefix reuse,
+compared bytes and complete 136-byte blocks saved. A failed
+reservation opens the same request directly and preserves
+all cache state. The proof needs no byte-at-a-time model
+of the incremental hash and no equality of equivalent states.
+
 #### Witness-derived comparison branches
 
 Use `gate::Comparisons::prove` for the registered pair. Supply the slot,
