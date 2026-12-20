@@ -18769,6 +18769,17 @@ one unit. A refusal by the size guard has no seed or nonce charge.
 A successful result has exactly four searches. The attempt and
 all returned nonce values determine the final search balance.
 
+#### Search cost from the observed transcript
+
+`ObservedAttempt.amounts` derives every nonce search fee from the
+measured calls. An admitted search with post length L and winning
+nonce i tests i + 1 candidates. Exhaustion tests 69,992,448.
+For T tests, the cost is 2 + T logical commands, L + 83 + 93T
+absorbed bytes, 32 + 64T output bytes and
+1 + floor((L + 83) / 136) + T SHAKE256 rate blocks. A refusal
+by the size guard contributes no event. `SearchAmounts.fits`
+relates this reconstruction to the Rust reservations.
+
 #### Witness-derived comparison branches
 
 Use `gate::Comparisons::prove` for the registered pair. Supply the slot,
