@@ -19217,6 +19217,15 @@ The differential Rust test covers disabled, zero, finite and maximum retry caps.
 
 The host interpreter now has a version using the extracted persistent retry installer and its constructor. For a registry whose slot count agrees with the runtime vector length, each host call preserves the same result, public account, verifier cache and private stream under the storage mapping. Lean lifts the one-step equality through arbitrary adaptive stopping and recovers the final live retry state uniquely from the stored one.
 
+#### Read the original retry allowance in the extracted reports
+
+All four capped work reports use the policy stored by the installer.
+The registered driver forwards its counters and policy to the same code
+checked in Lean. At equal public counters and initial allowance the results
+agree for any two policies, even after failures and spent retries.
+The uncapped policy returns no capped report. Rust tests exercise zero,
+one and the maximum 64-bit allowance across repeated failed installations.
+
 #### Witness-derived comparison branches
 
 Use `gate::Comparisons::prove` for the registered pair. Supply the slot,

@@ -150,23 +150,20 @@ impl<R: CryptoRng> InstalledService<R> {
     /// limit, including failed attempts. Return None in uncapped mode.
     /// Only the original limit and public counters enter these bounds.
     pub fn capped_work(&self) -> Option<(crate::v13::PrivateWork, crate::v13::TransformWork)> {
-        let cap = retry::allowance(&self.backend.tables().verifier.limit)?;
-        Some((self.private_work_bound(cap), self.transform_work_bound(cap)))
+        retry::capped_work(&self.backend.tables().verifier.limit, self.work())
     }
 
     /// Nonce-search allowance under the registry-wide retry limit.
     /// Covers partial and exhausted searches, including failed preparations.
     /// Returns None when the registry has no enforced retry limit.
     pub fn capped_mining_work(&self) -> Option<crate::v13::MiningWork> {
-        let cap = retry::allowance(&self.backend.tables().verifier.limit)?;
-        Some(self.work().mining_bound(cap))
+        retry::capped_mining_work(&self.backend.tables().verifier.limit, self.work())
     }
 
     /// Bound all local proof oracle traffic, including failed attempts.
     /// This includes `capped_mining_work`. Returns None without an enforced cap.
     pub fn capped_oracle_work(&self) -> Option<crate::v13::OracleWork> {
-        let cap = retry::allowance(&self.backend.tables().verifier.limit)?;
-        Some(self.work().oracle_bound(cap))
+        retry::capped_oracle_work(&self.backend.tables().verifier.limit, self.work())
     }
 
     /// Bound the whole session through the current public counters. Charge
@@ -175,8 +172,7 @@ impl<R: CryptoRng> InstalledService<R> {
     /// installed slot. This includes `capped_oracle_work` and returns None
     /// without an enforced retry cap.
     pub fn capped_work_bound(&self) -> Option<crate::v13::WorkBound> {
-        let cap = retry::allowance(&self.backend.tables().verifier.limit)?;
-        Some(self.work().capped_bound(cap))
+        retry::capped_work_bound(&self.backend.tables().verifier.limit, self.work())
     }
 
     /// Register an input pair using the same registry and balance as
@@ -594,6 +590,43 @@ mod tests {
         );
         assert_eq!(entries, [None, Some(1), Some(5)]);
         assert_eq!(prover.0, 2);
+    }
+
+    #[test]
+    fn public_bounds_use_only_the_initial_allowance() {
+        use kernel::control::{Installer, open};
+        struct Fail;
+        impl Installer<u8, u8, u8, u8> for Fail {
+            fn make(&mut self, _: u64, _: &u8, _: Salt, _: &u8) -> Option<(u8, u8)> {
+                None
+            }
+        }
+        let mut account = open(2);
+        account.work.installations = 1;
+        let slots = [Some((1, [3; 32], 0))];
+        let mut entries = [None];
+        for cap in [0, 1, u64::MAX] {
+            let mut policy = Some(RetryLimit::new(1, cap));
+            for _ in 0..3 {
+                let w = &account.work;
+                let (private, transforms) = retry::capped_work(&policy, w).unwrap();
+                let mining = retry::capped_mining_work(&policy, w).unwrap();
+                let oracle = retry::capped_oracle_work(&policy, w).unwrap();
+                let all = retry::capped_work_bound(&policy, w).unwrap();
+                let reserve = u128::from(cap) + 1;
+                assert_eq!(private.attempts, reserve);
+                assert_eq!(transforms.evaluations, reserve + 1);
+                assert_eq!(mining.searches, 4 * reserve);
+                assert_eq!(oracle.attempts, reserve);
+                assert_eq!(all.commands, 1_052_699 + 2_105_390 + oracle.commands);
+                assert_eq!(all.nonce_tests, mining.nonce_tests);
+                assert!(
+                    retry::install(&account, &slots, &mut entries, 0, &mut policy, Fail)
+                        .0
+                        .is_none()
+                );
+            }
+        }
     }
 
     #[test]

@@ -2,6 +2,8 @@
 //! from the remaining tickets, including across failed local proofs.
 use super::Salt;
 use super::control::{Account, Capped, Installer, prepare};
+use super::mining::MiningWork;
+use super::work::{OracleWork, PrivateWork, ServiceWork, TransformWork, WorkBound};
 
 pub(crate) struct RetryLimit {
     cap: u64,
@@ -50,4 +52,45 @@ pub(crate) fn install<P, D, Q, V, T: Installer<P, D, Q, V>>(
     limit.used = capped.used;
     limit.remaining = capped.retries;
     (result, capped.inner)
+}
+
+// Public reports deliberately read only the initial limit and public counters.
+pub(crate) fn capped_work(
+    policy: &Option<RetryLimit>,
+    counters: &ServiceWork,
+) -> Option<(PrivateWork, TransformWork)> {
+    let Some(cap) = allowance(policy) else {
+        return None;
+    };
+    Some((counters.private_bound(cap), counters.transform_bound(cap)))
+}
+
+pub(crate) fn capped_mining_work(
+    policy: &Option<RetryLimit>,
+    counters: &ServiceWork,
+) -> Option<MiningWork> {
+    let Some(cap) = allowance(policy) else {
+        return None;
+    };
+    Some(counters.mining_bound(cap))
+}
+
+pub(crate) fn capped_oracle_work(
+    policy: &Option<RetryLimit>,
+    counters: &ServiceWork,
+) -> Option<OracleWork> {
+    let Some(cap) = allowance(policy) else {
+        return None;
+    };
+    Some(counters.oracle_bound(cap))
+}
+
+pub(crate) fn capped_work_bound(
+    policy: &Option<RetryLimit>,
+    counters: &ServiceWork,
+) -> Option<WorkBound> {
+    let Some(cap) = allowance(policy) else {
+        return None;
+    };
+    Some(counters.capped_bound(cap))
 }
