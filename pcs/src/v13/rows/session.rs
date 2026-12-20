@@ -108,13 +108,14 @@ impl<R: CryptoRng> InstalledService<R> {
         output: &[u64; 729],
         fields: &[u8],
     ) -> Option<Response<'_, Packet>> {
-        self.execute(
+        self.execute_measured(
             index,
             Command::Submit(Submitted {
                 inputs,
                 output,
                 fields,
             }),
+            Some(fields.len()),
         )
     }
 
@@ -329,5 +330,17 @@ mod tests {
         assert!(service.proving_input(0).is_none());
         assert!(service.prove_registered(1, &mut rng).is_none());
         assert!(service.read(b"shared history", &mut read).is_none());
+        let w = service.work();
+        assert_eq!((w.reads, w.registrations, w.installations), (1, 3, 2));
+        assert_eq!((w.submissions, w.encoded), (23, 13));
+        assert_eq!(
+            (w.raw_input.low, w.raw_output.low, w.raw_blocks.low),
+            (14, 64, 1)
+        );
+        assert_eq!(w.eligible, (8 * bytes.len() - 1 + 2 * wire.len()) as u128);
+        assert_eq!(
+            (w.offered.high, w.offered.low as u128),
+            (0, w.eligible + 532010)
+        );
     }
 }

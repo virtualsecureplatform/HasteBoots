@@ -98,6 +98,42 @@ fn switch_and_replay() {
 }
 
 #[test]
+fn paid_public_resources() {
+    // A new registration, a duplicate, a submission to an empty slot
+    // and one to the existing slot all count, even on a negative reply.
+    let mut svc = fixture(2 * VERIFY + 14);
+    let _ = svc.execute(0, Command::Register(1)).unwrap();
+    let _ = svc.execute(0, Command::Register(1)).unwrap();
+    for i in [1, 0] {
+        let _ = svc.execute(i, Command::Submit((0, [0; 64]))).unwrap();
+    }
+    for (input, output) in [(0, 0), (135, 136), (136, 0), (136, 137), (272, 272)] {
+        svc.read(&vec![42; input], &mut vec![0; output]).unwrap();
+    }
+    assert_eq!(svc.remaining(), 0);
+    assert!(svc.read(&[1; 136], &mut [0; 1]).is_none());
+    assert!(svc.execute(0, Command::Register(2)).is_none());
+    let w = svc.work();
+    assert_eq!((w.reads, w.registrations, w.installations), (5, 2, 1));
+    assert_eq!((w.submissions, w.encoded, w.eligible), (2, 0, 0));
+    assert_eq!((w.raw_input.high, w.raw_input.low), (0, 679));
+    assert_eq!((w.raw_output.high, w.raw_output.low), (0, 545));
+    assert_eq!((w.raw_blocks.high, w.raw_blocks.low), (0, 11));
+
+    let mut out = fixture(u128::MAX);
+    assert!(out.execute(2, Command::Register(0)).is_none());
+    assert!(out.read(&[], &mut []).is_none());
+    assert_eq!(
+        (
+            out.work().reads,
+            out.work().registrations,
+            out.work().submissions
+        ),
+        (0, 0, 0)
+    );
+}
+
+#[test]
 fn admission() {
     let mut svc = fixture(2 * VERIFY - 1);
     assert!(matches!(

@@ -5108,3 +5108,6 @@ impl<V: StoredBody> InstalledVerifier<Submitted<'_>> for Box<V> {
         verify_bytes(&**self, request.output, request.fields).is_some()
     }
 }
+
+#[path = "work.rs"]
+pub mod work;

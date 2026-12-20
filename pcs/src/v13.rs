@@ -17,6 +17,7 @@ pub mod native;
 pub mod replay;
 pub mod rows;
 pub mod veil;
+pub use kernel::work::{ServiceWork, Volume};
 pub use kernel::{Backend, Command, Domain, Next, Program, Reply, Salt, body};
 use rand::CryptoRng;
 use sha3::Shake256;
@@ -55,6 +56,7 @@ pub struct Service<B, R, P, D> {
     slots: Vec<Option<(P, Salt, D)>>,
     balance: u128,
     stopped: bool,
+    work: ServiceWork,
 }
 
 impl<B, R: CryptoRng, P, D> Service<B, R, P, D> {
@@ -66,12 +68,19 @@ impl<B, R: CryptoRng, P, D> Service<B, R, P, D> {
             slots: std::iter::repeat_with(|| None).take(count).collect(),
             balance,
             stopped: false,
+            work: ServiceWork::new(),
         }
     }
 
     /// Unspent protocol work, including any balance left at a failed reservation.
     pub fn remaining(&self) -> u128 {
         self.balance
+    }
+
+    /// Aggregate public resources of the funded calls in this session.
+    /// Local proof preparation and verification scratch are separate.
+    pub fn work(&self) -> &ServiceWork {
+        &self.work
     }
 
     /// Read from the raw shared oracle starting at offset zero. Clients can
@@ -82,6 +91,7 @@ impl<B, R: CryptoRng, P, D> Service<B, R, P, D> {
         }
         self.stopped = true;
         self.balance = kernel::read(self.balance)?;
+        self.work.add_read(message.len(), output.len());
         let mut hash = Shake256::default();
         hash.update(message);
         hash.finalize_xof().read(output);
@@ -94,15 +104,25 @@ impl<B, R: CryptoRng, P, D> Service<B, R, P, D> {
     where
         B: Backend<P, D, Q>,
     {
+        self.execute_measured(index, cmd, None)
+    }
+
+    fn execute_measured<Q>(
+        &mut self,
+        index: usize,
+        cmd: Command<P, Q>,
+        fields: Option<usize>,
+    ) -> Option<Response<'_, D>>
+    where
+        B: Backend<P, D, Q>,
+    {
         if self.stopped {
             return None;
         }
         self.stopped = true;
         let mut salt = [0; 32];
-        if matches!(cmd, Command::Register(_))
-            && self.balance >= 2
-            && self.slots.get(index)?.is_none()
-        {
+        let registration = matches!(cmd, Command::Register(_));
+        if registration && self.balance >= 2 && self.slots.get(index)?.is_none() {
             self.rng.fill_bytes(&mut salt);
         }
         let reply = kernel::dispatch(
@@ -113,6 +133,11 @@ impl<B, R: CryptoRng, P, D> Service<B, R, P, D> {
             salt,
             cmd,
         )?;
+        if registration {
+            self.work.add_registration(matches!(reply, Reply::Install));
+        } else {
+            self.work.add_submission(fields);
+        }
         let response = match reply {
             Reply::Install => {
                 let (_, stored, packet) = self.slots[index].as_ref()?;

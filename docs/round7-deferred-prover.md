@@ -16710,6 +16710,23 @@ registry. `ClientRun.replay` permits funded byte replay of an
 issued proof after any open prefix. No client command installs
 a private verifier.
 
+#### Public counters in Rust
+
+`Service::work()` reports paid operations using the original
+registration, submission and raw read tariffs. The counters
+also expose installations, encoded submissions, raw SHAKE
+input and output sizes and modeled rate blocks. `offered`
+includes all Fields bytes on paid byte submissions. `eligible`
+includes only lengths up to 532,009, even if dispatch rejected
+the request before parsing. Neither reveals verifier timing.
+
+`Volume` represents high × 2⁶⁴ + low. A full credit balance
+can finance enough raw traffic to exceed 128 bits.
+`volumeIncrement` checks widening, low-word addition, carry
+and truncation. `workBlocks` checks the raw rate calculation,
+including empty output. `PaidCall.exactUpdate` proves all ten
+counters for each Rust operation when the resulting totals fit.
+
 #### Witness-derived comparison branches
 
 Use `gate::Comparisons::prove` for the registered pair. Supply the slot,
