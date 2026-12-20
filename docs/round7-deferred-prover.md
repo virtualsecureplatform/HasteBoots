@@ -18488,6 +18488,15 @@ prior buffer. The regression test passes the same dirty scratch
 through all six reader types. Allocation reuse depends on how Rayon
 splits the iteration.
 
+#### Selecting the right commitment input
+
+`ServiceConfig.gatherKey` supplies the two reusable key readers.
+`PbsEvaluation.worker` binds the four per-slot readers and both key
+readers to the same loaded slices and saved trace used for the
+committed matrix. It derives the machine-word reads, the cast from
+the borrow bit, the field interpretation of each coefficient and the
+exact length of the overwritten buffer for every row.
+
 #### Witness-derived comparison branches
 
 Use `gate::Comparisons::prove` for the registered pair. Supply the slot,
