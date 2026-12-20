@@ -17450,6 +17450,22 @@ bounds the sum of targeted probes and first activations by one shared
 ticket budget on each realized path. The number of activations is
 also bounded by the number of slots.
 
+#### Accounting for finite capacity
+
+For a service with `n` slots and credit `W`, put
+`w = floor(W / 2)` and `k = min(n, w)`.
+`WhirNativeFractionExposurePublic.bound` proves the bound
+
+```text
+(w - k) / 2^256 + k r
+```
+
+whenever every preparation selected by the monitor has failure
+probability at most `r ≥ 2^-256` for every fresh salt. The generic
+monitor gives `r = 2^-128`. The allocation follows from the cost on
+each realized schedule before averaging. It covers adaptive indices
+and gives no extra charge for the number of possible schedules.
+
 #### Witness-derived comparison branches
 
 Use `gate::Comparisons::prove` for the registered pair. Supply the slot,
