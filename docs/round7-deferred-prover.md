@@ -17254,6 +17254,17 @@ frames and comparison executions. `RetainedStages.sampled` uses the
 matching headers and stage plans for the two calls to `live_veil`. The
 binding is by exact header bytes, with no hash injectivity assumption.
 
+#### Replaying the recorded observations
+
+`storePhase` starts an empty reply tape and runs the extracted request
+or read at each event. `FracTapePath.executes` identifies the resulting
+tape, checking the machine length and actual returned bytes. The two
+phase logs in `RecordDebit.phases` supply these observations.
+`recordPhasesExact` connects the tapes to `append_record` in comparison
+then stage order. The equality in `RecordIssued.same` uses the complete
+encoding to identify the prefix independently of the choice of proof
+witness. No second oracle sampling is required for this bookkeeping.
+
 #### Witness-derived comparison branches
 
 Use `gate::Comparisons::prove` for the registered pair. Supply the slot,
