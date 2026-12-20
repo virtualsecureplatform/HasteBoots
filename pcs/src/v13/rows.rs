@@ -1155,6 +1155,7 @@ mod tests {
         // Use identical tapes only for this deterministic equivalence test.
         let mut replay = prover.clone();
         let mut replay_cache = prover.clone();
+        let mut replay_setup = prover.clone();
         let generated = trace.prove(&mut prover).expect("registered proof");
         let fields = generated.proof;
         eprintln!(
@@ -1177,7 +1178,20 @@ mod tests {
         assert_eq!(emitted.output, generated.output);
         assert_eq!(emitted.proof.to_bytes().unwrap(), wire);
         assert_eq!(verifier.registration(), (3, salt));
+        // Freeze the same installation without passing through the proving stages.
+        let standalone = trace
+            .record(&mut replay_setup)
+            .unwrap()
+            .install()
+            .unwrap()
+            .into_verifier()
+            .unwrap();
+        verifier.assert_same_installation(&standalone);
         let first = verifier.verify_response(&emitted).unwrap();
+        let fresh = standalone.verify_response(&emitted).unwrap();
+        assert_eq!(first.rounds.checks, fresh.rounds.checks);
+        assert_eq!(first.rounds.exchange, fresh.rounds.exchange);
+        assert_eq!(first.prefix, fresh.prefix);
         let next = verifier.verify_response(&checked).unwrap();
         assert_eq!(first.rounds.checks, next.rounds.checks);
         assert_eq!(first.rounds.exchange, next.rounds.exchange);
@@ -1185,6 +1199,7 @@ mod tests {
         let following = rand::RngCore::next_u64(&mut prover);
         assert_eq!(rand::RngCore::next_u64(&mut replay), following);
         assert_eq!(rand::RngCore::next_u64(&mut replay_cache), following);
+        assert_eq!(rand::RngCore::next_u64(&mut replay_setup), following);
         let request = crate::v13::native::PlanRequest::from_plan(expected, (), &wire).unwrap();
         assert_eq!(request.proof.fields.to_bytes().unwrap(), wire);
         assert_eq!(service.remaining(), 0);

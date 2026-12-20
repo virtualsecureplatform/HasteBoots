@@ -17349,6 +17349,28 @@ two attempts agree on their complete result, including the request
 and local verifier. The equality uses the same backend and initial
 state. It does not model allocation limits.
 
+#### Reusing installed verifier inputs
+
+The combined `prove_with_verifier` path moves the two boxed short
+columns into the local verifier. The gate stage supplies both original
+claims and the first batching coefficient. All four values come from the
+same installed job. The stand-alone `into_verifier` path still computes
+them from the job. Both call the same private ledger builder.
+
+This keeps 1,789 four-limb cells (57,248 payload bytes) alive longer.
+It removes the second pair of column allocations, lookup products,
+child prefix construction and linear draw. The public proof layout,
+peer inputs and salt domain are unchanged. The full registration
+test compares every verifier field, serialized proofs, verification
+reports and subsequent RNG output on identical tapes.
+
+`reusePacketExact` identifies the result for each invocation.
+`ServiceConfig.reuseMakerExact` extends this to the local installation
+callback, so the entire adaptive execution, prices and exceptional
+event agree. `reuseSecurity`, `reuseLifetime` and `reuseEndToEnd`
+retain the same bounds. The Rust source check pins the private
+ownership adapter outside the translated kernel.
+
 #### Witness-derived comparison branches
 
 Use `gate::Comparisons::prove` for the registered pair. Supply the slot,

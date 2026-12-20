@@ -16,12 +16,18 @@ pub struct GateStart<'a> {
     trials: usize,
 }
 
-struct LinearDraw {
+// Determined entirely by the installed job before the first gate message.
+// Keep these values private to this attempt. They never come from a request.
+struct VerifierInputs {
     br: Box<[Cell; 1534]>,
     ks: Box<[Cell; 255]>,
     claims: [Cell; 2],
-    post: Vec<u8>,
     lin: Cell,
+}
+
+struct LinearDraw {
+    inputs: VerifierInputs,
+    post: Vec<u8>,
     trials: usize,
 }
 
@@ -53,11 +59,13 @@ impl<'a> Installed<'a> {
             &claims[1],
         )?;
         Some(LinearDraw {
-            br,
-            ks,
-            claims,
+            inputs: VerifierInputs {
+                br,
+                ks,
+                claims,
+                lin,
+            },
             post,
-            lin,
             trials,
         })
     }
@@ -66,11 +74,14 @@ impl<'a> Installed<'a> {
     /// prefix remains available for the final proof.
     pub fn begin_gate(self) -> Option<GateStart<'a>> {
         let LinearDraw {
-            br,
-            ks,
-            claims,
+            inputs:
+                VerifierInputs {
+                    br,
+                    ks,
+                    claims,
+                    lin,
+                },
             post,
-            lin,
             trials,
         } = self.linear_draw()?;
         let prepared = self.recorded().prepared();
@@ -510,6 +521,7 @@ impl<'a> Opened<'a, '_> {
 /// private to this proof until the opening protocol releases them.
 pub struct Batched<'a, 'm> {
     installed: Installed<'a>,
+    inputs: VerifierInputs,
     stage: super::Stage,
     matrix: super::Matrix<'m>,
     mask: Cell,
@@ -517,8 +529,8 @@ pub struct Batched<'a, 'm> {
 }
 
 impl<'a, 'm> Opened<'a, 'm> {
-    /// Consume both short columns and replace the first folded column
-    /// with the weighted sum. Stream the mask from the original coins.
+    /// Replace the first folded column with the weighted sum. Retain both
+    /// short columns for local verification and stream the original mask.
     pub fn batch(self) -> Option<Batched<'a, 'm>> {
         let Self {
             installed,
@@ -549,6 +561,12 @@ impl<'a, 'm> Opened<'a, 'm> {
         )?;
         Some(Batched {
             installed,
+            inputs: VerifierInputs {
+                br,
+                ks,
+                claims: stage.claims,
+                lin: stage.batching[0],
+            },
             stage,
             matrix: super::Matrix {
                 aux_out: aux,
@@ -1368,7 +1386,7 @@ impl<'a> FinalRound<'a, '_> {
     pub fn into_request(
         self,
     ) -> Option<crate::v13::native::RegisteredRequest<super::body::Fields>> {
-        let (request, ()) = self.emit(|job| {
+        let (request, ()) = self.emit(|job, _| {
             let (output, prefix) = job.into_public();
             Some((output, prefix, ()))
         })?;
@@ -1380,7 +1398,7 @@ impl<'a> FinalRound<'a, '_> {
     pub fn into_checked_request(
         self,
     ) -> Option<crate::v13::native::RegisteredRequest<super::body::Fields>> {
-        let (request, job) = self.emit(|job| {
+        let (request, job) = self.emit(|job, _| {
             let record = job.recorded();
             Some((record.output().clone(), record.prefix().to_vec(), job))
         })?;
@@ -1396,15 +1414,18 @@ impl<'a> FinalRound<'a, '_> {
         crate::v13::native::RegisteredRequest<super::body::Fields>,
         RegisteredVerifier,
     )> {
-        self.emit(|job| {
-            let frozen = job.into_verifier()?;
+        self.emit(|job, inputs| {
+            let frozen = job.seal(inputs)?;
             Some((frozen.output.clone(), frozen.prefix.clone(), frozen))
         })
     }
 
     fn emit<T>(
         self,
-        split: impl FnOnce(Installed<'a>) -> Option<(crate::v13::native::ClaimedOutput, Vec<u8>, T)>,
+        split: impl FnOnce(
+            Installed<'a>,
+            VerifierInputs,
+        ) -> Option<(crate::v13::native::ClaimedOutput, Vec<u8>, T)>,
     ) -> Option<(
         crate::v13::native::RegisteredRequest<super::body::Fields>,
         T,
@@ -1428,7 +1449,7 @@ impl<'a> FinalRound<'a, '_> {
         let root = committed.tree.root();
         let batch = committed.batch;
         let groups = batch.installed.descriptors();
-        let (output, prefix, decoder) = split(batch.installed)?;
+        let (output, prefix, decoder) = split(batch.installed, batch.inputs)?;
         let proof = kernel::whir_fields(
             prefix,
             batch.stage.proof,
@@ -1574,16 +1595,19 @@ pub struct RegisteredVerifier {
 }
 
 impl Installed<'_> {
-    /// Freeze only values determined before the first submitted gate
-    /// message. Recompute the linear draw in the installed domain.
+    /// Build a verifier directly from an installation without running the prover.
     pub fn into_verifier(self) -> Option<RegisteredVerifier> {
-        let LinearDraw {
+        let inputs = self.linear_draw()?.inputs;
+        self.seal(inputs)
+    }
+
+    fn seal(self, inputs: VerifierInputs) -> Option<RegisteredVerifier> {
+        let VerifierInputs {
             br,
             ks,
             claims,
             lin,
-            ..
-        } = self.linear_draw()?;
+        } = inputs;
         let installed = self;
         let (slot, salt) = installed.recorded().prepared().registration();
         let finish = installed.finish();
@@ -1610,6 +1634,37 @@ impl Installed<'_> {
 }
 
 impl RegisteredVerifier {
+    #[cfg(test)]
+    pub(crate) fn assert_same_installation(&self, other: &Self) {
+        assert_eq!(self.registration(), other.registration());
+        assert_eq!(self.output, other.output);
+        assert_eq!(self.prefix, other.prefix);
+        let (a, b) = (&self.finish, &other.finish);
+        assert_eq!(a.padded, b.padded);
+        assert_eq!(a.cursor, b.cursor);
+        assert_eq!(a.gates, b.gates);
+        assert_eq!(a.aux, b.aux);
+        assert_eq!(a.rotation, b.rotation);
+        assert_eq!(a.switching, b.switching);
+        assert_eq!(a.gate_c, b.gate_c);
+        assert_eq!(self.br, other.br);
+        assert_eq!(self.ks, other.ks);
+        assert_eq!(self.claims, other.claims);
+        let (a, b) = (&self.source.ledger, &other.source.ledger);
+        assert_eq!(a.lin, b.lin);
+        assert_eq!(a.constant, b.constant);
+        assert_eq!(a.aux, b.aux);
+        assert_eq!(a.gate, b.gate);
+        assert_eq!(self.source.gates.len(), other.source.gates.len());
+        for (a, b) in self.source.gates.iter().zip(&other.source.gates) {
+            assert_eq!(a.offset, b.offset);
+            assert_eq!(a.a.constant, b.a.constant);
+            assert_eq!(a.a.terms, b.a.terms);
+            assert_eq!(a.b.constant, b.b.constant);
+            assert_eq!(a.b.terms, b.b.terms);
+        }
+    }
+
     /// The same slot and salt used to build the recorded prefix.
     pub fn registration(&self) -> (u64, crate::v13::Salt) {
         (self.slot, self.salt)
