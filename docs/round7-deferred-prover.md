@@ -18992,6 +18992,16 @@ charges the replacement only after a successful gate row, and
 the mask commitment has its own entry. Erasing these entries gives
 the same first-stage result and the same installed data.
 
+#### Gate challenges before opening
+
+Gate startup uses one child and one scalar. The proof stage uses
+at most 24 more scalars. These cover the 11 point coordinates,
+the seed, the 11 prover rounds and the folding challenge. Both
+loop counters decrease on each continuation. The terminal engine
+call may return a failure or a completed frame without another
+scalar request. Projection onto the incremental driver preserves
+both outcomes.
+
 #### Witness-derived comparison branches
 
 Use `gate::Comparisons::prove` for the registered pair. Supply the slot,
