@@ -17224,6 +17224,16 @@ input to this lemma. Its preparation and the slot and salt supplied by
 the surrounding service require separate connections. `runAttemptNone`
 also checks the early return for ordinary record exhaustion.
 
+#### Ordered comparison inputs
+
+`loadedTablesExact` connects the three rotation tables and five switching
+tables to the exact views used by the retry loop. The worker constructor
+then runs the denominator and leaf kernels and builds a separate tree at
+each slot. `FracConstruction.built` proves the resulting writer state
+and all four top vectors. The model collects successful values in logical
+slot order, which is the order of the indexed parallel collection in
+Rust. It does not predict thread scheduling or memory allocation time.
+
 #### Witness-derived comparison branches
 
 Use `gate::Comparisons::prove` for the registered pair. Supply the slot,
