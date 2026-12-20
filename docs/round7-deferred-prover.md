@@ -20099,6 +20099,49 @@ The Rust key constructor now runs `key_setup::install` before storing the owned 
 
 `registeredLedgerSerial` and `registeredLedgerIndexed` transfer the service bound to the measured session path, including coefficient inputs, adaptive cutoffs, private attempts and resumption. `serialLedgerWithAdvice` and `indexedLedgerWithAdvice` retain the finite selection accounting. Neither result requires an independent random experiment for each segment.
 
+#### Keep the codeword and all authentication layers together
+
+The registered prover builds `retained_tree::Tree` through the extracted
+`assemble` loop. Its ordered Rayon adapter also supplies the parent
+operation for the PBS registration trees. A WHIR tree keeps the child
+layers for later openings. The registration fold consumes them.
+
+Given the ordered pair map and the hash interface, `assembleExact` proves
+the saved layers and the exact `2^h - 1` joins at any depth through 15.
+`heldRoot` and `heldOpening` read from that same tree. The latter matches
+each queried symbol and each bottom-up sibling for a valid schedule.
+The prover reserves exactly one symbol slot per index before copying.
+
+#### Pack, save and hash the same leaf words
+
+The three worker maps now call `leaf_pack`. Each returns the exact block
+that it passed to its hash. `packedBase` reads four contiguous words,
+`packedMask` concatenates the four lane segments, and `packedExtension`
+selects all four lanes at each position. The extension fill loop takes
+one step per quartic symbol, including at width two. These results use
+the transformed row segments and the matching leaf hash equation.
+
+#### Relate ordered worker results to the transformed rows
+
+The three `SpongeSpec` results `packedBasePass`, `packedMaskPass` and
+`packedFoldPass` start with the bit-reversed Goldilocks rows. At every
+valid leaf index they produce the stored cell and the corresponding
+digest. `orderedSplitExact` relates the two output vectors of an indexed
+parallel unzip to that same index. This step uses the order guarantee
+of the runtime and the existing hash and transform interfaces.
+
+#### Drive every retained tree through one commitment loop
+
+The extracted `retained_tree::commit` chooses the seed from the typed
+source, sets the number of leaves, consumes the transformed rows and
+retains the successive parent layers. The remaining Rayon adapter calls
+`source.at` once per index and unzips the results in order.
+
+Under that map and the common hash specification, `SpongeSpec.baseCommit`,
+`maskCommit` and `foldCommit` combine the transformed source, leaf packing
+and parent passes in a single `HeldCommit`. Its `root` and `opening` results
+run the extracted readers on the tree produced by this driver.
+
 #### Witness-derived comparison branches
 
 Use `gate::Comparisons::prove` for the registered pair. Supply the slot,

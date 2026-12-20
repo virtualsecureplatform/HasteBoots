@@ -7,7 +7,7 @@ use crate::v13::{
     body::{Descriptor, Hash},
     fold::{self, Auxiliary},
     gate::{ComparisonRoots, Comparisons, StageSamples},
-    kernel::{self, leaf_hash},
+    kernel::{self, retained_tree},
     native::{ClaimedOutput, Packet},
     veil::ProofCoins,
 };
@@ -18,13 +18,22 @@ use sha3::Shake256;
 use sha3::digest::Update;
 
 const DEPTH: usize = 15;
-const LEAVES: usize = 1 << DEPTH;
+
+impl<T: Send, S: retained_tree::Source<Shake256, T> + Sync> retained_tree::Map<Shake256, T, S>
+    for super::Workers
+{
+    fn map(&self, prefix: &Shake256, source: S, count: usize) -> (Vec<T>, Vec<Hash>) {
+        (0..count)
+            .into_par_iter()
+            .map(|i| source.at(prefix, i))
+            .unzip()
+    }
+}
 
 /// A private codeword and its authentication nodes. Leaf indices follow the
 /// bit-reversed transform order. Only open the queries selected by the proof.
 pub struct OpeningTree<T, const HEIGHT: usize> {
-    cells: Vec<T>,
-    layers: Vec<Vec<Hash>>,
+    tree: kernel::retained_tree::Tree<T>,
 }
 
 /// Four evaluations of one committed base row per leaf.
@@ -37,17 +46,9 @@ impl BaseTree {
     fn commit(domain: &Shake256, row: &Auxiliary) -> Self {
         let raw = row.iter().map(|&x| F::new(x)).collect();
         let symbols = encode(raw, DEPTH as u32, 4);
-        let prefix = leaf_hash::base_seed(domain);
-        let (cells, leaves): (Vec<_>, Vec<_>) = symbols
-            .par_chunks_exact(4)
-            .enumerate()
-            .map(|(i, xs)| {
-                let block = std::array::from_fn(|j| xs[j].value());
-                (block, leaf_hash::base(&prefix, i as u64, &block))
-            })
-            .unzip();
-        drop(symbols);
-        Self::assemble(domain, cells, leaves)
+        let source = retained_tree::Base { row: symbols };
+        let tree = retained_tree::commit(&super::Workers, domain, DEPTH, source);
+        Self { tree }
     }
 }
 
@@ -60,16 +61,9 @@ impl MaskTree {
                 encode(row, DEPTH as u32, 4)
             })
             .collect();
-        let prefix = leaf_hash::mask_seed(domain);
-        let (cells, leaves) = (0..LEAVES)
-            .into_par_iter()
-            .map(|i| {
-                let block = std::array::from_fn(|j| lanes[j / 4][4 * i + j % 4].value());
-                (block, leaf_hash::mask(&prefix, i as u64, &block))
-            })
-            .unzip();
-        drop(lanes);
-        Self::assemble(domain, cells, leaves)
+        let source = retained_tree::Mask { lanes };
+        let tree = retained_tree::commit(&super::Workers, domain, DEPTH, source);
+        Self { tree }
     }
 }
 
@@ -78,15 +72,14 @@ pub type ExtensionTree<const W: usize, const H: usize> = OpeningTree<[[u64; 4]; 
 
 impl<const W: usize, const H: usize> ExtensionTree<W, H> {
     pub(in crate::v13) fn symbols(&self) -> &[[[u64; 4]; W]] {
-        &self.cells
+        &self.tree.cells
     }
 
     pub(in crate::v13) fn response(&self, bits: usize, position: usize) -> Option<(u64, [u64; 4])> {
-        fold::opening::response(&self.cells, bits, position)
+        fold::opening::response(&self.tree.cells, bits, position)
     }
 
     pub(in crate::v13) fn commit_extension(domain: &Shake256, round: u8, row: &[[u64; 4]]) -> Self {
-        let leaves = 1usize << H;
         // Evaluate over a base-field coset. The four transforms are
         // independent even though the input coefficients are quartic.
         let lanes: Vec<_> = (0..4usize)
@@ -96,47 +89,21 @@ impl<const W: usize, const H: usize> ExtensionTree<W, H> {
                 encode(raw, H as u32, W)
             })
             .collect();
-        let prefix = leaf_hash::extension_seed(domain, round);
-        let (cells, hashes) = (0..leaves)
-            .into_par_iter()
-            .map(|i| {
-                let block =
-                    std::array::from_fn(|j| std::array::from_fn(|l| lanes[l][W * i + j].value()));
-                (block, leaf_hash::extension(&prefix, i as u64, &block))
-            })
-            .unzip();
-        drop(lanes);
-        Self::assemble(domain, cells, hashes)
+        let source = retained_tree::Extension { round, lanes };
+        let tree = retained_tree::commit(&super::Workers, domain, H, source);
+        Self { tree }
     }
 }
 
 impl<T: Copy, const HEIGHT: usize> OpeningTree<T, HEIGHT> {
-    pub(in crate::v13) fn assemble(domain: &Shake256, cells: Vec<T>, leaves: Vec<Hash>) -> Self {
-        debug_assert_eq!(leaves.len(), 1 << HEIGHT);
-        let mut layers = Vec::with_capacity(HEIGHT + 1);
-        layers.push(leaves);
-        for level in 1..=HEIGHT {
-            let layer = layers[level - 1]
-                .par_chunks_exact(2)
-                .enumerate()
-                .map(|(i, pair)| {
-                    kernel::merkle::join(domain, level as u8, i as u32, &pair[0], &pair[1])
-                })
-                .collect();
-            layers.push(layer);
-        }
-        debug_assert_eq!(cells.len(), 1 << HEIGHT);
-        Self { cells, layers }
-    }
-
     /// The root digest before any per-row binding.
     pub fn root(&self) -> Hash {
-        self.layers[HEIGHT][0]
+        self.tree.root(HEIGHT)
     }
 
     /// Canonical symbols at a registered leaf index.
     pub fn block(&self, index: usize) -> Option<T> {
-        self.cells.get(index).copied()
+        self.tree.cells.get(index).copied()
     }
 
     /// Select the published symbols and the corresponding sibling nodes.
@@ -146,15 +113,12 @@ impl<T: Copy, const HEIGHT: usize> OpeningTree<T, HEIGHT> {
         indices: &Vec<usize>,
         schedule: &Vec<Vec<usize>>,
     ) -> (Vec<T>, Vec<Hash>) {
-        (
-            kernel::whir_gather(&self.cells, indices, Vec::new()),
-            kernel::whir_nodes(&self.layers, schedule),
-        )
+        self.tree.opening(indices, schedule)
     }
 
     /// Authentication node at a zero-based height above the leaves.
     pub fn node(&self, height: usize, index: usize) -> Option<Hash> {
-        self.layers.get(height)?.get(index).copied()
+        self.tree.layers.get(height)?.get(index).copied()
     }
 }
 

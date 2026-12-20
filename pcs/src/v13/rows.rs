@@ -435,6 +435,12 @@ impl<R: row_access::Rows<F> + Sync> kernel::tree_fold::Parallel<Shake256, R, F> 
     }
 
     fn parents(&self, domain: &Shake256, level: u8, layer: Vec<[u8; 64]>) -> Vec<[u8; 64]> {
+        kernel::retained_tree::Parents::parents(self, domain, level, &layer)
+    }
+}
+
+impl kernel::retained_tree::Parents<Shake256> for Workers {
+    fn parents(&self, domain: &Shake256, level: u8, layer: &Vec<[u8; 64]>) -> Vec<[u8; 64]> {
         layer
             .par_chunks_exact(2)
             .enumerate()
