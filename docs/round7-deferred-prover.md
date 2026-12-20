@@ -19321,6 +19321,15 @@ sampler terms, including the finite selection penalty for correlated
 program choice. These statements concern the registered service with
 trusted local installation and the specified logical resource model.
 
+#### Inspect any instruction cut
+
+For each instruction limit within the chosen horizon, the measurement
+splits the same history into completed contacts and a remaining suffix.
+The completed prefix has the guarded service receipt for every retry cap,
+with salts for later registrations still in the tape. The time receipt
+also charges advice, private steps and public-key access in an unfinished
+contact. Phase charges reconcile the prefix with the entire remote bill.
+
 #### Witness-derived comparison branches
 
 Use `gate::Comparisons::prove` for the registered pair. Supply the slot,
