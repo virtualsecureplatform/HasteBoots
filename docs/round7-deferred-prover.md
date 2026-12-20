@@ -16859,6 +16859,17 @@ and paths, ordered queries, table and coset openings, and
 the grouped and switching payloads. It never assumes that
 the entire infinite oracle has the discrete sigma algebra.
 
+#### Replaying adaptive proof generation
+
+The finite dependence argument extends through the staged
+openings, parent and mask generation, retry selection,
+recorded query history and proof writer. In particular,
+`WhirNativeFractionObserveChoose.choice` first fixes the
+job selected at the current oracle and then fixes the
+result of running that job. These two steps use the same
+oracle. No independent resampling of the second step is
+assumed.
+
 #### Witness-derived comparison branches
 
 Use `gate::Comparisons::prove` for the registered pair. Supply the slot,
