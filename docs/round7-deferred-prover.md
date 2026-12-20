@@ -19357,6 +19357,13 @@ strictly below 2^229 even for arbitrary reports. This verifies all
 intermediate additions and the two-word result with the maximum Rust
 field widths, including the default all-zero price vector.
 
+#### Interpret the weighted service estimate
+
+Each weight selects a named operation count. Lean identifies the
+full-width Rust sum with a natural-number expression on these counts
+and proves monotonicity in every operation. Callers can charge only the
+categories of interest and avoid overlapping prices.
+
 #### Witness-derived comparison branches
 
 Use `gate::Comparisons::prove` for the registered pair. Supply the slot,
