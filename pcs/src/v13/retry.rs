@@ -66,6 +66,25 @@ pub(crate) fn install<P, D, Q, V, T: Installer<P, D, Q, V>>(
     (result, capped.inner)
 }
 
+/// Check the optional bank width before spending a ticket or touching
+/// any verifier. A single shared stream is available to every slot.
+pub(crate) fn invoke<P, D, Q, V, T: Installer<P, D, Q, V>>(
+    account: &Account,
+    slots: &[Option<(P, Salt, D)>],
+    entries: &mut [Option<V>],
+    index: usize,
+    policy: &mut Option<RetryLimit>,
+    streams: Option<usize>,
+    inner: T,
+) -> (Option<Q>, T) {
+    if let Some(count) = streams
+        && index >= count
+    {
+        return (None, inner);
+    }
+    install(account, slots, entries, index, policy, inner)
+}
+
 // Public reports deliberately read only the initial limit and public counters.
 pub(crate) fn capped_work(
     policy: &Option<RetryLimit>,

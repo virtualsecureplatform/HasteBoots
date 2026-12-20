@@ -19253,6 +19253,16 @@ agrees with the corresponding session model in both retry modes, including
 early termination. Only the capped constructor yields the shared finite
 retry allowance.
 
+#### Reject a missing private stream before spending tickets
+
+Both proving methods enter the extracted dispatch. The indexed method
+supplies the actual slice length. An unavailable stream returns no proof,
+preserving the stream bank, verifier entries and stored retry policy.
+This has the same effect as an out-of-range request. Supplying at least
+one stream per slot leaves every index unchanged. A Rust regression test
+exercises short banks before and after a failed attempt, followed by a
+successful retry on the shared stream.
+
 #### Witness-derived comparison branches
 
 Use `gate::Comparisons::prove` for the registered pair. Supply the slot,

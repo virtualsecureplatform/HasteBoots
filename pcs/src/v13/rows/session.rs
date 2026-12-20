@@ -23,14 +23,16 @@ impl PreparedVerifiers {
         account: &kernel::control::Account,
         slots: &[Option<(Pair, crate::v13::Salt, Packet)>],
         index: usize,
+        streams: Option<usize>,
         inner: T,
     ) -> Option<Request> {
-        retry::install(
+        retry::invoke(
             account,
             slots,
             &mut self.entries,
             index,
             &mut self.limit,
+            streams,
             inner,
         )
         .0
@@ -218,6 +220,7 @@ impl<R: CryptoRng> InstalledService<R> {
             &self.account,
             &self.slots,
             index,
+            None,
             super::registered::LocalProver {
                 key: &tables.key,
                 rng,
@@ -235,14 +238,12 @@ impl<R: CryptoRng> InstalledService<R> {
         index: usize,
         streams: &mut [P],
     ) -> Option<Request> {
-        if index >= streams.len() {
-            return None;
-        }
         let tables = self.backend.tables_mut();
         tables.verifier.prepare(
             &self.account,
             &self.slots,
             index,
+            Some(streams.len()),
             super::registered::IndexedProver {
                 key: &tables.key,
                 streams,
@@ -590,6 +591,48 @@ mod tests {
         );
         assert_eq!(entries, [None, Some(1), Some(5)]);
         assert_eq!(prover.0, 2);
+    }
+
+    #[test]
+    fn missing_stream_does_not_spend_the_first_try_or_a_retry() {
+        use kernel::control::{Installer, open};
+        struct Attempts(u32);
+        impl Installer<u8, u8, u32, u8> for Attempts {
+            fn make(&mut self, slot: u64, _: &u8, _: Salt, packet: &u8) -> Option<(u32, u8)> {
+                assert_eq!(slot, 1);
+                self.0 += 1;
+                (self.0 == 2).then_some((self.0, *packet))
+            }
+        }
+        let slots = [None, Some((1, [3; 32], 8))];
+        for cap in [Some(1), None] {
+            let account = open(4);
+            let (mut entries, mut policy) = retry::initialize(slots.len(), cap);
+            let mut state = Attempts(0);
+            for (available, calls, issued) in [
+                (Some(0), 0, None),
+                (Some(1), 0, None),
+                (Some(2), 1, None),
+                (Some(1), 1, None),
+                (None, 2, Some(2)),
+                (Some(2), 2, None),
+            ] {
+                let (result, next) = retry::invoke(
+                    &account,
+                    &slots,
+                    &mut entries,
+                    1,
+                    &mut policy,
+                    available,
+                    state,
+                );
+                assert_eq!(result, issued);
+                assert_eq!(next.0, calls);
+                assert_eq!(entries, [None, (calls == 2).then_some(8)]);
+                assert_eq!(retry::allowance(&policy), cap);
+                state = next;
+            }
+        }
     }
 
     #[test]
