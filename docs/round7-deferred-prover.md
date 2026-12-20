@@ -19415,6 +19415,15 @@ outputs into the next host action. The two-owner run agrees with the
 measured slice model for arbitrary actions, stream choices and retry
 policies. Every return recovers the full state of both owners.
 
+#### Read every bound from the actual service owners
+
+Every returning capped owner run with a total word source and specified
+sponge yields its ordered history, remaining balance and exact verifier
+cache. All work reports agree with the same unique public snapshot.
+The checked price function bounds the measured operations on this history
+for every weight vector. The serial and full fixed-bank drivers share
+this statement.
+
 #### Witness-derived comparison branches
 
 Use `gate::Comparisons::prove` for the registered pair. Supply the slot,
