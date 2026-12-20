@@ -19407,6 +19407,14 @@ It borrows the verifier entries for public checks. All capped getters
 read the owner's initial limit and client counters, including the combined
 cost snapshot. No local progress field enters the public quote.
 
+#### Keep the exact returned owners
+
+The service driver starts with the extracted client and verifier owners,
+reads the verifier slice for checks, and feeds client replies or local
+outputs into the next host action. The two-owner run agrees with the
+measured slice model for arbitrary actions, stream choices and retry
+policies. Every return recovers the full state of both owners.
+
 #### Witness-derived comparison branches
 
 Use `gate::Comparisons::prove` for the registered pair. Supply the slot,
