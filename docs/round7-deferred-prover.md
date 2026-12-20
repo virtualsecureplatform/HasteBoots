@@ -18804,6 +18804,17 @@ the output buffer and the complete registered domain bytes.
 The key takes one byte. Setup and online each take 42 bytes.
 These proofs leave SHAKE256 and the randomness model external.
 
+#### Registered sponge interfaces
+
+`SpongeSpec.registered` constructs WHIR drivers and Merkle
+prefix operations for every registered domain from the same
+five primitive contracts. It covers forks, challenge arrays,
+eight-byte trials and 64-byte receipts. The reader cursor and
+the bytes of the separate receipt agree after every transition.
+The diagnostic length saturates exactly at the target's usize
+limit. `SpongeSpec.fromRequest` accepts a saved request whenever
+its absorbed input agrees with the pending bytes.
+
 #### Witness-derived comparison branches
 
 Use `gate::Comparisons::prove` for the registered pair. Supply the slot,
