@@ -18619,6 +18619,27 @@ itself need not be measurable or efficient. `SelectionRates`
 multiplies the complete bound by `K`, including the two provider
 losses, and gives an integer test for the resulting security level.
 
+#### Canonical words at the native transform boundary
+
+The 64-bit table canonicalizes every slice immediately before its
+native transform. The key worker can forward both original coefficient
+vectors directly, removing a duplicate pass over 23,881,728 words per
+key. The order probe and the stored transformed key are unchanged.
+The key regression includes lazy representatives up to `u64::MAX`
+and a complete inverse round trip.
+
+The service checker extracts the live `canonicalize_chunk` loop,
+the Goldilocks field method and both table wrapper bodies. A reduced
+trait models the transparent mutable view by identity. The three
+native callbacks are the existing word models for forward, inverse
+and final scaling. `tableNormalized` accounts for all 1,024 input
+words. `tableBuffer_read` and `tableWords_buffer` preserve the
+canonical words across the intermediate inverse buffer.
+`dispatchedEngine_prepare` proves the resulting scalar and SIMD
+dispatches implement the forward and inverse maps for arbitrary
+valid input representatives. The bytemuck representation, machine
+instructions and compiler remain outside the extraction.
+
 #### Witness-derived comparison branches
 
 Use `gate::Comparisons::prove` for the registered pair. Supply the slot,

@@ -21,21 +21,12 @@ pub(crate) fn dimensions<T>(blind: &[[Vec<T>; 2]], switch: &[[Vec<T>; 2]]) -> bo
     fits(blind, 11648) && fits(switch, 13)
 }
 
+/// Both transforms operate in place on the worker's own row. The
+/// native table canonicalizes each input slice before applying its NTT.
 #[inline]
-fn polynomial<T: Word, P: Plan<T>>(plan: &P, x: &mut [T]) {
-    let mut i = 0;
-    while i < 1024 {
-        x[i] = T::small(x[i].canonical());
-        i += 1;
-    }
-    plan.forward(x);
-}
-
-/// Both transforms operate in place on the worker's own row.
-#[inline]
-pub(crate) fn prepare<T: Word, P: Plan<T>>(plan: &P, row: &mut [Vec<T>; 2]) {
-    polynomial(plan, &mut row[0]);
-    polynomial(plan, &mut row[1]);
+pub(crate) fn prepare<T, P: Plan<T>>(plan: &P, row: &mut [Vec<T>; 2]) {
+    plan.forward(&mut row[0]);
+    plan.forward(&mut row[1]);
 }
 
 /// Word-level bit permutation used by the 1024-point transform.
@@ -88,5 +79,37 @@ mod tests {
             assert!(!agrees::<F, Transform>(&x));
             x[j] = original;
         }
+    }
+
+    #[test]
+    fn key_rows_accept_lazy_residues() {
+        let table = F::get_ntt_table(10).unwrap();
+        let mut row = std::array::from_fn(|j| {
+            (0..1024)
+                .map(|i| {
+                    let offset = (i * 2 + j) as u64;
+                    F::new(if i % 2 == 0 {
+                        F::MODULUS_VALUE + offset
+                    } else {
+                        u64::MAX - offset
+                    })
+                })
+                .collect::<Vec<_>>()
+        });
+        let original = row.clone();
+        let mut canonical = original.clone();
+        for poly in &mut canonical {
+            assert!(poly.iter().all(|x| !x.is_canonical()));
+            for x in poly.iter_mut() {
+                *x = F::new(x.value());
+            }
+            table.transform_slice(poly);
+        }
+        prepare(&*table, &mut row);
+        assert_eq!(row, canonical);
+        for poly in &mut row {
+            table.inverse_transform_slice(poly);
+        }
+        assert_eq!(row, original);
     }
 }
