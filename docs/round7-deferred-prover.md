@@ -17466,6 +17466,21 @@ monitor gives `r = 2^-128`. The allocation follows from the cost on
 each realized schedule before averaging. It covers adaptive indices
 and gives no extra charge for the number of possible schedules.
 
+#### A fixed registered recipe
+
+The general setup allows up to `2^22` recipes. In the registered
+protocol the digest selector maps to a single value of type
+`Unit`. `WhirHonestNativeSlotPrice.single` counts both padding
+banks once, yielding at most `2^58` candidate positions. The
+product with the existing call bound is at most `2^105`.
+
+`WhirHonestNativeMaskPrice.numericRegistered` includes the same
+sampling, mining and stream terms as the general calculation.
+`WhirNativeFractionVerifyJoint.jointRegistered` also includes setup
+failure. The resulting per-slot rate is at most `1023 / 2^139`,
+strictly below `2^-129`. The result uses the original fuel and
+nonce limits. The previous general estimates remain available.
+
 #### Witness-derived comparison branches
 
 Use `gate::Comparisons::prove` for the registered pair. Supply the slot,
