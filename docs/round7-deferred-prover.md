@@ -18198,6 +18198,16 @@ both weighted histograms. The existing work counts apply to the
 same returned Rust vectors, including the two logical copies and
 the aggregate zero padding.
 
+#### Reading the witness
+
+`MatchesStep.read` checks byte digits, raw differences, the five
+accumulator selections and the top comparison flag. It accounts
+for the canonical conversion at each digit and flag access.
+`PbsEvaluation.witnessRows` and `PbsEvaluation.flags` cover
+84 witness and six flag rows, including the zero padding at
+the end of each range. These statements use the actual saved
+vector returned by the controller.
+
 #### Witness-derived comparison branches
 
 Use `gate::Comparisons::prove` for the registered pair. Supply the slot,
