@@ -35,8 +35,8 @@ pub struct Verifiers<J> {
     pub(crate) store: Prepared<Box<J>>,
 }
 
-type Tables<K, J> = Registered<Native<K, Verifiers<J>>>;
-type Installed<K, J, R, D> = Service<Tables<K, J>, R, Pair, D>;
+pub(crate) type Tables<K, J> = Registered<Native<K, Verifiers<J>>>;
+pub(crate) type Installed<K, J, R, D> = Service<Tables<K, J>, R, Pair, D>;
 
 pub(crate) fn install<K, J, R, G>(
     key: K,

@@ -79,6 +79,15 @@ pub(crate) struct Port<C, P, O> {
 }
 
 impl<C, P, O> Port<C, P, O> {
+    /// Recover both owners after a complete batch segment. The oracle
+    /// adapter is stateless. A missing private stream closes the handle.
+    pub(crate) fn finish(self) -> Option<(C, P)> {
+        match self.private {
+            Some(stream) => Some((self.store, stream)),
+            None => None,
+        }
+    }
+
     pub(crate) fn new(store: C, private: P, oracle: O) -> Self {
         Self {
             store,

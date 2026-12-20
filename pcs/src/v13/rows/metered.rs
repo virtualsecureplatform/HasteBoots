@@ -2,7 +2,7 @@
 //! exposes no mutable access to its inner service or pending continuation.
 use super::{InstalledService, Packet, PublicKey, kernel};
 use crate::v13::{CappedResources, Measurement, ResourceWeights, SessionCost, WeightedCost, clock};
-use kernel::{device, journal::Journal};
+use kernel::{device, journal::Journal, runner::Streams};
 use rand::CryptoRng;
 use std::marker::PhantomData;
 
@@ -23,11 +23,6 @@ impl<'a, S> ProgramInput<'a, S> {
             initial: load(advice),
         }
     }
-}
-
-enum Streams<P> {
-    Serial(P),
-    Indexed(Vec<P>),
 }
 
 /// A retry-limited registered program with one cumulative measurement.
@@ -177,14 +172,8 @@ where
 
 pub use kernel::batch_client::BatchState;
 
-type BatchMachine<'a, R, P> = MeasuredSession<
-    'a,
-    R,
-    P,
-    BatchState<'a>,
-    fn(&PublicKey) -> BatchState<'a>,
-    kernel::batch_client::Position<'a>,
->;
+type BatchMachine<'a, R, P> =
+    kernel::runner::Batch<'a, PublicKey, crate::v13::gate::RegisteredVerifier, R, Packet, P>;
 
 /// A measured sequence of registered pairs with no caller-supplied
 /// instructions. Each slot gets one preparation attempt, in input order.
@@ -205,13 +194,7 @@ impl PublicKey {
         prover: P,
         pairs: &'a [u8],
     ) -> Option<BatchSession<'a, R, P>> {
-        let (count, journal) = Journal::batch(pairs, None)?;
-        let inner = MeasuredSession::begin(
-            self.registered_service_with_retries(salts, count, balance, 0),
-            Streams::Serial(prover),
-            journal,
-        );
-        Some(BatchSession { inner })
+        self.start_batch(salts, balance, Streams::Serial(prover), pairs)
     }
 
     /// As in `batch_serial`, with exactly one independent private stream
@@ -223,12 +206,19 @@ impl PublicKey {
         provers: Vec<P>,
         pairs: &'a [u8],
     ) -> Option<BatchSession<'a, R, P>> {
-        let (count, journal) = Journal::batch(pairs, Some(provers.len()))?;
-        let inner = MeasuredSession::begin(
-            self.registered_service_with_retries(salts, count, balance, 0),
-            Streams::Indexed(provers),
-            journal,
-        );
+        self.start_batch(salts, balance, Streams::Indexed(provers), pairs)
+    }
+
+    fn start_batch<'a, R: CryptoRng, P: CryptoRng>(
+        self,
+        salts: R,
+        balance: u128,
+        streams: Streams<P>,
+        pairs: &'a [u8],
+    ) -> Option<BatchSession<'a, R, P>> {
+        let (count, journal) = streams.journal(pairs)?;
+        let owner = self.registered_service_with_retries(salts, count, balance, 0);
+        let inner = kernel::runner::Batch::begin(journal, owner, streams);
         Some(BatchSession { inner })
     }
 }
@@ -237,7 +227,8 @@ impl<'a, R: CryptoRng, P: CryptoRng> BatchSession<'a, R, P> {
     /// Grant up to `fuel` additional instructions. A successful pair takes
     /// three calls. A final halt check takes one more decode.
     pub fn advance(&mut self, fuel: u128) -> RunStatus {
-        self.inner.advance(fuel)
+        self.inner
+            .advance::<_, fn(&PublicKey) -> BatchState<'a>>(crate::v13::RawShake, fuel)
     }
 
     /// Suspension, termination, denial, exhaustion or interruption.
@@ -248,10 +239,11 @@ impl<'a, R: CryptoRng, P: CryptoRng> BatchSession<'a, R, P> {
     /// Read the current prefix and any pending result. Denial and
     /// interruption erase the continuation.
     pub fn state(&self) -> Option<&BatchState<'a>> {
-        self.inner.journal.state()
+        self.inner.state()
     }
 
-    /// Remote credits available to the rest of the batch.
+    /// Remote credits available to the rest of the batch. An unwinding
+    /// callback discards the owner, leaving zero usable credits.
     pub fn remaining(&self) -> u128 {
         self.inner.remaining()
     }
@@ -269,23 +261,21 @@ impl<'a, R: CryptoRng, P: CryptoRng> BatchSession<'a, R, P> {
     /// Additional controller work reserved for pair decoding and proof
     /// handling. This amount is already included in both cost reports.
     pub fn controller_reserve(&self) -> Option<WeightedCost> {
-        self.inner.journal.reserve()
+        self.inner.reserve()
     }
 
     /// Advice, decoded instructions, payloads, controller reserve and the
     /// credits spent on remote requests. Excludes external preparation of
     /// the input pairs and any work by observers of the service.
     pub fn program_cost(&self) -> Option<WeightedCost> {
-        self.inner.journal.batch_program()
+        self.inner.program()
     }
 
     /// Price the same client with a weighted service reserve, including
     /// key setup once. The controller includes one full record scan and
     /// validation allowance per decode, plus three passes over received bytes.
     pub fn session_cost(&self, weights: &ResourceWeights) -> Option<SessionCost> {
-        self.inner
-            .journal
-            .batch_session(&self.resources()?, weights)
+        self.inner.session(weights)
     }
 }
 

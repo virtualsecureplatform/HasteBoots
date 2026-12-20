@@ -20662,6 +20662,58 @@ The event covers every admitted grant sequence on the selected batch,
 including repeated terminal grants. The finite advice results charge
 selection once for the size of the menu, even for seed-dependent selection.
 
+#### Owned batch transitions
+
+The standard batch hands the installed registry and the independent
+generator or vector directly to the extracted journal. The vector borrow
+reads the entire bank and writes its successor in the original order.
+The journal returns both owners to the caller. The same batch handle
+selects the next stream layout. The lower-level service calls use
+the mutable storage forwarding layer.
+
+`ServiceConfig.serialRestores` and `indexedRestores` identify both
+transitions with the registered device. `driveBatchExact` carries the
+registry and streams across every list of grants. The immediate return
+status equals the subsequent status read. An empty handle remains
+interrupted and returns no usable credits or cost reports. The proof
+describes returning operations and the empty handle. Unwinding behavior
+is tested separately in Rust.
+
+#### Admission on the selected private bank
+
+The serial and indexed constructors share one installation path.
+`Streams::journal` tests the input length and the selected bank's own
+width before opening a registry. `ServiceConfig.runOwnedRejected` rejects
+misaligned records and width mismatches before setup.
+`ServiceConfig.driveOwned` composes successful admission with key checks,
+zero retries, installation and the actual extracted sequence of grants.
+
+#### One returned handle and one price snapshot
+
+`RegistryReceipt.readBatch` reads status, pending state, credit,
+measurement, service reserves and prices through the extracted owner.
+The same receipt fixes all service counters before the caller selects
+weights. Controller reserve is below 2^195, program work below 2^197 and
+the weighted session price below 2^230. On a funded completed batch the
+price also has the proof-length formula above. `OwnedBatchResult` ties
+all these observations to one unique handle.
+
+#### The owned execution event
+
+`OwnedRun` identifies the handle, priced batch and certified execution
+for one list of grants. `OwnedCoverage.session` provides the result for
+all grant lists, key coefficient realizations and transform choices
+admitted by the model. The input must contain the configured number of
+complete records. The indexed bank length follows from the seed vector.
+
+#### Conditional rates for the batch API
+
+`registeredOwnedSerial` and `registeredOwnedIndexed` bound failure of
+owned execution under the same hash and sampler hypotheses as the
+registered host. Neither estimate assumes a fresh public key at a
+resumption. The corresponding `WithAdvice` results permit a choice from
+a finite menu of inputs and charge the size of that menu once.
+
 #### Witness-derived comparison branches
 
 Use `gate::Comparisons::prove` for the registered pair. Supply the slot,
