@@ -16417,6 +16417,24 @@ an abstract oracle implementation or prevalidated frames.
 The bound is in the ideal oracle game. The Rust SHAKE256
 adapter, coins, storage and compiler are distinct boundaries.
 
+#### Accounting for registration and online failure together
+
+`issuedTogetherBound` replaces the valid-packet assumption
+of `gameIssuedBound` by a probability calculation. Fix one
+key setup, pair, salt and set of realized private tapes.
+Sample the registration and online oracle histories for that
+salt independently. The probability of failing to produce the
+proof and its corresponding verifier is at most 2⁻¹²⁸.
+
+The online calculation uses at most 1023/2¹³⁸ and the setup
+exception at most 1/2⁴⁶⁰. `WhirNativeFractionVerifyJoint.joint`
+allows the online choice to depend on the observed packet.
+It bounds online failures on histories with choice cost at
+most 2⁴⁶. The registered plan spends zero on that choice.
+This is a completeness result for one registration. Reusing
+the resulting verifier on arbitrary candidate bodies does
+not introduce an independent registration per submission.
+
 #### Witness-derived comparison branches
 
 Use `gate::Comparisons::prove` for the registered pair. Supply the slot,
