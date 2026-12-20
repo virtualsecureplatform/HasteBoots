@@ -22,7 +22,7 @@ pub(super) static FORK: kernel::ForkFrames = kernel::ForkFrames {
     receipt: *include_bytes!("receipt.bin"),
 };
 
-pub(super) struct Arithmetic;
+pub(crate) struct Arithmetic;
 
 impl kernel::WhirField for Arithmetic {
     #[inline]
@@ -173,7 +173,7 @@ impl kernel::WhirColumns for fold::ledger::RetainedCircuit<'_> {
     }
 }
 
-pub(super) struct CachedColumns {
+pub(crate) struct CachedColumns {
     gates: Vec<fold::Gate>,
     ledger: fold::ledger::LedgerAt,
 }
@@ -247,7 +247,7 @@ pub struct Segment<'a> {
     trials: usize,
 }
 
-pub(super) struct Streams {
+pub(crate) struct Streams {
     reader: sha3::Shake256Reader,
     receipt: Shake256,
     receipt_len: usize,

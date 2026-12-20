@@ -1415,8 +1415,9 @@ impl<'a> FinalRound<'a, '_> {
         RegisteredVerifier,
     )> {
         self.emit(|job, inputs| {
+            let output = job.recorded().output().clone();
             let frozen = job.seal(inputs)?;
-            Some((frozen.output.clone(), frozen.prefix.clone(), frozen))
+            Some((output, frozen.0.prefix.clone(), frozen))
         })
     }
 
@@ -1582,17 +1583,7 @@ impl Installed<'_> {
 /// Verifier for one recorded installation. Its constructor consumes
 /// the trusted job and drops all row buffers, tapes and Merkle trees.
 /// Keep it local to this slot. No network decoder constructs this type.
-pub struct RegisteredVerifier {
-    slot: u64,
-    salt: crate::v13::Salt,
-    output: crate::v13::native::ClaimedOutput,
-    prefix: Vec<u8>,
-    finish: kernel::ForkFinish,
-    br: Box<[Cell; 1534]>,
-    ks: Box<[Cell; 255]>,
-    claims: [Cell; 2],
-    source: super::CachedColumns,
-}
+pub struct RegisteredVerifier(kernel::retained::Record<super::CachedColumns>);
 
 impl Installed<'_> {
     /// Build a verifier directly from an installation without running the prover.
@@ -1619,17 +1610,17 @@ impl Installed<'_> {
         };
         let ledger = fold::ledger::ledger_at(lin, &source)?;
         let (output, prefix, gates) = installed.into_verifier_parts();
-        Some(RegisteredVerifier {
+        Some(RegisteredVerifier(kernel::retained::Record {
             slot,
             salt,
-            output,
+            output: *output.words(),
             prefix,
             finish,
             br,
             ks,
             claims,
             source: super::CachedColumns { gates, ledger },
-        })
+        }))
     }
 }
 
@@ -1637,9 +1628,9 @@ impl RegisteredVerifier {
     #[cfg(test)]
     pub(crate) fn assert_same_installation(&self, other: &Self) {
         assert_eq!(self.registration(), other.registration());
-        assert_eq!(self.output, other.output);
-        assert_eq!(self.prefix, other.prefix);
-        let (a, b) = (&self.finish, &other.finish);
+        assert_eq!(self.0.output, other.0.output);
+        assert_eq!(self.0.prefix, other.0.prefix);
+        let (a, b) = (&self.0.finish, &other.0.finish);
         assert_eq!(a.padded, b.padded);
         assert_eq!(a.cursor, b.cursor);
         assert_eq!(a.gates, b.gates);
@@ -1647,16 +1638,16 @@ impl RegisteredVerifier {
         assert_eq!(a.rotation, b.rotation);
         assert_eq!(a.switching, b.switching);
         assert_eq!(a.gate_c, b.gate_c);
-        assert_eq!(self.br, other.br);
-        assert_eq!(self.ks, other.ks);
-        assert_eq!(self.claims, other.claims);
-        let (a, b) = (&self.source.ledger, &other.source.ledger);
+        assert_eq!(self.0.br, other.0.br);
+        assert_eq!(self.0.ks, other.0.ks);
+        assert_eq!(self.0.claims, other.0.claims);
+        let (a, b) = (&self.0.source.ledger, &other.0.source.ledger);
         assert_eq!(a.lin, b.lin);
         assert_eq!(a.constant, b.constant);
         assert_eq!(a.aux, b.aux);
         assert_eq!(a.gate, b.gate);
-        assert_eq!(self.source.gates.len(), other.source.gates.len());
-        for (a, b) in self.source.gates.iter().zip(&other.source.gates) {
+        assert_eq!(self.0.source.gates.len(), other.0.source.gates.len());
+        for (a, b) in self.0.source.gates.iter().zip(&other.0.source.gates) {
             assert_eq!(a.offset, b.offset);
             assert_eq!(a.a.constant, b.a.constant);
             assert_eq!(a.a.terms, b.a.terms);
@@ -1667,7 +1658,7 @@ impl RegisteredVerifier {
 
     /// The same slot and salt used to build the recorded prefix.
     pub fn registration(&self) -> (u64, crate::v13::Salt) {
-        (self.slot, self.salt)
+        kernel::StoredBody::registration(self)
     }
 
     /// Verify one response to this installation. Each candidate starts
@@ -1687,45 +1678,40 @@ impl RegisteredVerifier {
     }
 }
 
-impl kernel::StoredBody for RegisteredVerifier {
-    fn registration(&self) -> (u64, crate::v13::Salt) {
-        self.registration()
+impl kernel::retained::Context for RegisteredVerifier {
+    type Columns = super::CachedColumns;
+    type Stream = super::Streams;
+    type Oracle = sha3::Shake256;
+    type Math = super::Arithmetic;
+
+    fn record(&self) -> &kernel::retained::Record<Self::Columns> {
+        &self.0
     }
 
-    fn expected(&self) -> &[u64; 729] {
-        self.output.words()
+    fn domain(&self, d: Domain) -> Self::Oracle {
+        d.shake()
     }
 
-    fn prior(&self) -> &[u8] {
-        &self.prefix
+    fn arithmetic(&self) -> Self::Math {
+        super::Arithmetic
     }
 
-    fn check(&self, body: &super::body::Body) -> Option<kernel::WhirReport> {
-        let column = || -> Option<Box<[Cell; 32768]>> {
-            vec![[0; 4]; 32768].into_boxed_slice().try_into().ok()
-        };
-        let mut a = column()?;
-        let mut g = column()?;
+    fn descriptor(&self) -> &[u8; 1158] {
+        include_bytes!("../scalar.bin")
+    }
+
+    fn frames(&self) -> &kernel::ForkFrames {
+        &FORK
+    }
+
+    fn scratch(&self) -> Option<(Box<[Cell; 32768]>, Box<[Cell; 32768]>)> {
+        let column = || vec![[0; 4]; 32768].into_boxed_slice().try_into().ok();
+        Some((column()?, column()?))
+    }
+
+    fn reserve_prefix(&self, length: usize) -> Option<Vec<u8>> {
         let mut prior = Vec::new();
-        prior
-            .try_reserve_exact(self.prefix.len().checked_add(578)?)
-            .ok()?;
-        prior.extend_from_slice(&self.prefix);
-        kernel::whir_respond(
-            &Domain::Online(self.slot, self.salt).shake(),
-            &super::Arithmetic,
-            include_bytes!("../scalar.bin"),
-            &FORK,
-            prior,
-            &self.finish,
-            body,
-            self.claims[0],
-            self.claims[1],
-            &self.br,
-            &self.ks,
-            &self.source,
-            &mut a,
-            &mut g,
-        )
+        prior.try_reserve_exact(length.checked_add(578)?).ok()?;
+        Some(prior)
     }
 }

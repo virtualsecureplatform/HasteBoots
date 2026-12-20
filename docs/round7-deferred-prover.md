@@ -17799,6 +17799,32 @@ transforms and external products, twiddle construction, data
 movement, memory and scheduling. Native callback wiring, including
 the number of encoder invocations, is source-reviewed.
 
+#### Stored verifier methods
+
+`kernel::retained::Record` owns the binding, expected output, prior
+transcript, finish frame, short columns, claims and cached source.
+The extracted `StoredBody` implementation selects the online domain
+from this record. It passes the candidate body and the installed
+inputs to `whir_respond` with two fresh work columns. The kernel copies the saved prefix
+into an empty reserved vector. `recordPrefix` proves the copied
+byte sequence is exactly the installed history.
+
+`restoredExact` and `storedExact` prove both directions of the
+representation change. `storedMethods` identifies the complete
+extracted method dictionary with `storedVerifier` on successful
+allocation. `sealedTyped`, `sealedWire` and `sealedMalformed` cover
+the response paths and decoding failure. `claimedMethods` and
+`sealedInstalled` recover the exact selector dictionaries used by
+the typed and byte backends for every verifier table. `sealedTypedStop` and
+`sealedWireStop` prove rejection if the scratch or prefix helper
+returns `None`. This covers recoverable failures. A process abort on
+allocation failure remains outside the model.
+
+The native context supplies its owned record, hash implementation,
+field backend, profile constants, scratch allocation and empty
+prefix buffer reservation. These adapters are still source-reviewed. The extracted code
+chooses which saved fields, claims and domain reach the verifier.
+
 #### Witness-derived comparison branches
 
 Use `gate::Comparisons::prove` for the registered pair. Supply the slot,

@@ -37,13 +37,13 @@ impl PublicKey {
     }
 }
 
-impl kernel::InstalledVerifier<Request> for Box<RegisteredVerifier> {
-    fn binding(&self) -> (u64, Salt) {
-        self.registration()
+impl kernel::retained::Typed for Request {
+    fn result(&self) -> &[u64; 729] {
+        self.output.words()
     }
 
-    fn accepts(&self, request: &Request) -> bool {
-        self.verify_response(request).is_some()
+    fn fields(&self) -> &body::Fields {
+        &self.proof
     }
 }
 
