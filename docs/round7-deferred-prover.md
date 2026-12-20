@@ -16491,6 +16491,22 @@ The pointwise output guarantee uses the local computation
 in the installed verifier. It does not justify accepting an
 arbitrary verifier supplied by a peer.
 
+#### The successful local installation
+
+`Preparation.lookup` identifies the borrowed packet, both
+oracle domains and the empty verifier entry at the original
+machine index. `Preparation.install` preserves the packet array
+and writes the verifier only there. A second successful
+installation in the resulting slot is impossible.
+
+`Preparation.submit` proves that the exact released request
+is accepted through the extracted dispatcher with sufficient
+credit. It includes the prover work record, the full Lean
+sender and verifier equalities and the interpreter run.
+`ServiceConfig.replay` applies again at any later consistent
+state retaining this slot. Each submission reserves its own
+full price.
+
 #### Witness-derived comparison branches
 
 Use `gate::Comparisons::prove` for the registered pair. Supply the slot,
