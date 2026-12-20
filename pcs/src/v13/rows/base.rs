@@ -1,19 +1,21 @@
 //! The four standalone WHB1 trees of the registered prover.
 //! All private arrays belong to one proof and one saved PBS trace.
 
-use super::{F, StageTrace, digest, encode};
+use super::{F, StageTrace, encode};
 use crate::v13::{
     Domain, Salt,
     body::{Descriptor, Hash},
     fold::{self, Auxiliary},
     gate::{ComparisonRoots, Comparisons, StageSamples},
-    kernel,
+    kernel::{self, leaf_hash},
     native::{ClaimedOutput, Packet},
     veil::ProofCoins,
 };
 use algebra::Field;
 use rayon::prelude::*;
-use sha3::{Shake256, digest::Update};
+use sha3::Shake256;
+#[cfg(test)]
+use sha3::digest::Update;
 
 const DEPTH: usize = 15;
 const LEAVES: usize = 1 << DEPTH;
@@ -35,18 +37,13 @@ impl BaseTree {
     fn commit(domain: &Shake256, row: &Auxiliary) -> Self {
         let raw = row.iter().map(|&x| F::new(x)).collect();
         let symbols = encode(raw, DEPTH as u32, 4);
-        let (tag, ctx, round) = kernel::base_header();
-        let mut prefix = domain.clone();
-        prefix.update(&tag);
-        prefix.update(&ctx);
-        prefix.update(&round);
+        let prefix = leaf_hash::base_seed(domain);
         let (cells, leaves): (Vec<_>, Vec<_>) = symbols
             .par_chunks_exact(4)
             .enumerate()
             .map(|(i, xs)| {
                 let block = std::array::from_fn(|j| xs[j].value());
-                let bytes = kernel::base_leaf(i as u64, &block);
-                (block, digest(prefix.clone(), bytes.as_flattened()).0)
+                (block, leaf_hash::base(&prefix, i as u64, &block))
             })
             .unzip();
         drop(symbols);
@@ -63,16 +60,12 @@ impl MaskTree {
                 encode(row, DEPTH as u32, 4)
             })
             .collect();
-        let (tag, ctx) = kernel::mask_header();
-        let mut prefix = domain.clone();
-        prefix.update(&tag);
-        prefix.update(&ctx);
+        let prefix = leaf_hash::mask_seed(domain);
         let (cells, leaves) = (0..LEAVES)
             .into_par_iter()
             .map(|i| {
                 let block = std::array::from_fn(|j| lanes[j / 4][4 * i + j % 4].value());
-                let bytes = kernel::mask_leaf(i as u64, &block);
-                (block, digest(prefix.clone(), bytes.as_flattened()).0)
+                (block, leaf_hash::mask(&prefix, i as u64, &block))
             })
             .unzip();
         drop(lanes);
@@ -103,23 +96,13 @@ impl<const W: usize, const H: usize> ExtensionTree<W, H> {
                 encode(raw, H as u32, W)
             })
             .collect();
-        let (tag, ctx, id) = kernel::extension_header(round);
-        let mut prefix = domain.clone();
-        prefix.update(&tag);
-        prefix.update(&ctx);
-        prefix.update(&id);
+        let prefix = leaf_hash::extension_seed(domain, round);
         let (cells, hashes) = (0..leaves)
             .into_par_iter()
             .map(|i| {
                 let block =
                     std::array::from_fn(|j| std::array::from_fn(|l| lanes[l][W * i + j].value()));
-                let (location, count) = kernel::leaf_words(i as u64, W as u64);
-                let data = block.map(|x| kernel::extension_word(&x));
-                let mut h = prefix.clone();
-                h.update(&location);
-                h.update(&count);
-                let bytes = data.as_flattened().as_flattened();
-                (block, digest(h, bytes).0)
+                (block, leaf_hash::extension(&prefix, i as u64, &block))
             })
             .unzip();
         drop(lanes);

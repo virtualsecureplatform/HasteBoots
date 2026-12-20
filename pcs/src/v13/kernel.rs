@@ -5138,3 +5138,6 @@ pub(crate) mod mining;
 
 #[path = "xof.rs"]
 pub(crate) mod xof;
+
+#[path = "leaf_hash.rs"]
+pub(crate) mod leaf_hash;

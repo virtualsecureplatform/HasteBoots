@@ -374,6 +374,7 @@ fn encode_in_place(row: &mut [F], depth: u32, width: usize) -> Vec<F> {
     fft_bit_reversed_ntt_serial_from_coeffs(row, size, root)
 }
 
+#[cfg(test)]
 fn digest(hash: Shake256, bytes: &[u8]) -> Digest512 {
     Digest512(kernel::xof::digest(hash, bytes))
 }

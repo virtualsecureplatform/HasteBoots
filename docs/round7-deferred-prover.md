@@ -18870,6 +18870,18 @@ trace as the service packet and both verifier routes.
 `ServiceConfig.SpongePacket.charged` supply the corresponding
 work certificates with the extracted sponge dictionaries.
 
+#### Standalone commitment leaves
+
+`kernel::leaf_hash` seeds each tree once. It writes 48
+payload bytes for a base leaf and 144 for a mask leaf.
+`extWrites` counts exactly one pass per extension symbol.
+The two width-eight layers hash 336 bytes each per leaf and
+the width-two layer hashes 96, excluding the unused buffer
+suffix. `SpongeSpec.baseLeaves`, `maskLeaves` and
+`extensionLeaves` identify every resulting digest with its
+registered frame, including the tree tag, context, round
+where applicable, location and count.
+
 #### Witness-derived comparison branches
 
 Use `gate::Comparisons::prove` for the registered pair. Supply the slot,
