@@ -18973,6 +18973,15 @@ rounds. This fixes the output row counts at 20 and 10 and selects
 the 186- and 25-fold masking plans. Their allowances are 190 and
 29 draws respectively.
 
+#### Masking loops and the installed gate row
+
+The two extracted loops consume at most 219 scalar draws together,
+including partial attempts. Their ranks count the draws left in the
+actual masking plans. The four recorded trees, replacement gate row,
+mask and three folds together use 217,088 leaves and 217,079 joins.
+The nine passes require 434,167 hash commands and 892,910 blocks.
+The replacement row was already charged separately by the sender.
+
 #### Witness-derived comparison branches
 
 Use `gate::Comparisons::prove` for the registered pair. Supply the slot,
