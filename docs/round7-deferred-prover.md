@@ -18915,6 +18915,16 @@ including failures. This uses the stored publisher and the mathematical
 row trees. The primitive contract remains on the framed incremental
 sponge and its byte table.
 
+#### Retry histories on the same sponge
+
+The nonce seed, return value and loop iterations transfer to the framed
+sponge on the same charged oracle history. `ServiceConfig.serialSponge`
+and `indexedSponge` cover all returning runs of the bounded client,
+including failed private draws and partially completed attempts. Each
+successful draw has one framed driver execution, replay and search
+invoice on the same recorded path. These are finite operational counts.
+The contract does not assign a CPU cost to a primitive call.
+
 #### Witness-derived comparison branches
 
 Use `gate::Comparisons::prove` for the registered pair. Supply the slot,
