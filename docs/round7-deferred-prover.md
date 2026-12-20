@@ -19115,6 +19115,10 @@ three- or five-table scan and bounds pending calls on early exits.
 
 The lookup top has at most 18 columns. The framed polynomial uses at most 193 bytes, the framed children at most 2,440 bytes. Including scalar receipts, each round adds at most 1,600 bytes and each layer adds at most 5,600 more. At depth 20 the comparison state therefore has at most 472,200 bytes.
 
+#### Terminal frames and deferred bytes
+
+The two extracted vector loops keep a length equal to their cursor. Rotation produces 18 columns and switching 25. The terminal frame therefore occupies at most 885 bytes, and the delta input stays within 500,000. Each successful branch also passes a head of at most 21,000 bytes to masking. Its remaining stage messages have a 13,718-byte allowance, including the deferred 7,663-byte suffix.
+
 #### Witness-derived comparison branches
 
 Use `gate::Comparisons::prove` for the registered pair. Supply the slot,
