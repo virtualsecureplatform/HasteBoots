@@ -19349,6 +19349,14 @@ the 192-bit volume products at 64-bit boundaries. Lean checks the
 multiply-add operations against natural-number arithmetic. Rust tests
 cover field selection, both carries and simultaneous maximum inputs.
 
+#### Check every term and carry of the weighted sum
+
+Lean decomposes the generated twenty calls into a list of priced counts
+and volumes. Each product is strictly below 2^224, so the final sum is
+strictly below 2^229 even for arbitrary reports. This verifies all
+intermediate additions and the two-word result with the maximum Rust
+field widths, including the default all-zero price vector.
+
 #### Witness-derived comparison branches
 
 Use `gate::Comparisons::prove` for the registered pair. Supply the slot,
