@@ -16954,6 +16954,17 @@ dispatch, the exact input to the local prover and its
 public request and cached verifier. There is no
 assumption that all future registrations succeed.
 
+#### Replaying the combined controller
+
+`HostRun.executed` follows the same returned records
+and verifier slice through all public calls and
+trusted preparations. It threads the account, prover
+state and salt stream through the translated code.
+The suffix of unused salts is arbitrary and unchanged.
+The result tracks the final controller state, including
+whether the service has stopped and the complete
+contents of the verifier cache.
+
 #### Witness-derived comparison branches
 
 Use `gate::Comparisons::prove` for the registered pair. Supply the slot,
