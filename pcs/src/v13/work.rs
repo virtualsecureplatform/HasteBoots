@@ -228,9 +228,82 @@ impl ServiceWork {
     }
 }
 
+/// Funded remote calls in the classical resource model. The total is
+/// total_high * 2^128 + total_low. It counts one transition per admitted
+/// call, the prepaid verifier allowance and both raw oracle byte streams.
+/// Local steps, proof transport and service computation are separate.
+pub struct RemoteWork {
+    /// Admitted reads, registration attempts and submissions.
+    pub requests: u128,
+    /// Credits spent, including all prepaid negative decisions.
+    pub prepaid: u128,
+    /// Least significant 128 bits of the resource total.
+    pub total_low: u128,
+    /// Remaining bits of the resource total.
+    pub total_high: u128,
+}
+
+impl ServiceWork {
+    // Requests fit in 127 bits. Each raw volume may approach 2^191.
+    // Split at 64 bits so even the largest legal sum cannot wrap.
+    pub(crate) fn remote(&self) -> RemoteWork {
+        let simple = self.reads + self.registrations;
+        let requests = simple + self.submissions;
+        let prepaid = 2 * simple + 110_580_000_000_001 * self.submissions;
+        let low = requests
+            + self.raw_input.low as u128
+            + self.raw_output.low as u128
+            + prepaid as u64 as u128;
+        let middle = (low >> 64)
+            + (prepaid >> 64)
+            + self.raw_input.high as u64 as u128
+            + self.raw_output.high as u64 as u128;
+        let high = (middle >> 64) + (self.raw_input.high >> 64) + (self.raw_output.high >> 64);
+        RemoteWork {
+            requests,
+            prepaid,
+            total_low: ((middle as u64 as u128) << 64) + low as u64 as u128,
+            total_high: high,
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn resource_total_above_192_bits() {
+        let mut w = ServiceWork::new();
+        // Each of 2^127 - 1 reads transfers 2^64 - 1 bytes in each direction.
+        let n = u128::MAX / 2;
+        let bytes = || Volume {
+            high: n - (1u128 << 63),
+            low: 1,
+        };
+        w.reads = n;
+        w.raw_input = bytes();
+        w.raw_output = bytes();
+        let r = w.remote();
+        assert_eq!((r.requests, r.prepaid), (n, 2 * n));
+        assert_eq!(r.total_high, 1u128 << 64);
+        assert_eq!(r.total_low, n - (1u128 << 65));
+    }
+
+    #[test]
+    fn resource_total_counts_all_admitted_attempts() {
+        let mut w = ServiceWork::new();
+        w.add_read(39, 71);
+        w.add_registration(true);
+        w.add_registration(false);
+        w.add_submission(None);
+        w.add_submission(Some(532_010));
+        let r = w.remote();
+        assert_eq!(r.requests, 5);
+        assert_eq!(r.prepaid, 6 + 2 * 110_580_000_000_001);
+        assert_eq!((r.total_high, r.total_low), (0, r.prepaid + 5 + 39 + 71));
+        assert_eq!(w.offered.low, 532_010);
+    }
 
     #[test]
     fn transforms_follow_tree_geometry_and_folds() {

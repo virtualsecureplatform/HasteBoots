@@ -18,7 +18,7 @@ pub mod replay;
 pub mod rows;
 pub mod veil;
 pub use kernel::control::Response;
-pub use kernel::work::{PrivateWork, ServiceWork, TransformWork, Volume, WorkBound};
+pub use kernel::work::{PrivateWork, RemoteWork, ServiceWork, TransformWork, Volume, WorkBound};
 pub use kernel::{Backend, Command, Domain, Next, Program, Reply, Salt, body};
 use rand::CryptoRng;
 use sha3::Shake256;
@@ -86,6 +86,12 @@ impl<B, R: CryptoRng, P, D> Service<B, R, P, D> {
     /// Local proof preparation and verification scratch are separate.
     pub fn work(&self) -> &ServiceWork {
         &self.account.work
+    }
+
+    /// Sum admission credits, one step per paid call and raw oracle
+    /// traffic. Excludes local transitions and proof transport.
+    pub fn remote_work(&self) -> RemoteWork {
+        self.account.work.remote()
     }
 
     /// Read from the raw shared oracle starting at offset zero. Clients can

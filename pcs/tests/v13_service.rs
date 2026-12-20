@@ -119,10 +119,19 @@ fn paid_public_resources() {
     assert_eq!((w.raw_input.high, w.raw_input.low), (0, 679));
     assert_eq!((w.raw_output.high, w.raw_output.low), (0, 545));
     assert_eq!((w.raw_blocks.high, w.raw_blocks.low), (0, 11));
+    let cost = svc.remote_work();
+    assert_eq!((cost.requests, cost.prepaid), (9, 2 * VERIFY + 14));
+    assert_eq!(
+        (cost.total_high, cost.total_low),
+        (0, 9 + cost.prepaid + 679 + 545)
+    );
 
     let mut out = fixture(u128::MAX);
     assert!(out.execute(2, Command::Register(0)).is_none());
     assert!(out.read(&[], &mut []).is_none());
+    let rejected = out.remote_work();
+    assert_eq!((rejected.requests, rejected.prepaid), (0, 0));
+    assert_eq!((rejected.total_high, rejected.total_low), (0, 0));
     assert_eq!(
         (
             out.work().reads,

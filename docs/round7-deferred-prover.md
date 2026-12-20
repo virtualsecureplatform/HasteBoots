@@ -18303,6 +18303,21 @@ Accepting one vector alone would be insufficient to establish the
 full transform contract. The implementation of the word permutation
 and table fetch is checked at the source boundary.
 
+#### Remote resource totals
+
+`Service::remote_work()` returns the number of funded calls, credits
+spent and the exact total of these two quantities plus all raw oracle
+input and output bytes. Read the total as
+`total_high * 2^128 + total_low`. A synthetic maximal-read test
+exercises a 193-bit result. `FundedPrefix.remote` proves that the
+extracted operations return the exact value and that the spent
+credits plus the balance equal the original allowance.
+
+This uses the classical model's accounting convention for paid calls.
+Local branches, public key access and proof transport are separate.
+In particular, admitted proof bytes are available in `work().offered`
+for the borrowed encoding. There is no extra admission charge.
+
 #### Witness-derived comparison branches
 
 Use `gate::Comparisons::prove` for the registered pair. Supply the slot,
