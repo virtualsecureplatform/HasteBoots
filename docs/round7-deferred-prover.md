@@ -18954,6 +18954,16 @@ to the extracted table list at every return and retains the reached
 request sizes. The delta and GKR single draw operations use the
 same instrumented scalar sampler.
 
+#### Draw counts by comparison layer
+
+The comparison writers are instrumented through alpha, rho and mu,
+including the optional claim check. Each layer at depth d consumes at
+most d+2 scalar calls, leaving the allowance for the remaining layers.
+The two table lists have sizes three and five. The deployed comparison
+schedules together need at most 347 scalar requests, including the
+initial two challenges and the final delta in each branch. This agrees
+with the reservation in `gate/writer.rs`.
+
 #### Witness-derived comparison branches
 
 Use `gate::Comparisons::prove` for the registered pair. Supply the slot,
