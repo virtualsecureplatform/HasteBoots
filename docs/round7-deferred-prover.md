@@ -18008,6 +18008,22 @@ protocol I/O estimate in `work_bound` still has its own scope.
 This result does not assign a full successful trace to an aborted
 job or count machine instructions.
 
+#### Failed private draws and shared tickets
+
+`ServiceConfig.cappedSerial` and `ServiceConfig.cappedIndexed` recover
+the candidate words consumed from the initial generator or fixed
+bank through a returning execution. The two methods have separate
+trace theorems. The indexed one retains the chronological sequence
+for each slot. `StreamReads` includes rejected words, partial
+buffers and complete draws on attempts that fail later. An exhausted
+ticket does not call the sampler. The original limit bounds the
+total even if no proof is ever produced.
+
+The cost result uses a total word provider. It requires no
+uniformity claim. The distributional security statements still
+use their own sampler assumptions. The registration RNG and
+`CryptoRng` adapters remain outside the extracted word source.
+
 #### Witness-derived comparison branches
 
 Use `gate::Comparisons::prove` for the registered pair. Supply the slot,
