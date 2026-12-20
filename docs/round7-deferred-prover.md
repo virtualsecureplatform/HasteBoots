@@ -17244,6 +17244,16 @@ draws. They are compared with the stage anchor so the stage sampler
 can use the saved header. The terminal bank contract is indexed by
 branch and consumes the actual final point of this execution.
 
+#### Rotation and switching use the same evaluation
+
+The two terminal bank lemmas cover the 20-layer rotation path and
+10-layer switching path. Each connects its query, bank fold, values,
+pads and masked stage plan. `FracComparisons.executed` obtains a common
+saved buffer from the 728 blind rotation rounds and checks both child
+frames and comparison executions. `RetainedStages.sampled` uses the
+matching headers and stage plans for the two calls to `live_veil`. The
+binding is by exact header bytes, with no hash injectivity assumption.
+
 #### Witness-derived comparison branches
 
 Use `gate::Comparisons::prove` for the registered pair. Supply the slot,
