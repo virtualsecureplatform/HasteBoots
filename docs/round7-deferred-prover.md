@@ -17722,6 +17722,25 @@ may differ. Failure runs need no recovery algorithm.
 loss for replacing the oracle and the full sampler exhaustion charge.
 This step adds no loss for adaptive reordering.
 
+#### A single private generator
+
+`ServiceConfig.straight` models the `LocalProver` adapter in
+`prove_registered`. One generator is retained across calls.
+`drawJobs` looks ahead at up to one job per slot for the probability
+comparison only. `ServiceConfig.straightFollows` uses the required
+prefix. The runtime stops consuming words as soon as that prefix ends.
+
+`HostExecution.serialLedger` reconstructs the actual sequence of
+buffers and the final RNG state from each delivered prefix. Flattening
+the successful attempts yields an uninterrupted draw trace, with
+between 2,334,052 and 14,004,312 candidate words per delivery,
+including discarded candidates. `ServiceConfig.serialReport` combines
+this trace with the public report, the salt suffix, the installed
+registry, acceptance correctness and the private upper bound with
+an external allowance for additional attempts.
+`ServiceConfig.serialBefore` restricts this evidence to any shorter
+prefix.
+
 #### Witness-derived comparison branches
 
 Use `gate::Comparisons::prove` for the registered pair. Supply the slot,
