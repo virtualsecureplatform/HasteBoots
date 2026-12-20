@@ -5183,3 +5183,6 @@ pub(crate) mod batch_client;
 
 #[path = "batch_price.rs"]
 pub(crate) mod batch_price;
+
+#[path = "journal.rs"]
+pub(crate) mod journal;

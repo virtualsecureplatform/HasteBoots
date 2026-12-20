@@ -2,7 +2,7 @@
 //! exposes no mutable access to its inner service or pending continuation.
 use super::{InstalledService, Packet, PublicKey, kernel};
 use crate::v13::{CappedResources, Measurement, ResourceWeights, SessionCost, WeightedCost, clock};
-use kernel::{device, ledger::Ledger};
+use kernel::{device, journal::Journal};
 use rand::CryptoRng;
 use std::marker::PhantomData;
 
@@ -38,8 +38,7 @@ enum Streams<P> {
 pub struct MeasuredSession<'a, R, P, S, Q, T> {
     service: InstalledService<R>,
     streams: Streams<P>,
-    advice: &'a [u8],
-    ledger: Option<Ledger<S>>,
+    journal: Journal<'a, S>,
     // Fix the instruction and callback types for all resumptions.
     program: PhantomData<fn() -> (Q, T)>,
 }
@@ -65,7 +64,7 @@ impl PublicKey {
         MeasuredSession::begin(
             self.registered_service_with_retries(salts, count, balance, retries),
             Streams::Serial(prover),
-            program,
+            Journal::new(program.advice, program.initial),
         )
     }
 
@@ -88,7 +87,7 @@ impl PublicKey {
         MeasuredSession::begin(
             self.registered_service_with_retries(salts, provers.len(), balance, retries),
             Streams::Indexed(provers),
-            program,
+            Journal::new(program.advice, program.initial),
         )
     }
 }
@@ -101,16 +100,11 @@ where
     Q: FnOnce(&PublicKey) -> S,
     T: clock::Resume<S, Packet>,
 {
-    fn begin(
-        service: InstalledService<R>,
-        streams: Streams<P>,
-        input: ProgramInput<'a, S>,
-    ) -> Self {
+    fn begin(service: InstalledService<R>, streams: Streams<P>, journal: Journal<'a, S>) -> Self {
         Self {
             service,
             streams,
-            advice: input.advice,
-            ledger: Some(Ledger::new(input.initial)),
+            journal,
             program: PhantomData,
         }
     }
@@ -119,32 +113,29 @@ where
     /// u128::MAX. Terminal states and zero fuel have no effect. If a callback
     /// unwinds, no stale continuation or partial measurement can be reused.
     pub fn advance(&mut self, fuel: u128) -> RunStatus {
-        let Some(log) = self.ledger.take() else {
-            return RunStatus::Interrupted;
-        };
         let store = &mut self.service;
-        self.ledger = match &mut self.streams {
+        match &mut self.streams {
             Streams::Serial(rng) => {
-                let port = device::Port::new(store, device::Serial(rng), crate::v13::RawShake);
-                log.advance(port, fuel).0
+                self.journal
+                    .advance(store, device::Serial(rng), crate::v13::RawShake, fuel)
+                    .0
             }
             Streams::Indexed(bank) => {
-                let port = device::Port::new(
-                    store,
-                    device::Indexed(bank.as_mut_slice()),
-                    crate::v13::RawShake,
-                );
-                log.advance(port, fuel).0
+                self.journal
+                    .advance(
+                        store,
+                        device::Indexed(bank.as_mut_slice()),
+                        crate::v13::RawShake,
+                        fuel,
+                    )
+                    .0
             }
-        };
-        self.status()
+        }
     }
 
     /// Current execution status without invoking the program.
     pub fn status(&self) -> RunStatus {
-        self.ledger
-            .as_ref()
-            .map_or(RunStatus::Interrupted, Ledger::status)
+        self.journal.status()
     }
 
     /// Remaining admission credit, including any balance left on denial.
@@ -154,33 +145,33 @@ where
 
     /// Cumulative receipt for completed segments. Unavailable on interruption.
     pub fn measurement(&self) -> Option<&Measurement> {
-        self.ledger.as_ref().map(|log| &log.receipt)
+        self.journal.measurement()
     }
 
     /// Service allowance at this prefix, including a single key setup.
     pub fn resources(&self) -> Option<CappedResources> {
-        self.ledger.as_ref()?;
+        self.measurement()?;
         self.service.capped_resources()
     }
 
     /// Program cost including remote admission credits. Pass the cumulative
     /// external work, including preprocessing and callback computation.
     pub fn program_cost(&self, additional: u128) -> Option<WeightedCost> {
-        self.measurement()?.program_cost(self.advice, additional)
+        self.journal.program(additional)
     }
 
     /// Price the cumulative controller and one service snapshot together.
     /// Replaces the program's admission credits with weighted service work.
     /// The external work is cumulative and includes all preprocessing.
     pub fn session_cost(&self, weights: &ResourceWeights, additional: u128) -> Option<SessionCost> {
-        self.measurement()?
-            .session_cost(&self.resources()?, weights, self.advice, additional)
+        self.journal
+            .session(&self.resources()?, weights, additional)
     }
 
     /// End the session and recover the final or suspended machine state.
     /// Denial or interruption leaves no state to recover.
     pub fn into_state(self) -> Option<S> {
-        self.ledger?.state
+        self.journal.into_state()
     }
 }
 
@@ -214,9 +205,12 @@ impl PublicKey {
         prover: P,
         pairs: &'a [u8],
     ) -> Option<BatchSession<'a, R, P>> {
-        let count = kernel::batch_client::width(pairs)?;
-        let program = ProgramInput::load(pairs, BatchState::begin);
-        let inner = self.metered_serial(salts, count, balance, 0, prover, program);
+        let (count, journal) = Journal::batch(pairs, None)?;
+        let inner = MeasuredSession::begin(
+            self.registered_service_with_retries(salts, count, balance, 0),
+            Streams::Serial(prover),
+            journal,
+        );
         Some(BatchSession { inner })
     }
 
@@ -229,11 +223,12 @@ impl PublicKey {
         provers: Vec<P>,
         pairs: &'a [u8],
     ) -> Option<BatchSession<'a, R, P>> {
-        if kernel::batch_client::width(pairs)? != provers.len() {
-            return None;
-        }
-        let program = ProgramInput::load(pairs, BatchState::begin);
-        let inner = self.metered_indexed(salts, balance, 0, provers, program);
+        let (count, journal) = Journal::batch(pairs, Some(provers.len()))?;
+        let inner = MeasuredSession::begin(
+            self.registered_service_with_retries(salts, count, balance, 0),
+            Streams::Indexed(provers),
+            journal,
+        );
         Some(BatchSession { inner })
     }
 }
@@ -253,7 +248,7 @@ impl<'a, R: CryptoRng, P: CryptoRng> BatchSession<'a, R, P> {
     /// Read the current prefix and any pending result. Denial and
     /// interruption erase the continuation.
     pub fn state(&self) -> Option<&BatchState<'a>> {
-        self.inner.ledger.as_ref()?.state.as_ref()
+        self.inner.journal.state()
     }
 
     /// Remote credits available to the rest of the batch.
@@ -274,26 +269,23 @@ impl<'a, R: CryptoRng, P: CryptoRng> BatchSession<'a, R, P> {
     /// Additional controller work reserved for pair decoding and proof
     /// handling. This amount is already included in both cost reports.
     pub fn controller_reserve(&self) -> Option<WeightedCost> {
-        kernel::batch_price::reserve(self.measurement()?)
+        self.inner.journal.reserve()
     }
 
     /// Advice, decoded instructions, payloads, controller reserve and the
     /// credits spent on remote requests. Excludes external preparation of
     /// the input pairs and any work by observers of the service.
     pub fn program_cost(&self) -> Option<WeightedCost> {
-        kernel::batch_price::program(self.measurement()?, self.inner.advice)
+        self.inner.journal.batch_program()
     }
 
     /// Price the same client with a weighted service reserve, including
     /// key setup once. The controller includes one full record scan and
     /// validation allowance per decode, plus three passes over received bytes.
     pub fn session_cost(&self, weights: &ResourceWeights) -> Option<SessionCost> {
-        kernel::batch_price::session(
-            self.measurement()?,
-            &self.resources()?,
-            weights,
-            self.inner.advice,
-        )
+        self.inner
+            .journal
+            .batch_session(&self.resources()?, weights)
     }
 }
 

@@ -20480,6 +20480,52 @@ history containing all fuel partitions, accepted prefixes and work
 reports. The serial sampler and indexed sampler hypotheses are
 distinct. The two methods make no additional independence claim.
 
+#### Extract admission and the live session owner
+
+The Rust journal binds the immutable input to a single ledger. Batch
+admission checks the complete record width and any indexed bank before
+starting a service. A normal advance reuses the same input, returns the
+new port and reports the status of its new ledger. An empty journal
+returns Interrupted and no state or price, including on later calls.
+
+The transition theorem concerns ordinary returns and the separate
+empty state. The unwind test checks the Rust behavior on panic. The
+Lean model does not reason about unwinding or a hostile callback.
+
+#### Check each actual resumption
+
+Each advance borrows the returned registry and the same private word
+source. A measured history always has a source to lend. The extracted
+journal and the ledger model return the same owner, receipt, status and
+state for a fixed list of grants, even after a terminal call.
+
+The standard client uses the extracted width checks, constructor,
+instruction decoder and reply callbacks. A failed width check prevents
+registry installation. The identity of the stream supplied by the Rust
+adapter remains part of its ownership contract.
+
+#### Read the journal and resource vector together
+
+For any list of grants, a live batch returns the same ledger and port
+as the corresponding measured run. Each admitted record has a canonical
+wire at its own position. The journal prices, work measurement and
+dispatch trace use this same prefix. Repeated access does not create
+additional admission costs. Missing structural lengths disable all
+three automatic prices.
+
+The resource proof covers the extracted structural controller charge
+and the service components selected by the supplied weights. It leaves
+the mapping of logical units to hardware costs to the deployment.
+
+#### Price finite advice choices explicitly
+
+Both sampling schedules now give a joint guarantee for the journal
+and its service history. The hash and sampler comparisons are the
+same as for the underlying programmable client. When an observer
+chooses the input from K supplied alternatives after sampling, the
+result charges the finite union bound. No extra loss is charged
+just for pausing or continuing one client.
+
 #### Witness-derived comparison branches
 
 Use `gate::Comparisons::prove` for the registered pair. Supply the slot,
