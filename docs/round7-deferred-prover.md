@@ -19330,6 +19330,16 @@ with salts for later registrations still in the tape. The time receipt
 also charges advice, private steps and public-key access in an unfinished
 contact. Phase charges reconcile the prefix with the entire remote bill.
 
+#### Read the entire resource snapshot
+
+The capped service exposes one public snapshot containing the configured
+width, remote charge, sampling, transforms, native NTT work, mining,
+local oracle bounds and cumulative session bounds. Lean derives its
+unique value from the returned cache, counters and initial cap and ties
+it to the same checked and billed history. The uncapped service returns
+no snapshot. The component reports overlap, so adding them wholesale
+would double-count work.
+
 #### Witness-derived comparison branches
 
 Use `gate::Comparisons::prove` for the registered pair. Supply the slot,

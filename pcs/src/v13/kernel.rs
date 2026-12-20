@@ -5144,3 +5144,6 @@ pub(crate) mod leaf_hash;
 
 #[path = "retry.rs"]
 pub(crate) mod retry;
+
+#[path = "resources.rs"]
+pub(crate) mod resources;

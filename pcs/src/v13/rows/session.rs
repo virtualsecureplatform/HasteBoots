@@ -177,6 +177,17 @@ impl<R: CryptoRng> InstalledService<R> {
         retry::capped_work_bound(&self.backend.tables().verifier.limit, self.work())
     }
 
+    /// Collect the public work bounds at one counter snapshot. This uses
+    /// the original retry cap even after attempts have consumed tickets.
+    /// Returns None for an uncapped service.
+    pub fn capped_resources(&self) -> Option<crate::v13::CappedResources> {
+        kernel::resources::collect(
+            self.slots.len(),
+            &self.backend.tables().verifier.limit,
+            self.work(),
+        )
+    }
+
     /// Register an input pair using the same registry and balance as
     /// both submission methods.
     pub fn register_pair(&mut self, index: usize, inputs: Pair) -> Option<Response<'_, Packet>> {
@@ -675,6 +686,9 @@ mod tests {
                 let mining = retry::capped_mining_work(&policy, w).unwrap();
                 let oracle = retry::capped_oracle_work(&policy, w).unwrap();
                 let all = retry::capped_work_bound(&policy, w).unwrap();
+                let unified = kernel::resources::collect(1, &policy, w).unwrap();
+                assert_eq!(unified.total.commands, all.commands);
+                assert_eq!(unified.native.scalings, 1024 * transforms.inverses);
                 let reserve = u128::from(cap) + 1;
                 assert_eq!(private.attempts, reserve);
                 assert_eq!(transforms.evaluations, reserve + 1);
@@ -840,6 +854,7 @@ mod tests {
         assert!(service.capped_mining_work().is_none());
         assert!(service.capped_oracle_work().is_none());
         assert!(service.capped_work_bound().is_none());
+        assert!(service.capped_resources().is_none());
         assert_eq!(service.work_bound().commands, 1_052_699);
     }
 
@@ -885,6 +900,20 @@ mod tests {
             let full = s.capped_work_bound().unwrap();
             assert_eq!(full.commands, 1_052_699 + 2_105_390 + oracle.commands);
             assert_eq!(full.scalar_trials, private.attempts * 5_472);
+            let snapshot = s.capped_resources().unwrap();
+            assert_eq!(snapshot.slots, 1);
+            assert_eq!(snapshot.remote.prepaid, s.remote_work().prepaid);
+            assert_eq!(snapshot.private.words, private.words);
+            assert_eq!(snapshot.transforms.evaluations, transforms.evaluations);
+            assert_eq!(
+                snapshot.native.butterflies,
+                transforms.native_ntt_work().unwrap().butterflies
+            );
+            assert_eq!(snapshot.mining.searches, mining.searches);
+            assert_eq!(snapshot.oracles.input_bytes, oracle.input_bytes);
+            assert_eq!(snapshot.total.commands, full.commands);
+            assert_eq!(snapshot.total.rate_blocks.high, full.rate_blocks.high);
+            assert_eq!(snapshot.total.rate_blocks.low, full.rate_blocks.low);
             assert_eq!((s.work().installations, s.remaining()), (1, 0));
         }
     }
