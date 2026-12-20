@@ -18964,6 +18964,15 @@ schedules together need at most 347 scalar requests, including the
 initial two challenges and the final delta in each branch. This agrees
 with the reservation in `gate/writer.rs`.
 
+#### Fork reads and masking widths
+
+Each detached fork reads the request, checkpoint and receipt
+and starts the zero-read stream. The accounting interpreter includes
+all four inputs. The extracted loop retains exactly the last layer's
+rounds. This fixes the output row counts at 20 and 10 and selects
+the 186- and 25-fold masking plans. Their allowances are 190 and
+29 draws respectively.
+
 #### Witness-derived comparison branches
 
 Use `gate::Comparisons::prove` for the registered pair. Supply the slot,
