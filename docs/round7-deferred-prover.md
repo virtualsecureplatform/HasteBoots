@@ -16870,6 +16870,18 @@ result of running that job. These two steps use the same
 oracle. No independent resampling of the second step is
 assumed.
 
+#### Public observations after registration
+
+`WhirNativeFractionObserveVisible.visible` allows a
+projection of the salt, registration packet, optional
+proof plan and a verification result for a candidate
+chosen from that plan. It handles setup and online answers
+separately. Once the packet is fixed, the sender and each
+verification are locally constant on the online byte
+space. No countability hypothesis is imposed on plans
+or the advice inside them. The conclusion concerns
+measurability. It provides no confidentiality guarantee.
+
 #### Witness-derived comparison branches
 
 Use `gate::Comparisons::prove` for the registered pair. Supply the slot,
