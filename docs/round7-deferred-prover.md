@@ -16771,6 +16771,29 @@ its index and the salt conversion. Decoding the actual
 return gives the observation supplied to the adaptive client.
 No verifier state or private audit log is part of this value.
 
+#### Extracted client execution
+
+`ServiceConfig.executable` builds a `ClientExecution` for
+any consistent initial table, u128 balance and bounded
+adaptive client. `ServiceConfig.beginClient` opens the
+account and calls `runClient` with the initial verifier
+array. The interpreter feeds received bytes and public
+replies back to the client. It has no trace argument.
+`ClientRun.executed` proves exact equality of the final
+client state, table, remaining balance, stop flag, meter
+and unused entropy suffix. The generalized version also
+works when the meter already contains earlier charges.
+`closedForever` covers calls after permanent closure.
+
+The execution uses the per-slot salts of the fixed Lean
+world, supplied in first registration order. `firstUse`
+proves that this order contains each activated index only
+once and that every such slot started empty. `draws`
+identifies the stream length with the installation counter.
+Different slots may receive equal salt values. This is
+a pointwise replay statement. It keeps the hypothesis
+on the external randomness source separate.
+
 #### Witness-derived comparison branches
 
 Use `gate::Comparisons::prove` for the registered pair. Supply the slot,
