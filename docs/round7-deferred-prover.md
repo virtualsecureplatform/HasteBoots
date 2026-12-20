@@ -19263,6 +19263,13 @@ one stream per slot leaves every index unchanged. A Rust regression test
 exercises short banks before and after a failed attempt, followed by a
 successful retry on the shared stream.
 
+#### Preserve both widths through preparation
+
+Lean follows the extracted mutable slice update, capped installer,
+eligibility checks and dispatch. A returning indexed call preserves
+the bank width even if the prover consumed private words before failing.
+The verifier width and original retry allowance also stay fixed.
+
 #### Witness-derived comparison branches
 
 Use `gate::Comparisons::prove` for the registered pair. Supply the slot,
