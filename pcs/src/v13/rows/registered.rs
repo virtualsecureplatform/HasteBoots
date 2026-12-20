@@ -67,7 +67,7 @@ impl RegisteredTrace<'_> {
         &self,
         rng: &mut R,
     ) -> Option<crate::v13::native::RegisteredRequest<crate::v13::body::Fields>> {
-        self.attempt(rng, false)
+        self.attempt(rng, |round| round.into_request())
     }
 
     /// Make one attempt and check the response against the retained job
@@ -77,14 +77,27 @@ impl RegisteredTrace<'_> {
         &self,
         rng: &mut R,
     ) -> Option<crate::v13::native::RegisteredRequest<crate::v13::body::Fields>> {
-        self.attempt(rng, true)
+        self.attempt(rng, |round| round.into_checked_request())
     }
 
-    fn attempt<R: rand::CryptoRng>(
+    /// Make a single proof attempt and keep a local verifier for this job.
+    /// The verifier is derived from this installation, never from received
+    /// fields. This uses the same amount of randomness as `prove`.
+    pub fn prove_with_verifier<R: rand::CryptoRng>(
         &self,
         rng: &mut R,
-        check: bool,
-    ) -> Option<crate::v13::native::RegisteredRequest<crate::v13::body::Fields>> {
+    ) -> Option<(
+        crate::v13::native::RegisteredRequest<crate::v13::body::Fields>,
+        crate::v13::gate::RegisteredVerifier,
+    )> {
+        self.attempt(rng, |round| round.into_request_with_verifier())
+    }
+
+    fn attempt<R: rand::CryptoRng, T>(
+        &self,
+        rng: &mut R,
+        finish: impl FnOnce(crate::v13::gate::FinalRound<'_, '_>) -> Option<T>,
+    ) -> Option<T> {
         use crate::v13::{fold, gate::Matrix};
 
         let start = self.record(rng)?.install()?.begin_gate()?;
@@ -105,10 +118,6 @@ impl RegisteredTrace<'_> {
         let folded = committed.sample_eta()?.mix()?.first_fold()?;
         let first = folded.commit().evaluate()?.mine()?.draw()?.shift()?;
         let final_round = first.remaining_shifts()?.finish()?;
-        if check {
-            final_round.into_checked_request()
-        } else {
-            final_round.into_request()
-        }
+        finish(final_round)
     }
 }

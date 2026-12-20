@@ -16379,6 +16379,27 @@ The source drivers are pinned, and their component calls
 are extracted. The memory allocation and deallocation code
 and compiler remain outside the theorem.
 
+#### Returning a verifier with a proof
+
+`RegisteredTrace::prove_with_verifier` returns the public
+request and an owned local verifier in one attempt. The
+caller must keep the verifier trusted. Only the request is
+intended for transmission. `FinalRound::into_request_with_verifier`
+provides the same operation on a manually advanced prover.
+All three emission modes share the final field construction.
+
+`registeredVerifier` constructs both records for an issued
+slot under the same setup and backend requirements as
+`verifyAtSlot`. `VerifiedAt.original` gives full acceptance
+of the original request. `VerifiedAt.exact` is an equivalence
+for arbitrary output and field replacements.
+`VerifiedAt.planWork` covers both decisions on any reattached
+candidate satisfying the envelope. It relates the local
+decision to the full-plan interpreter, whose residual work
+plus the plan cost equals the verifier cap. A local response
+check does not itself run the whole interpreter. The separate
+response bound starts at the installed prefix.
+
 #### Witness-derived comparison branches
 
 Use `gate::Comparisons::prove` for the registered pair. Supply the slot,

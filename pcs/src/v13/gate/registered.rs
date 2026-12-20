@@ -1362,13 +1362,17 @@ impl FinalRound<'_, '_> {
     }
 }
 
-impl FinalRound<'_, '_> {
+impl<'a> FinalRound<'a, '_> {
     /// Emit only the registered public statement and proof fields. Move the
     /// prior frames from the original job, before the private gate fork.
     pub fn into_request(
         self,
     ) -> Option<crate::v13::native::RegisteredRequest<super::body::Fields>> {
-        self.emit(false)
+        let (request, ()) = self.emit(|job| {
+            let (output, prefix) = job.into_public();
+            Some((output, prefix, ()))
+        })?;
+        Some(request)
     }
 
     /// Check the emitted response locally before dropping the installed rows.
@@ -1376,13 +1380,35 @@ impl FinalRound<'_, '_> {
     pub fn into_checked_request(
         self,
     ) -> Option<crate::v13::native::RegisteredRequest<super::body::Fields>> {
-        self.emit(true)
+        let (request, job) = self.emit(|job| {
+            let record = job.recorded();
+            Some((record.output().clone(), record.prefix().to_vec(), job))
+        })?;
+        job.verify_response(&request)?;
+        Some(request)
     }
 
-    fn emit(
+    /// Release the same response together with a local verifier for this
+    /// specific installation. Never accept a verifier from the proving peer.
+    pub fn into_request_with_verifier(
         self,
-        check: bool,
-    ) -> Option<crate::v13::native::RegisteredRequest<super::body::Fields>> {
+    ) -> Option<(
+        crate::v13::native::RegisteredRequest<super::body::Fields>,
+        RegisteredVerifier,
+    )> {
+        self.emit(|job| {
+            let frozen = job.into_verifier()?;
+            Some((frozen.output.clone(), frozen.prefix.clone(), frozen))
+        })
+    }
+
+    fn emit<T>(
+        self,
+        split: impl FnOnce(Installed<'a>) -> Option<(crate::v13::native::ClaimedOutput, Vec<u8>, T)>,
+    ) -> Option<(
+        crate::v13::native::RegisteredRequest<super::body::Fields>,
+        T,
+    )> {
         let (first_path, second_path, third_path, opening) = self.openings();
         let poly = self.folded().0.try_into().ok()?;
         let ShiftedRounds {
@@ -1402,17 +1428,7 @@ impl FinalRound<'_, '_> {
         let root = committed.tree.root();
         let batch = committed.batch;
         let groups = batch.installed.descriptors();
-        let (output, prefix, decoder) = if check {
-            let record = batch.installed.recorded();
-            (
-                record.output().clone(),
-                record.prefix().to_vec(),
-                Some(batch.installed),
-            )
-        } else {
-            let (output, prefix) = batch.installed.into_public();
-            (output, prefix, None)
-        };
+        let (output, prefix, decoder) = split(batch.installed)?;
         let proof = kernel::whir_fields(
             prefix,
             batch.stage.proof,
@@ -1432,10 +1448,7 @@ impl FinalRound<'_, '_> {
             opening,
         );
         let request = crate::v13::native::RegisteredRequest { output, proof };
-        if let Some(job) = decoder {
-            job.verify_response(&request)?;
-        }
-        Some(request)
+        Some((request, decoder))
     }
 }
 

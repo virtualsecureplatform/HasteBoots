@@ -1146,6 +1146,7 @@ mod tests {
         let clock = std::time::Instant::now();
         // Use identical tapes only for this deterministic equivalence test.
         let mut replay = prover.clone();
+        let mut replay_cache = prover.clone();
         let generated = trace.prove(&mut prover).expect("registered proof");
         let fields = generated.proof;
         eprintln!(
@@ -1164,10 +1165,18 @@ mod tests {
         let checked = trace.prove_checked(&mut replay).expect("checked response");
         assert_eq!(checked.output, generated.output);
         assert_eq!(checked.proof.to_bytes().unwrap(), wire);
-        assert_eq!(
-            rand::RngCore::next_u64(&mut replay),
-            rand::RngCore::next_u64(&mut prover)
-        );
+        let (emitted, verifier) = trace.prove_with_verifier(&mut replay_cache).unwrap();
+        assert_eq!(emitted.output, generated.output);
+        assert_eq!(emitted.proof.to_bytes().unwrap(), wire);
+        assert_eq!(verifier.registration(), (3, salt));
+        let first = verifier.verify_response(&emitted).unwrap();
+        let next = verifier.verify_response(&checked).unwrap();
+        assert_eq!(first.rounds.checks, next.rounds.checks);
+        assert_eq!(first.rounds.exchange, next.rounds.exchange);
+        assert_eq!(first.prefix, next.prefix);
+        let following = rand::RngCore::next_u64(&mut prover);
+        assert_eq!(rand::RngCore::next_u64(&mut replay), following);
+        assert_eq!(rand::RngCore::next_u64(&mut replay_cache), following);
         let request = crate::v13::native::PlanRequest::from_plan(expected, (), &wire).unwrap();
         assert_eq!(request.proof.fields.to_bytes().unwrap(), wire);
         assert_eq!(service.remaining(), 0);
