@@ -18594,6 +18594,20 @@ memory, or stays closed after terminal denial. `PhaseCharges` gives
 exact differences in paid requests, credits, offered fields and
 resources. No phase receives a fresh budget or a fresh oracle.
 
+#### Cuts inside private computation
+
+The interaction allowance suffices for every smaller instruction
+horizon, including the middle of a long private loop.
+`HostExecution.timed` and `ScheduledRun.timed` give a bounded Rust
+execution up to the last interaction, followed by the exact
+`SilentTail` of local computation and public key reads. Each
+`TimeReceipt` proves budget exhaustion, an explicit halt or terminal
+denial. The charge adds the initial advice length once and includes
+all private instructions after the last interaction. It also counts
+the generated part of a read hidden by the suffix adapter. This
+statement measures the abstract program, whose instruction transition
+is a parameter, in units of steps, tariffs and bytes.
+
 #### Witness-derived comparison branches
 
 Use `gate::Comparisons::prove` for the registered pair. Supply the slot,
