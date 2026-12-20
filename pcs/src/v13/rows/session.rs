@@ -218,15 +218,7 @@ impl<R: CryptoRng> InstalledService<R> {
         tables
             .verifier
             .store
-            .prepare(
-                &self.client,
-                index,
-                None,
-                super::registered::LocalProver {
-                    key: &tables.key,
-                    rng,
-                },
-            )
+            .serial(&self.client, index, &tables.key, rng)
             .0
     }
 
@@ -244,15 +236,7 @@ impl<R: CryptoRng> InstalledService<R> {
         tables
             .verifier
             .store
-            .prepare(
-                &self.client,
-                index,
-                Some(streams.len()),
-                super::registered::IndexedProver {
-                    key: &tables.key,
-                    streams,
-                },
-            )
+            .bank(&self.client, index, &tables.key, streams)
             .0
     }
 }

@@ -19443,6 +19443,19 @@ probability bounds apply, including finite advice selection. These use the
 registered setup, total word callbacks, sponge contract and stated
 replacement losses.
 
+#### Select the private stream in the installation controller
+
+Both local proving methods forward the public key, the current registry
+and the caller's stream or slice to the verifier owner. The bank takes its
+width and its mutable slot from the same storage. A failed attempt can
+advance its stream. A missing stream, a published entry or an unavailable
+retry advances none. The checks cover the returned verifier and private
+state in both modes and share the existing retry budget.
+
+The public key still implements proof production in the native code.
+The slice adapter forwards a reborrow to the kernel. Both thin type
+adapters are checked for source changes.
+
 #### Witness-derived comparison branches
 
 Use `gate::Comparisons::prove` for the registered pair. Supply the slot,

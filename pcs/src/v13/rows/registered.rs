@@ -229,35 +229,8 @@ where
     }
 }
 
-pub(super) struct LocalProver<'a, R> {
-    pub(super) key: &'a PublicKey,
-    pub(super) rng: &'a mut R,
-}
-
 type Request = crate::v13::native::RegisteredRequest<crate::v13::body::Fields>;
 type Verifier = Box<crate::v13::gate::RegisteredVerifier>;
-
-impl<R: rand::CryptoRng> kernel::control::Installer<Pair, Packet, Request, Verifier>
-    for LocalProver<'_, R>
-{
-    fn make(
-        &mut self,
-        slot: u64,
-        pair: &Pair,
-        salt: Salt,
-        packet: &Packet,
-    ) -> Option<(Request, Verifier)> {
-        let input = ProvingInput {
-            key: self.key,
-            pair,
-            slot,
-            salt,
-            packet,
-        };
-        let (request, verifier) = input.evaluate().prove_with_verifier(self.rng)?;
-        Some((request, Box::new(verifier)))
-    }
-}
 
 impl<R: rand::CryptoRng> kernel::control::ProvingKey<R, Pair, Packet, Request, Verifier>
     for PublicKey
@@ -270,32 +243,23 @@ impl<R: rand::CryptoRng> kernel::control::ProvingKey<R, Pair, Packet, Request, V
         salt: Salt,
         packet: &Packet,
     ) -> Option<(Request, Verifier)> {
-        kernel::control::Installer::make(
-            &mut LocalProver { key: self, rng },
-            slot,
+        let input = ProvingInput {
+            key: self,
             pair,
+            slot,
             salt,
             packet,
-        )
+        };
+        let (request, verifier) = input.evaluate().prove_with_verifier(rng)?;
+        Some((request, Box::new(verifier)))
     }
 }
 
-pub(super) struct IndexedProver<'a, R> {
-    pub(super) key: &'a PublicKey,
-    pub(super) streams: &'a mut [R],
-}
+impl<R> kernel::control::StreamSlice for &mut [R] {
+    type WordSource = R;
 
-impl<R: rand::CryptoRng> kernel::control::Installer<Pair, Packet, Request, Verifier>
-    for IndexedProver<'_, R>
-{
-    fn make(
-        &mut self,
-        slot: u64,
-        pair: &Pair,
-        salt: Salt,
-        packet: &Packet,
-    ) -> Option<(Request, Verifier)> {
-        kernel::control::indexed(self.key, self.streams, slot, pair, salt, packet)
+    fn view(&mut self) -> &mut [R] {
+        kernel::control::reborrow(self)
     }
 }
 

@@ -672,3 +672,104 @@ impl<V> Prepared<V> {
         super::resources::collect(client.slots.len(), &self.limit, client.work())
     }
 }
+
+/// Private stream storage with a fixed slot order. A view borrows the
+/// same stream slice and writes the advanced states back in place.
+pub(crate) trait StreamSlice {
+    type WordSource;
+    fn view(&mut self) -> &mut [Self::WordSource];
+}
+
+struct Single<'a, K, R> {
+    key: &'a K,
+    rng: R,
+}
+impl<P, D, Q, V, R, K: ProvingKey<R, P, D, Q, V>> Installer<P, D, Q, V> for Single<'_, K, R> {
+    fn make(&mut self, slot: u64, pair: &P, salt: Salt, packet: &D) -> Option<(Q, V)> {
+        self.key.produce(&mut self.rng, slot, pair, salt, packet)
+    }
+}
+struct Bank<'a, K, T> {
+    key: &'a K,
+    streams: T,
+}
+impl<P, D, Q, V, T: StreamSlice, K: ProvingKey<T::WordSource, P, D, Q, V>> Installer<P, D, Q, V>
+    for Bank<'_, K, T>
+{
+    fn make(&mut self, slot: u64, pair: &P, salt: Salt, packet: &D) -> Option<(Q, V)> {
+        indexed(self.key, self.streams.view(), slot, pair, salt, packet)
+    }
+}
+impl<V> Prepared<V> {
+    pub(crate) fn serial<S, P, D, Q, R, K: ProvingKey<R, P, D, Q, V>>(
+        &mut self,
+        client: &Client<S, P, D>,
+        index: usize,
+        key: &K,
+        rng: R,
+    ) -> (Option<Q>, R) {
+        let (out, worker) = self.prepare(client, index, None, Single { key, rng });
+        (out, worker.rng)
+    }
+    pub(crate) fn bank<S, P, D, Q, T: StreamSlice, K: ProvingKey<T::WordSource, P, D, Q, V>>(
+        &mut self,
+        client: &Client<S, P, D>,
+        index: usize,
+        key: &K,
+        mut streams: T,
+    ) -> (Option<Q>, T) {
+        let width = streams.view().len();
+        let (out, worker) = self.prepare(client, index, Some(width), Bank { key, streams });
+        (out, worker.streams)
+    }
+}
+
+/// Reborrow the caller's original slice, without allocating a second bank.
+pub(crate) fn reborrow<R>(streams: &mut [R]) -> &mut [R] {
+    streams
+}
+
+#[cfg(test)]
+mod entry_tests {
+    use super::*;
+
+    struct Key(u8);
+    impl ProvingKey<u8, u8, u8, u8, u8> for Key {
+        fn produce(
+            &self,
+            depth: &mut u8,
+            slot: u64,
+            pair: &u8,
+            salt: Salt,
+            packet: &u8,
+        ) -> Option<(u8, u8)> {
+            assert_eq!(slot, 1);
+            assert_eq!((*pair, salt, *packet), (2, [3; 32], 4));
+            *depth += 1;
+            (*depth == self.0).then_some((5, 6))
+        }
+    }
+
+    #[test]
+    fn key_entry_shares_limits_and_preserves_failed_draws() {
+        let mut client = Client::new((), 2, 120);
+        client.slots[1] = Some((2, [3; 32], 4));
+        for cap in [None, Some(0), Some(1)] {
+            let mut cache = Prepared::new(2, cap);
+            let mut stream = [33, 8, 44];
+            assert_eq!(cache.bank(&client, 1, &Key(9), &mut stream[..1]).0, None);
+            assert_eq!(cache.bank(&client, 1, &Key(10), &mut stream[..]).0, None);
+            assert_eq!(stream, [33, 9, 44]);
+            assert_eq!(cache.entries(), [None, None]);
+            let accepted = cap != Some(0);
+            assert_eq!(
+                cache.serial(&client, 1, &Key(10), 9),
+                if accepted { (Some(5), 10) } else { (None, 9) }
+            );
+            assert_eq!(cache.bank(&client, 1, &Key(10), &mut stream[..]).0, None);
+            assert_eq!(stream, [33, 9, 44]);
+            assert_eq!(cache.entries(), [None, accepted.then_some(6)]);
+            assert_eq!(client.remaining(), 120);
+        }
+    }
+}
