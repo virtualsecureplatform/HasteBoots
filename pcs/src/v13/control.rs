@@ -511,3 +511,93 @@ impl<P, D, Q, V, T: Installer<P, D, Q, V>> Installer<P, D, Q, V> for Capped<T> {
         self.inner.make(slot, pair, salt, packet)
     }
 }
+
+/// Registry, public credit and registration entropy used by the remote API.
+pub(crate) struct Client<R, P, D> {
+    pub(crate) rng: R,
+    pub(crate) slots: Vec<Option<(P, Salt, D)>>,
+    pub(crate) account: Account,
+}
+
+impl<R, P, D> Client<R, P, D> {
+    pub(crate) fn new(rng: R, count: usize, balance: u128) -> Self {
+        let (slots, account) = start(count, balance);
+        Self {
+            rng,
+            slots,
+            account,
+        }
+    }
+
+    pub(crate) fn read<O: Oracle>(
+        &mut self,
+        oracle: &O,
+        input: &[u8],
+        output: &mut [u8],
+    ) -> Option<()> {
+        if query(oracle, &mut self.account, input, output) {
+            Some(())
+        } else {
+            None
+        }
+    }
+
+    pub(crate) fn remaining(&self) -> u128 {
+        self.account.balance
+    }
+
+    pub(crate) fn work(&self) -> &ServiceWork {
+        &self.account.work
+    }
+
+    pub(crate) fn remote_work(&self) -> super::work::RemoteWork {
+        self.account.work.remote()
+    }
+
+    pub(crate) fn registration(&self, index: usize) -> Option<(u64, &(P, Salt, D))> {
+        if self.account.stopped {
+            return None;
+        }
+        super::installed(&self.slots, index)
+    }
+}
+
+impl<R: Entropy, P, D> Client<R, P, D> {
+    pub(crate) fn execute<Q, B: Backend<P, D, Q>>(
+        &mut self,
+        backend: &B,
+        index: usize,
+        cmd: Command<P, Q>,
+    ) -> Option<Response<'_, D>> {
+        let Some(reply) = execute(
+            backend,
+            &mut self.rng,
+            &mut self.account,
+            &mut self.slots,
+            index,
+            cmd,
+        ) else {
+            return None;
+        };
+        response(&self.slots, index, reply)
+    }
+
+    pub(crate) fn submit<'a, B: Backend<P, D, Submitted<'a>>>(
+        &mut self,
+        backend: &B,
+        index: usize,
+        request: Submitted<'a>,
+    ) -> Option<Response<'_, D>> {
+        let Some(reply) = submit(
+            backend,
+            &mut self.rng,
+            &mut self.account,
+            &mut self.slots,
+            index,
+            request,
+        ) else {
+            return None;
+        };
+        response(&self.slots, index, reply)
+    }
+}

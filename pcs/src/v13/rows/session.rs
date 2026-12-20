@@ -182,7 +182,7 @@ impl<R: CryptoRng> InstalledService<R> {
     /// Returns None for an uncapped service.
     pub fn capped_resources(&self) -> Option<crate::v13::CappedResources> {
         kernel::resources::collect(
-            self.slots.len(),
+            self.client.slots.len(),
             &self.backend.tables().verifier.limit,
             self.work(),
         )
@@ -205,19 +205,15 @@ impl<R: CryptoRng> InstalledService<R> {
         output: &[u64; 729],
         fields: &[u8],
     ) -> Option<Response<'_, Packet>> {
-        let reply = kernel::control::submit(
+        self.client.submit(
             &self.backend,
-            &mut self.rng,
-            &mut self.account,
-            &mut self.slots,
             index,
             Submitted {
                 inputs,
                 output,
                 fields,
             },
-        )?;
-        kernel::control::response(&self.slots, index, reply)
+        )
     }
 
     /// Trusted local proving operation outside the prepaid remote interface.
@@ -228,8 +224,8 @@ impl<R: CryptoRng> InstalledService<R> {
     pub fn prove_registered<P: CryptoRng>(&mut self, index: usize, rng: &mut P) -> Option<Request> {
         let tables = self.backend.tables_mut();
         tables.verifier.prepare(
-            &self.account,
-            &self.slots,
+            &self.client.account,
+            &self.client.slots,
             index,
             None,
             super::registered::LocalProver {
@@ -251,8 +247,8 @@ impl<R: CryptoRng> InstalledService<R> {
     ) -> Option<Request> {
         let tables = self.backend.tables_mut();
         tables.verifier.prepare(
-            &self.account,
-            &self.slots,
+            &self.client.account,
+            &self.client.slots,
             index,
             Some(streams.len()),
             super::registered::IndexedProver {

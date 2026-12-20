@@ -80,44 +80,39 @@ impl kernel::control::Oracle for RawShake {
 /// The first out-of-range or unaffordable operation closes the interaction.
 pub struct Service<B, R, P, D> {
     backend: B,
-    rng: R,
-    slots: Vec<Option<(P, Salt, D)>>,
-    account: kernel::control::Account,
+    client: kernel::control::Client<R, P, D>,
 }
 
 impl<B, R: CryptoRng, P, D> Service<B, R, P, D> {
     /// `count` and `balance` are trusted configuration. Use a private independent RNG.
     pub fn new(backend: B, rng: R, count: usize, balance: u128) -> Self {
-        let (slots, account) = kernel::control::start(count, balance);
         Self {
             backend,
-            rng,
-            slots,
-            account,
+            client: kernel::control::Client::new(rng, count, balance),
         }
     }
 
     /// Unspent protocol work, including any balance left at a failed reservation.
     pub fn remaining(&self) -> u128 {
-        self.account.balance
+        self.client.remaining()
     }
 
     /// Aggregate public resources of the funded calls in this session.
     /// Local proof preparation and verification scratch are separate.
     pub fn work(&self) -> &ServiceWork {
-        &self.account.work
+        self.client.work()
     }
 
     /// Sum admission credits, one step per paid call and raw oracle
     /// traffic. Excludes local transitions and proof transport.
     pub fn remote_work(&self) -> RemoteWork {
-        self.account.work.remote()
+        self.client.remote_work()
     }
 
     /// Read from the raw shared oracle starting at offset zero. Clients can
     /// request a longer prefix for arbitrary offsets. The caller owns the buffer.
     pub fn read(&mut self, message: &[u8], output: &mut [u8]) -> Option<()> {
-        kernel::control::query(&RawShake, &mut self.account, message, output).then_some(())
+        self.client.read(&RawShake, message, output)
     }
 
     /// Register or verify on one slot. Only a new registration needs entropy.
@@ -125,14 +120,6 @@ impl<B, R: CryptoRng, P, D> Service<B, R, P, D> {
     where
         B: Backend<P, D, Q>,
     {
-        let reply = kernel::control::execute(
-            &self.backend,
-            &mut self.rng,
-            &mut self.account,
-            &mut self.slots,
-            index,
-            cmd,
-        )?;
-        kernel::control::response(&self.slots, index, reply)
+        self.client.execute(&self.backend, index, cmd)
     }
 }

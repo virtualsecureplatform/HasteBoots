@@ -19389,6 +19389,15 @@ unused salt suffix, stored controller, and measured service work under
 all public prices. Remote interface charges and service operation
 prices remain separate to keep their units explicit.
 
+#### Check the client state that owns the registry
+
+The Rust controller now owns the registration RNG, slot vector and account.
+The public service forwards reads, typed commands and byte submissions.
+Extraction includes the borrow of a published packet after mutation of
+the vector. Lean gives an invertible view of the owner, proves response
+selection for all command types and checks the public account getters
+and local registration lookup. The controller reuses the original buffers.
+
 #### Witness-derived comparison branches
 
 Use `gate::Comparisons::prove` for the registered pair. Supply the slot,
