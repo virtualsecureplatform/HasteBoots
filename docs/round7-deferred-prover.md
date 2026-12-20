@@ -17131,6 +17131,19 @@ eta draw and mixing. These functions retain the
 installed data, root, shared challenge and the sum
 cursor for the remainder of the proof.
 
+#### Eight prover stages on one receipt
+
+`SentReceipt.through` starts from the three recorded
+rows, registration indices, mask, comparisons and
+prefix of the same honest call. It establishes
+`ThroughMix` including the row installation, gate
+initialization, rounds, opening, batch, mask tree,
+eta and mixing calls. Every intermediate result
+is a required input of its successor. `throughMixExact`
+identifies this relation with execution of the
+composed functions. It reaches the sum cursor from
+the receipt, for any initial fourth-row buffer.
+
 #### Witness-derived comparison branches
 
 Use `gate::Comparisons::prove` for the registered pair. Supply the slot,
