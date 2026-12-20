@@ -5186,3 +5186,6 @@ pub(crate) mod batch_price;
 
 #[path = "journal.rs"]
 pub(crate) mod journal;
+
+#[path = "owner.rs"]
+pub(crate) mod owner;

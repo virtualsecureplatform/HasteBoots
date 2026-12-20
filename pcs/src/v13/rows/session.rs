@@ -11,9 +11,7 @@ type Request = RegisteredRequest<body::Fields>;
 
 /// Opaque verifier state. The installation path borrows the very same
 /// key, pair, salt and packet that registration placed in the service.
-pub struct PreparedVerifiers {
-    store: kernel::control::Prepared<Box<RegisteredVerifier>>,
-}
+pub type PreparedVerifiers = kernel::owner::Verifiers<RegisteredVerifier>;
 
 /// A reusable key and a single prepaid registry for all submissions.
 pub type InstalledService<R> = Service<Registered<Native<PreparedVerifiers>>, R, Pair, Packet>;
@@ -61,16 +59,7 @@ impl PublicKey {
             retries,
         )
         .expect("fixed v13 key schedule");
-        let tables = Native {
-            key: self,
-            verifier: PreparedVerifiers {
-                store: setup.prepared,
-            },
-        };
-        Service {
-            backend: Registered::from_bound(tables, setup.bound),
-            client: setup.client,
-        }
+        kernel::owner::install(self, setup)
     }
 }
 
@@ -96,7 +85,7 @@ impl kernel::retained::Registry<Pair, Packet> for Registered<Native<PreparedVeri
     }
 
     fn entries(&self) -> &[Option<Box<RegisteredVerifier>>] {
-        self.tables().verifier.store.entries()
+        self.jobs()
     }
 }
 
@@ -173,11 +162,7 @@ impl<R: CryptoRng> InstalledService<R> {
     /// the original retry cap even after attempts have consumed tickets.
     /// Returns None for an uncapped service.
     pub fn capped_resources(&self) -> Option<crate::v13::CappedResources> {
-        self.backend
-            .tables()
-            .verifier
-            .store
-            .capped_resources(&self.client)
+        self.snapshot()
     }
 
     /// Register an input pair using the same registry and balance as
@@ -214,8 +199,7 @@ impl<R: CryptoRng> InstalledService<R> {
     /// A failure keeps the slot empty. Retrying requires any configured
     /// retry budget to have a ticket remaining.
     pub fn prove_registered<P: CryptoRng>(&mut self, index: usize, rng: &mut P) -> Option<Request> {
-        let mut registry = self;
-        kernel::device::Source::prepare(kernel::device::Serial(rng), &mut registry, index).0
+        kernel::device::Source::prepare(kernel::device::Serial(rng), self, index).0
     }
 
     /// Prepare with one private RNG per slot. Supply fresh, independently
@@ -228,39 +212,42 @@ impl<R: CryptoRng> InstalledService<R> {
         index: usize,
         streams: &mut [P],
     ) -> Option<Request> {
-        let mut registry = self;
-        kernel::device::Source::prepare(kernel::device::Indexed(streams), &mut registry, index).0
+        kernel::device::Source::prepare(kernel::device::Indexed(streams), self, index).0
     }
 }
 
-impl<R: CryptoRng> kernel::device::Storage for &mut InstalledService<R> {
-    type Packet = Packet;
-    type Salt = R;
-    type Key = PublicKey;
-    type Backend = Registered<Native<PreparedVerifiers>>;
+// Ports reborrow their registry for one synchronous call. Keep this
+// forwarding layer independent of the store representation. All field
+// selection and write-back live in the kernel's owned implementation.
+impl<S: kernel::device::Storage> kernel::device::Storage for &mut S {
+    type Packet = S::Packet;
+    type Salt = S::Salt;
+    type Key = S::Key;
+    type Backend = S::Backend;
 
-    fn key(&self) -> &PublicKey {
-        &self.backend.tables().key
+    fn key(&self) -> &S::Key {
+        S::key(*self)
     }
 
     fn remote(
         &mut self,
     ) -> (
-        &mut kernel::control::Client<R, Pair, Packet>,
-        &Self::Backend,
+        &mut kernel::control::Client<S::Salt, Pair, S::Packet>,
+        &S::Backend,
     ) {
-        (&mut self.client, &self.backend)
+        S::remote(*self)
     }
 
     fn local(
         &mut self,
     ) -> (
-        &kernel::control::Client<R, Pair, Packet>,
-        &PublicKey,
-        &mut kernel::control::Prepared<Box<RegisteredVerifier>>,
+        &kernel::control::Client<S::Salt, Pair, S::Packet>,
+        &S::Key,
+        &mut kernel::control::Prepared<
+            Box<<S::Backend as kernel::retained::Registry<Pair, S::Packet>>::Job>,
+        >,
     ) {
-        let tables = self.backend.tables_mut();
-        (&self.client, &tables.key, &mut tables.verifier.store)
+        S::local(*self)
     }
 }
 

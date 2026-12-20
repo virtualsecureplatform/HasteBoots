@@ -20599,6 +20599,69 @@ inputs the three-instructions-per-record condition characterizes completion.
 A completed journal gives a matching canonical verified request for every slot
 and the exact price formula on the same snapshot.
 
+#### Concrete registry ownership
+
+The extracted kernel owns the native service, backend, key and cache fields.
+`openOwnerExact` and `startOwner` check the path from key setup through
+`owner::install` to the first port. The remote write-back replaces the
+client. The local write-back replaces the private cache. Both preserve the
+key and its group commitments. `projectOwnerExact` recovers the storage
+interface used by the loaded clock, and `ownerSnapshot` reads those same
+fields for resource reporting. A reviewed generic reborrow forwards the
+three operations on `&mut S` to the owned implementation.
+
+#### Calls on native storage
+
+`BackendAt` relates two borrowed immutable representations through the
+packet, pair comparison and verification operations. `ownerRead`,
+`ownerExecute` and `ownerSubmit` preserve the response and returned
+port, including registration, invalid operations and denial. For private
+preparation, `ownerSerialExact` and `ownerIndexedExact` identify the same
+successor generator or bank, optional proof and cache on both sides.
+
+#### Transport through the clock
+
+`LiftAccess.run` covers a whole extracted instruction loop under a change
+of device representation. It preserves the result, counters and final
+device even for programs that inspect the key and switch between requests.
+`LiftEndpoint.dispatch` and `LiftEndpoint.meter` preserve all four endpoint
+operations, continuations and both byte totals.
+
+#### Resuming the same service
+
+The extracted owner and the abstract device yield the same unmetered
+clock result and measured receipt. `ownerAdvance` preserves the status
+and complete returned journal for a single grant. `ownerRequestsExact`
+proves the result for arbitrary grant lists with the successor client,
+cache, stream and fixed key, including zero grants and terminal sessions.
+
+#### Full owner path
+
+`ownerPlayExact` transports key admission, tree construction, installation
+and resumed execution to the extracted registry. `ownerBatchNone` rules
+out malformed batch widths and wrong bank lengths before allocation.
+`ownerBatchExact` preserves the complete result for every input and
+grant list under the same valid coefficient key and source contracts.
+
+#### Observable registry receipt
+
+`RegistryCoverage.session` relates the registered Rust owner to a verified
+host history, an ordered input prefix, launch and measurement reports,
+and the cost of the computations used by this same run. `RegistryReturn`
+fixes one returned journal and one final device. `RegistryReceipt` reads
+the key and commitments, the successor generator, the public client
+balance and work, the accepted prefix, and the service snapshot used
+by every weighted quote.
+
+#### Conditional rates for the installed registry
+
+`registeredRegistrySerial` and `registeredRegistryIndexed` bound the failure
+of the complete owner correspondence with the existing stopped sampler
+and hash tests. The private scheduling choices are handled separately.
+The event covers every admitted grant sequence on the selected batch,
+including repeated terminal grants. The finite advice results charge
+selection once for the size of the menu, even for seed-dependent selection.
+
 #### Witness-derived comparison branches
 
 Use `gate::Comparisons::prove` for the registered pair. Supply the slot,

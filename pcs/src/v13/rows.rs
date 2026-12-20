@@ -468,10 +468,7 @@ pub trait Verifier<Q> {
 }
 
 /// Concrete key and registration tree producer with an online verifier.
-pub struct Native<V> {
-    key: PublicKey,
-    verifier: V,
-}
+pub type Native<V> = kernel::owner::Native<PublicKey, V>;
 
 impl kernel::tree_fold::Wrapped for Digest512 {
     fn wrap(digest: [u8; 64]) -> Self {

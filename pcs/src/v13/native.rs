@@ -97,11 +97,7 @@ pub trait Tables<Q> {
     fn program(&self, inputs: &Pair, packet: &Packet, payload: &Q) -> Self::Verifier;
 }
 
-/// Instantiates the registry with canonical inputs and the concrete group schedule.
-pub struct Registered<T> {
-    tables: T,
-    bound: commitments::BoundKey,
-}
+pub use kernel::owner::Registered;
 
 impl<T> Registered<T> {
     pub(super) fn tables(&self) -> &T {
@@ -127,10 +123,6 @@ impl<T> Registered<T> {
         let bound = commitments::bind(key, contexts.headers(), blind.0, switch.0)
             .expect("fixed v13 key schedule");
         Self::from_bound(tables, bound)
-    }
-
-    pub(super) fn tables_mut(&mut self) -> &mut T {
-        &mut self.tables
     }
 
     pub(super) fn bound(&self) -> &commitments::BoundKey {

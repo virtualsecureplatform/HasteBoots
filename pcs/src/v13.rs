@@ -78,12 +78,7 @@ impl kernel::control::Oracle for RawShake {
     }
 }
 
-/// Single-key service. Reserve the full submission price before verification.
-/// The first out-of-range or unaffordable operation closes the interaction.
-pub struct Service<B, R, P, D> {
-    backend: B,
-    client: kernel::control::Client<R, P, D>,
-}
+pub use kernel::owner::Service;
 
 impl<B, R: CryptoRng, P, D> Service<B, R, P, D> {
     /// `count` and `balance` are trusted configuration. Use a private independent RNG.
