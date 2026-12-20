@@ -120,7 +120,7 @@ impl<R: CryptoRng> InstalledService<R> {
                 fields,
             },
         )?;
-        self.response(index, reply)
+        kernel::control::response(&self.slots, index, reply)
     }
 
     /// Trusted local proving operation outside the prepaid remote interface.

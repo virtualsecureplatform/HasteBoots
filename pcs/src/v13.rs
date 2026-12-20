@@ -17,6 +17,7 @@ pub mod native;
 pub mod replay;
 pub mod rows;
 pub mod veil;
+pub use kernel::control::Response;
 pub use kernel::work::{ServiceWork, Volume};
 pub use kernel::{Backend, Command, Domain, Next, Program, Reply, Salt, body};
 use rand::CryptoRng;
@@ -36,16 +37,6 @@ impl Domain {
         }
         hash
     }
-}
-
-/// Client-visible result. The service retains the original packet.
-pub enum Response<'a, D> {
-    /// Successful first registration.
-    Issued(Salt, &'a D),
-    /// Missing or duplicate registration.
-    Invalid,
-    /// Result of checking a submission on a registered slot.
-    Decision(bool),
 }
 
 impl<R: CryptoRng> kernel::control::Entropy for R {
@@ -116,18 +107,6 @@ impl<B, R: CryptoRng, P, D> Service<B, R, P, D> {
             index,
             cmd,
         )?;
-        self.response(index, reply)
-    }
-
-    fn response(&self, index: usize, reply: Reply) -> Option<Response<'_, D>> {
-        let response = match reply {
-            Reply::Install => {
-                let (_, stored, packet) = self.slots[index].as_ref()?;
-                Response::Issued(*stored, packet)
-            }
-            Reply::Invalid => Response::Invalid,
-            Reply::Decision(bit) => Response::Decision(bit),
-        };
-        Some(response)
+        kernel::control::response(&self.slots, index, reply)
     }
 }

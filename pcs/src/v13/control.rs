@@ -121,3 +121,33 @@ pub(crate) fn submit<'a, P, D, B: Backend<P, D, Submitted<'a>>, R: Entropy>(
         Some(size),
     )
 }
+
+/// Client-visible result. The service retains the original packet.
+pub enum Response<'a, D> {
+    /// Successful first registration.
+    Issued(Salt, &'a D),
+    /// Missing or duplicate registration.
+    Invalid,
+    /// Result of checking a submission on a registered slot.
+    Decision(bool),
+}
+
+pub(crate) fn response<P, D>(
+    slots: &[Option<(P, Salt, D)>],
+    index: usize,
+    reply: Reply,
+) -> Option<Response<'_, D>> {
+    match reply {
+        Reply::Install => {
+            if index >= slots.len() {
+                return None;
+            }
+            let Some((_, salt, packet)) = &slots[index] else {
+                return None;
+            };
+            Some(Response::Issued(*salt, packet))
+        }
+        Reply::Invalid => Some(Response::Invalid),
+        Reply::Decision(bit) => Some(Response::Decision(bit)),
+    }
+}

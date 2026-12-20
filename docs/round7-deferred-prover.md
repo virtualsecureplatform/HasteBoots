@@ -16762,6 +16762,15 @@ branch and counter order. These use a functional stream
 of salts and a prefix oracle at the two callback boundaries.
 The external RNG and hash guarantees still apply.
 
+#### Public return values
+
+`ServiceConfig.installedAfter` rules out an installation
+reply without a stored record. `controlResponse` checks
+the second table access made by the public method, including
+its index and the salt conversion. Decoding the actual
+return gives the observation supplied to the adaptive client.
+No verifier state or private audit log is part of this value.
+
 #### Witness-derived comparison branches
 
 Use `gate::Comparisons::prove` for the registered pair. Supply the slot,
