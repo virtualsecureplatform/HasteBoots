@@ -17481,6 +17481,38 @@ failure. The resulting per-slot rate is at most `1023 / 2^139`,
 strictly below `2^-129`. The result uses the original fuel and
 nonce limits. The previous general estimates remain available.
 
+#### Integer tests for service availability
+
+Take `w = floor(W/2)` and `k = min(n,w)` for the initial
+remote allowance and registry size. `WhirNativeFractionExposureExact`
+proves the joint allowance is
+
+    ((w - k) + k * 1023 * 2^117) / 2^256.
+
+The denominator is the public salt space. This is an upper bound,
+not the exact probability of failure. The formula is monotone even
+when a client spends the entire balance on reads. With no slots the
+actual activation event is empty.
+
+`WhirNativeFractionExposureLevels` verifies the ideal-model thresholds
+below. `WhirNativeFractionExposureReserve.reserved` additionally
+checks a user-selected upper bound on the sum of the hash and RNG
+replacement losses by integer arithmetic.
+
+| Target | Maximum slots | Maximum prepaid W | Combined replacement allowance |
+|---|---:|---:|---:|
+| 128 | 1 | u128 max | 2^-139 |
+| 128 | 2 | 2^119 + 5 | ideal |
+| 128 | 2 | 3 * 2^117 + 5 | 2^-140 |
+| 80 | 563500246630911 | u128 max | ideal |
+| 80 | 2^49 | u128 max | 2^-91 |
+| 80 | any fitting | 2^50 | 2^-91 |
+| 65 | 2^64 | u128 max | ideal |
+
+These estimates concern the registered service's joint preparation
+event. Replacement allowances are hypotheses. A bit threshold in this
+table is not a standalone cryptographic security rating.
+
 #### Witness-derived comparison branches
 
 Use `gate::Comparisons::prove` for the registered pair. Supply the slot,
