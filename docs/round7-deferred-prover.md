@@ -19245,6 +19245,14 @@ registration balance starts untouched and the optional retry policy
 uses the same width for its flags. As elsewhere, the vector model
 assumes successful allocation.
 
+#### Check both registered service constructors
+
+The service model starts with the two extracted constructors, borrows
+their tables and runs the adaptive controller. The resulting computation
+agrees with the corresponding session model in both retry modes, including
+early termination. Only the capped constructor yields the shared finite
+retry allowance.
+
 #### Witness-derived comparison branches
 
 Use `gate::Comparisons::prove` for the registered pair. Supply the slot,
