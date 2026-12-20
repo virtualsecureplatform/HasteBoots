@@ -18067,6 +18067,22 @@ states as the registration recorder. This refinement keeps
 the transform adapters at the field interface. It permits both
 scalar and modeled vector dispatches.
 
+#### Product work across the service
+
+`storedBlindRows` and `storedSwitchRows` identify the transformed
+key entries read by the product with those read by the commitment
+code. `PacketBuild.products` connects the saved rounds to the
+evaluation used to form each fresh registration.
+
+`HostExecution.products` covers the evaluations in event order.
+`ProductLog.cost` adds loop lengths and resulting field operations
+over the whole list, including an optional retry reservation.
+`LocalCharges.products` makes the reservation available even
+for runs ending in a preparation failure. It uses the chronological
+list of actual starts plus at most one evaluation per installation.
+These are operation counts at the transform interface. They exclude
+memory allocation, scheduling and machine instructions.
+
 #### Witness-derived comparison branches
 
 Use `gate::Comparisons::prove` for the registered pair. Supply the slot,
