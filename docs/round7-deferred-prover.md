@@ -17942,6 +17942,23 @@ the key and all possible registrations for the modeled family.
 This statement quantifies over the next pair and index. A new
 registration does not require another evaluation of the key trees.
 
+#### Actual row schedules in the transform estimate
+
+`ServiceConfig.keyTrees` accounts for the two initial trees even
+with no slots. `ChargedTree` records the exact row outputs and
+their butterfly charges along with the leaf and parent calls.
+Pricing by message length, one unit per call or logical SHAKE
+blocks reproduces the corresponding tree terms in the work model.
+
+`HostExecution.registrationWork` recovers the ordered list of
+installed pairs from the session log. Its indices agree with the
+salt assignment order, are distinct and have length equal to the
+installation counter. The transform report covers the matrix rows
+of those registrations, the two key trees and the preparation
+allowance. Duplicate attempts, reads and failed submissions cannot
+introduce an extra successful installation. The proof allows
+different FFT dispatches at setup and on each registration.
+
 #### Witness-derived comparison branches
 
 Use `gate::Comparisons::prove` for the registered pair. Supply the slot,
