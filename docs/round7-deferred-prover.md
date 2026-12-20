@@ -18678,6 +18678,16 @@ registry the canonicalizations, butterflies and final scaling products
 stay below 2^90, 2^92 and 2^87 respectively, even with the largest
 shared retry limit.
 
+#### Charging key preparation in worker order
+
+`MatrixVisits` records the two transforms of the row fetched from
+each actual position and the updated row passed to the rest of
+the schedule. `PreparedKey.visits` includes the order probe and
+counts exactly 23,323 forwards, with no inverses. This holds for
+every permitted enumeration of the rotation and switching rows.
+Each `NativeVisit` includes the extracted adapter, its canonical
+input, paired butterfly evaluations and the stored result.
+
 #### Witness-derived comparison branches
 
 Use `gate::Comparisons::prove` for the registered pair. Supply the slot,
