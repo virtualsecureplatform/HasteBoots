@@ -18343,6 +18343,17 @@ The backend here supplies the registered Lean semantics on typed
 messages. The installation and byte-level histories have their own
 implementation obligations.
 
+#### Recovering a funded trace
+
+`measuredIff` gives both directions from any funded prefix. A
+completed controller replay on the typed backend exists exactly
+when the buffers fit and the logical replay gives the same balance,
+registry and replies. `recoverReplay` recovers the debit, call count
+and raw volume for **every** such final meter. The controller never
+reports an answer on a failed debit. This relation observes paid
+calls and internal transitions. Terminal denials are handled by the
+stopped-client lemmas.
+
 #### Witness-derived comparison branches
 
 Use `gate::Comparisons::prove` for the registered pair. Supply the slot,
