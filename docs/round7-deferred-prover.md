@@ -18555,6 +18555,16 @@ meter, accepted statements and delivery totals. This is a sufficient
 allowance per poll. The cost equation counts the instructions actually
 reached through the last interaction, with no charge for unused fuel.
 
+#### Retry limits on the compiled machine
+
+`MachineCoverage` uses one history and one remote invoice for the
+uncapped run and every capped run. For all sufficient polling budgets
+and every shared retry allowance, the same starting memory, random
+streams, salt suffix, proof replies, credit and accounting produce a
+`CappedPrefix`. The result holds with either chronological private
+sampling or a bank of indexed streams. The separate private ledgers
+still cover the actual reads and the cap-dependent reservations.
+
 #### Witness-derived comparison branches
 
 Use `gate::Comparisons::prove` for the registered pair. Supply the slot,
