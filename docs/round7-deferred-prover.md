@@ -19111,6 +19111,10 @@ produces a transcript of 1,730 bytes. Each table adds at most
 A loop invariant gives at most 16,000 bytes at the end of the
 three- or five-table scan and bounds pending calls on early exits.
 
+#### Comparison transcript bounds
+
+The lookup top has at most 18 columns. The framed polynomial uses at most 193 bytes, the framed children at most 2,440 bytes. Including scalar receipts, each round adds at most 1,600 bytes and each layer adds at most 5,600 more. At depth 20 the comparison state therefore has at most 472,200 bytes.
+
 #### Witness-derived comparison branches
 
 Use `gate::Comparisons::prove` for the registered pair. Supply the slot,
