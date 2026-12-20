@@ -17111,6 +17111,26 @@ the extracted driver. The trait adapters that invoke
 the native computations remain separately reviewed
 and pinned to the checked source.
 
+#### From recorded rows to the first fold
+
+`installExact` uses the translated gate builder and
+row writer, starting with arbitrary contents of the
+fourth row. The unpacking lemma identifies the
+entire zero-extended row with the balanced memory
+used to compute the root. The registered finish
+therefore commits the same row.
+
+`startRecordedExact` constructs the child transcript,
+both short columns, the two claims and the linear
+draw. `gateSplit` puts the sparse column and claim
+before allocation of the gate table, as in
+`begin_gate`. `gateBridge` connects the rounds and
+matrix opening. `sharedBridge` carries the resulting
+columns through the batched claims, mask commitment,
+eta draw and mixing. These functions retain the
+installed data, root, shared challenge and the sum
+cursor for the remainder of the proof.
+
 #### Witness-derived comparison branches
 
 Use `gate::Comparisons::prove` for the registered pair. Supply the slot,
