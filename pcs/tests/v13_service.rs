@@ -134,6 +134,61 @@ fn paid_public_resources() {
 }
 
 #[test]
+fn salt_draws_follow_only_paid_first_registrations() {
+    use std::cell::Cell;
+    use std::rc::Rc;
+
+    struct Source(Rc<Cell<u8>>);
+    impl rand::CryptoRng for Source {}
+    impl rand::RngCore for Source {
+        fn next_u32(&mut self) -> u32 {
+            unreachable!()
+        }
+        fn next_u64(&mut self) -> u64 {
+            unreachable!()
+        }
+        fn fill_bytes(&mut self, salt: &mut [u8]) {
+            assert_eq!(salt.len(), 32);
+            let i = self.0.get() + 1;
+            self.0.set(i);
+            salt.fill(i);
+        }
+    }
+
+    let count = Rc::new(Cell::new(0));
+    let mut svc = Service::new(Fixture, Source(count.clone()), 3, VERIFY + 6);
+    assert!(matches!(
+        svc.execute(1, Command::Submit((0, [0; 64]))),
+        Some(Response::Invalid)
+    ));
+    assert_eq!(count.get(), 0);
+    for (i, expected) in [(2, 1), (0, 2)] {
+        let Some(Response::Issued(salt, _)) = svc.execute(i, Command::Register(2)) else {
+            panic!("fresh registration");
+        };
+        assert_eq!(salt, [expected; 32]);
+    }
+    assert!(matches!(
+        svc.execute(0, Command::Register(2)),
+        Some(Response::Invalid)
+    ));
+    assert!(svc.execute(1, Command::Register(2)).is_none());
+    assert_eq!(count.get(), 2);
+    assert_eq!((svc.work().installations, svc.work().registrations), (2, 3));
+
+    let mut svc = Service::new(Fixture, Source(count.clone()), 1, u128::MAX);
+    assert!(svc.execute(usize::MAX, Command::Register(1)).is_none());
+    assert!(svc.execute(0, Command::Register(1)).is_none());
+    let mut out = [7; 64];
+    assert!(svc.read(&[0; 32], &mut out).is_none());
+    assert_eq!(out, [7; 64]);
+    assert_eq!(count.get(), 2);
+    assert_eq!(svc.remaining(), u128::MAX);
+    assert_eq!(svc.work().reads, 0);
+    assert_eq!(svc.work().registrations, 0);
+}
+
+#[test]
 fn admission() {
     let mut svc = fixture(2 * VERIFY - 1);
     assert!(matches!(

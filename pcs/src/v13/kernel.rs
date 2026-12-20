@@ -5111,3 +5111,6 @@ impl<V: StoredBody> InstalledVerifier<Submitted<'_>> for Box<V> {
 
 #[path = "work.rs"]
 pub mod work;
+
+#[path = "control.rs"]
+pub mod control;

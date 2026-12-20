@@ -24,7 +24,7 @@ impl<V, R> Service<Registered<Native<V>>, R, Pair, Packet> {
     /// Local access to data already public after registration. Keep this
     /// client-side helper out of the service's remote command interface.
     pub fn proving_input(&self, index: usize) -> Option<ProvingInput<'_>> {
-        if self.stopped {
+        if self.account.stopped {
             return None;
         }
         let (slot, (pair, salt, packet)) = kernel::installed(&self.slots, index)?;

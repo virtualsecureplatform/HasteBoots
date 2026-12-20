@@ -16747,6 +16747,21 @@ credit + 2,105,388 I. Both count logical work. Prover work
 is on the separate delivery ledger. Neither formula measures
 allocation, wall time or the cost of machine instructions.
 
+#### Prepayment and salt consumption
+
+The extracted controller owns the account for both routes.
+A call to an occupied slot, an invalid index, an unfunded
+call and a submission all skip the entropy callback. A
+funded first registration consumes exactly one salt. A
+failed debit or out-of-range command closes the account.
+An already closed account returns without changing the
+buffer, table, counters or entropy. The Lean theorems
+`controlPaidQuery`, `ServiceConfig.clientPaid` and
+`ServiceConfig.clientStopped` follow the actual Rust
+branch and counter order. These use a functional stream
+of salts and a prefix oracle at the two callback boundaries.
+The external RNG and hash guarantees still apply.
+
 #### Witness-derived comparison branches
 
 Use `gate::Comparisons::prove` for the registered pair. Supply the slot,

@@ -108,15 +108,19 @@ impl<R: CryptoRng> InstalledService<R> {
         output: &[u64; 729],
         fields: &[u8],
     ) -> Option<Response<'_, Packet>> {
-        self.execute_measured(
+        let reply = kernel::control::submit(
+            &self.backend,
+            &mut self.rng,
+            &mut self.account,
+            &mut self.slots,
             index,
-            Command::Submit(Submitted {
+            Submitted {
                 inputs,
                 output,
                 fields,
-            }),
-            Some(fields.len()),
-        )
+            },
+        )?;
+        self.response(index, reply)
     }
 
     /// Trusted local proving operation outside the prepaid remote interface.
