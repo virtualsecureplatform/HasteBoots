@@ -1,7 +1,6 @@
 //! One trusted installation per registered slot. Only registration, public
 //! oracle reads and submissions belong to the remote interface.
 use super::kernel::Submitted;
-use super::kernel::retry::{self, RetryLimit};
 use super::{Native, Packet, Pair, PublicKey, Registered, kernel};
 use crate::v13::gate::RegisteredVerifier;
 use crate::v13::native::{RegisteredRequest, RegisteredSubmission};
@@ -13,30 +12,7 @@ type Request = RegisteredRequest<body::Fields>;
 /// Opaque verifier state. The installation path borrows the very same
 /// key, pair, salt and packet that registration placed in the service.
 pub struct PreparedVerifiers {
-    entries: Vec<Option<Box<RegisteredVerifier>>>,
-    limit: Option<RetryLimit>,
-}
-
-impl PreparedVerifiers {
-    fn prepare<T: kernel::control::Installer<Pair, Packet, Request, Box<RegisteredVerifier>>>(
-        &mut self,
-        account: &kernel::control::Account,
-        slots: &[Option<(Pair, crate::v13::Salt, Packet)>],
-        index: usize,
-        streams: Option<usize>,
-        inner: T,
-    ) -> Option<Request> {
-        retry::invoke(
-            account,
-            slots,
-            &mut self.entries,
-            index,
-            &mut self.limit,
-            streams,
-            inner,
-        )
-        .0
-    }
+    store: kernel::control::Prepared<Box<RegisteredVerifier>>,
 }
 
 /// A reusable key and a single prepaid registry for all submissions.
@@ -75,9 +51,9 @@ impl PublicKey {
         balance: u128,
         retries: Option<u64>,
     ) -> InstalledService<R> {
-        let (entries, limit) = retry::initialize(count, retries);
+        let store = kernel::control::Prepared::new(count, retries);
         Service::new(
-            self.register(PreparedVerifiers { entries, limit }),
+            self.register(PreparedVerifiers { store }),
             rng,
             count,
             balance,
@@ -108,7 +84,7 @@ impl kernel::retained::Registry<Pair, Packet> for Registered<Native<PreparedVeri
     }
 
     fn entries(&self) -> &[Option<Box<RegisteredVerifier>>] {
-        &self.tables().verifier.entries
+        self.tables().verifier.store.entries()
     }
 }
 
@@ -152,20 +128,32 @@ impl<R: CryptoRng> InstalledService<R> {
     /// limit, including failed attempts. Return None in uncapped mode.
     /// Only the original limit and public counters enter these bounds.
     pub fn capped_work(&self) -> Option<(crate::v13::PrivateWork, crate::v13::TransformWork)> {
-        retry::capped_work(&self.backend.tables().verifier.limit, self.work())
+        self.backend
+            .tables()
+            .verifier
+            .store
+            .capped_work(&self.client)
     }
 
     /// Nonce-search allowance under the registry-wide retry limit.
     /// Covers partial and exhausted searches, including failed preparations.
     /// Returns None when the registry has no enforced retry limit.
     pub fn capped_mining_work(&self) -> Option<crate::v13::MiningWork> {
-        retry::capped_mining_work(&self.backend.tables().verifier.limit, self.work())
+        self.backend
+            .tables()
+            .verifier
+            .store
+            .capped_mining_work(&self.client)
     }
 
     /// Bound all local proof oracle traffic, including failed attempts.
     /// This includes `capped_mining_work`. Returns None without an enforced cap.
     pub fn capped_oracle_work(&self) -> Option<crate::v13::OracleWork> {
-        retry::capped_oracle_work(&self.backend.tables().verifier.limit, self.work())
+        self.backend
+            .tables()
+            .verifier
+            .store
+            .capped_oracle_work(&self.client)
     }
 
     /// Bound the whole session through the current public counters. Charge
@@ -174,18 +162,22 @@ impl<R: CryptoRng> InstalledService<R> {
     /// installed slot. This includes `capped_oracle_work` and returns None
     /// without an enforced retry cap.
     pub fn capped_work_bound(&self) -> Option<crate::v13::WorkBound> {
-        retry::capped_work_bound(&self.backend.tables().verifier.limit, self.work())
+        self.backend
+            .tables()
+            .verifier
+            .store
+            .capped_work_bound(&self.client)
     }
 
     /// Collect the public work bounds at one counter snapshot. This uses
     /// the original retry cap even after attempts have consumed tickets.
     /// Returns None for an uncapped service.
     pub fn capped_resources(&self) -> Option<crate::v13::CappedResources> {
-        kernel::resources::collect(
-            self.client.slots.len(),
-            &self.backend.tables().verifier.limit,
-            self.work(),
-        )
+        self.backend
+            .tables()
+            .verifier
+            .store
+            .capped_resources(&self.client)
     }
 
     /// Register an input pair using the same registry and balance as
@@ -223,16 +215,19 @@ impl<R: CryptoRng> InstalledService<R> {
     /// retry budget to have a ticket remaining.
     pub fn prove_registered<P: CryptoRng>(&mut self, index: usize, rng: &mut P) -> Option<Request> {
         let tables = self.backend.tables_mut();
-        tables.verifier.prepare(
-            &self.client.account,
-            &self.client.slots,
-            index,
-            None,
-            super::registered::LocalProver {
-                key: &tables.key,
-                rng,
-            },
-        )
+        tables
+            .verifier
+            .store
+            .prepare(
+                &self.client,
+                index,
+                None,
+                super::registered::LocalProver {
+                    key: &tables.key,
+                    rng,
+                },
+            )
+            .0
     }
 
     /// Prepare with one private RNG per slot. Supply fresh, independently
@@ -246,21 +241,25 @@ impl<R: CryptoRng> InstalledService<R> {
         streams: &mut [P],
     ) -> Option<Request> {
         let tables = self.backend.tables_mut();
-        tables.verifier.prepare(
-            &self.client.account,
-            &self.client.slots,
-            index,
-            Some(streams.len()),
-            super::registered::IndexedProver {
-                key: &tables.key,
-                streams,
-            },
-        )
+        tables
+            .verifier
+            .store
+            .prepare(
+                &self.client,
+                index,
+                Some(streams.len()),
+                super::registered::IndexedProver {
+                    key: &tables.key,
+                    streams,
+                },
+            )
+            .0
     }
 }
 
 #[cfg(test)]
 mod tests {
+    use super::kernel::retry::{self, RetryLimit};
     use super::*;
     use crate::v13::Salt;
     use rand::{RngCore, SeedableRng, rngs::StdRng};

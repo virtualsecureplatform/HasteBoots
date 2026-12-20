@@ -514,9 +514,9 @@ impl<P, D, Q, V, T: Installer<P, D, Q, V>> Installer<P, D, Q, V> for Capped<T> {
 
 /// Registry, public credit and registration entropy used by the remote API.
 pub(crate) struct Client<R, P, D> {
-    pub(crate) rng: R,
-    pub(crate) slots: Vec<Option<(P, Salt, D)>>,
-    pub(crate) account: Account,
+    rng: R,
+    slots: Vec<Option<(P, Salt, D)>>,
+    account: Account,
 }
 
 impl<R, P, D> Client<R, P, D> {
@@ -599,5 +599,76 @@ impl<R: Entropy, P, D> Client<R, P, D> {
             return None;
         };
         response(&self.slots, index, reply)
+    }
+}
+
+/// Opaque cache linked to its own retry policy. No public method accepts
+/// a verifier or modifies a retry flag directly.
+pub(crate) struct Prepared<V> {
+    entries: Vec<Option<V>>,
+    limit: Option<super::retry::RetryLimit>,
+}
+
+impl<V> Prepared<V> {
+    pub(crate) fn new(count: usize, retries: Option<u64>) -> Self {
+        let (entries, limit) = super::retry::initialize(count, retries);
+        Self { entries, limit }
+    }
+
+    pub(crate) fn entries(&self) -> &[Option<V>] {
+        &self.entries
+    }
+
+    pub(crate) fn prepare<R, P, D, Q, T: Installer<P, D, Q, V>>(
+        &mut self,
+        client: &Client<R, P, D>,
+        index: usize,
+        streams: Option<usize>,
+        inner: T,
+    ) -> (Option<Q>, T) {
+        super::retry::invoke(
+            &client.account,
+            &client.slots,
+            &mut self.entries,
+            index,
+            &mut self.limit,
+            streams,
+            inner,
+        )
+    }
+
+    pub(crate) fn capped_work<R, P, D>(
+        &self,
+        client: &Client<R, P, D>,
+    ) -> Option<(super::work::PrivateWork, super::work::TransformWork)> {
+        super::retry::capped_work(&self.limit, client.work())
+    }
+
+    pub(crate) fn capped_mining_work<R, P, D>(
+        &self,
+        client: &Client<R, P, D>,
+    ) -> Option<super::mining::MiningWork> {
+        super::retry::capped_mining_work(&self.limit, client.work())
+    }
+
+    pub(crate) fn capped_oracle_work<R, P, D>(
+        &self,
+        client: &Client<R, P, D>,
+    ) -> Option<super::work::OracleWork> {
+        super::retry::capped_oracle_work(&self.limit, client.work())
+    }
+
+    pub(crate) fn capped_work_bound<R, P, D>(
+        &self,
+        client: &Client<R, P, D>,
+    ) -> Option<super::work::WorkBound> {
+        super::retry::capped_work_bound(&self.limit, client.work())
+    }
+
+    pub(crate) fn capped_resources<R, P, D>(
+        &self,
+        client: &Client<R, P, D>,
+    ) -> Option<super::resources::CappedResources> {
+        super::resources::collect(client.slots.len(), &self.limit, client.work())
     }
 }

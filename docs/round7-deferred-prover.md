@@ -19398,6 +19398,15 @@ the vector. Lean gives an invertible view of the owner, proves response
 selection for all command types and checks the public account getters
 and local registration lookup. The controller reuses the original buffers.
 
+#### Keep the verifier cache and retry policy together
+
+The prepared verifier owner holds the vector of optional verifiers and
+the retry limit. Both owners keep their fields private. The checked code
+reads the current client, performs preparation and restores the vector.
+It borrows the verifier entries for public checks. All capped getters
+read the owner's initial limit and client counters, including the combined
+cost snapshot. No local progress field enters the public quote.
+
 #### Witness-derived comparison branches
 
 Use `gate::Comparisons::prove` for the registered pair. Supply the slot,
