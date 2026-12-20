@@ -5153,3 +5153,6 @@ pub mod clock;
 
 #[path = "commitments.rs"]
 pub(crate) mod commitments;
+
+#[path = "device.rs"]
+pub(crate) mod device;

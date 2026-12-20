@@ -192,12 +192,8 @@ impl<R: CryptoRng> InstalledService<R> {
     /// A failure keeps the slot empty. Retrying requires any configured
     /// retry budget to have a ticket remaining.
     pub fn prove_registered<P: CryptoRng>(&mut self, index: usize, rng: &mut P) -> Option<Request> {
-        let tables = self.backend.tables_mut();
-        tables
-            .verifier
-            .store
-            .serial(&self.client, index, &tables.key, rng)
-            .0
+        let mut registry = self;
+        kernel::device::Source::prepare(kernel::device::Serial(rng), &mut registry, index).0
     }
 
     /// Prepare with one private RNG per slot. Supply fresh, independently
@@ -210,62 +206,45 @@ impl<R: CryptoRng> InstalledService<R> {
         index: usize,
         streams: &mut [P],
     ) -> Option<Request> {
-        let tables = self.backend.tables_mut();
-        tables
-            .verifier
-            .store
-            .bank(&self.client, index, &tables.key, streams)
-            .0
+        let mut registry = self;
+        kernel::device::Source::prepare(kernel::device::Indexed(streams), &mut registry, index).0
     }
 }
 
-enum Sources<'a, P> {
-    Serial(&'a mut P),
-    Indexed(&'a mut [P]),
-}
+impl<R: CryptoRng> kernel::device::Storage for &mut InstalledService<R> {
+    type Packet = Packet;
+    type Salt = R;
+    type Key = PublicKey;
+    type Backend = Registered<Native<PreparedVerifiers>>;
 
-struct Port<'a, R, P> {
-    service: &'a mut InstalledService<R>,
-    private: Sources<'a, P>,
-}
-
-impl<R: CryptoRng, P: CryptoRng> clock::Endpoint<Packet> for Port<'_, R, P> {
-    fn read(&mut self, input: &[u8], output: &mut [u8]) -> Option<()> {
-        self.service.read(input, output)
+    fn key(&self) -> &PublicKey {
+        &self.backend.tables().key
     }
 
-    fn execute(
+    fn remote(
         &mut self,
-        index: usize,
-        command: Command<Pair, RegisteredSubmission>,
-    ) -> Option<Response<'_, Packet>> {
-        self.service.execute(index, command)
+    ) -> (
+        &mut kernel::control::Client<R, Pair, Packet>,
+        &Self::Backend,
+    ) {
+        (&mut self.client, &self.backend)
     }
 
-    fn submit(&mut self, index: usize, request: Submitted<'_>) -> Option<Response<'_, Packet>> {
-        self.service
-            .submit_bytes(index, request.inputs, request.output, request.fields)
-    }
-
-    fn prepare(&mut self, index: usize) -> Option<Request> {
-        match &mut self.private {
-            Sources::Serial(rng) => self.service.prove_registered(index, *rng),
-            Sources::Indexed(streams) => self.service.prove_indexed(index, streams),
-        }
+    fn local(
+        &mut self,
+    ) -> (
+        &kernel::control::Client<R, Pair, Packet>,
+        &PublicKey,
+        &mut kernel::control::Prepared<Box<RegisteredVerifier>>,
+    ) {
+        let tables = self.backend.tables_mut();
+        (&self.client, &tables.key, &mut tables.verifier.store)
     }
 }
 
-impl<R: CryptoRng, P: CryptoRng, S, Q, T> clock::Access<S, Q, clock::Request<T>> for Port<'_, R, P>
-where
-    Q: FnOnce(&PublicKey) -> S,
-    T: clock::Resume<S, Packet>,
-{
-    fn public_key(&self, pending: Q) -> S {
-        pending(&self.service.backend.tables().key)
-    }
-
-    fn issue(&mut self, pending: clock::Request<T>) -> Option<S> {
-        clock::dispatch(self, pending)
+impl<S, Q: FnOnce(&PublicKey) -> S> kernel::device::Inspect<PublicKey, S> for Q {
+    fn inspect(self, key: &PublicKey) -> S {
+        self(key)
     }
 }
 
@@ -304,10 +283,8 @@ impl<R: CryptoRng> InstalledService<R> {
         Q: FnOnce(&PublicKey) -> S,
         T: clock::Resume<S, Packet>,
     {
-        let mut port = Port {
-            service: self,
-            private: Sources::Serial(rng),
-        };
+        let mut port =
+            kernel::device::Port::new(self, kernel::device::Serial(rng), crate::v13::RawShake);
         clock::run(&mut port, state, fuel)
     }
 
@@ -326,10 +303,8 @@ impl<R: CryptoRng> InstalledService<R> {
         Q: FnOnce(&PublicKey) -> S,
         T: clock::Resume<S, Packet>,
     {
-        let mut port = Port {
-            service: self,
-            private: Sources::Indexed(streams),
-        };
+        let mut port =
+            kernel::device::Port::new(self, kernel::device::Indexed(streams), crate::v13::RawShake);
         clock::run(&mut port, state, fuel)
     }
 }

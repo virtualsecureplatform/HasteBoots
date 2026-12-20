@@ -19799,6 +19799,47 @@ from a finite family of such programs. Each reduction is by event inclusion
 with the same seed, public key, working memory, oracle and program.
 These conversions incur no further probability term.
 
+#### A single borrowed registry for clock and direct calls
+
+The clock port, public access, response routing and choice of private
+source now live in `device.rs` in the extracted kernel. Direct local
+preparation and clocked preparation both use the same source adapter.
+The native implementation supplies projections of the live client,
+key and cache, plus a shared-key callback. The storage projections are
+reviewed at the source boundary. Under those projections,
+`ServiceConfig.serialSourceExact` and `indexedSourceExact` preserve
+the exact proof, updated stream and private verifier entry, leaving the
+client unchanged. The remote adapter uses the same retained entries.
+
+#### Executing the borrowed clock port
+
+`ServiceConfig.activePortExact` uses the extracted Rust implementation of
+clock access, including its public key selection. `deviceIssueExact`
+covers both remote paths, read buffers and local issuance, including return
+of the updated private source on an unsuccessful attempt.
+`ServiceConfig.resumeDevice` holds for any live state. From the fresh
+owners `ServiceConfig.runDeviceExact` preserves all execution results.
+`runDeviceIff` recovers the logical execution, work counters and updated
+owners from any successful device return.
+
+#### The returned device, inspected on the same run
+
+`DeviceCoverage` ties calls to the selected public key, initial advice,
+stored verifier, work and clock budget. For each prefix and retry cap,
+`DeviceReturn` identifies the exact live device including both client and
+private state. It covers resumed sessions sharing that state, the initial
+borrow and both tick and cost totals. The computational quote is still
+literal about declared extra work, including the computation of callbacks.
+
+#### Bounds on the extracted device
+
+`registeredDeviceSerial` and `registeredDeviceIndexed` cover the actual
+borrowed-owner clock adapter on a single reusable key, including proof
+and state returns and all resumed prefixes. The device uses the very key
+exposed to the program. The selection variants, `serialDeviceWithAdvice`
+and `indexedDeviceWithAdvice`, allow correlated selection from a finite
+family. The same hash, word-source and native callback conditions apply.
+
 #### Witness-derived comparison branches
 
 Use `gate::Comparisons::prove` for the registered pair. Supply the slot,
