@@ -17703,6 +17703,25 @@ original slot-to-pad assignment. This lets the proof identify which
 permutation was used even when replies influence later slot choices.
 The Rust service keeps no such log.
 
+#### Why an adaptive reordering is valid
+
+The order of successful first preparations may depend on earlier
+proofs and decisions. At a fixed hash provider, take a successful
+indexed input. Reorder its stopped job tapes by first use and append
+the unused tapes in slot order. Preserve the original public input
+and salt stream. The replay recovers the preparation order, which
+then recovers the original bank.
+
+`WhirNativeFractionPrivateMix.ordered` proves the probability
+comparison. The inputs form a countable space. Each good input maps
+injectively to a good output of equal mass because the stopped tapes
+are independent with a common distribution. Their individual masses
+may differ. Failure runs need no recovery algorithm.
+`orderedJobs` applies this comparison to the registered service.
+`orderedRisk` bounds the resulting finite-prefix test, including the
+loss for replacing the oracle and the full sampler exhaustion charge.
+This step adds no loss for adaptive reordering.
+
 #### Witness-derived comparison branches
 
 Use `gate::Comparisons::prove` for the registered pair. Supply the slot,
