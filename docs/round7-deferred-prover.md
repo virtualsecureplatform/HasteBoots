@@ -19380,6 +19380,15 @@ holds for every permitted setup permutation, encoding batch and price
 vector. It bounds priced logical operations. Assigning physical costs and
 covering unmodeled runtime overhead remain separate tasks.
 
+#### Read both parts of the work account at an instruction cut
+
+The priced return includes exactly the machine's remote report for
+completed contacts. For every instruction limit in the chosen horizon,
+the same prefix supplies the advice and private-step time receipt,
+unused salt suffix, stored controller, and measured service work under
+all public prices. Remote interface charges and service operation
+prices remain separate to keep their units explicit.
+
 #### Witness-derived comparison branches
 
 Use `gate::Comparisons::prove` for the registered pair. Supply the slot,
