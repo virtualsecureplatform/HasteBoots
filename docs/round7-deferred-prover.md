@@ -19537,6 +19537,14 @@ evaluating before the draw. A complete draw saves none of that work.
 The same quote covers the selected table visits, traffic and private
 words for every choice of nonnegative resource prices.
 
+#### Carry the sealed record through the prover
+
+The keyed session driver now instantiates the sampled stages with the
+extracted record constructor and response publisher. Its serial and
+indexed entry points agree with the two routes used in the machine
+theorems. Each returning capped run obtains both the public decision
+history and the unique ordered work record for its final owners.
+
 #### Witness-derived comparison branches
 
 Use `gate::Comparisons::prove` for the registered pair. Supply the slot,
