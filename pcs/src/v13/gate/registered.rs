@@ -729,6 +729,7 @@ impl<'a, 'm> Mixed<'a, 'm> {
 // These buffers no longer contain the original opening weights. Keep them
 // private to the continuation so a caller cannot reuse a stale matrix.
 struct SumCursor<'a, 'm> {
+    searches: kernel::mining::Searches,
     proof: Committed<'a, 'm>,
     size: usize,
     claim: Cell,
@@ -792,6 +793,7 @@ impl<'a, 'm> Mixed<'a, 'm> {
     /// variable enters the transcript before its challenge is available.
     pub fn first_fold(self) -> Option<FirstFold<'a, 'm>> {
         let mut state = SumCursor {
+            searches: kernel::mining::Searches::new(),
             proof: self.shared.committed,
             size: 32768,
             claim: self.sigma,
@@ -946,10 +948,6 @@ impl<'a, 'm> FirstEvaluation<'a, 'm> {
     }
 }
 
-// 267 batches of the registered 18-bit search. This is shared by
-// the three shifted rounds and the final polynomial.
-const SEARCH_LIMIT: u64 = 267 * (1 << 18);
-
 struct Mined {
     seed: [u8; 32],
     nonce: u64,
@@ -962,9 +960,8 @@ impl SumCursor<'_, '_> {
         let domain = Domain::Online(slot, salt).shake();
         let post = &mut batch.stage.post;
         post.try_reserve(106).ok()?;
-        let (next, seed) = kernel::whir_seed(&domain, std::mem::take(post));
+        let (next, seed, nonce) = self.searches.run(&domain, std::mem::take(post))?;
         *post = next;
-        let nonce = kernel::whir_mine(&domain, &seed, SEARCH_LIMIT)?;
         Some(Mined { seed, nonce })
     }
 }

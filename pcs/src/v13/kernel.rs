@@ -5132,3 +5132,6 @@ pub(crate) mod row_access;
 
 #[path = "key_setup.rs"]
 pub(crate) mod key_setup;
+
+#[path = "mining.rs"]
+pub(crate) mod mining;

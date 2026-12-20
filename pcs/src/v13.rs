@@ -18,6 +18,7 @@ pub mod replay;
 pub mod rows;
 pub mod veil;
 pub use kernel::control::Response;
+pub use kernel::mining::MiningWork;
 pub use kernel::work::{PrivateWork, RemoteWork, ServiceWork, TransformWork, Volume, WorkBound};
 pub use kernel::{Backend, Command, Domain, Next, Program, Reply, Salt, body};
 use rand::CryptoRng;

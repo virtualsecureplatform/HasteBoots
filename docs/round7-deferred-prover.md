@@ -18391,6 +18391,24 @@ horizons and adds both losses once. Unfunded continuations need
 no cost promise. The alarm used for hash replacement can inspect
 the ideal tape. Its concrete loss remains an assumption.
 
+#### Nonce search on failed preparations
+
+`InstalledService::capped_mining_work()` reserves four searches per
+local attempt, including all retries. Every started search spends
+one round even on exhaustion. The extracted `Searches::run`
+declines an oversized transcript (more than 68,672 bytes) or a
+fifth search before issuing a seed. The limit on a complete proof
+transcript comes from `LastPrice.room`.
+
+`searchSequence` connects any finite list of calls on a shared
+cursor to its oracle observations. `searchExhausted` proves that
+failure after admission uses all 69,992,448 tests in that round.
+`BudgetFits.mining` and `MiningReport.within` cover search count,
+nonce tests, commands, input and output bytes and SHAKE256 rate
+blocks. A seed counts as two commands with one domain header.
+The estimate overlaps `work_bound()` for successful proofs. It
+excludes coset sampling, shifts and the rest of the prover.
+
 #### Witness-derived comparison branches
 
 Use `gate::Comparisons::prove` for the registered pair. Supply the slot,

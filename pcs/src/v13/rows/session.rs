@@ -176,6 +176,14 @@ impl<R: CryptoRng> InstalledService<R> {
         Some((self.private_work_bound(cap), self.transform_work_bound(cap)))
     }
 
+    /// Nonce-search allowance under the registry-wide retry limit.
+    /// Covers partial and exhausted searches, including failed preparations.
+    /// Returns None when the registry has no enforced retry limit.
+    pub fn capped_mining_work(&self) -> Option<crate::v13::MiningWork> {
+        let cap = self.backend.tables().verifier.limit.as_ref()?.cap;
+        Some(self.work().mining_bound(cap))
+    }
+
     /// Register an input pair using the same registry and balance as
     /// both submission methods.
     pub fn register_pair(&mut self, index: usize, inputs: Pair) -> Option<Response<'_, Packet>> {
@@ -342,6 +350,7 @@ mod tests {
         let mut service =
             key.registered_service_with_retries(StdRng::from_seed([21; 32]), 3, 23 * SUBMIT + 8, 0);
         assert_eq!(service.capped_work().unwrap().0.attempts, 0);
+        assert_eq!(service.capped_mining_work().unwrap().searches, 0);
         let mut rng = StdRng::from_seed([65; 32]);
         let input = [0u64; 1458];
         let pair = Pair::new(input).unwrap();
@@ -690,6 +699,8 @@ mod tests {
             assert_eq!((stream.0, bank[0].0), (6, 6));
             let (private, transforms) = s.capped_work().unwrap();
             assert_eq!((private.attempts, transforms.evaluations), (2, 3));
+            let mining = s.capped_mining_work().unwrap();
+            assert_eq!((mining.searches, mining.nonce_tests), (8, 559_939_584));
             assert_eq!((s.work().installations, s.remaining()), (1, 0));
         }
     }
