@@ -19340,6 +19340,15 @@ it to the same checked and billed history. The uncapped service returns
 no snapshot. The component reports overlap, so adding them wholesale
 would double-count work.
 
+#### Weight logical operations without narrowing byte counters
+
+The snapshot accepts independent 32-bit prices for twenty categories,
+all zero by default. It uses the combined oracle totals once and leaves
+the remote and client bill separate. The implementation splits even
+the 192-bit volume products at 64-bit boundaries. Lean checks the
+multiply-add operations against natural-number arithmetic. Rust tests
+cover field selection, both carries and simultaneous maximum inputs.
+
 #### Witness-derived comparison branches
 
 Use `gate::Comparisons::prove` for the registered pair. Supply the slot,
