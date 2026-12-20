@@ -1,10 +1,12 @@
 //! Canonical Protocol 13 row production from coefficient-domain evaluation keys.
 //! Use a local registered verifier or supply a trusted online program.
 
+#[cfg(test)]
+use super::Domain;
+use super::Program;
 use super::fold::{self, Weights};
 use super::kernel::{self, StagePlan, row_access};
-use super::native::{Contexts, Packet, Pair, Query, Registered, SessionRoots, Tables};
-use super::{Domain, Program};
+use super::native::{Packet, Pair, Query, Registered, SessionRoots, Tables};
 use crate::utils::hash::Digest512;
 use crate::whir::{evals_to_monomial_coeffs_serial, fft_bit_reversed_ntt_serial_from_coeffs};
 use algebra::{Field, Goldilocks as F, NTTField, transformation::AbstractNTT};
@@ -379,50 +381,51 @@ fn digest(hash: Shake256, bytes: &[u8]) -> Digest512 {
     Digest512(kernel::xof::digest(hash, bytes))
 }
 
+#[cfg(test)]
 fn tree(domain: &Shake256, ctx: Digest512, source: impl row_access::Rows<F> + Sync) -> Digest512 {
-    let row_access::Layout {
-        depth,
-        rows,
-        width,
-        tag,
-        leaves,
-        cells,
-    } = row_access::layout(&source);
-    let prefix = kernel::merkle::seed(domain, &tag, &ctx.0);
-    let symbols: Vec<_> = (0..rows)
-        .into_par_iter()
-        .map_init(
-            || vec![zero(); cells],
-            |raw, i| {
-                row_access::gather(&source, i, raw);
-                encode_in_place(raw, depth, width)
-            },
-        )
-        .collect();
-    let mut layer: Vec<_> = (0..leaves)
-        .into_par_iter()
-        .map_init(
-            || kernel::merkle::scratch(rows, width),
-            |buf, i| Digest512(kernel::merkle::leaf(&prefix, &symbols, width, i, buf)),
-        )
-        .collect();
-    drop(symbols);
-    for level in 1..=depth {
-        layer = layer
+    Digest512(kernel::tree_fold::root(&Workers, domain, &ctx.0, &source))
+}
+
+struct Workers;
+
+impl<R: row_access::Rows<F> + Sync> kernel::tree_fold::Parallel<Shake256, R, F> for Workers {
+    fn encode(&self, source: &R, shape: &row_access::Layout) -> Vec<Vec<F>> {
+        (0..shape.rows)
+            .into_par_iter()
+            .map_init(
+                || vec![zero(); shape.cells],
+                |raw, i| {
+                    row_access::gather(source, i, raw);
+                    encode_in_place(raw, shape.depth, shape.width)
+                },
+            )
+            .collect()
+    }
+
+    fn leaves(
+        &self,
+        prefix: &Shake256,
+        shape: &row_access::Layout,
+        symbols: Vec<Vec<F>>,
+    ) -> Vec<[u8; 64]> {
+        (0..shape.leaves)
+            .into_par_iter()
+            .map_init(
+                || kernel::merkle::scratch(shape.rows, shape.width),
+                |buf, i| kernel::merkle::leaf(prefix, &symbols, shape.width, i, buf),
+            )
+            .collect()
+    }
+
+    fn parents(&self, domain: &Shake256, level: u8, layer: Vec<[u8; 64]>) -> Vec<[u8; 64]> {
+        layer
             .par_chunks_exact(2)
             .enumerate()
             .map(|(i, children)| {
-                Digest512(kernel::merkle::join(
-                    domain,
-                    level as u8,
-                    i as u32,
-                    &children[0].0,
-                    &children[1].0,
-                ))
+                kernel::merkle::join(domain, level, i as u32, &children[0], &children[1])
             })
-            .collect();
+            .collect()
     }
-    layer[0]
 }
 
 impl kernel::merkle::Word for F {
@@ -444,31 +447,26 @@ pub trait Verifier<Q> {
 /// Concrete key and registration tree producer with an online verifier.
 pub struct Native<V> {
     key: PublicKey,
-    contexts: Contexts,
     verifier: V,
+}
+
+impl kernel::tree_fold::Wrapped for Digest512 {
+    fn wrap(digest: [u8; 64]) -> Self {
+        Self(digest)
+    }
 }
 
 impl PublicKey {
     /// Compute both reusable commitments once, on the independent key domain.
     pub fn register<V>(self, verifier: V) -> Registered<Native<V>> {
-        let (lift, plain) = kernel::profile_contexts();
-        let contexts = Contexts {
-            lift: Digest512(lift),
-            plain: Digest512(plain),
-        };
-        let key = Domain::Key.shake();
-        let blind = tree(&key, contexts.lift, row_access::Blind(&self.blind));
-        let switch = tree(&key, contexts.plain, row_access::Switch(&self.switch));
-        Registered::with_key(
+        let bound = kernel::tree_fold::initialize(&Workers, &self.blind, &self.switch)
+            .expect("fixed v13 key schedule");
+        Registered::from_bound(
             Native {
                 key: self,
-                contexts,
                 verifier,
             },
-            contexts,
-            &key,
-            blind,
-            switch,
+            bound,
         )
     }
 }
@@ -476,12 +474,7 @@ impl PublicKey {
 impl<V> Native<V> {
     fn session_roots(&self, setup: &Shake256, inputs: &Pair) -> SessionRoots {
         let trace = self.key.trace::<true>(inputs);
-        SessionRoots {
-            witness: tree(setup, self.contexts.lift, row_access::Witness(&trace)),
-            flags: tree(setup, self.contexts.lift, row_access::Flags(&trace)),
-            coefficients: tree(setup, self.contexts.plain, row_access::Coefficients(&trace)),
-            borrows: tree(setup, self.contexts.plain, row_access::Borrows(&trace)),
-        }
+        kernel::tree_fold::session(&Workers, setup, &trace)
     }
 }
 

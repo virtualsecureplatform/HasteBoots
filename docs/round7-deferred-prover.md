@@ -19982,6 +19982,63 @@ retain the same hash and sampler comparison hypotheses. The quoted
 costs are logical units. The native callback implementations, allocator
 and compiler still have separate implementation obligations.
 
+#### Parallel registration trees
+
+The registration driver in `tree_fold.rs` now selects the layout,
+prepares the leaf prefix, orders the workers and reduces each level.
+The Rayon adapter retains its per-worker scratch and ordered collection.
+`MerklePass.rootExact` proves the extracted reduction returns the
+specified digest in exactly the tree depth in passes, with one fewer
+parent hash than leaves. The scheduler contract requires every parent
+map to place its adjacent-pair result at the correct index.
+
+#### Ordered row and leaf workers
+
+`OrderedTree.execute` runs the extracted tree driver on the same
+row source, transform schedule, leaf positions and parent hashes as
+the tree's cost certificate. Scratch may vary at every index, subject to
+the declared lengths. `FilledTree.extracted` links the indexed maps
+to the PBS trace under the game oracle. The contract on native Rayon
+is isolated to collection order, per-job inputs and isolated scratch.
+
+#### Domain and reader selection
+
+`ServiceConfig.orderedKey` starts from the loaded public matrices and
+is independent of later registrations. `PbsEvaluation.scheduled`
+instantiates the ordered workers for all six trees on the retained
+PBS trace, with the key and per-slot sponge frames from the same
+oracle. Key commitments use the reusable key frame. Each of the four
+registration roots uses the frame keyed by its slot index and salt.
+
+#### Root binding
+
+The kernel now binds the two reusable key trees and constructs the four
+slot roots from a single trace. The native owner can discard its
+duplicate copy of the fixed context headers. `PbsEvaluation.commitments`
+links the loaded public matrices and exact slot-specific PBS evaluation
+to all six trees, the saved group commitments and the packet delivered
+by the registered game, for any valid worker scratch. The setup premise
+identifies the trusted key and its groups with the key-generation model.
+
+#### Registration callback
+
+Both `tree_fold::initialize` and `tree_fold::packet` now run in the
+extracted kernel. The registration path frames the requested domain,
+selects the original public inputs, retains the PBS rounds, computes the
+four ordered roots and binds the packet. `ServiceConfig.packetFromPair`
+identifies its result with the installed callback for every public
+`Pair` and every domain. `ServiceConfig.initializeRegistryExact`
+checks the reusable binding once, independently of the number of slots
+and registrations.
+
+#### Installed commands backed by the extracted registry
+
+`ServiceConfig.loadedRequest` replaces the registry used by the device with the extracted packet builder and fixed transformed tables. Its domain is every available request, including rejected indices, denials and arbitrary submitted bytes. A typed registration carries the successful public pair constructor as an invariant. `ServiceConfig.loadedPayload` preserves the reply, final owner and measured traffic, for any continuation and scratch policy satisfying the tree laws.
+
+#### Adaptive clients and resumable table-backed calls
+
+`ServiceConfig.loadedRun` and `loadedMetered` give equality of the full clock result. The induction uses only requests returned at reachable instruction steps and permits the continuation to depend on previous public values. `loadedPortExact` includes the before and after balances and the checked receipt. `loadedCallsIff` transports a chain of these calls with the same budgets, private state, stopping choice and published measurements.
+
 #### Witness-derived comparison branches
 
 Use `gate::Comparisons::prove` for the registered pair. Supply the slot,

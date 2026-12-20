@@ -65,8 +65,17 @@ impl kernel::retained::Registry<Pair, Packet> for Registered<Native<PreparedVeri
     type Job = RegisteredVerifier;
 
     fn packet_for(&self, domain: Domain, inputs: &Pair) -> Packet {
-        let setup = domain.shake();
-        self.packet_from_roots(&setup, self.tables().session_roots(&setup, inputs))
+        let key = &self.tables().key;
+        kernel::tree_fold::packet(
+            &super::Workers,
+            domain,
+            self.bound(),
+            &*key.table,
+            &key.blind,
+            &key.switch,
+            inputs,
+        )
+        .expect("fixed v13 registration schedule")
     }
 
     fn pair_words(pair: &Pair) -> &kernel::Inputs {

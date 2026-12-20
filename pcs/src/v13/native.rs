@@ -113,7 +113,11 @@ impl<T> Registered<T> {
         Self::with_key(tables, contexts, &Domain::Key.shake(), blind, switch)
     }
 
-    pub(super) fn with_key(
+    pub(super) fn from_bound(tables: T, bound: commitments::BoundKey) -> Self {
+        Self { tables, bound }
+    }
+
+    fn with_key(
         tables: T,
         contexts: Contexts,
         key: &Shake256,
@@ -122,11 +126,15 @@ impl<T> Registered<T> {
     ) -> Self {
         let bound = commitments::bind(key, contexts.headers(), blind.0, switch.0)
             .expect("fixed v13 key schedule");
-        Self { tables, bound }
+        Self::from_bound(tables, bound)
     }
 
     pub(super) fn tables_mut(&mut self) -> &mut T {
         &mut self.tables
+    }
+
+    pub(super) fn bound(&self) -> &commitments::BoundKey {
+        &self.bound
     }
 
     pub(super) fn packet_from_roots(&self, setup: &Shake256, roots: SessionRoots) -> Packet {
