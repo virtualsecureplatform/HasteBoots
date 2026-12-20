@@ -19527,6 +19527,16 @@ chronological order. It retains all fresh registrations and exactly the
 local starts with a complete draw, including later proof failures.
 Each selected local start accounts for at least 2,334,052 private words.
 
+#### Price only the selected PBS evaluations
+
+The public quote stays a worst-case allowance. The checked schedule now
+uses the registered inputs and all completed private draws in order.
+An incomplete draw removes 11,661 digit transforms, 1,458 inverses
+and 23,881,728 multiply-adds from the PBS evaluation work relative to
+evaluating before the draw. A complete draw saves none of that work.
+The same quote covers the selected table visits, traffic and private
+words for every choice of nonnegative resource prices.
+
 #### Witness-derived comparison branches
 
 Use `gate::Comparisons::prove` for the registered pair. Supply the slot,
