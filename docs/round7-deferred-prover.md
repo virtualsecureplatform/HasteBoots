@@ -19424,6 +19424,15 @@ The checked price function bounds the measured operations on this history
 for every weight vector. The serial and full fixed-bank drivers share
 this statement.
 
+#### Observe correctness and cost through the two owners
+
+For every instruction limit within a chosen horizon, the same prefix
+has a time receipt, successful local delivery guarantees and canonical
+positive client replies. Every cap and unused salt suffix yields the
+corresponding owner run, verifier state, and exact work snapshot whose
+remote field matches the machine invoice. This holds for any implementation
+satisfying the specified sponge interface.
+
 #### Witness-derived comparison branches
 
 Use `gate::Comparisons::prove` for the registered pair. Supply the slot,
