@@ -18758,6 +18758,17 @@ returned private state. These functional statements need total
 word calls. Replacement by uniform independent words is a separate
 probabilistic assumption.
 
+#### Observing nonce search up to failure
+
+`inspectAttemptRun` erases the search trace to the guarded
+controller. It follows the first round, both middle shifts and the
+terminal step with the same countdown. `observeAttempt` recovers
+the calls and their replay on the shared domain whether the
+result is present or empty. Every search actually started spends
+one unit. A refusal by the size guard has no seed or nonce charge.
+A successful result has exactly four searches. The attempt and
+all returned nonce values determine the final search balance.
+
 #### Witness-derived comparison branches
 
 Use `gate::Comparisons::prove` for the registered pair. Supply the slot,
