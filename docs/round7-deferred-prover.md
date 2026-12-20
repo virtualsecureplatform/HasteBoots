@@ -17417,6 +17417,24 @@ It is a bound for the modeled session, including one successful local
 proof per installed slot. Repeated failed attempts outside a certified
 run require separate accounting.
 
+#### One execution with a cost report
+
+`ServiceConfig.runWithBudget` reads the translated work report from
+the account returned by the same adaptive execution. The output
+includes the resulting registry, verifier cache and unused salt
+stream. `AccountedRun` relates the public report to the recorded
+history. Salt consumption is exact and eligible parser traffic is
+bounded by 532,009 bytes per paid byte submission.
+
+`meteredFailureExact` gives equality of exceptional events for all
+finite stopping points, valid scratch states and sequential salt
+assignments. In the ideal model `meteredSecurity` bounds the joint
+failure event by `W / 2^128`. `meteredLifetime` gives `2^-80`
+when `W ≤ 2^48`. The fixed-hash result `meteredEndToEnd`
+adds the same hash and sampler terms. The report gives resource
+bounds on covered histories. A compiler or a machine-time model
+is outside this result.
+
 #### Witness-derived comparison branches
 
 Use `gate::Comparisons::prove` for the registered pair. Supply the slot,
