@@ -19201,6 +19201,12 @@ Both request formats reduce to the same dispatch, with the original byte count r
 
 The instrumented host interpreter records selected checks in execution order, including the last action when the run stops. Projecting away the receipts gives the original interpreter result. Its proof tracks the cache and account across local work, public queries, typed and encoded commands. For each returned run, the checker logs concatenate to a traffic bound indexed by the final submission counter. The calculation rounds the padded byte bound separately for each checker invocation.
 
+#### A cumulative invoice for every returning capped execution
+
+The serial and indexed theorems recover the unique registration and attempt history, the retained verifier checks in order and the measured attempt requests. For every returning capped execution the extracted work report covers the cumulative logical work from those records and the actual published field lengths. The byte volume eligible for parsing is bounded by both the offered bytes and 532,009 bytes per encoded submission.
+
+These results assume the sponge interface and a total word source. They include unsuccessful attempts and negative answers. They do not require an honest delivery event or a separate upper bound on checker traffic. The units count logical work, with no conversion to machine cycles.
+
 #### Witness-derived comparison branches
 
 Use `gate::Comparisons::prove` for the registered pair. Supply the slot,
