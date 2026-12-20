@@ -19305,6 +19305,13 @@ sufficiently funded finite schedules now carry the stored service proof
 for every local retry cap, salt suffix and implementation of the specified
 sponge. The clock threshold is the instruction count of this history.
 
+#### Preserve the machine success event
+
+For a total private word source, the enhanced serial and indexed
+certificates hold exactly when the earlier machine certificates hold.
+They retain the original private ledgers and event order, adding the
+guarded service run, final state and work reports to every replay.
+
 #### Witness-derived comparison branches
 
 Use `gate::Comparisons::prove` for the registered pair. Supply the slot,
