@@ -17336,6 +17336,19 @@ every successful prefix up to mixing, independently of any honest
 input or challenge distribution. The final ledger still has to be
 built against the installed rows.
 
+#### Result equality at the prover boundary
+
+`stagedEmit` factors the last callback out of the extracted Rust
+controller. `emitAgreement` reduces equality of two attempts to equality
+on their reachable publications. The private record may be any
+computation returning the two installed inputs. An early empty result
+or an Aeneas error is preserved before that callback runs.
+
+`reuseAttempt` applies this to keeping the original linear draw. The
+two attempts agree on their complete result, including the request
+and local verifier. The equality uses the same backend and initial
+state. It does not model allocation limits.
+
 #### Witness-derived comparison branches
 
 Use `gate::Comparisons::prove` for the registered pair. Supply the slot,
