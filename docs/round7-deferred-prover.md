@@ -18409,6 +18409,18 @@ blocks. A seed counts as two commands with one domain header.
 The estimate overlaps `work_bound()` for successful proofs. It
 excludes coset sampling, shifts and the rest of the prover.
 
+#### Search costs over the service lifetime
+
+`ServiceConfig.miningCoverage` obtains all actual preparation
+starts from any returning capped host execution. It covers every
+finite search schedule using a fresh four-round cursor per start,
+even if later messages or rounds are chosen after observing earlier
+results. The online domain is the original slot and salt from that
+start. Early refusals consume no hash calls. An exhausted round
+consumes a full search. This bound is independent of the driver's
+choice of transcripts and the number of failed local preparations
+within the retry policy.
+
 #### Witness-derived comparison branches
 
 Use `gate::Comparisons::prove` for the registered pair. Supply the slot,
