@@ -16832,6 +16832,21 @@ shared raw oracle, giving W / 2^128 when w = floor(W / 2) and
 n ≤ 2^64. `ActivationIssue.preparation` instantiates the failure
 event with the two tapes of the registered prover.
 
+#### Routing and public key
+
+`ActivationGuard.activated` obtains the joint preparation
+witness and keeps the guarantee at all remaining free
+indices. `lookup` only permits an observation from a slot
+already removed from the free set. `ActivationRead.proceed`
+routes the complete input and offset of a shared read. An
+unrelated read receives the original outside answer.
+
+`ActivationPublic.security` permits the schedule to depend on
+the reusable public key. The proof conditions on the public
+key roots and independent outside tape, then transports
+the result to the single oracle used by the protocol.
+The paid ticket count is the integer part of W / 2.
+
 #### Witness-derived comparison branches
 
 Use `gate::Comparisons::prove` for the registered pair. Supply the slot,
