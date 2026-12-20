@@ -121,3 +121,33 @@ impl RegisteredTrace<'_> {
         finish(final_round)
     }
 }
+
+pub(super) struct LocalProver<'a, R> {
+    pub(super) key: &'a PublicKey,
+    pub(super) rng: &'a mut R,
+}
+
+type Request = crate::v13::native::RegisteredRequest<crate::v13::body::Fields>;
+type Verifier = Box<crate::v13::gate::RegisteredVerifier>;
+
+impl<R: rand::CryptoRng> kernel::control::Installer<Pair, Packet, Request, Verifier>
+    for LocalProver<'_, R>
+{
+    fn make(
+        &mut self,
+        slot: u64,
+        pair: &Pair,
+        salt: Salt,
+        packet: &Packet,
+    ) -> Option<(Request, Verifier)> {
+        let input = ProvingInput {
+            key: self.key,
+            pair,
+            slot,
+            salt,
+            packet,
+        };
+        let (request, verifier) = input.evaluate().prove_with_verifier(self.rng)?;
+        Some((request, Box::new(verifier)))
+    }
+}

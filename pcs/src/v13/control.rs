@@ -151,3 +151,35 @@ pub(crate) fn response<P, D>(
         Reply::Decision(bit) => Some(Response::Decision(bit)),
     }
 }
+
+/// Trusted local prover. All four arguments come from the selected
+/// registration. Neither a request nor a verifier is supplied by a peer.
+pub(crate) trait Installer<P, D, Q, V> {
+    fn make(&mut self, slot: u64, pair: &P, salt: Salt, packet: &D) -> Option<(Q, V)>;
+}
+
+/// A successful installation only changes the selected verifier. Keep
+/// the entry empty across a failed proof attempt, including on retry.
+pub(crate) fn prepare<P, D, Q, V, T: Installer<P, D, Q, V>>(
+    account: &Account,
+    slots: &[Option<(P, Salt, D)>],
+    entries: &mut [Option<V>],
+    index: usize,
+    prover: &mut T,
+) -> Option<Q> {
+    if account.stopped || index >= entries.len() {
+        return None;
+    }
+    let entry = &mut entries[index];
+    if entry.is_some() {
+        return None;
+    }
+    let Some((slot, (pair, salt, packet))) = super::installed(slots, index) else {
+        return None;
+    };
+    let Some((request, verifier)) = prover.make(slot, pair, *salt, packet) else {
+        return None;
+    };
+    *entry = Some(verifier);
+    Some(request)
+}

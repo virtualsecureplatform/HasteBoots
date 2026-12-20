@@ -128,13 +128,17 @@ impl<R: CryptoRng> InstalledService<R> {
     /// table, decoder, packet or salt is imported from a submitting peer.
     /// A failed attempt leaves the slot available for a fresh attempt.
     pub fn prove_registered<P: CryptoRng>(&mut self, index: usize, rng: &mut P) -> Option<Request> {
-        if self.backend.tables().verifier.entries.get(index)?.is_some() {
-            return None;
-        }
-        let input = self.proving_input(index)?;
-        let (request, verifier) = input.evaluate().prove_with_verifier(rng)?;
-        self.backend.tables_mut().verifier.entries[index] = Some(Box::new(verifier));
-        Some(request)
+        let tables = self.backend.tables_mut();
+        kernel::control::prepare(
+            &self.account,
+            &self.slots,
+            &mut tables.verifier.entries,
+            index,
+            &mut super::registered::LocalProver {
+                key: &tables.key,
+                rng,
+            },
+        )
     }
 }
 
@@ -346,5 +350,60 @@ mod tests {
             (w.offered.high, w.offered.low as u128),
             (0, w.eligible + 532010)
         );
+    }
+
+    #[test]
+    fn preparation_is_local_and_retryable() {
+        use kernel::control::{Installer, open, prepare};
+
+        struct Attempt(usize);
+        impl Installer<u32, u32, u32, u64> for Attempt {
+            fn make(&mut self, i: u64, pair: &u32, salt: Salt, packet: &u32) -> Option<(u32, u64)> {
+                self.0 += 1;
+                assert_eq!((i, *pair, salt, *packet), (1, 9, [7; 32], 14));
+                (self.0 == 2).then_some((37, i))
+            }
+        }
+
+        let mut account = open(0);
+        let slots = [None, Some((9, [7; 32], 14)), None];
+        let mut entries = [None, None, Some(5)];
+        let mut prover = Attempt(0);
+        account.stopped = true;
+        assert_eq!(
+            prepare(&account, &slots, &mut entries, 1, &mut prover),
+            None
+        );
+        account.stopped = false;
+        for index in [0, 2, 3, usize::MAX] {
+            assert_eq!(
+                prepare(&account, &slots, &mut entries, index, &mut prover),
+                None
+            );
+        }
+        assert_eq!(
+            prepare(&account, &slots[..1], &mut entries, 1, &mut prover),
+            None
+        );
+        assert_eq!(
+            prepare(&account, &slots, &mut entries[..1], 1, &mut prover),
+            None
+        );
+        assert_eq!(prover.0, 0);
+        assert_eq!(
+            prepare(&account, &slots, &mut entries, 1, &mut prover),
+            None
+        );
+        assert_eq!(entries, [None, None, Some(5)]);
+        assert_eq!(
+            prepare(&account, &slots, &mut entries, 1, &mut prover),
+            Some(37)
+        );
+        assert_eq!(
+            prepare(&account, &slots, &mut entries, 1, &mut prover),
+            None
+        );
+        assert_eq!(entries, [None, Some(1), Some(5)]);
+        assert_eq!(prover.0, 2);
     }
 }

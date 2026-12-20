@@ -16893,6 +16893,20 @@ installation and the ordered roots. The construction
 never needs to project the private verifier record to
 the client or to give the client a proof of acceptance.
 
+#### Local installation and retries
+
+The translated `control::prepare` checks the stop flag,
+bounds, existing verifier and stored registration before
+calling the private prover. It receives the account and
+public records by shared reference. On failure the cache
+is unchanged, even if the private prover consumed coins.
+On success `Preparation.written` proves the exact new
+cache and public request for the supplied successful
+prover result. The Rust adapter constructing the trace
+from the selected key, pair, salt and packet remains
+source-pinned. Its prover callback is a separate proof
+obligation from the controller's slot update.
+
 #### Witness-derived comparison branches
 
 Use `gate::Comparisons::prove` for the registered pair. Supply the slot,
