@@ -18543,6 +18543,18 @@ here, even if it exceeds the parsing cap. The invoice measures this
 instruction and byte model through the last interaction. Local proof
 production is charged separately by the service reports.
 
+#### Finite evaluation of the adaptive schedule
+
+`pollService_iff` identifies bounded polling with reaching the next
+instruction in the stated number of steps. For any certified finite
+history, `HostExecution.finiteMachine` supplies an instruction count
+bounded by its cost. Every polling allowance at least that large
+reproduces the same execution in the extracted host, including all
+suffixes of the unused salt stream, private installer state, final
+meter, accepted statements and delivery totals. This is a sufficient
+allowance per poll. The cost equation counts the instructions actually
+reached through the last interaction, with no charge for unused fuel.
+
 #### Witness-derived comparison branches
 
 Use `gate::Comparisons::prove` for the registered pair. Supply the slot,
