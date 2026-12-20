@@ -19465,6 +19465,15 @@ and sponge specification, every returning capped history has a unique
 ordered work record for the same final owners. This includes histories in
 which a local proof failed or a submission was rejected.
 
+#### Follow a public command from construction to its decision
+
+Reachability starts at the actual registry and verifier constructors.
+Each step has to produce the continuation that selects the next call.
+The path can include unsuccessful preparations, reads and rejections.
+The bridge recovers the decision bit exposed to the caller from the
+typed or encoded method, even when the caller uses the same continuation
+for both bits.
+
 #### Witness-derived comparison branches
 
 Use `gate::Comparisons::prove` for the registered pair. Supply the slot,
