@@ -18896,6 +18896,15 @@ the four recorded roots once. The additional installed gate tree
 is accounted for separately by `InstalledMeter`. Shared hash prefixes can reduce
 the number of bytes absorbed by the underlying implementation.
 
+#### Oracle substitution in the guarded driver
+
+The extracted gate draws, comparison tables, chain sampling and nonce
+loops admit substitution at the operation boundary. For any incremental
+driver refining one game tape with the configured mask transform,
+`incrementalExact` gives equality of all guarded stages between the
+record and publication callbacks. This covers early exits and exact
+transcript buffers. The two callbacks are kept fixed in this equality.
+
 #### Witness-derived comparison branches
 
 Use `gate::Comparisons::prove` for the registered pair. Supply the slot,
