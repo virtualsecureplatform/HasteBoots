@@ -5056,3 +5056,55 @@ pub fn verify_installed<Q, V: InstalledVerifier<Q>>(
     }
     verifier.accepts(request)
 }
+
+/// Borrow all client data through the initial credit and registry checks.
+pub struct Submitted<'a> {
+    pub inputs: &'a Inputs,
+    pub output: &'a [u64; 729],
+    pub fields: &'a [u8],
+}
+
+pub fn matches_submitted(pair: &Inputs, request: &Submitted<'_>) -> bool {
+    same_inputs(pair, request.inputs)
+}
+
+/// Immutable data and proof checker held by one installed verifier.
+pub trait StoredBody {
+    fn registration(&self) -> (u64, Salt);
+    fn expected(&self) -> &[u64; 729];
+    fn prior(&self) -> &[u8];
+    fn check(&self, body: &body::Body) -> Option<WhirReport>;
+}
+
+pub fn verify_response<V: StoredBody>(
+    verifier: &V,
+    output: &[u64; 729],
+    fields: &body::Fields,
+) -> Option<WhirReport> {
+    if !whir_matches(verifier.expected(), verifier.prior(), output, fields) {
+        return None;
+    }
+    verifier.check(&fields.body)
+}
+
+pub fn verify_bytes<V: StoredBody>(
+    verifier: &V,
+    output: &[u64; 729],
+    fields: &[u8],
+) -> Option<WhirReport> {
+    let Some(message) = transport::response(verifier.expected(), verifier.prior(), output, fields)
+    else {
+        return None;
+    };
+    verifier.check(&message)
+}
+
+impl<V: StoredBody> InstalledVerifier<Submitted<'_>> for Box<V> {
+    fn binding(&self) -> (u64, Salt) {
+        self.registration()
+    }
+
+    fn accepts(&self, request: &Submitted<'_>) -> bool {
+        verify_bytes(&**self, request.output, request.fields).is_some()
+    }
+}

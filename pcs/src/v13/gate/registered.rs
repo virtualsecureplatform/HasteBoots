@@ -1621,26 +1621,31 @@ impl RegisteredVerifier {
         &self,
         request: &crate::v13::native::RegisteredRequest<super::body::Fields>,
     ) -> Option<kernel::WhirReport> {
-        if !kernel::whir_matches(
-            self.output.words(),
-            &self.prefix,
-            request.output.words(),
-            &request.proof,
-        ) {
-            return None;
-        }
-        self.verify_body(&request.proof.body)
+        kernel::verify_response(self, request.output.words(), &request.proof)
     }
 
     /// Check a bounded transfer against this exact installation. The
     /// caller supplies the output words and serialized Fields. For
     /// remote clients use InstalledService::submit_bytes to prepay.
     pub fn verify_bytes(&self, output: &[u64; 729], fields: &[u8]) -> Option<kernel::WhirReport> {
-        let body = kernel::transport::response(self.output.words(), &self.prefix, output, fields)?;
-        self.verify_body(&body)
+        kernel::verify_bytes(self, output, fields)
+    }
+}
+
+impl kernel::StoredBody for RegisteredVerifier {
+    fn registration(&self) -> (u64, crate::v13::Salt) {
+        self.registration()
     }
 
-    fn verify_body(&self, body: &super::body::Body) -> Option<kernel::WhirReport> {
+    fn expected(&self) -> &[u64; 729] {
+        self.output.words()
+    }
+
+    fn prior(&self) -> &[u8] {
+        &self.prefix
+    }
+
+    fn check(&self, body: &super::body::Body) -> Option<kernel::WhirReport> {
         let column = || -> Option<Box<[Cell; 32768]>> {
             vec![[0; 4]; 32768].into_boxed_slice().try_into().ok()
         };

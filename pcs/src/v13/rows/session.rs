@@ -1,5 +1,6 @@
 //! One trusted installation per registered slot. Only registration, public
 //! oracle reads and submissions belong to the remote interface.
+use super::kernel::Submitted;
 use super::{Native, Packet, Pair, PublicKey, Registered, kernel};
 use crate::v13::gate::RegisteredVerifier;
 use crate::v13::native::{RegisteredRequest, RegisteredSubmission};
@@ -69,31 +70,13 @@ impl Backend<Pair, Packet, RegisteredSubmission> for Registered<Native<PreparedV
     }
 }
 
-// Borrow the caller's buffers all the way to the paid verification
-// branch. No proof or vector count is parsed while routing a command.
-struct Submitted<'a> {
-    inputs: &'a [u64; 1458],
-    output: &'a [u64; 729],
-    fields: &'a [u8],
-}
-
-impl kernel::InstalledVerifier<Submitted<'_>> for Box<RegisteredVerifier> {
-    fn binding(&self) -> (u64, Salt) {
-        self.registration()
-    }
-
-    fn accepts(&self, request: &Submitted<'_>) -> bool {
-        self.verify_bytes(request.output, request.fields).is_some()
-    }
-}
-
 impl Backend<Pair, Packet, Submitted<'_>> for Registered<Native<PreparedVerifiers>> {
     fn packet(&self, domain: Domain, inputs: &Pair) -> Packet {
         <Self as Backend<Pair, Packet, RegisteredSubmission>>::packet(self, domain, inputs)
     }
 
     fn matches_pair(&self, pair: &Pair, request: &Submitted<'_>) -> bool {
-        kernel::same_inputs(pair.words(), request.inputs)
+        kernel::matches_submitted(pair.words(), request)
     }
 
     fn verify(

@@ -16665,6 +16665,31 @@ gives the complete writer, count and bounded reader round trip
 for issued fields. This proves the requested capacity and the
 emitted length. Allocator success remains a runtime assumption.
 
+#### Byte submissions and the prepaid registry
+
+The borrowed request, pair check, typed and byte entry points
+and the installed byte verifier are now in the extracted Rust
+kernel. `wireVerifyBytes` gives the same optional report as
+the typed verifier on a complete record. `wireVerifyNone` rules
+out invoking the body checker on malformed records. Both use
+the installed `StoredBody` methods. The local bridge to scratch
+allocation and the cached columns is pinned in gate/registered.rs.
+
+`wireInspectExact` reads the candidate in the proof from its
+public bytes alone. `Submitted.project` maps malformed records
+to an impossible pair in the typed model. This value is never
+sent or allocated. `wireDispatch` preserves the reply, balance
+and complete registry for all commands, including malformed,
+unfunded and out-of-range submissions. The real service still
+borrows client data through the credit check.
+
+`ServiceConfig.wireAccepted` recovers the original pair, exact
+encoding and canonical PBS output from a positive byte decision
+in a consistent installation. `Preparation.submitBytes` and
+`ServiceConfig.wireReplay` cover the converse for a successful
+local job with sufficient credit, including Rust serialization
+and the checked size. The credit is charged again on replay.
+
 #### Witness-derived comparison branches
 
 Use `gate::Comparisons::prove` for the registered pair. Supply the slot,
