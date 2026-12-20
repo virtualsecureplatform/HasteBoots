@@ -17033,6 +17033,17 @@ at different indices. The permutation and its inverse
 are measurable, including when the key chooses the
 schedule.
 
+#### Which draws the controller uses
+
+`HostRun.usedPrefix` identifies the exact little-endian
+salt bytes consumed by an execution starting with an
+empty registry. The sequence is a prefix of the
+adaptive permutation. A paid first registration draws
+once. A duplicate, a stopped or unfunded call, a read,
+a submission and a local proof job consume no salt.
+The statement applies to both response encodings,
+including failed parses, and to every finite prefix.
+
 #### Witness-derived comparison branches
 
 Use `gate::Comparisons::prove` for the registered pair. Supply the slot,
