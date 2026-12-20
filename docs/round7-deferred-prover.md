@@ -18239,6 +18239,23 @@ successful history. On other returning histories the separate
 `ServiceConfig.cappedSerial` and `ServiceConfig.cappedIndexed` work
 guarantees still cover failed starts.
 
+#### Capped service probability statement
+
+Use `registeredSerial` for the chronological generator and
+`registeredIndexed` for the independent bank. They put the
+`ServiceRates` profiles on failure to supply a certified execution,
+with the prepaid, sampling and transform reports together, for all
+finite stopping points and all shared retry limits. The indexed case
+also quantifies over initial scratch buffers. This uses the original
+hash and sampler comparisons and a total word provider. The proof
+does not multiply the bound by the number of retry limits or make
+an assumption about the probability of successful retries.
+
+The `one128`, `pair128`, `many80`, `modest80` and `any65` fields retain
+the earlier sufficient reserves. The `pooled` and `reserved` fields give
+the parameterized result. Generic transform dispatch and reviewed
+source adapters retain their own implementation contracts.
+
 #### Witness-derived comparison branches
 
 Use `gate::Comparisons::prove` for the registered pair. Supply the slot,
