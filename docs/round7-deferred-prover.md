@@ -19119,6 +19119,12 @@ The lookup top has at most 18 columns. The framed polynomial uses at most 193 by
 
 The two extracted vector loops keep a length equal to their cursor. Rotation produces 18 columns and switching 25. The terminal frame therefore occupies at most 885 bytes, and the delta input stays within 500,000. Each successful branch also passes a head of at most 21,000 bytes to masking. Its remaining stage messages have a 13,718-byte allowance, including the deferred 7,663-byte suffix.
 
+#### Failed attempts and masking traffic
+
+The masking loop starts from at most 21,000 bytes and charges its remaining messages once. Each draw adds at most 1,362 bytes. The Rust tail constructor checks 228 elements before the writer appends the 7,663-byte suffix. This gives 293,498 bytes for masking.
+
+The full interpreter now proves a 500,000-byte maximum pending input for every returning attempt, including failure. Applying that bound to the same log as the search receipt gives at most 280,411,292 logical commands, 26,426,908,934 absorbed bytes, 17,945,938,888 output bytes and 283,138,884 sponge blocks. These limits include the four searches. They model oracle traffic and make no timing claim.
+
 #### Witness-derived comparison branches
 
 Use `gate::Comparisons::prove` for the registered pair. Supply the slot,
