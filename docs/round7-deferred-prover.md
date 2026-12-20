@@ -17633,6 +17633,33 @@ both work reports with the observed service execution for every
 unused salt suffix. Its supplied-trace premise is handled by the
 private word experiment.
 
+#### From word draws to the adaptive service
+
+`ServicePlan` accepts key coins and arbitrary host code and state,
+including a host that reacts to the public key. In the reference
+experiment `stoppedPool` pairs the pre-existing seed with a bank of
+independent stopped candidate traces. Salts and the random oracle are
+sampled separately. `sampledSecurity` covers all finite horizons and
+all initial scratch and cache choices using the same trace bank.
+It adds at most `n * padLoss` to the pooled exposure bound. This
+charges even unused slots for possible private exhaustion.
+
+`sampledHybrid` handles a concrete total word provider. It requires
+the finite-prefix `HostHashBound` and `WordSamplerBound` comparisons.
+The latter compares the probability of a missing job or a failed
+prefix using the optional nine-buffer outputs and salt sequence.
+It abstracts the joint generator behavior, including seeding,
+preprocessing and any dependence on the supplied auxiliary seed.
+It does not require the prover to expose rejections or RNG states.
+`wordCoupling` is one sufficient mathematical criterion. No concrete
+cryptographic RNG loss is established by that criterion.
+
+The conclusion is about the service with indexed local preparation,
+including the actual generator state changes. The caller-provided
+single-stream path has the same per-attempt sampler theorem. Using one
+stateful generator in arbitrary slot order needs its own distributional
+argument for a service-level theorem.
+
 #### Witness-derived comparison branches
 
 Use `gate::Comparisons::prove` for the registered pair. Supply the slot,
