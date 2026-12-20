@@ -17825,6 +17825,25 @@ field backend, profile constants, scratch allocation and empty
 prefix buffer reservation. These adapters are still source-reviewed. The extracted code
 chooses which saved fields, claims and domain reach the verifier.
 
+#### One backend for the two transports
+
+The `Registry` adapter supplies the owned verifier array, public
+inputs and packet builder. `Offer` projects a typed submission.
+Both `Backend` implementations are extracted from
+`pcs/src/v13/retained.rs`. They compare the pair before calling
+the installed selector on the recorded domain.
+
+`typedBackendExact` and `wireBackendExact` give equality with the
+service backends for every registry. `ServiceConfig.installedInvokeExact`
+covers all commands, including a failed reservation or an invalid
+index. `ServiceConfig.registeredAccept` and
+`ServiceConfig.registeredBytesAccept` specialize the acceptance
+theorem to these implementations. A positive dispatch in a consistent
+state identifies the registered pair, its canonical PBS output and
+the successful Lean check. It leaves the slots unchanged and costs
+110,580,000,000,001 credits. For bytes the result also supplies the
+corresponding complete decoded transfer.
+
 #### Witness-derived comparison branches
 
 Use `gate::Comparisons::prove` for the registered pair. Supply the slot,

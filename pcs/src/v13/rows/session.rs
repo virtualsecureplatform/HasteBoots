@@ -4,7 +4,7 @@ use super::kernel::Submitted;
 use super::{Native, Packet, Pair, PublicKey, Registered, kernel};
 use crate::v13::gate::RegisteredVerifier;
 use crate::v13::native::{RegisteredRequest, RegisteredSubmission};
-use crate::v13::{Backend, Command, Domain, Response, Salt, Service, body};
+use crate::v13::{Command, Domain, Response, Service, body};
 use rand::CryptoRng;
 
 type Request = RegisteredRequest<body::Fields>;
@@ -47,46 +47,32 @@ impl kernel::retained::Typed for Request {
     }
 }
 
-impl Backend<Pair, Packet, RegisteredSubmission> for Registered<Native<PreparedVerifiers>> {
-    fn packet(&self, domain: Domain, inputs: &Pair) -> Packet {
+impl kernel::retained::Registry<Pair, Packet> for Registered<Native<PreparedVerifiers>> {
+    type Job = RegisteredVerifier;
+
+    fn packet_for(&self, domain: Domain, inputs: &Pair) -> Packet {
         let setup = domain.shake();
         self.packet_from_roots(&setup, self.tables().session_roots(&setup, inputs))
     }
 
-    fn matches_pair(&self, pair: &Pair, request: &RegisteredSubmission) -> bool {
-        kernel::same_inputs(pair.words(), request.inputs.words())
+    fn pair_words(pair: &Pair) -> &kernel::Inputs {
+        pair.words()
     }
 
-    fn verify(
-        &self,
-        domain: Domain,
-        _pair: &Pair,
-        _packet: &Packet,
-        submission: &RegisteredSubmission,
-    ) -> bool {
-        // Only dispatch selects the stored pair and packet. They never
-        // change after installation, including on a duplicate register.
-        kernel::verify_installed(domain, &self.tables().verifier.entries, &submission.request)
+    fn entries(&self) -> &[Option<Box<RegisteredVerifier>>] {
+        &self.tables().verifier.entries
     }
 }
 
-impl Backend<Pair, Packet, Submitted<'_>> for Registered<Native<PreparedVerifiers>> {
-    fn packet(&self, domain: Domain, inputs: &Pair) -> Packet {
-        <Self as Backend<Pair, Packet, RegisteredSubmission>>::packet(self, domain, inputs)
+impl kernel::retained::Offer for RegisteredSubmission {
+    type Request = Request;
+
+    fn inputs(&self) -> &kernel::Inputs {
+        self.inputs.words()
     }
 
-    fn matches_pair(&self, pair: &Pair, request: &Submitted<'_>) -> bool {
-        kernel::matches_submitted(pair.words(), request)
-    }
-
-    fn verify(
-        &self,
-        domain: Domain,
-        _pair: &Pair,
-        _packet: &Packet,
-        submission: &Submitted<'_>,
-    ) -> bool {
-        kernel::verify_installed(domain, &self.tables().verifier.entries, submission)
+    fn request(&self) -> &Request {
+        &self.request
     }
 }
 
@@ -191,6 +177,7 @@ impl<R: CryptoRng> InstalledService<R> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::v13::Salt;
     use rand::{RngCore, SeedableRng, rngs::StdRng};
 
     struct Bound(u64, Salt);

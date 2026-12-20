@@ -93,3 +93,55 @@ impl<Q: Typed, V: StoredBody> super::InstalledVerifier<Q> for Box<V> {
         super::verify_response(&**self, request.result(), request.fields()).is_some()
     }
 }
+
+/// Read-only native state for the registered service. Both transports
+/// use exactly the same entries, key and packet builder.
+pub(crate) trait Registry<P, D> {
+    type Job: StoredBody;
+
+    fn packet_for(&self, domain: Domain, pair: &P) -> D;
+    fn pair_words(pair: &P) -> &super::Inputs;
+    fn entries(&self) -> &[Option<Box<Self::Job>>];
+}
+
+/// The carrier supplies only the public statement and typed response.
+pub(crate) trait Offer {
+    type Request: Typed;
+
+    fn inputs(&self) -> &super::Inputs;
+    fn request(&self) -> &Self::Request;
+}
+
+impl<P, D, Q: Offer, T: Registry<P, D>> super::Backend<P, D, Q> for T {
+    fn packet(&self, domain: Domain, pair: &P) -> D {
+        self.packet_for(domain, pair)
+    }
+
+    fn matches_pair(&self, pair: &P, request: &Q) -> bool {
+        super::same_inputs(T::pair_words(pair), request.inputs())
+    }
+
+    fn verify(&self, domain: Domain, _pair: &P, _packet: &D, submission: &Q) -> bool {
+        super::verify_installed(domain, self.entries(), submission.request())
+    }
+}
+
+impl<P, D, T: Registry<P, D>> super::Backend<P, D, super::Submitted<'_>> for T {
+    fn packet(&self, domain: Domain, pair: &P) -> D {
+        self.packet_for(domain, pair)
+    }
+
+    fn matches_pair(&self, pair: &P, request: &super::Submitted<'_>) -> bool {
+        super::matches_submitted(T::pair_words(pair), request)
+    }
+
+    fn verify(
+        &self,
+        domain: Domain,
+        _pair: &P,
+        _packet: &D,
+        submission: &super::Submitted<'_>,
+    ) -> bool {
+        super::verify_installed(domain, self.entries(), submission)
+    }
+}
