@@ -91,6 +91,13 @@ impl Backend<Pair, Packet, Submitted<'_>> for Registered<Native<PreparedVerifier
 }
 
 impl<R: CryptoRng> InstalledService<R> {
+    /// Bound one key, all paid remote operations and one successful local
+    /// preparation per installed slot. Failed prover attempts are outside
+    /// this model. The estimate never inspects private verifier state.
+    pub fn work_bound(&self) -> crate::v13::WorkBound {
+        self.work().bound()
+    }
+
     /// Register an input pair using the same registry and balance as
     /// both submission methods.
     pub fn register_pair(&mut self, index: usize, inputs: Pair) -> Option<Response<'_, Packet>> {
@@ -350,6 +357,16 @@ mod tests {
             (w.offered.high, w.offered.low as u128),
             (0, w.eligible + 532010)
         );
+        let b = service.work_bound();
+        assert_eq!(b.commands, 566_254_792);
+        assert_eq!((b.input_bytes.high, b.input_bytes.low), (0, 55_578_477_413));
+        assert_eq!(
+            (b.output_bytes.high, b.output_bytes.low),
+            (0, 36_238_950_840)
+        );
+        assert_eq!((b.rate_blocks.high, b.rate_blocks.low), (0, 588_540_025));
+        assert_eq!((b.nonce_tests, b.scalar_trials), (559_939_584, 10_944));
+        assert_eq!((b.proof_bytes, b.salt_bytes), (1_064_018, 64));
     }
 
     #[test]

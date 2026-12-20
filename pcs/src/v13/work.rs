@@ -91,6 +91,68 @@ impl ServiceWork {
     }
 }
 
+/// Upper bounds in the registered service's logical work model.
+///
+/// Charge the key once, one local proof per fresh installation and a full
+/// online check per paid submission. Only the public counters affect these
+/// bounds. They exclude failed local prover attempts, random pad generation,
+/// arithmetic, allocation and transport overhead.
+pub struct WorkBound {
+    /// Logical oracle commands. A stream can involve several commands.
+    pub commands: u128,
+    /// Oracle input, allowing a 42-byte domain per online command.
+    pub input_bytes: Volume,
+    /// Oracle output bytes.
+    pub output_bytes: Volume,
+    /// Logical SHAKE256 rate blocks, including padding.
+    pub rate_blocks: Volume,
+    /// Prover nonce tests, including the winning tests.
+    pub nonce_tests: u128,
+    /// Prover scalar sampling trials.
+    pub scalar_trials: u128,
+    /// Encoded Fields bytes in successful local responses.
+    pub proof_bytes: u128,
+    /// Registration salt bytes consumed, exactly.
+    pub salt_bytes: u128,
+}
+
+impl Volume {
+    // Unlike a read, the fixed charges can exceed a machine word.
+    fn increased(&self, n: u128) -> Self {
+        let sum = self.low as u128 + n;
+        Self {
+            high: self.high + (sum >> 64),
+            low: sum as u64,
+        }
+    }
+}
+
+impl ServiceWork {
+    fn allowance(&self, key: u128, registration: u128, proof: u128, check: u128) -> u128 {
+        key + (registration + proof) * self.installations + check * self.submissions
+    }
+
+    // Only called on service-owned counters. At most 2^64 slots, fewer
+    // than 2^82 submissions and fewer than 2^127 reads fit in one session.
+    pub(crate) fn bound(&self) -> WorkBound {
+        let online = self.allowance(0, 0, 280_411_292, 7_336);
+        let setup = self.allowance(1_052_699, 2_105_390, 0, 0);
+        let input = self.allowance(921_957_270, 1_074_661_582, 14_437_707_805, 3_049_837);
+        let output = self.allowance(67_372_736, 134_744_960, 17_945_938_888, 443_928);
+        let blocks = self.allowance(6_826_040, 8_939_612, 281_578_751, 29_446);
+        WorkBound {
+            commands: self.reads + setup + online,
+            input_bytes: self.raw_input.increased(input + 42 * online),
+            output_bytes: self.raw_output.increased(output),
+            rate_blocks: self.raw_blocks.increased(blocks),
+            nonce_tests: 279_969_792 * self.installations,
+            scalar_trials: 5_472 * self.installations,
+            proof_bytes: 532_009 * self.installations,
+            salt_bytes: 32 * self.installations,
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -107,6 +169,48 @@ mod tests {
         assert_eq!((v.high, v.low), (18, 0));
         v.add(usize::MAX);
         assert_eq!((v.high, v.low), (18, usize::MAX as u64));
+    }
+
+    #[test]
+    fn bound_includes_one_setup_even_with_zero_credit() {
+        let w = ServiceWork::new();
+        let b = w.bound();
+        assert_eq!(b.commands, 1_052_699);
+        assert_eq!(b.input_bytes.low, 921_957_270);
+        assert_eq!(b.output_bytes.low, 67_372_736);
+        assert_eq!(b.rate_blocks.low, 6_826_040);
+        assert_eq!((b.nonce_tests, b.scalar_trials), (0, 0));
+        assert_eq!((b.proof_bytes, b.salt_bytes), (0, 0));
+    }
+
+    #[test]
+    fn bound_keeps_wide_totals_and_carries() {
+        let mut w = ServiceWork::new();
+        w.reads = u128::MAX / 2;
+        w.raw_input = Volume {
+            high: w.reads - 1,
+            low: u64::MAX,
+        };
+        let b = w.bound();
+        assert_eq!(b.commands, w.reads + 1_052_699);
+        assert_eq!(b.input_bytes.high, w.reads);
+        assert_eq!(b.input_bytes.low, 921_957_269);
+
+        let mut w = ServiceWork::new();
+        w.registrations = u64::MAX as u128;
+        w.installations = w.registrations;
+        w.submissions = (u128::MAX - 2 * w.registrations) / 110_580_000_000_001;
+        let b = w.bound();
+        let online = 280_411_292 * w.installations + 7_336 * w.submissions;
+        let bytes = 921_957_270
+            + 15_512_369_387 * w.installations
+            + 3_049_837 * w.submissions
+            + 42 * online;
+        assert_eq!(b.input_bytes.low, bytes as u64);
+        assert_eq!(b.input_bytes.high, bytes >> 64);
+        assert_eq!(b.salt_bytes, w.installations * 32);
+        assert!(b.rate_blocks.high > 0);
+        assert!(b.output_bytes.high > 0);
     }
 
     #[test]

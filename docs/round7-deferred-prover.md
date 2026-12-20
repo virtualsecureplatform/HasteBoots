@@ -17397,6 +17397,26 @@ logical oracle charges. They exclude random pads, arithmetic, memory,
 transport and failed local attempts. The service debit and the
 security budget keep their original units.
 
+#### Reading the public work bound
+
+`InstalledService::work_bound()` computes the upper bounds above and
+also reports nonce tests, scalar trials, encoded response bytes and
+the exact number of salt bytes consumed. The paid parser allowance is
+already available from `work().eligible`. Each wide result represents
+`high * 2^64 + low` with a 128-bit high part.
+
+`HostExecution.fits` derives the ranges of all operands from the
+recorded calls, registry size and debit equation. The credit may use
+all 128 bits. `BudgetFits.report` runs the translated Rust calculation
+and proves equality with the mathematical allowance, including all
+carry operations. A public report stays independent of private
+verification decisions and prover retry counts.
+
+Calling the report neither spends credit nor advances a transcript.
+It is a bound for the modeled session, including one successful local
+proof per installed slot. Repeated failed attempts outside a certified
+run require separate accounting.
+
 #### Witness-derived comparison branches
 
 Use `gate::Comparisons::prove` for the registered pair. Supply the slot,
