@@ -7,10 +7,11 @@ use crate::v13::{
     body::{Descriptor, Hash},
     fold::{self, Auxiliary},
     gate::{ComparisonRoots, Comparisons, StageSamples},
-    kernel::{self, retained_tree},
+    kernel::{self, retained_tree, transform_input},
     native::{ClaimedOutput, Packet},
     veil::ProofCoins,
 };
+#[cfg(test)]
 use algebra::Field;
 use rayon::prelude::*;
 use sha3::Shake256;
@@ -30,6 +31,22 @@ impl<T: Send, S: retained_tree::Source<Shake256, T> + Sync> retained_tree::Map<S
     }
 }
 
+impl transform_input::Transform<F> for super::Workers {
+    #[inline]
+    fn encode(&self, row: Vec<F>, depth: u32, width: usize) -> Vec<F> {
+        encode(row, depth, width)
+    }
+}
+
+impl<C: transform_input::Columns + Sync> transform_input::Four<F, C> for super::Workers {
+    fn four(&self, source: &C, depth: usize, width: usize) -> Vec<Vec<F>> {
+        (0..4usize)
+            .into_par_iter()
+            .map(|lane| transform_input::symbols(self, source, lane, depth, width))
+            .collect()
+    }
+}
+
 /// A private codeword and its authentication nodes. Leaf indices follow the
 /// bit-reversed transform order. Only open the queries selected by the proof.
 pub struct OpeningTree<T, const HEIGHT: usize> {
@@ -44,25 +61,14 @@ pub type MaskTree = OpeningTree<[u64; 16], DEPTH>;
 
 impl BaseTree {
     fn commit(domain: &Shake256, row: &Auxiliary) -> Self {
-        let raw = row.iter().map(|&x| F::new(x)).collect();
-        let symbols = encode(raw, DEPTH as u32, 4);
-        let source = retained_tree::Base { row: symbols };
-        let tree = retained_tree::commit(&super::Workers, domain, DEPTH, source);
+        let tree = transform_input::base(&super::Workers, domain, row);
         Self { tree }
     }
 }
 
 impl MaskTree {
     pub(in crate::v13) fn commit_mask(domain: &Shake256, mask: &[u64; 131072]) -> Self {
-        let lanes: Vec<_> = (0..4usize)
-            .into_par_iter()
-            .map(|lane| {
-                let row = mask.chunks_exact(4).map(|x| F::new(x[lane])).collect();
-                encode(row, DEPTH as u32, 4)
-            })
-            .collect();
-        let source = retained_tree::Mask { lanes };
-        let tree = retained_tree::commit(&super::Workers, domain, DEPTH, source);
+        let tree = transform_input::mask(&super::Workers, domain, mask);
         Self { tree }
     }
 }
@@ -80,17 +86,7 @@ impl<const W: usize, const H: usize> ExtensionTree<W, H> {
     }
 
     pub(in crate::v13) fn commit_extension(domain: &Shake256, round: u8, row: &[[u64; 4]]) -> Self {
-        // Evaluate over a base-field coset. The four transforms are
-        // independent even though the input coefficients are quartic.
-        let lanes: Vec<_> = (0..4usize)
-            .into_par_iter()
-            .map(|lane| {
-                let raw = row.iter().map(|x| F::new(x[lane])).collect();
-                encode(raw, H as u32, W)
-            })
-            .collect();
-        let source = retained_tree::Extension { round, lanes };
-        let tree = retained_tree::commit(&super::Workers, domain, H, source);
+        let tree = transform_input::extension(&super::Workers, domain, H, round, row);
         Self { tree }
     }
 }

@@ -20251,6 +20251,79 @@ tree-backed prover. This preserves the measurement, budget cuts
 and ceiling on the probability of failure. The finite advice
 variants allow the same selection of programs as before.
 
+#### Gathering the transform input
+
+The `transform_input` module collects the coefficients before the
+in-place interpolation. The worker still evaluates the four lanes
+independently and collects them in order. `columnGatherExact`
+proves that, given the source reads, the loop writes the ordered
+field elements in exactly one iteration per coefficient. The
+regression test exercises all mask positions, the full base
+buffer and quartic inputs of several lengths.
+
+#### Exact input addresses
+
+`baseColumnReads` and `maskColumnReads` identify each field
+element in the fixed arrays. The mask access proves both checked
+operations in `4 * i + lane` stay within bounds.
+`extensionColumnReads` relates each quartic lane to the live
+prefix of the packed gate output. Its proof uses the prefix
+length and the cells that the fold wrote, so any values left
+in unused scratch space are irrelevant.
+
+#### From the worker buffer to bit-reversed symbols
+
+`columnExecution` connects the extracted `symbols` call to the
+registered transform for every permitted cache state and dispatch
+choice. Its witness includes the counted gather loop, the matching
+interpolation input, and the number of butterfly slots from
+`runRow`. The result uses the same bit-reversed symbol order
+consumed by the retained leaf packers.
+
+#### Four independent transforms
+
+`fourExecutions` places each result in lane order.
+`FourExecutions.priced` gives a unique per-worker report for
+any permutation of the four lanes. A batch with input length
+`2^d` takes exactly `4 * 2^d` gather iterations. The sum of
+the actual butterfly slots is bounded by four dense transforms
+of the output length. These are logical operation counts.
+
+#### Checking the buffers used by the prover
+
+`runBaseColumn` and `runMaskColumns` take the arrays that the
+prover populated. `runFoldColumns` covers every packed fold
+result at its live length. `runWrittenColumns` also identifies the
+four columns with the polynomial established by the preceding
+sumcheck. All four execution witnesses carry the corresponding
+gather and transform costs.
+
+#### Beginning at the raw array
+
+`fromBaseWordsExact`, `fromMaskWordsExact` and
+`fromFoldWordsExact` connect the three extracted Rust constructors
+to the same data used for publication. Their equalities cover every
+stored block and hash, along with the final root. `foldWordsPrefix`
+shows that changing an inactive cell cannot change that result.
+
+#### Which part of the scratch buffer is live
+
+Mixing initializes the cursor to 32,768 entries. Each successful
+quadratic round halves it. Evaluation and shifting preserve that
+length. `combinedLength`, `firstShiftLength` and `middleLength`
+derive the corresponding runtime sizes for all transitions that
+reach a commitment, without assuming a completed proof.
+
+#### Live worker inputs at each stage
+
+The recording and installation stages use the extracted base
+constructor on their arrays. The shared mask follows the corresponding
+four-lane path. Folded commitments take the length from the live
+cursor. `SpongeSpec.Frame.treeRounds` propagates these lengths
+from a successful `combine`. Both `treeAttempt` and `sendAttempt`
+derive the required starting length for any run that reaches this
+point. The serial and indexed rates use the resulting prover.
+
 #### Witness-derived comparison branches
 
 Use `gate::Comparisons::prove` for the registered pair. Supply the slot,

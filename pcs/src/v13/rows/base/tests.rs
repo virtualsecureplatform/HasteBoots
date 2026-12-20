@@ -62,6 +62,43 @@ fn rebuild<T: Copy, const H: usize>(
 }
 
 #[test]
+fn transform_inputs_preserve_each_coefficient() {
+    use transform_input::{Base, Extension, Mask, gather};
+
+    // The same cell and lane must land at the same address whether the
+    // source is a flat mask or a slice of quartic cells.
+    let cells: Vec<[u64; 4]> = (0..32768u64)
+        .map(|i| [i, 3 * i + 1, 7 * i + 11, u64::MAX - i])
+        .collect();
+    let mask: Box<[u64; 131072]> = cells
+        .iter()
+        .flatten()
+        .copied()
+        .collect::<Vec<_>>()
+        .into_boxed_slice()
+        .try_into()
+        .unwrap();
+    let base: Box<Auxiliary> = cells
+        .iter()
+        .map(|x| x[3])
+        .collect::<Vec<_>>()
+        .into_boxed_slice()
+        .try_into()
+        .unwrap();
+
+    for lane in 0..4 {
+        let expected: Vec<F> = cells.iter().map(|x| F::new(x[lane])).collect();
+        assert_eq!(gather::<F, _>(&Mask(&mask), lane), expected);
+        for n in [0, 1, 512, 4096, 16384, 32768] {
+            assert_eq!(gather::<F, _>(&Extension(&cells[..n]), lane), expected[..n]);
+        }
+        if lane == 3 {
+            assert_eq!(gather::<F, _>(&Base(&base), 0), expected);
+        }
+    }
+}
+
+#[test]
 fn standalone_whb1_closed_form() {
     let input: Box<Auxiliary> = (0..32768u64)
         .map(|i| 3 + 5 * (i & 1) + 7 * ((i >> 1) & 1) + 11 * (i >> 14))
