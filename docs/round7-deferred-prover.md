@@ -16466,6 +16466,31 @@ instantiated Lean backend model the resulting calls. This
 leaves the wrapper translation, private RNG, external libraries,
 compiler and machine execution in the trusted boundary.
 
+#### Decisions in the prepared service
+
+`ServiceConfig` fixes the key, realized salts, history and
+private pads. Each slot is vacant, registered or prepared.
+`ServiceConfig.initial`, `advance` and `funded` cover the
+initial state and funded remote operations. Registration
+can fill one vacant slot. No remote command replaces an
+existing packet or changes any prepared verifier.
+
+`ServiceConfig.acceptedDispatch` starts with a positive
+result of the extracted dispatcher. The machine index is
+in range, the request carries exactly the registered input
+words, and its 729 output words are the canonical PBS result.
+The proof produces an accepted full plan request, including
+its successful interpreter run and remaining work. It also
+proves that dispatch preserved the registry and debited
+110,580,000,000,001 units. This holds for any proposed typed
+request and balance in a consistent service. A mismatch
+stops at the pair comparison. Matching prepared requests
+give a bounded response log on either decision.
+
+The pointwise output guarantee uses the local computation
+in the installed verifier. It does not justify accepting an
+arbitrary verifier supplied by a peer.
+
 #### Witness-derived comparison branches
 
 Use `gate::Comparisons::prove` for the registered pair. Supply the slot,
