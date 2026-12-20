@@ -19181,6 +19181,12 @@ For any submission that reaches the opening challenge, Lean uses the actual valu
 
 The extracted public weight loop runs exactly 32,768 iterations. At each step it keeps earlier writes and the untouched suffix, reads the original auxiliary and gate values, and adds the two short columns with their padding and blind entries. The output agrees with the weighted sum of all four columns at every index. This proof accepts arbitrary input limbs and follows the field operations through their reduction.
 
+#### Opening replay
+
+The verifier uses the registered profiles and evaluation generators throughout the four rounds. Lean proves that changing the rest of the continuation configuration preserves the checker at that geometry. Likewise, once the mixed claims are framed, the remaining computation reads only the column weights from the earlier stage data.
+
+The replay uses the submitted proof, installed roots, computed weights and the actual transcript and scalar returned by the opening challenge. It includes rejection paths and the terminal check.
+
 #### Witness-derived comparison branches
 
 Use `gate::Comparisons::prove` for the registered pair. Supply the slot,
