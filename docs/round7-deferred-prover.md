@@ -19147,6 +19147,10 @@ For a certified host execution Lean obtains those checker and payload limits fro
 
 Every successful attempt in the capped history has a public request with the original pair and canonical PBS output. The verifier stores the same expected output, slot, salt and prefix. The proof starts at the extracted blind rotation and follows the recorded state through the gates, mix, sealing and final publication. It needs neither a first-attempt success assumption nor a probability estimate. This establishes output binding only. Agreement with the full verification plan still uses the delivery result.
 
+#### Decisions for a bound cache
+
+The extracted client controller preserves the exact contents of an occupied registration. Its positive decision requires a match on the full pair, an installed verifier for that slot and salt, and an exact match on output and prefix. A positive byte decision also yields a complete transfer within 532,009 bytes. For a cache populated by bound local returns, either path recovers the canonical PBS output and the original input pair before the client continuation receives the decision.
+
 #### Witness-derived comparison branches
 
 Use `gate::Comparisons::prove` for the registered pair. Supply the slot,
