@@ -18946,6 +18946,14 @@ the stream and receipt byte counts, command count and trial count from
 the extracted scalar call itself. It needs no input-size hypothesis on
 returning calls. The receipt updates include rejected words.
 
+#### Lookup table and retry charges
+
+The shift and table loops have decreasing counters, including
+the zero-attempt and empty-table cases. The charged interpreter projects
+to the extracted table list at every return and retains the reached
+request sizes. The delta and GKR single draw operations use the
+same instrumented scalar sampler.
+
 #### Witness-derived comparison branches
 
 Use `gate::Comparisons::prove` for the registered pair. Supply the slot,
