@@ -19002,6 +19002,14 @@ call may return a failure or a completed frame without another
 scalar request. Projection onto the incremental driver preserves
 both outcomes.
 
+#### Packed opening and mask challenge
+
+The full gate prefix projects onto the extracted controller. The
+matrix challenge is charged only after computing both packed columns
+and reading the matrix. The shared mask challenge follows both
+framing calls. Length checks and trial accumulation remain in the
+projection, including returns that discard an earlier draw.
+
 #### Witness-derived comparison branches
 
 Use `gate::Comparisons::prove` for the registered pair. Supply the slot,
