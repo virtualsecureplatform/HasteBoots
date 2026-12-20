@@ -16727,6 +16727,26 @@ and truncation. `workBlocks` checks the raw rate calculation,
 including empty output. `PaidCall.exactUpdate` proves all ten
 counters for each Rust operation when the resulting totals fit.
 
+#### Whole-session resource bounds
+
+`ClientRun.measured` proves that running the extracted
+counter methods in order, from zero, completes without
+overflow and gives the public totals of every funded call.
+This holds throughout the u128 balance range. The proof
+allows u64 lengths and both supported pointer widths.
+`ClientRun.occupancy` checks the installation count against
+the actual change in occupied slots. `ClientRun.resources`
+pairs the counters with the private response log.
+
+`ServiceLimits.total` includes one key, new registrations,
+raw reads and the measured verifier log. For I installations
+and A paid attempts the rate bound is 6,826,040 + 8,939,612 I
++ raw blocks + 29,446 A. Raw blocks depend on public input
+and output lengths. The command bound is 1,052,699 + spent
+credit + 2,105,388 I. Both count logical work. Prover work
+is on the separate delivery ledger. Neither formula measures
+allocation, wall time or the cost of machine instructions.
+
 #### Witness-derived comparison branches
 
 Use `gate::Comparisons::prove` for the registered pair. Supply the slot,
