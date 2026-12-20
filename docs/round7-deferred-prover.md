@@ -19067,6 +19067,15 @@ from the actual slice appends, final receipt and loop exits. The
 size proof can pass an invariant through ordinary and nested loops
 and retains the largest length reached on early failure.
 
+#### Growth across each fold
+
+A checked quadratic adds 1,479 transcript bytes. The evaluation
+point and opening add another 1,497. Each admitted search starts
+from at most 68,672 bytes and adds 106 seed bytes. The variable
+nonce encoding adds at most nine bytes. The following transcript
+has length at most 69,753 after the positions and at most 72,000
+after gamma, including the first round's largest output.
+
 #### Witness-derived comparison branches
 
 Use `gate::Comparisons::prove` for the registered pair. Supply the slot,
