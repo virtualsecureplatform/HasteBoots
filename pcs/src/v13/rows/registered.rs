@@ -98,27 +98,129 @@ impl RegisteredTrace<'_> {
         rng: &mut R,
         finish: impl FnOnce(crate::v13::gate::FinalRound<'_, '_>) -> Option<T>,
     ) -> Option<T> {
-        use crate::v13::{fold, gate::Matrix};
+        let mut scratch = None;
+        kernel::control::attempt(Attempt {
+            input: self,
+            rng,
+            scratch: &mut scratch,
+            finish,
+        })
+    }
+}
 
-        let start = self.record(rng)?.install()?.begin_gate()?;
+use crate::v13::{fold, gate};
+
+type Column = Box<[fold::Cell; 32768]>;
+type Scratch = Option<(Column, Column)>;
+
+struct Attempt<'a, 'r, 'm, R, F> {
+    input: &'a RegisteredTrace<'a>,
+    rng: &'r mut R,
+    scratch: &'m mut Scratch,
+    finish: F,
+}
+
+impl<'a, 'm, R: rand::CryptoRng, F, T> kernel::control::ProofStages for Attempt<'a, '_, 'm, R, F>
+where
+    F: FnOnce(gate::FinalRound<'a, 'm>) -> Option<T>,
+{
+    type Recorded = Recorded<'a>;
+    type Work = (&'m mut Scratch, F);
+    type Installed = super::Installed<'a>;
+    type GateStart = gate::GateStart<'a>;
+    type Gates = gate::GateProof<'a>;
+    type Opened = gate::Opened<'a, 'm>;
+    type Batched = gate::Batched<'a, 'm>;
+    type Committed = gate::Committed<'a, 'm>;
+    type Shared = gate::Shared<'a, 'm>;
+    type Mixed = gate::Mixed<'a, 'm>;
+    type Fold = gate::FirstFold<'a, 'm>;
+    type Root = gate::FirstRoot<'a, 'm>;
+    type Evaluation = gate::FirstEvaluation<'a, 'm>;
+    type Nonce = gate::FirstNonce<'a, 'm>;
+    type Reply = gate::FirstReply<'a, 'm>;
+    type Shift = gate::FirstShift<'a, 'm>;
+    type Tail = gate::ShiftedRounds<'a, 'm>;
+    type Round = gate::FinalRound<'a, 'm>;
+    type Mode = F;
+    type Output = T;
+
+    fn record(self) -> Option<(Self::Recorded, Self::Work)> {
+        Some((self.input.record(self.rng)?, (self.scratch, self.finish)))
+    }
+
+    fn install(x: Self::Recorded) -> Option<Self::Installed> {
+        x.install()
+    }
+
+    fn begin_gate(x: Self::Installed) -> Option<Self::GateStart> {
+        x.begin_gate()
+    }
+
+    fn prove(x: Self::GateStart) -> Option<Self::Gates> {
         let mut table: Box<fold::GateTable> =
             vec![[[0; 4]; 4]; 2048].into_boxed_slice().try_into().ok()?;
-        let gates = start.prove(&mut table)?;
-        drop(table);
-        let column = || -> Option<Box<[fold::Cell; 32768]>> {
+        x.prove(&mut table)
+    }
+
+    fn open(x: Self::Gates, (scratch, mode): Self::Work) -> Option<(Self::Opened, Self::Mode)> {
+        fn column() -> Option<Column> {
             vec![[0; 4]; 32768].into_boxed_slice().try_into().ok()
-        };
-        let mut gate_out = column()?;
-        let mut aux_out = column()?;
-        let matrix = Matrix {
-            gate_out: &mut gate_out,
-            aux_out: &mut aux_out,
-        };
-        let committed = gates.open(matrix)?.batch()?.commit_mask();
-        let folded = committed.sample_eta()?.mix()?.first_fold()?;
-        let first = folded.commit().evaluate()?.mine()?.draw()?.shift()?;
-        let final_round = first.remaining_shifts()?.finish()?;
-        finish(final_round)
+        }
+        let (gate_out, aux_out) = scratch.insert((column()?, column()?));
+        Some((x.open(gate::Matrix { gate_out, aux_out })?, mode))
+    }
+
+    fn batch(x: Self::Opened) -> Option<Self::Batched> {
+        x.batch()
+    }
+
+    fn commit_mask(x: Self::Batched) -> Self::Committed {
+        x.commit_mask()
+    }
+
+    fn sample_eta(x: Self::Committed) -> Option<Self::Shared> {
+        x.sample_eta()
+    }
+
+    fn mix(x: Self::Shared) -> Option<Self::Mixed> {
+        x.mix()
+    }
+
+    fn first_fold(x: Self::Mixed) -> Option<Self::Fold> {
+        x.first_fold()
+    }
+
+    fn commit(x: Self::Fold) -> Self::Root {
+        x.commit()
+    }
+
+    fn evaluate(x: Self::Root) -> Option<Self::Evaluation> {
+        x.evaluate()
+    }
+
+    fn mine(x: Self::Evaluation) -> Option<Self::Nonce> {
+        x.mine()
+    }
+
+    fn draw(x: Self::Nonce) -> Option<Self::Reply> {
+        x.draw()
+    }
+
+    fn shift(x: Self::Reply) -> Option<Self::Shift> {
+        x.shift()
+    }
+
+    fn remaining_shifts(x: Self::Shift) -> Option<Self::Tail> {
+        x.remaining_shifts()
+    }
+
+    fn finish(x: Self::Tail) -> Option<Self::Round> {
+        x.finish()
+    }
+
+    fn emit(x: Self::Round, mode: Self::Mode) -> Option<Self::Output> {
+        mode(x)
     }
 }
 
@@ -149,5 +251,101 @@ impl<R: rand::CryptoRng> kernel::control::Installer<Pair, Packet, Request, Verif
         };
         let (request, verifier) = input.evaluate().prove_with_verifier(self.rng)?;
         Some((request, Box::new(verifier)))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::kernel::control::{ProofStages, attempt};
+    use std::cell::Cell;
+
+    // Every intermediate is linear. Detect a skipped or repeated phase and
+    // require all later work to stop on the first failed optional result.
+    struct Check<'a> {
+        last: &'a Cell<u8>,
+        fail: u8,
+    }
+
+    impl Check<'_> {
+        fn advance(self, n: u8) -> Self {
+            assert_eq!(self.last.replace(n), n - 1);
+            self
+        }
+        fn step(self, n: u8) -> Option<Self> {
+            let yes = self.fail != n;
+            yes.then_some(self.advance(n))
+        }
+    }
+
+    macro_rules! stage {
+        ($name:ident, $ty:ident, $n:literal) => {
+            type $ty = Self;
+            fn $name(x: Self) -> Option<Self> {
+                x.step($n)
+            }
+        };
+    }
+
+    impl ProofStages for Check<'_> {
+        type Work = usize;
+        type Mode = usize;
+        type Output = usize;
+        type Recorded = Self;
+        type Opened = Self;
+        type Committed = Self;
+        type Root = Self;
+
+        fn record(self) -> Option<(Self, usize)> {
+            Some((self.step(1)?, 47))
+        }
+
+        stage!(install, Installed, 2);
+        stage!(begin_gate, GateStart, 3);
+        stage!(prove, Gates, 4);
+
+        fn open(x: Self, work: usize) -> Option<(Self, usize)> {
+            assert_eq!(work, 47);
+            Some((x.step(5)?, work + 1))
+        }
+
+        stage!(batch, Batched, 6);
+
+        fn commit_mask(x: Self) -> Self {
+            x.advance(7)
+        }
+
+        stage!(sample_eta, Shared, 8);
+        stage!(mix, Mixed, 9);
+        stage!(first_fold, Fold, 10);
+
+        fn commit(x: Self) -> Self {
+            x.advance(11)
+        }
+
+        stage!(evaluate, Evaluation, 12);
+        stage!(mine, Nonce, 13);
+        stage!(draw, Reply, 14);
+        stage!(shift, Shift, 15);
+        stage!(remaining_shifts, Tail, 16);
+        stage!(finish, Round, 17);
+
+        fn emit(x: Self, mode: usize) -> Option<usize> {
+            assert_eq!(mode, 48);
+            x.step(18)?;
+            Some(mode + 1)
+        }
+    }
+
+    #[test]
+    fn aborts_at_each_fallible_stage() {
+        for fail in 1..=19 {
+            let last = Cell::new(0);
+            let result = attempt(Check { last: &last, fail });
+            if matches!(fail, 7 | 11 | 19) {
+                assert_eq!((last.get(), result), (18, Some(49)));
+            } else {
+                assert_eq!((last.get(), result), (fail, None));
+            }
+        }
     }
 }

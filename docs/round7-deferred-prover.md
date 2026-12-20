@@ -17090,6 +17090,27 @@ is inferred from equality of individual marginals.
 `W ≤ 2^48`. A fixed-hash deployment needs room for
 both instantiation terms inside its target bound.
 
+#### One prover driver for all three publication modes
+
+The registered Rust trace now runs `control::attempt`.
+It consumes the record, installs the job, generates
+the gate proof, opens the columns, batches and
+commits the mask, mixes the rows and executes the
+folds, mining, draws and openings. The last call
+chooses the original publication mode. The gate
+table is gone before allocating the two columns.
+The driver never repeats a stage on failure.
+
+`proofStepsExact` characterizes both directions of a
+successful call in terms of the 18 intermediate
+calls, with the same values passed to the next stage.
+`proofStopExact` describes every normal `None`, including
+the last publication callback. The Rust regression test
+checks each fallible boundary. These theorems concern
+the extracted driver. The trait adapters that invoke
+the native computations remain separately reviewed
+and pinned to the checked source.
+
 #### Witness-derived comparison branches
 
 Use `gate::Comparisons::prove` for the registered pair. Supply the slot,

@@ -1,5 +1,5 @@
 //! Prepayment, one-time installation and permanent closure for the
-//! public interface. Operations here do not perform local proving.
+//! public interface, with a separate driver for local proof attempts.
 use super::work::ServiceWork;
 use super::{Backend, Command, Reply, Salt, Submitted};
 
@@ -182,4 +182,122 @@ pub(crate) fn prepare<P, D, Q, V, T: Installer<P, D, Q, V>>(
     };
     *entry = Some(verifier);
     Some(request)
+}
+
+/// The local prover owns each intermediate result and passes it once to the
+/// next phase. Scratch space and the publication mode stay with the caller.
+pub(crate) trait ProofStages: Sized {
+    type Recorded;
+    type Work;
+    type Installed;
+    type GateStart;
+    type Gates;
+    type Opened;
+    type Batched;
+    type Committed;
+    type Shared;
+    type Mixed;
+    type Fold;
+    type Root;
+    type Evaluation;
+    type Nonce;
+    type Reply;
+    type Shift;
+    type Tail;
+    type Round;
+    type Mode;
+    type Output;
+
+    fn record(self) -> Option<(Self::Recorded, Self::Work)>;
+    fn install(x: Self::Recorded) -> Option<Self::Installed>;
+    fn begin_gate(x: Self::Installed) -> Option<Self::GateStart>;
+    fn prove(x: Self::GateStart) -> Option<Self::Gates>;
+    fn open(x: Self::Gates, work: Self::Work) -> Option<(Self::Opened, Self::Mode)>;
+    fn batch(x: Self::Opened) -> Option<Self::Batched>;
+    fn commit_mask(x: Self::Batched) -> Self::Committed;
+    fn sample_eta(x: Self::Committed) -> Option<Self::Shared>;
+    fn mix(x: Self::Shared) -> Option<Self::Mixed>;
+    fn first_fold(x: Self::Mixed) -> Option<Self::Fold>;
+    fn commit(x: Self::Fold) -> Self::Root;
+    fn evaluate(x: Self::Root) -> Option<Self::Evaluation>;
+    fn mine(x: Self::Evaluation) -> Option<Self::Nonce>;
+    fn draw(x: Self::Nonce) -> Option<Self::Reply>;
+    fn shift(x: Self::Reply) -> Option<Self::Shift>;
+    fn remaining_shifts(x: Self::Shift) -> Option<Self::Tail>;
+    fn finish(x: Self::Tail) -> Option<Self::Round>;
+    fn emit(x: Self::Round, mode: Self::Mode) -> Option<Self::Output>;
+}
+
+#[inline]
+pub(crate) fn gates<T: ProofStages>(start: T) -> Option<(T::Gates, T::Work)> {
+    let Some((recorded, work)) = start.record() else {
+        return None;
+    };
+    let Some(installed) = T::install(recorded) else {
+        return None;
+    };
+    let Some(gate) = T::begin_gate(installed) else {
+        return None;
+    };
+    let Some(proof) = T::prove(gate) else {
+        return None;
+    };
+    Some((proof, work))
+}
+
+#[inline]
+pub(crate) fn combine<T: ProofStages>(
+    proof: T::Gates,
+    work: T::Work,
+) -> Option<(T::Fold, T::Mode)> {
+    let Some((opened, mode)) = T::open(proof, work) else {
+        return None;
+    };
+    let Some(batch) = T::batch(opened) else {
+        return None;
+    };
+    let Some(eta) = T::sample_eta(T::commit_mask(batch)) else {
+        return None;
+    };
+    let Some(mixed) = T::mix(eta) else {
+        return None;
+    };
+    let Some(folded) = T::first_fold(mixed) else {
+        return None;
+    };
+    Some((folded, mode))
+}
+
+#[inline]
+pub(crate) fn rounds<T: ProofStages>(folded: T::Fold) -> Option<T::Round> {
+    let Some(evaluation) = T::evaluate(T::commit(folded)) else {
+        return None;
+    };
+    let Some(nonce) = T::mine(evaluation) else {
+        return None;
+    };
+    let Some(reply) = T::draw(nonce) else {
+        return None;
+    };
+    let Some(first) = T::shift(reply) else {
+        return None;
+    };
+    let Some(shifts) = T::remaining_shifts(first) else {
+        return None;
+    };
+    T::finish(shifts)
+}
+
+#[inline]
+pub(crate) fn attempt<T: ProofStages>(start: T) -> Option<T::Output> {
+    let Some((proof, work)) = gates(start) else {
+        return None;
+    };
+    let Some((folded, mode)) = combine::<T>(proof, work) else {
+        return None;
+    };
+    let Some(final_round) = rounds::<T>(folded) else {
+        return None;
+    };
+    T::emit(final_round, mode)
 }
