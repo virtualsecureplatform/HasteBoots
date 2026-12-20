@@ -18442,6 +18442,16 @@ takes the recorded row, mixing, four search receipts and publication
 and reconstructs the guarded call. The two shifts performed by
 `remaining_shifts` consume the middle two slots.
 
+#### Nonce limits in the registered prover
+
+Both `nativeDriver` and `reuseDriver` now instantiate `guardedDriver`.
+`SentReceipt.bodyRun` supplies all four search receipts to
+`SourceCache.fromRecord`. The registered attempt consumes those receipts
+and carries the unchanged retained payload through publication.
+`reusePacketExact` still compares complete results, including early
+returns. This specializes both private randomness modes and the host
+probability statements without adding an assumption about nonce sizes.
+
 #### Witness-derived comparison branches
 
 Use `gate::Comparisons::prove` for the registered pair. Supply the slot,
