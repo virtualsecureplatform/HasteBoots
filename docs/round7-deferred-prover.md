@@ -17308,6 +17308,22 @@ consistency condition is a proof device for interpreting the recorded
 calls. The network verifier does not evaluate it. The proof uses the
 same base roots, comparison results and prefix at all 18 methods.
 
+#### Using the registered driver in the adaptive service
+
+`ServiceConfig.nativeMaker` uses the current pair, slot, registration
+packet and the next consumed salt. `nativeStream` proves that it meets
+the service interface even when slots are visited in a different
+order. This construction executes the prover stages. It needs no
+choice of an implementation from a successful specification.
+
+`nativeSecurity` bounds failure by `W / 2^128` in the ideal model,
+simultaneously for all finite runs and valid initial scratch states.
+`nativeLifetime` specializes this to `2^-80` at `W ≤ 2^48`.
+`nativeEndToEnd` retains the two explicit instantiation terms
+`δH + δR` for the fixed hash and joint sequential sampler.
+The guarantee concerns the extracted controller and its modeled
+backends. It inherits their contracts and the service work prices.
+
 #### Witness-derived comparison branches
 
 Use `gate::Comparisons::prove` for the registered pair. Supply the slot,
