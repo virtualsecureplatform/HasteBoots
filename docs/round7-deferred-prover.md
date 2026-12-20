@@ -16690,6 +16690,26 @@ in a consistent installation. `Preparation.submitBytes` and
 local job with sufficient credit, including Rust serialization
 and the checked size. The credit is charged again on replay.
 
+#### Adaptive clients of both submission interfaces
+
+`ClientRun` allows registration, arbitrary raw oracle requests
+and both typed and encoded submissions under one balance.
+The continuation may use every public answer. `ClientCall`
+requires the actual command result or paid read. Observations,
+verification logs and correctness are conclusions of the
+simulation. `ClientRun.project` gives the typed dialogue,
+preserving command order and final state. `Dialogue.toClient`
+realizes that dialogue for the original client.
+
+`ClientRun.deterministic` includes the full funded public
+command trace. `ClientClosed.reason` characterizes closure by
+an unaffordable call or an out-of-range index. Open prefixes
+can be resumed and closing is permanent. `ClientRun.correct`
+binds every positive decision to its original slot in the final
+registry. `ClientRun.replay` permits funded byte replay of an
+issued proof after any open prefix. No client command installs
+a private verifier.
+
 #### Witness-derived comparison branches
 
 Use `gate::Comparisons::prove` for the registered pair. Supply the slot,
