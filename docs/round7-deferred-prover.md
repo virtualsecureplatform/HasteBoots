@@ -18662,6 +18662,22 @@ The same receipts identify the final field values with the specified
 maps. No assumption about a probe vector is used to derive correctness
 on the other inputs.
 
+#### Reading the native operation counts
+
+Call `TransformWork::native_ntt_work()` on the transform estimate or
+the transform part of `capped_work()`. The result covers the probe,
+key transforms, digit transforms and inverses. Each call accounts
+for 1,024 canonicalizations and 5,120 field butterflies. Each inverse
+also incurs 1,024 scaling products. These quantities are separate
+from the commitment FFTs and pointwise multiply-adds.
+
+`nativeReportExact` proves that a caller-built report returns
+`None` exactly when its mathematical native butterfly count exceeds
+`u128::MAX`. Service reports always return `Some`. For a funded
+registry the canonicalizations, butterflies and final scaling products
+stay below 2^90, 2^92 and 2^87 respectively, even with the largest
+shared retry limit.
+
 #### Witness-derived comparison branches
 
 Use `gate::Comparisons::prove` for the registered pair. Supply the slot,

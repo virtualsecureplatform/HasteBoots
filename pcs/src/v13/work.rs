@@ -228,6 +228,40 @@ impl ServiceWork {
     }
 }
 
+/// Native 1,024-point negacyclic transforms for key setup and PBS.
+/// A lane butterfly uses one sum, one difference and one product.
+/// These operations are separate from the commitment FFTs.
+pub struct NativeNttWork {
+    /// Input words canonicalized by the 64-bit transform adapter.
+    pub canonicalizations: u128,
+    /// Lane pairs across all ten stages of the forward and inverse NTTs.
+    pub butterflies: u128,
+    /// Final multiplications by the inverse of 1,024.
+    pub scalings: u128,
+}
+
+impl TransformWork {
+    /// Expand the three native transform counts into field operations.
+    /// Always fits for a service report. Caller-built counts may overflow.
+    pub fn native_ntt_work(&self) -> Option<NativeNttWork> {
+        let Some(forwards) = self.key_forwards.checked_add(self.digit_forwards) else {
+            return None;
+        };
+        let Some(total) = forwards.checked_add(self.inverses) else {
+            return None;
+        };
+        let Some(butterflies) = total.checked_mul(10 * 512) else {
+            return None;
+        };
+        // Both word counts are at most the checked butterfly count.
+        Some(NativeNttWork {
+            canonicalizations: 1024 * total,
+            butterflies,
+            scalings: 1024 * self.inverses,
+        })
+    }
+}
+
 /// Funded remote calls in the classical resource model. The total is
 /// total_high * 2^128 + total_low. It counts one transition per admitted
 /// call, the prepaid verifier allowance and both raw oracle byte streams.
@@ -357,6 +391,35 @@ mod tests {
         let max = w.transform_bound(u64::MAX);
         assert_eq!(max.evaluations, (3 << 64) - 1);
         assert!(max.butterflies < 1 << 96);
+    }
+
+    #[test]
+    fn native_transform_costs_and_overflow() {
+        let mut w = ServiceWork::new();
+        for (slots, cap) in [(0, 0), (1, 2), (1 << 64, u64::MAX)] {
+            w.installations = slots;
+            let total = w.transform_bound(cap);
+            let ntt = total.native_ntt_work().unwrap();
+            let key = 1 + 2 * (728 * 16 + 13);
+            let jobs = 2 * slots + u128::from(cap);
+            let backward = 2 * (728 + 1) * jobs;
+            let transforms = key + (728 * 16 + 13) * jobs + backward;
+            assert_eq!(ntt.canonicalizations, transforms * 1024);
+            assert_eq!(ntt.butterflies, transforms * 512 * 10);
+            assert_eq!(ntt.scalings, backward * 1024);
+        }
+        let mut max = ServiceWork::new().transform_bound(0);
+        max.key_forwards = u128::MAX;
+        max.digit_forwards = 1;
+        assert!(max.native_ntt_work().is_none());
+        max.digit_forwards = 0;
+        max.inverses = 1;
+        assert!(max.native_ntt_work().is_none());
+        max.key_forwards = 0;
+        max.inverses = u128::MAX / 5120;
+        assert_eq!(max.native_ntt_work().unwrap().scalings, max.inverses * 1024);
+        max.inverses += 1;
+        assert!(max.native_ntt_work().is_none());
     }
 
     #[test]
