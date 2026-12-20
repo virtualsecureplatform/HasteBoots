@@ -488,9 +488,7 @@ fn tree(
 ) -> Digest512 {
     let (depth, rows, width, tag) = kernel::geometry(&kind);
     let leaves = 1usize << depth;
-    let mut prefix = domain.clone();
-    prefix.update(&tag);
-    prefix.update(&ctx.0);
+    let prefix = kernel::merkle::seed(domain, &tag, &ctx.0);
     let symbols: Vec<_> = (0..rows)
         .into_par_iter()
         .map(|i| {
@@ -501,19 +499,8 @@ fn tree(
     let mut layer: Vec<_> = (0..leaves)
         .into_par_iter()
         .map_init(
-            || Vec::with_capacity(16 + 8 * width * rows),
-            |buf, i| {
-                buf.clear();
-                let (location, count) = kernel::leaf_words(i as u64, (width * rows) as u64);
-                buf.extend_from_slice(&location);
-                buf.extend_from_slice(&count);
-                for row in &symbols {
-                    for v in &row[width * i..width * (i + 1)] {
-                        buf.extend_from_slice(&v.value().to_le_bytes());
-                    }
-                }
-                digest(prefix.clone(), buf)
-            },
+            || kernel::merkle::scratch(rows, width),
+            |buf, i| Digest512(kernel::merkle::leaf(&prefix, &symbols, width, i, buf)),
         )
         .collect();
     drop(symbols);
@@ -533,6 +520,21 @@ fn tree(
             .collect();
     }
     layer[0]
+}
+
+impl kernel::merkle::Prefix for Shake256 {
+    fn absorb(&self, input: &[u8]) -> Self {
+        let mut next = self.clone();
+        next.update(input);
+        next
+    }
+}
+
+impl kernel::merkle::Word for F {
+    #[inline]
+    fn canonical(&self) -> u64 {
+        self.value()
+    }
 }
 
 /// Remaining boundary between typed online proof data and the command loop.
@@ -615,6 +617,48 @@ impl<V: Verifier<Q>, Q> Tables<Q> for Native<V> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn every_registration_leaf_replaces_its_scratch() {
+        let domain = Domain::Setup(17, [0x59; 32]).shake();
+        let context = [0xc7; 64];
+        for kind in [
+            Tree::Blind,
+            Tree::Switch,
+            Tree::Witness,
+            Tree::Flags,
+            Tree::Coefficients,
+            Tree::Borrows,
+        ] {
+            let (_, rows, width, tag) = kernel::geometry(&kind);
+            let prefix = kernel::merkle::seed(&domain, &tag, &context);
+            let symbols: Vec<Vec<F>> = (0..rows)
+                .map(|r| {
+                    (0..3 * width)
+                        .map(|k| F::new(MODULUS - 1 - (r * 100 + k) as u64))
+                        .collect()
+                })
+                .collect();
+            let mut scratch = kernel::merkle::scratch(rows, width);
+            assert_eq!(scratch.len(), 16 + 8 * width * rows);
+            scratch.fill(0xdd);
+            for i in [2, 0, 1, 0] {
+                let mut independent = (i as u64).to_le_bytes().to_vec();
+                independent.extend_from_slice(&((width * rows) as u64).to_le_bytes());
+                for row in &symbols {
+                    for x in &row[i * width..(i + 1) * width] {
+                        independent.extend_from_slice(&x.value().to_le_bytes());
+                    }
+                }
+                let mut state = domain.clone();
+                state.update(&tag);
+                state.update(&context);
+                let actual = kernel::merkle::leaf(&prefix, &symbols, width, i, &mut scratch);
+                assert_eq!(scratch, independent);
+                assert_eq!(actual, digest(state, &independent).0);
+            }
+        }
+    }
 
     #[test]
     fn registration_parent_framing() {

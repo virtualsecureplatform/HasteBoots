@@ -17908,6 +17908,24 @@ exactly `2^h - 1` calls for a complete tree of height `h`. Parallel
 scheduling must evaluate one callback per prescribed position and
 collect in index order.
 
+#### Complete matrix leaf frames
+
+The registered tree builder prepares the tag and 64-byte context
+once. The Rayon callback supplies an exact-sized scratch buffer to
+`merkle::leaf`. The callback uses the same scratch for successive
+indices and may encounter them in any order. `leafScratch` proves
+its size and `leafSeed` identifies the cached domain.
+
+`LeafColumn.read` checks every encoded-row slice. `blockWritten`
+and `leafColumnWritten` traverse words inside rows and rows inside
+a leaf. `leafExtracted` proves success, preservation of the buffer
+size and equality of the entire overwritten region with the
+location, count and canonical little-endian words. It covers any
+initial contents. The total message length before the domain is
+84 plus eight times the number of field words. The test for all
+six layouts dirties the buffer before revisiting indices in a
+different order.
+
 #### Witness-derived comparison branches
 
 Use `gate::Comparisons::prove` for the registered pair. Supply the slot,
