@@ -237,6 +237,19 @@ pub struct Measurement {
     payload: Option<Transfers>,
 }
 
+pub(crate) fn empty() -> Measurement {
+    Measurement {
+        ticks: clock::Ticks {
+            steps: 0,
+            keys: 0,
+            calls: 0,
+        },
+        decoded: 0,
+        prepaid: 0,
+        payload: Some(Transfers::single(0, 0)),
+    }
+}
+
 impl Measurement {
     /// Executed local steps, key callbacks and contacts, including denial.
     pub fn ticks(&self) -> &clock::Ticks {

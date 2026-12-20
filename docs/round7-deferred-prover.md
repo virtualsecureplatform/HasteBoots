@@ -20071,6 +20071,34 @@ The Rust key constructor now runs `key_setup::install` before storing the owned 
 
 `LaunchReturn.sessionCost` retrieves the unique snapshot, measurement and chronological transfer log of a service reached from coefficient admission. The price may be selected after the history. `QuotedReplay` uses the same resource snapshot after every legal segmentation of the same program horizon. At fixed weights, advice and external work, the change in the total equals the number of additional terminal decodes.
 
+#### Metered session owner
+
+`PublicKey::metered_serial` and `metered_indexed` bind one loaded program to the registry and private source. `MeasuredSession::advance` moves the ledger into the extracted transition before entering callbacks. On unwinding the wrapper retains no old ledger. `ledgerStatusExact`, `grantedSteps` and `reservedRoom` show the checked allocation against a lifetime u128 horizon. `ServiceConfig.advanceIdle` skips zero allowances and terminal states. `loadedAdvanceExact` and `advanceSessionExact` connect the positive branch to the extracted registry measurement and cumulative sum.
+
+#### Exact continuation after a fuel boundary
+
+`rustClockSuffix` recovers the remaining execution from a successful full clock run and its returned prefix. `ServiceConfig.measuredSplit` shows that when the prefix used all its instruction slots, the successor receipt exists uniquely and the checked sum equals the uninterrupted receipt. There is no additional terminal check at this kind of suspension.
+
+#### Terminal and empty runs
+
+`ServiceConfig.measureZero` returns the unchanged state with an empty measurement. `ServiceConfig.measureTerminal` permits any larger machine horizon once a request was denied or a halt instruction was decoded. It preserves the owner, the answer and every measured field, including the single terminal decode.
+
+#### Lifetime instruction allowance
+
+`ServiceConfig.ledgerNext` proves that a consistent session advances successfully whenever the measured machine is defined at each representable horizon. The offered sum is a natural number. `sessionHorizon` clips it at u128::MAX, and `ServiceConfig.sessionHistory` gives exactly the uninterrupted execution at that horizon. A smaller stored allowance is permitted only if the returned machine has already stopped.
+
+#### From segmented execution to a single result
+
+`ServiceConfig.coefficientSessionIff` composes coefficient admission, capped registry installation, ledger construction and any finite list of calls to `advance`. The resulting continuation, receipt and live device equal the single measurement at the clipped sum of the requested budgets. The ledger determines its status and its final stored fuel may be smaller when it has already halted or been denied.
+
+#### Receipts and prices for a sampled machine
+
+`MeasuredCut.totalDevice` derives successful measurement at every budget from the sampled history itself. `LedgerReturn` supplies the unique live ledger, snapshot, instruction counts, ordered payload log and combined price at each cutoff. `LedgerCoverage` fixes the common history before selecting segment sizes. The initial key setup and the advice are priced once.
+
+#### Serial and indexed ledgers
+
+`registeredLedgerSerial` and `registeredLedgerIndexed` transfer the service bound to the measured session path, including coefficient inputs, adaptive cutoffs, private attempts and resumption. `serialLedgerWithAdvice` and `indexedLedgerWithAdvice` retain the finite selection accounting. Neither result requires an independent random experiment for each segment.
+
 #### Witness-derived comparison branches
 
 Use `gate::Comparisons::prove` for the registered pair. Supply the slot,
