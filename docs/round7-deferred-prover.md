@@ -17685,6 +17685,24 @@ service failure event under trusted installation. They do not
 establish the required losses for a particular hash or RNG, or
 a 128-bit bound at every registry size.
 
+#### Chronological preparation order
+
+`HostRun.route` and `HostExecution.route` construct the order in which
+the local prover is actually invoked during any successful prefix.
+It contains no duplicate and has exactly one position per delivered
+proof. A paid call, an unavailable index or an already prepared slot
+consumes no position. Any private driver that supplies the selected
+jobs in that order replays the same trace, verifier history, credits
+and public counters. `ServiceConfig.schedule` also recovers the
+salt suffix and the result of the extracted budget reporter.
+
+`ServiceConfig.recover` and `noPadsNeeded` show how to reconstruct
+the order using a proof-only log and the chronological sequence of
+private pads. The instrumented controller can run without the
+original slot-to-pad assignment. This lets the proof identify which
+permutation was used even when replies influence later slot choices.
+The Rust service keeps no such log.
+
 #### Witness-derived comparison branches
 
 Use `gate::Comparisons::prove` for the registered pair. Supply the slot,
