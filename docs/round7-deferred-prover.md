@@ -20059,6 +20059,18 @@ The Rust key constructor now runs `key_setup::install` before storing the owned 
 
 `registeredLaunchSerial` and `registeredLaunchIndexed` use the existing sampled service bound without an extra loss for the initial key transform, key framing, registry callbacks or choice of call budgets. `serialLaunchWithAdvice` and `indexedLaunchWithAdvice` retain the finite selection charge. These statements use the explicit hash and private-word assumptions and the trusted installation model. Native execution is conditioned on the implementation contracts described above.
 
+#### Combined work quote
+
+`Measurement::session_cost` adds controller work and one service allowance. The controller term counts bytes, instruction decodes and caller-supplied external work. Admission credits belong to the separate program budget. `sessionQuote` proves the exact sum, uniqueness and a strict 230-bit bound for reports in the clock horizon. `sessionWrongCredit` and `sessionMissing` prove the two unavailable cases. A matching debit alone cannot link unrelated snapshots. Take one snapshot at the end of the same capped session and combine adjacent measurements first.
+
+#### Accounting for the final owner
+
+`BilledTrace.quotes` prices every representable transfer history against the final resource snapshot. `PricedSession.reconcile` identifies the controller price plus the debit with the calibrated machine cost, including external work. The total covers all service operation counts dominated component by component by the snapshot. `DirectQuote.device` proves that the live packet representation returns the very same snapshot as the installed history.
+
+#### Complete and resumed quotes
+
+`LaunchReturn.sessionCost` retrieves the unique snapshot, measurement and chronological transfer log of a service reached from coefficient admission. The price may be selected after the history. `QuotedReplay` uses the same resource snapshot after every legal segmentation of the same program horizon. At fixed weights, advice and external work, the change in the total equals the number of additional terminal decodes.
+
 #### Witness-derived comparison branches
 
 Use `gate::Comparisons::prove` for the registered pair. Supply the slot,

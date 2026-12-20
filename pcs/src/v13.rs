@@ -21,7 +21,7 @@ pub use kernel::clock;
 pub use kernel::control::Response;
 pub use kernel::mining::MiningWork;
 pub use kernel::resources::{CappedResources, ResourceWeights, WeightedCost};
-pub use kernel::traffic::{Measurement, Transfers};
+pub use kernel::traffic::{Measurement, SessionCost, Transfers};
 pub use kernel::work::{
     NativeNttWork, OracleWork, PrivateWork, RemoteWork, ServiceWork, TransformWork, Volume,
     WorkBound,

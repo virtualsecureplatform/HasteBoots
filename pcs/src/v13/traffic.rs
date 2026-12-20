@@ -310,6 +310,58 @@ impl Measurement {
     }
 }
 
+/// A weighted quote for a measured, capped session. The program's admission
+/// credits are a separate logical budget, so they are absent from this sum.
+pub struct SessionCost {
+    /// One unit per decode, byte of advice or transfer, plus external work.
+    pub controller: WeightedCost,
+    /// The selected internal operation allowances at the given weights.
+    pub service: WeightedCost,
+    /// Controller plus service, including only one key setup.
+    pub total: WeightedCost,
+}
+
+impl Measurement {
+    /// Combine all segments first and take one final resource snapshot from
+    /// the same service. This checks equal credit consumption, which by itself
+    /// cannot authenticate the origin of either input. Returns None on a
+    /// mismatch, unavailable payload length or arithmetic overflow.
+    ///
+    /// Supply the cost of external work such as preprocessing and callbacks
+    /// once. Choose non-overlapping service weights in the same units. This
+    /// reports logical work, with no conversion to cycles or elapsed time.
+    pub fn session_cost(
+        &self,
+        snapshot: &super::resources::CappedResources,
+        weights: &super::resources::ResourceWeights,
+        advice: &[u8],
+        additional: u128,
+    ) -> Option<SessionCost> {
+        if self.prepaid != snapshot.remote.prepaid {
+            return None;
+        }
+        let Some(payload) = &self.payload else {
+            return None;
+        };
+        let Some(volume) = payload.sent.checked_sum(&payload.received) else {
+            return None;
+        };
+        let local = super::resources::controller_cost(self.decoded, 0, advice, additional);
+        let Some(controller) = volume.checked_sum(&local) else {
+            return None;
+        };
+        let service = snapshot.weighted_cost(weights);
+        let Some(total) = controller.checked_sum(&service) else {
+            return None;
+        };
+        Some(SessionCost {
+            controller,
+            service,
+            total,
+        })
+    }
+}
+
 // Every executed instruction uses one unit of fuel. With a returned state
 // and unused fuel the driver must have observed Halt. A denial has already
 // been counted as a contact. Remote operations can only decrease credit.
@@ -361,6 +413,49 @@ where
 #[cfg(test)]
 mod tests {
     use super::Fields;
+
+    #[test]
+    fn session_quote_replaces_credit_with_one_service_reservation() {
+        use super::{Transfers, clock::Ticks, finish};
+        use crate::v13::kernel::{resources, retry::RetryLimit, work::ServiceWork};
+
+        let mut counters = ServiceWork::new();
+        counters.registrations = 1;
+        counters.installations = 1;
+        let policy = Some(RetryLimit::new(1, 2));
+        let mut report = resources::collect(1, &policy, &counters).unwrap();
+        let prices = resources::ResourceWeights {
+            slot: 5,
+            attempt: 3,
+            ..Default::default()
+        };
+        let observed = |payload| {
+            finish(
+                2,
+                0,
+                2,
+                true,
+                Ticks {
+                    steps: 0,
+                    keys: 0,
+                    calls: 1,
+                },
+                payload,
+            )
+        };
+        let bill = observed(Some(Transfers::single(u128::MAX, 9)));
+        let quote = |m: &super::Measurement, r: &resources::CappedResources| {
+            m.session_cost(r, &prices, b"key", 7)
+        };
+        let cost = quote(&bill, &report).unwrap();
+        let reserve = 5 + 3 * report.private.attempts;
+        assert_eq!((cost.controller.high, cost.controller.low), (1, 20));
+        assert_eq!((cost.service.high, cost.service.low), (0, reserve));
+        assert_eq!((cost.total.high, cost.total.low), (1, 20 + reserve));
+        assert!(quote(&observed(None), &report).is_none());
+        report.remote.prepaid += 1;
+        assert!(quote(&bill, &report).is_none());
+    }
 
     #[test]
     fn measured_cost_separates_transfers_controller_and_external_work() {
