@@ -18171,6 +18171,20 @@ the retained steps match the same list used for the registration
 commitments. This is a source-level theorem at the field and
 transform interfaces. It assumes normal memory allocation.
 
+#### Transform charges from the returned states
+
+`PbsEvaluation.receipts` obtains the sequence of product calls
+from the execution itself. Their digit workspaces form an unbroken
+sequence beginning with the initial zero row. Every evaluation
+includes 728 products of sixteen rows followed by one of thirteen.
+
+`HostExecution.pbs` uses the chronological evaluation inputs with
+one prepared key throughout. `LocalCharges.pbs` covers finite
+prefixes with failed starts. The extracted work report covers
+11,661 digit transforms, 1,458 inverse transforms and 23,881,728
+pointwise multiply-adds per reserved evaluation. Key transforms
+and commitment encoding have separate charges.
+
 #### Witness-derived comparison branches
 
 Use `gate::Comparisons::prove` for the registered pair. Supply the slot,
