@@ -16794,6 +16794,22 @@ Different slots may receive equal salt values. This is
 a pointwise replay statement. It keeps the hypothesis
 on the external randomness source separate.
 
+#### Security at the client boundary
+
+`ServiceConfig.runnable` requires a delivery for every
+occupied slot followed by successful execution of any
+finite public client, all with the same key and oracle.
+`clientSecurity` bounds the probability of a bad classical
+prefix or inability to provide that service at any prefix
+with bill at most W by W / 2^128. `clientLifetime` gives
+2^-80 for W = 2^48. For a fixed horizon and a fixed hash,
+`clientEndToEnd` adds the original hash and sampler error
+terms and requires a bill bound on the classical game.
+No new error term is charged for calls through the extracted
+controller. The client has a separate u128 starting balance
+and can activate new slots. This particular bound covers
+local preparation of the slots occupied at the chosen prefix.
+
 #### Witness-derived comparison branches
 
 Use `gate::Comparisons::prove` for the registered pair. Supply the slot,
