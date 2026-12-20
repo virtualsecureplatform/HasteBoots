@@ -19270,6 +19270,15 @@ eligibility checks and dispatch. A returning indexed call preserves
 the bank width even if the prover consumed private words before failing.
 The verifier width and original retry allowance also stay fixed.
 
+#### Follow the stream guard across the session
+
+The adaptive driver reads the current bank width on each local action.
+At a fixed initial width, its entire computation agrees with routing
+unavailable indices outside the verifier array. If each slot has a stream
+or the caller uses one shared stream, the requested actions stay unchanged.
+The proof uses the actual cache width from initialization and allows
+adaptive continuation after a missing stream.
+
 #### Witness-derived comparison branches
 
 Use `gate::Comparisons::prove` for the registered pair. Supply the slot,
