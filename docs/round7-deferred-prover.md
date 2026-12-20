@@ -17001,6 +17001,22 @@ also gives an unconditional execution for the
 specification witness. Remote credit is a protocol
 charge, distinct from local CPU time or wall time.
 
+#### Concrete hash and sampler losses
+
+`hostLifetime` gives at most 2⁻⁸⁰ ideal failure for
+initial credit at most 2⁴⁸. For a fixed hash,
+`hostEndToEnd` gives W/2¹²⁸ + δH + δR. The host,
+auxiliary input distribution and budget are fixed.
+`HostHashBound` is a uniform one-sided comparison on
+the activation alarm at each finite horizon.
+`HostSamplerBound` compares the actual seed law to
+independent uniform salts on the resulting fixed-hash
+failure event. `hostCoupling` supplies a sufficient
+condition. Neither concrete loss is estimated here.
+This result covers integrity and honest delivery. It
+makes no claim about hiding, quantum security or the
+performance of an unrestricted fixed-hash attacker.
+
 #### Witness-derived comparison branches
 
 Use `gate::Comparisons::prove` for the registered pair. Supply the slot,
