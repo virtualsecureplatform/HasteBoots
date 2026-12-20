@@ -16358,6 +16358,27 @@ This equality holds for arbitrary evaluation points and fold
 weights. Rust also checks all four challenge words before use.
 The implementation copies the short term arrays for each call.
 
+#### Preparing a local verifier once
+
+`Installed::into_verifier` computes the first linear challenge,
+the two short columns, two claims and a sparse ledger. It
+moves the output, prefix and gate descriptors and records
+the finish fields and the original slot and salt. The compact
+verifier drops the installed job, including its private row
+buffers and trees. Keep this derived verifier local and trusted.
+Its contents have no public serialization or secrecy theorem.
+
+`freezeAny` proves equality of the entire response function,
+including error paths, for every successfully constructed
+verifier. `fixedBatchDraw` derives the challenge from the
+recorded input before processing candidate gate messages.
+`freezeFromReport` shows that a single successful response
+suffices for the constructor to succeed. `SourceCache` ties
+this computation to the original registered job.
+The source drivers are pinned, and their component calls
+are extracted. The memory allocation and deallocation code
+and compiler remain outside the theorem.
+
 #### Witness-derived comparison branches
 
 Use `gate::Comparisons::prove` for the registered pair. Supply the slot,

@@ -407,6 +407,10 @@ impl<'a> Installed<'a> {
         (self.recorded.output, self.recorded.prefix)
     }
 
+    pub(in crate::v13) fn into_verifier_parts(self) -> (ClaimedOutput, Vec<u8>, Vec<fold::Gate>) {
+        (self.recorded.output, self.recorded.prefix, self.gates)
+    }
+
     /// The original record, including the initial fourth tree.
     pub fn recorded(&self) -> &Recorded<'a> {
         &self.recorded

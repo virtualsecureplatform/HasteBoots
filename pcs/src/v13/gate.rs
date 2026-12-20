@@ -173,6 +173,22 @@ impl kernel::WhirColumns for fold::ledger::RetainedCircuit<'_> {
     }
 }
 
+pub(super) struct CachedColumns {
+    gates: Vec<fold::Gate>,
+    ledger: fold::ledger::LedgerAt,
+}
+
+impl kernel::WhirColumns for CachedColumns {
+    fn columns(
+        &self,
+        x: &kernel::WhirBatch,
+        aux: &mut [Cell; 32768],
+        gate: &mut [Cell; 32768],
+    ) -> Option<[Cell; 3]> {
+        fold::ledger::cached_columns(x.lin, &x.z, x.fold, &self.gates, &self.ledger, aux, gate)
+    }
+}
+
 impl kernel::ChallengeOracle for Shake256 {
     fn bytes<const N: usize>(&self, input: &[u8]) -> [u8; N] {
         let mut state = self.clone();
@@ -921,7 +937,8 @@ impl Segment<'_> {
 mod registered;
 pub use registered::{
     Batched, Committed, FinalRound, FirstEvaluation, FirstFold, FirstNonce, FirstReply, FirstRoot,
-    FirstShift, GateProof, GateStart, MiddleRound, Mixed, Opened, Shared, ShiftedRounds,
+    FirstShift, GateProof, GateStart, MiddleRound, Mixed, Opened, RegisteredVerifier, Shared,
+    ShiftedRounds,
 };
 
 mod writer;

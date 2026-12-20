@@ -16,11 +16,17 @@ pub struct GateStart<'a> {
     trials: usize,
 }
 
+struct LinearDraw {
+    br: Box<[Cell; 1534]>,
+    ks: Box<[Cell; 255]>,
+    claims: [Cell; 2],
+    post: Vec<u8>,
+    lin: Cell,
+    trials: usize,
+}
+
 impl<'a> Installed<'a> {
-    /// Start the gate fork at cursor zero and sample the linear coefficient.
-    /// Form the first claim on the populated fourth row. The replay
-    /// prefix remains available for the final proof.
-    pub fn begin_gate(self) -> Option<GateStart<'a>> {
+    fn linear_draw(&self) -> Option<LinearDraw> {
         let record = self.recorded();
         let prepared = record.prepared();
         let (slot, salt) = prepared.registration();
@@ -46,6 +52,28 @@ impl<'a> Installed<'a> {
             &claims[0],
             &claims[1],
         )?;
+        Some(LinearDraw {
+            br,
+            ks,
+            claims,
+            post,
+            lin,
+            trials,
+        })
+    }
+    /// Start the gate fork at cursor zero and sample the linear coefficient.
+    /// Form the first claim on the populated fourth row. The replay
+    /// prefix remains available for the final proof.
+    pub fn begin_gate(self) -> Option<GateStart<'a>> {
+        let LinearDraw {
+            br,
+            ks,
+            claims,
+            post,
+            lin,
+            trials,
+        } = self.linear_draw()?;
+        let prepared = self.recorded().prepared();
         let pair = prepared.comparisons();
         let column = fold::ledger::column(
             lin,
@@ -1511,6 +1539,106 @@ impl Installed<'_> {
             cols.br,
             cols.ks,
             &src,
+            &mut a,
+            &mut g,
+        )
+    }
+}
+
+/// Verifier for one recorded installation. Its constructor consumes
+/// the trusted job and drops all row buffers, tapes and Merkle trees.
+/// Keep it local to this slot. No network decoder constructs this type.
+pub struct RegisteredVerifier {
+    slot: u64,
+    salt: crate::v13::Salt,
+    output: crate::v13::native::ClaimedOutput,
+    prefix: Vec<u8>,
+    finish: kernel::ForkFinish,
+    br: Box<[Cell; 1534]>,
+    ks: Box<[Cell; 255]>,
+    claims: [Cell; 2],
+    source: super::CachedColumns,
+}
+
+impl Installed<'_> {
+    /// Freeze only values determined before the first submitted gate
+    /// message. Recompute the linear draw in the installed domain.
+    pub fn into_verifier(self) -> Option<RegisteredVerifier> {
+        let LinearDraw {
+            br,
+            ks,
+            claims,
+            lin,
+            ..
+        } = self.linear_draw()?;
+        let installed = self;
+        let (slot, salt) = installed.recorded().prepared().registration();
+        let finish = installed.finish();
+        let [aux, _, _, gate] = installed.rows();
+        let source = fold::ledger::RetainedCircuit {
+            circuit: installed.public_circuit(&br, &ks, &[])?,
+            aux,
+            gate,
+        };
+        let ledger = fold::ledger::ledger_at(lin, &source)?;
+        let (output, prefix, gates) = installed.into_verifier_parts();
+        Some(RegisteredVerifier {
+            slot,
+            salt,
+            output,
+            prefix,
+            finish,
+            br,
+            ks,
+            claims,
+            source: super::CachedColumns { gates, ledger },
+        })
+    }
+}
+
+impl RegisteredVerifier {
+    /// The same slot and salt used to build the recorded prefix.
+    pub fn registration(&self) -> (u64, crate::v13::Salt) {
+        (self.slot, self.salt)
+    }
+
+    /// Verify one response to this installation. Each candidate starts
+    /// from the original prefix with fresh scratch and oracle cursor.
+    pub fn verify_response(
+        &self,
+        request: &crate::v13::native::RegisteredRequest<super::body::Fields>,
+    ) -> Option<kernel::WhirReport> {
+        if !kernel::whir_matches(
+            self.output.words(),
+            &self.prefix,
+            request.output.words(),
+            &request.proof,
+        ) {
+            return None;
+        }
+        let column = || -> Option<Box<[Cell; 32768]>> {
+            vec![[0; 4]; 32768].into_boxed_slice().try_into().ok()
+        };
+        let mut a = column()?;
+        let mut g = column()?;
+        let mut prior = Vec::new();
+        prior
+            .try_reserve_exact(self.prefix.len().checked_add(578)?)
+            .ok()?;
+        prior.extend_from_slice(&self.prefix);
+        kernel::whir_respond(
+            &Domain::Online(self.slot, self.salt).shake(),
+            &super::Arithmetic,
+            include_bytes!("../scalar.bin"),
+            &FORK,
+            prior,
+            &self.finish,
+            &request.proof.body,
+            self.claims[0],
+            self.claims[1],
+            &self.br,
+            &self.ks,
+            &self.source,
             &mut a,
             &mut g,
         )

@@ -1478,24 +1478,51 @@ fn prepared_from_one_job() {
             start.elapsed()
         );
         assert!((104..=243).contains(&report.prefix));
-        let mut wrong = *output.words();
-        wrong[728] = if wrong[728] == 0 { 1 } else { 0 };
-        request.output = ClaimedOutput::new(wrong).unwrap();
-        assert!(decoder.verify_response(&request).is_none());
-        request.output = output.clone();
-        request.proof.prefix[39437] ^= 1;
-        assert!(decoder.verify_response(&request).is_none());
-        request.proof.prefix[39437] ^= 1;
-        request.proof.body.gates.y[0] ^= 1;
-        assert!(decoder.verify_response(&request).is_none());
-        request.proof.body.gates.y[0] ^= 1;
-        request.proof.body.cross[3][0] ^= 1;
-        assert!(decoder.verify_response(&request).is_none());
-        request.proof.body.cross[3][0] ^= 1;
-        request.proof.body.proof.last.poly[1][2] ^= 1;
-        assert!(decoder.verify_response(&request).is_none());
-        request.proof.body.proof.last.poly[1][2] ^= 1;
-        assert!(decoder.verify_response(&request).is_some());
+        type Candidate = crate::v13::native::RegisteredRequest<crate::v13::body::Fields>;
+        let exercise = |request: &mut Candidate, verify: &dyn Fn(&Candidate) -> bool| {
+            let mut wrong = *output.words();
+            wrong[728] = if wrong[728] == 0 { 1 } else { 0 };
+            request.output = ClaimedOutput::new(wrong).unwrap();
+            assert!(!verify(request));
+            request.output = output.clone();
+            request.proof.prefix[39437] ^= 1;
+            assert!(!verify(request));
+            request.proof.prefix[39437] ^= 1;
+            request.proof.body.gates.y[0] ^= 1;
+            assert!(!verify(request));
+            request.proof.body.gates.y[0] ^= 1;
+            request.proof.body.cross[3][0] ^= 1;
+            assert!(!verify(request));
+            request.proof.body.cross[3][0] ^= 1;
+            request.proof.body.proof.last.poly[1][2] ^= 1;
+            assert!(!verify(request));
+            request.proof.body.proof.last.poly[1][2] ^= 1;
+            assert!(verify(request));
+        };
+        exercise(&mut request, &|q| decoder.verify_response(q).is_some());
+        let start = std::time::Instant::now();
+        let frozen = decoder.into_verifier().unwrap();
+        eprintln!(
+            "Prepared verifier from installed job in {:?}",
+            start.elapsed()
+        );
+        assert_eq!(frozen.registration(), (7, [3; 32]));
+        let mut elapsed = Vec::new();
+        for _ in 0..5 {
+            let start = std::time::Instant::now();
+            let repeat = frozen.verify_response(&request).unwrap();
+            elapsed.push(start.elapsed());
+            assert_eq!(repeat.prefix, report.prefix);
+            assert_eq!(repeat.rounds.checks, report.rounds.checks);
+            assert_eq!(repeat.rounds.exchange, report.rounds.exchange);
+            assert_eq!(repeat.rounds.distinct, report.rounds.distinct);
+        }
+        elapsed.sort_unstable();
+        eprintln!(
+            "Prepared verifier response, median of five {:?}",
+            elapsed[2]
+        );
+        exercise(&mut request, &|q| frozen.verify_response(q).is_some());
     }
     assert_eq!(request.output, output);
     let fields = request.proof;
