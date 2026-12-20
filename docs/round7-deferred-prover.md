@@ -19093,6 +19093,16 @@ the 397-byte matrix, 721-byte instance payload and 136-byte hidden
 frame. The extracted batch and mix stages preserve those lengths.
 All pending scalar inputs on this path fit within 80,000 bytes.
 
+#### Gate prefix and suffix
+
+The recorded writer requires a 39,437-byte public prefix and checks
+both reply sections separately. Its output cannot exceed 117,143
+bytes. At most 331 more bytes precede the gate fork. Both gate loops
+transport explicit size invariants. Starting from the recorded row,
+a budget of 120,000 bytes covers every pending scalar and position
+request and every fork parent through the end of the attempt.
+The comparison and veil loops supply the earlier source budget.
+
 #### Witness-derived comparison branches
 
 Use `gate::Comparisons::prove` for the registered pair. Supply the slot,
