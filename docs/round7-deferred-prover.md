@@ -18712,6 +18712,17 @@ at 1,024 canonicalizations and 5,120 butterflies apiece and
 bounds each result on the service meter. These are lane operations.
 They do not estimate machine cycles, cache effects or parallel latency.
 
+#### Recovering work on returning calls
+
+`ServiceConfig.interactInputs` identifies the exact newly registered
+inputs from the underlying controller reply. `Reserve.recordPreparation`
+recovers a `TryEdge` for each call. The idle case records a stop,
+an out-of-range request, an occupied verifier, a missing pair or
+exhausted retry credit. The paid case has the selected record, the
+actual installer return (including failure), updated private state,
+ticket consumption and cache action. An empty reply alone cannot
+distinguish these paths.
+
 #### Witness-derived comparison branches
 
 Use `gate::Comparisons::prove` for the registered pair. Supply the slot,
