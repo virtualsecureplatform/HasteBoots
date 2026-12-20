@@ -2,7 +2,7 @@
 //! exposes no mutable access to its inner service or pending continuation.
 use super::{InstalledService, Packet, PublicKey, kernel};
 use crate::v13::{CappedResources, Measurement, ResourceWeights, SessionCost, WeightedCost, clock};
-use kernel::{device, journal::Journal, runner::Streams};
+use kernel::{device, execution::Accounted, journal::Journal, runner::Streams};
 use rand::CryptoRng;
 use std::marker::PhantomData;
 
@@ -179,7 +179,7 @@ type BatchMachine<'a, R, P> =
 /// instructions. Each slot gets one preparation attempt, in input order.
 /// A halt is successful only if the final state reports `complete()`.
 pub struct BatchSession<'a, R, P> {
-    inner: BatchMachine<'a, R, P>,
+    tracked: Accounted<BatchMachine<'a, R, P>>,
 }
 
 impl PublicKey {
@@ -219,7 +219,9 @@ impl PublicKey {
         let (count, journal) = streams.journal(pairs)?;
         let owner = self.registered_service_with_retries(salts, count, balance, 0);
         let inner = kernel::runner::Batch::begin(journal, owner, streams);
-        Some(BatchSession { inner })
+        Some(BatchSession {
+            tracked: Accounted::begin(inner),
+        })
     }
 }
 
@@ -227,55 +229,72 @@ impl<'a, R: CryptoRng, P: CryptoRng> BatchSession<'a, R, P> {
     /// Grant up to `fuel` additional instructions. A successful pair takes
     /// three calls. A final halt check takes one more decode.
     pub fn advance(&mut self, fuel: u128) -> RunStatus {
-        self.inner
+        self.tracked
             .advance::<_, fn(&PublicKey) -> BatchState<'a>>(crate::v13::RawShake, fuel)
     }
 
     /// Suspension, termination, denial, exhaustion or interruption.
     pub fn status(&self) -> RunStatus {
-        self.inner.status()
+        self.tracked.inner.status()
     }
 
     /// Read the current prefix and any pending result. Denial and
     /// interruption erase the continuation.
     pub fn state(&self) -> Option<&BatchState<'a>> {
-        self.inner.state()
+        self.tracked.inner.state()
     }
 
     /// Remote credits available to the rest of the batch. An unwinding
     /// callback discards the owner, leaving zero usable credits.
     pub fn remaining(&self) -> u128 {
-        self.inner.remaining()
+        self.tracked.inner.remaining()
     }
 
     /// One cumulative receipt across all resumptions.
     pub fn measurement(&self) -> Option<&Measurement> {
-        self.inner.measurement()
+        self.tracked.inner.measurement()
     }
 
     /// Service reserve for the current prefix, including setup.
     pub fn resources(&self) -> Option<CappedResources> {
-        self.inner.resources()
+        self.tracked.inner.resources()
     }
 
     /// Additional controller work reserved for pair decoding and proof
     /// handling. This amount is already included in both cost reports.
     pub fn controller_reserve(&self) -> Option<WeightedCost> {
-        self.inner.reserve()
+        self.tracked.inner.reserve()
     }
 
     /// Advice, decoded instructions, payloads, controller reserve and the
     /// credits spent on remote requests. Excludes external preparation of
     /// the input pairs and any work by observers of the service.
     pub fn program_cost(&self) -> Option<WeightedCost> {
-        self.inner.program()
+        self.tracked.inner.program()
     }
 
     /// Price the same client with a weighted service reserve, including
     /// key setup once. The controller includes one full record scan and
     /// validation allowance per decode, plus three passes over received bytes.
     pub fn session_cost(&self, weights: &ResourceWeights) -> Option<SessionCost> {
-        self.inner.session(weights)
+        self.tracked.inner.session(weights)
+    }
+
+    /// Price the entire execution at this prefix, including the cost of
+    /// entering the client on every call to `advance`, even at zero fuel
+    /// or after termination. Include preprocessing, input acquisition and
+    /// unmetered observer work once in `external`. The program and session
+    /// prices both include this overhead. They are alternative totals.
+    ///
+    /// Returns None on interruption or after more than u128::MAX calls.
+    /// The protocol-only measurement and prices keep their own units.
+    pub fn execution_cost(
+        &self,
+        weights: &ResourceWeights,
+        per_grant: u32,
+        external: u128,
+    ) -> Option<crate::v13::ExecutionCost> {
+        self.tracked.quote(weights, per_grant, external)
     }
 }
 

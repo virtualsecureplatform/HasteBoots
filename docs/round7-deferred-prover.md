@@ -20714,6 +20714,48 @@ registered host. Neither estimate assumes a fresh public key at a
 resumption. The corresponding `WithAdvice` results permit a choice from
 a finite menu of inputs and charge the size of that menu once.
 
+#### Host grants and batch state
+
+The batch client records one call per entry to `advance`. This includes
+zero grants, a last grant that sees denial or halt, and any later calls.
+The grant count measures entries to the handler. The fuel argument
+limits attempted operations, and `ticks().calls` counts service calls.
+All three can differ. `ServiceConfig.accountedExact` preserves the result
+of the extracted setup and execution for any grant list, including bad
+stream counts and setup errors. `ServiceConfig.chargedStatus` relates
+the immediate return to the next handle and counts each call once.
+
+The optional 128-bit counter becomes permanently unavailable after
+overflow. Only the additional execution quote depends on this counter.
+An empty handle cannot issue a new quote.
+
+#### Charging for scheduling and external computation
+
+The caller supplies an additional 32-bit price per grant and a single
+128-bit charge for external work. `execution_cost` includes their
+sum, once, in each of two alternative totals. The program price
+includes admission debits. The weighted session price uses the final
+service resource snapshot. Adding the two prices together would count
+the controller twice. The surcharge is strictly below 2^160, the program
+price below 2^198 and the weighted total below 2^231. A fully funded,
+completed canonical batch has a program price below 2^161.
+
+`ExecutionReceipt.quote` proves availability, uniqueness and the exact
+values, provided the call count fits. `ExecutionInvoice.covers` applies
+to any workload covered by the snapshot and any external computation
+bounded by the supplied charges. This is conditional on the choice of
+units and coverage. The Rust API cannot measure arbitrary computation
+outside the handler.
+
+#### Grant costs on the same history
+
+Apply `OwnedCoverage.execution` to the good events of
+`registeredOwnedSerial` and `registeredOwnedIndexed`. For every finite
+grant schedule the returned handle, private stream state, completion
+criterion, service invoice and execution quote refer to the same
+history. Prices may depend on observed results. There is no additional
+union bound for reading a quote or choosing a prefix.
+
 #### Witness-derived comparison branches
 
 Use `gate::Comparisons::prove` for the registered pair. Supply the slot,
