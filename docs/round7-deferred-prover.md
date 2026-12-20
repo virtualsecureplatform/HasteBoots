@@ -16922,6 +16922,24 @@ witness establishes realizability in the model. The
 actual private producer still requires correspondence
 to this interface.
 
+#### Interleaving public and trusted calls
+
+A `HostAction` permits the host to schedule a local proof
+between peer commands. Its continuation may depend on
+the returned request. The public action interface retains
+its original privilege boundary. The compiler tracks
+vacant, waiting and installed slots and the public pair.
+Only oracle observations can supply the registration
+packet, decision or proof bytes. It uses neither the
+private job nor the future salts as control state.
+
+`ServiceConfig.admitted` spends one activation ticket
+and supplies the evidence to build the new verifier.
+`ServiceConfig.hostRemote` and `Preparation.proceed`
+preserve this accounting for calls including repeated
+registration, submission before preparation, switched
+decoders and the actual return value of the prover.
+
 #### Witness-derived comparison branches
 
 Use `gate::Comparisons::prove` for the registered pair. Supply the slot,
