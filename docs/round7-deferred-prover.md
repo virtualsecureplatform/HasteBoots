@@ -17741,6 +17741,27 @@ an external allowance for additional attempts.
 `ServiceConfig.serialBefore` restricts this evidence to any shorter
 prefix.
 
+#### Service bound with prove_registered
+
+For a fixed initial scratch space and destination, `serialHybrid`
+bounds failure at **any finite stopping point** under the same
+`HostHashBound` used for indexed jobs and a separate
+`SerialSamplerBound`. This comparison observes the original key and
+host inputs, the optional list of chronological jobs and the salt
+sequence. It does not inspect RNG states or rejection counts.
+`serialCoupling` gives a sufficient statistical criterion. The word
+source must be total. Its actual seeding and cryptographic quality
+remain assumptions.
+
+`serialReserved` uses the same integer test as `sampledReserved`.
+`serialFixedOne128`, `serialFixedPair128`, `serialFixedMany80`,
+`serialFixedModest80` and `serialFixedAny65` give the corresponding
+profiles above. Use a dedicated private generator across calls.
+These theorems allow the host to react to all public replies and
+choose preparation order. They do not cover interleaving unrelated
+draws on the same stream, revealing the private state or treating
+an untrusted installation as valid.
+
 #### Witness-derived comparison branches
 
 Use `gate::Comparisons::prove` for the registered pair. Supply the slot,
