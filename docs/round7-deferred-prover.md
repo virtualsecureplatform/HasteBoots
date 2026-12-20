@@ -19288,6 +19288,15 @@ failed local attempts, short entropy tapes and early closure, under the
 sponge contract and a total private word source. The stored reports use
 the same checker decisions and preparation events as that execution.
 
+#### Use the same chronological salt tape in both service models
+
+Each funded prefix of a certified history determines the actual final
+controller state in the guarded service model, including retry bits,
+cache, unspent balance, remaining salts and private generators. Appending
+any unused salt suffix preserves the history and its unique sequence of
+charged jobs. This works for both stream layouts under their stated
+sponge and word-source contracts.
+
 #### Witness-derived comparison branches
 
 Use `gate::Comparisons::prove` for the registered pair. Supply the slot,
