@@ -17167,6 +17167,21 @@ weights, claim, size, post and trial count.
 64-coefficient length, absorbs the polynomial and
 executes the last nonce search and 34 ordered draws.
 
+#### Composing the registered driver
+
+`packedDriver` fixes 16 of the 18 stage methods,
+from installation to the last query list. Its two
+arguments select the private record operation and
+the publication mode. `stageDriverExact` proves
+success exactly when those two calls and the
+intervening `ThroughMix` and `ThroughRounds`
+executions succeed on the same data. In particular,
+the context used by publication is the one carried
+from the original columns through all shifts. This
+statement concerns function results. Native ownership,
+allocation, compiler transformations and parallel
+execution are separate obligations.
+
 #### Witness-derived comparison branches
 
 Use `gate::Comparisons::prove` for the registered pair. Supply the slot,
