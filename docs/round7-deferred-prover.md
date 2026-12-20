@@ -18354,6 +18354,24 @@ reports an answer on a failed debit. This relation observes paid
 calls and internal transitions. Terminal denials are handled by the
 stopped-client lemmas.
 
+#### Resource equality for a machine
+
+`simulateResources` constructs a replay for any classical machine
+prefix within its prepaid balance, provided the read buffers fit.
+`machineFinal` applies to every such replay with no separate trace
+matching hypothesis. The final registry is the machine's registry.
+The meter and remaining credit are unique. The exact identity is
+
+```text
+remote total + internal steps = classical resources + skipped bytes
+```
+
+Internal steps include local transitions and public-key reads.
+The left side bounds classical time plus skipped bytes, and the
+prepaid amount bounds classical work. These are the game units.
+To use one sufficient size test, `meteredFits` compares the total
+raw volume including skipped bytes against the slice limit.
+
 #### Witness-derived comparison branches
 
 Use `gate::Comparisons::prove` for the registered pair. Supply the slot,
