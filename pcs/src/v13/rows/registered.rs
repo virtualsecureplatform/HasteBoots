@@ -254,6 +254,46 @@ impl<R: rand::CryptoRng> kernel::control::Installer<Pair, Packet, Request, Verif
     }
 }
 
+impl<R: rand::CryptoRng> kernel::control::ProvingKey<R, Pair, Packet, Request, Verifier>
+    for PublicKey
+{
+    fn produce(
+        &self,
+        rng: &mut R,
+        slot: u64,
+        pair: &Pair,
+        salt: Salt,
+        packet: &Packet,
+    ) -> Option<(Request, Verifier)> {
+        kernel::control::Installer::make(
+            &mut LocalProver { key: self, rng },
+            slot,
+            pair,
+            salt,
+            packet,
+        )
+    }
+}
+
+pub(super) struct IndexedProver<'a, R> {
+    pub(super) key: &'a PublicKey,
+    pub(super) streams: &'a mut [R],
+}
+
+impl<R: rand::CryptoRng> kernel::control::Installer<Pair, Packet, Request, Verifier>
+    for IndexedProver<'_, R>
+{
+    fn make(
+        &mut self,
+        slot: u64,
+        pair: &Pair,
+        salt: Salt,
+        packet: &Packet,
+    ) -> Option<(Request, Verifier)> {
+        kernel::control::indexed(self.key, self.streams, slot, pair, salt, packet)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::kernel::control::{ProofStages, attempt};

@@ -432,3 +432,25 @@ pub(crate) fn proof_buffers<S: CoinSource>(source: &mut S) -> Option<ProofCoins>
         stages,
     })
 }
+
+/// Local key operations with a separate private word stream.
+pub(crate) trait ProvingKey<R, P, D, Q, V> {
+    fn produce(&self, rng: &mut R, slot: u64, pair: &P, salt: Salt, packet: &D) -> Option<(Q, V)>;
+}
+
+/// Only the addressed stream advances, even on a failed proof. Use the
+/// slot already authenticated by the local installation controller.
+pub(crate) fn indexed<R, P, D, Q, V, K: ProvingKey<R, P, D, Q, V>>(
+    key: &K,
+    streams: &mut [R],
+    slot: u64,
+    pair: &P,
+    salt: Salt,
+    packet: &D,
+) -> Option<(Q, V)> {
+    let index = slot as usize;
+    if index as u64 != slot || index >= streams.len() {
+        return None;
+    }
+    key.produce(&mut streams[index], slot, pair, salt, packet)
+}

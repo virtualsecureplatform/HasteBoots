@@ -147,6 +147,29 @@ impl<R: CryptoRng> InstalledService<R> {
             },
         )
     }
+
+    /// Prepare with one private RNG per slot. Supply fresh, independently
+    /// seeded streams for this registry, separate from registration salts.
+    /// Keep each stream in its original position across calls and retries.
+    /// Missing streams return None without changing any stream or verifier.
+    /// A started attempt may consume words even if it returns None.
+    pub fn prove_indexed<P: CryptoRng>(
+        &mut self,
+        index: usize,
+        streams: &mut [P],
+    ) -> Option<Request> {
+        let tables = self.backend.tables_mut();
+        kernel::control::prepare(
+            &self.account,
+            &self.slots,
+            &mut tables.verifier.entries,
+            index,
+            &mut super::registered::IndexedProver {
+                key: &tables.key,
+                streams,
+            },
+        )
+    }
 }
 
 #[cfg(test)]
@@ -329,7 +352,20 @@ mod tests {
         changed.request.proof.prefix[0] ^= 1;
         decision(&mut service, 0, changed, false);
 
-        let second = service.prove_registered(1, &mut rng).unwrap();
+        let mut streams = [66, 67, 68].map(|x| StdRng::from_seed([x; 32]));
+        let peek = |s: &[StdRng; 3]| (*s).clone().map(|mut r| r.next_u64());
+        let original = peek(&streams);
+        assert!(service.prove_indexed(0, &mut streams).is_none());
+        assert!(service.prove_indexed(1, &mut streams[..1]).is_none());
+        assert!(service.prove_indexed(2, &mut streams).is_none());
+        assert_eq!(peek(&streams), original);
+        let second = service.prove_indexed(1, &mut streams).unwrap();
+        let after = peek(&streams);
+        assert_eq!(after[0], original[0]);
+        assert_ne!(after[1], original[1]);
+        assert_eq!(after[2], original[2]);
+        assert!(service.prove_indexed(1, &mut streams).is_none());
+        assert_eq!(peek(&streams), after);
         let wire = second.proof.to_bytes().unwrap();
         let again =
             || RegisteredSubmission::from_fields(input, *second.output.words(), &wire).unwrap();
@@ -367,6 +403,43 @@ mod tests {
         assert_eq!((b.rate_blocks.high, b.rate_blocks.low), (0, 588_540_025));
         assert_eq!((b.nonce_tests, b.scalar_trials), (559_939_584, 10_944));
         assert_eq!((b.proof_bytes, b.salt_bytes), (1_064_018, 64));
+    }
+
+    #[test]
+    fn per_slot_words_advance_even_when_preparation_fails() {
+        use kernel::control::{ProvingKey, indexed};
+        struct Key;
+        impl ProvingKey<u64, u64, u64, u64, u64> for Key {
+            fn produce(
+                &self,
+                counter: &mut u64,
+                slot: u64,
+                pair: &u64,
+                salt: Salt,
+                packet: &u64,
+            ) -> Option<(u64, u64)> {
+                *counter += 1;
+                assert_eq!(slot, 1);
+                assert_eq!(salt, [9; 32]);
+                if *counter == 1 {
+                    None
+                } else {
+                    Some((*pair, *packet))
+                }
+            }
+        }
+        let mut streams = [3, 0, 7];
+        for slot in [3, 1 << 32, u64::MAX] {
+            assert_eq!(indexed(&Key, &mut streams, slot, &4, [9; 32], &5), None);
+        }
+        assert_eq!(streams, [3, 0, 7]);
+        assert_eq!(indexed(&Key, &mut streams, 1, &4, [9; 32], &5), None);
+        assert_eq!(streams, [3, 1, 7]);
+        assert_eq!(
+            indexed(&Key, &mut streams, 1, &4, [9; 32], &5),
+            Some((4, 5))
+        );
+        assert_eq!(streams, [3, 2, 7]);
     }
 
     #[test]

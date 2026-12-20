@@ -17577,6 +17577,21 @@ buffers and obtains this bound without assuming independent buffer
 failure events. This is the reference word law used for comparison
 with private RNGs.
 
+#### Private streams by registration
+
+`InstalledService::prove_indexed(index, &mut streams)` uses a private
+RNG per registry slot. Provision independent secret streams in slot
+order, keep the same streams across calls and separate them from the
+salt RNG. The service checks whether a slot is waiting before calling
+the local prover. The indexed adapter takes its slot number from
+that registration. Missing streams produce no request or verifier.
+
+`bankOutside` proves rejection before a draw on a short slice or a
+truncated index. `bankRun` proves exact writeback to that one array
+entry for any callback result, including a failed proof. The shared
+`prove_registered` entry point remains available. Its argument is
+one mutable RNG and the caller controls which slots use it.
+
 #### Witness-derived comparison branches
 
 Use `gate::Comparisons::prove` for the registered pair. Supply the slot,
