@@ -19028,6 +19028,17 @@ terminal round, including early stops. The remaining counter is
 preserved. The three fold tags are indexed by the three actual
 round shapes so a receipt for one tree cannot pay for another.
 
+#### Per-attempt oracle receipt
+
+The metered controller projects onto the incremental eighteen-stage
+attempt for a matching transform backend. For every returning execution,
+including an optional failure, the trace uses at most 608 scalars,
+three child transcripts, four position reads, five primary trees,
+one mask tree, three fold trees and four searches. Filtering search
+entries yields the original guarded search log. Publishing reads
+the retained opening data. The meter is a proof interpreter and
+adds no Rust per-request counters.
+
 #### Witness-derived comparison branches
 
 Use `gate::Comparisons::prove` for the registered pair. Supply the slot,
