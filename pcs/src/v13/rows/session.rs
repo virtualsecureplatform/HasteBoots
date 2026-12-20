@@ -51,13 +51,26 @@ impl PublicKey {
         balance: u128,
         retries: Option<u64>,
     ) -> InstalledService<R> {
-        let store = kernel::control::Prepared::new(count, retries);
-        Service::new(
-            self.register(PreparedVerifiers { store }),
+        let setup = kernel::tree_fold::start(
+            &super::Workers,
+            &self.blind,
+            &self.switch,
             rng,
             count,
             balance,
+            retries,
         )
+        .expect("fixed v13 key schedule");
+        let tables = Native {
+            key: self,
+            verifier: PreparedVerifiers {
+                store: setup.prepared,
+            },
+        };
+        Service {
+            backend: Registered::from_bound(tables, setup.bound),
+            client: setup.client,
+        }
     }
 }
 

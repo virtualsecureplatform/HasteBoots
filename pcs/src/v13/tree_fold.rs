@@ -128,3 +128,37 @@ where
     let roots = session(pool, &setup, &trace);
     bound.packet(&setup, roots)
 }
+
+use super::control::{Client, Prepared};
+
+/// The three owned parts of an installed service. Both arrays have the
+/// same trusted width and only the client owns registration entropy.
+pub(crate) struct Installation<R, V, G> {
+    pub(crate) bound: BoundKey,
+    pub(crate) prepared: Prepared<V>,
+    pub(crate) client: Client<R, retained::Pair, Packet<G>>,
+}
+
+pub(crate) fn start<'a, T: Word + 'a, Z, D: xof::Sponge, P, R, V, G>(
+    pool: &P,
+    blind: &'a [[Vec<T>; 2]],
+    switch: &'a [[Vec<T>; 2]],
+    rng: R,
+    count: usize,
+    balance: u128,
+    retries: Option<u64>,
+) -> Option<Installation<R, V, G>>
+where
+    P: Parallel<D, Blind<'a, T>, Z> + Parallel<D, Switch<'a, T>, Z>,
+{
+    let prepared = Prepared::new(count, retries);
+    let Some(bound) = initialize(pool, blind, switch) else {
+        return None;
+    };
+    let client = Client::new(rng, count, balance);
+    Some(Installation {
+        bound,
+        prepared,
+        client,
+    })
+}

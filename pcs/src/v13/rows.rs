@@ -90,12 +90,28 @@ impl kernel::key_setup::Permutation for Transform {
     }
 }
 
-fn transform() -> Result<std::sync::Arc<Transform>, KeyError> {
-    let table = F::get_ntt_table(10).map_err(|_| KeyError::Transform)?;
-    if !kernel::key_setup::probe(&*table) {
-        return Err(KeyError::Transform);
+impl kernel::key_setup::Owner<F> for std::sync::Arc<Transform> {
+    type Table = Transform;
+
+    fn obtain() -> Option<Self> {
+        F::get_ntt_table(10).ok()
     }
-    Ok(table)
+
+    fn table(&self) -> &Transform {
+        self
+    }
+
+    fn transform_rows(&self, blind: &mut [Cipher], switch: &mut [Cipher]) {
+        blind
+            .par_iter_mut()
+            .chain(switch.par_iter_mut())
+            .for_each(|row| kernel::key_setup::prepare(&**self, row));
+    }
+}
+
+#[cfg(test)]
+fn transform() -> Result<std::sync::Arc<Transform>, KeyError> {
+    kernel::key_setup::checked::<F, _>().ok_or(KeyError::Transform)
 }
 
 impl PublicKey {
@@ -106,14 +122,13 @@ impl PublicKey {
         mut blind: Vec<[Vec<F>; 2]>,
         mut switch: Vec<[Vec<F>; 2]>,
     ) -> Result<Self, KeyError> {
-        if !kernel::key_setup::dimensions(&blind, &switch) {
-            return Err(KeyError::Dimensions);
-        }
-        let table = transform()?;
-        blind
-            .par_iter_mut()
-            .chain(switch.par_iter_mut())
-            .for_each(|row| kernel::key_setup::prepare(&*table, row));
+        use kernel::key_setup::Admission;
+
+        let table = match kernel::key_setup::install(&mut blind, &mut switch) {
+            Admission::Dimensions => return Err(KeyError::Dimensions),
+            Admission::Transform => return Err(KeyError::Transform),
+            Admission::Ready(table) => table,
+        };
         Ok(Self {
             blind,
             switch,

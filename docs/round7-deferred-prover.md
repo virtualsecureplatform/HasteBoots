@@ -20039,6 +20039,26 @@ and registrations.
 
 `ServiceConfig.loadedRun` and `loadedMetered` give equality of the full clock result. The induction uses only requests returned at reachable instruction steps and permits the continuation to depend on previous public values. `loadedPortExact` includes the before and after balances and the checked receipt. `loadedCallsIff` transports a chain of these calls with the same budgets, private state, stopping choice and published measurements.
 
+#### Native key admission
+
+The Rust key constructor now runs `key_setup::install` before storing the owned matrices. `admissionDimensions`, `admissionMissing`, `missingTable` and `wrongTable` cover the two unchanged-input error exits. Under a successful native table construction, `installIff` characterizes success by the prepared key for the input coefficients. `keyWorkersSchedule` proves the modeled worker output equivalent to executing every row exactly once in either matrix in any order. Allocation of the Arc and disjoint dispatch by Rayon remain platform operations.
+
+#### One installed owner
+
+`tree_fold::start` creates the capped or uncapped cache, reusable key binding and prepaid client under one width. For the capped service, `ServiceConfig.installRegistryExact` identifies all three fields and excludes a failed schedule. `installedRunExact` and `installedMeasureExact` cover startup followed by either exported clock. The proofs use a trusted key generated with the key-domain tape, the admitted transformed matrices and the common sponge law.
+
+#### Coefficient-level service correspondence
+
+`ServiceConfig.coefficientRunExact` and `coefficientMeasureExact` start from any coefficient representation of the trusted key. They compose extracted admission, tree construction and the live clock with the existing device semantics. `coefficientCallsIff` gives both directions for an arbitrary list of segments. Key admission and service initialization occur once, before the first segment. All segments see the same transformed matrices and the same key binding.
+
+#### Ordered transforms on the sampled path
+
+`LaunchWork` ties the native transform allowance to the matrices actually returned by admission. It accounts for one probe and two forward transforms per row across 11,648 blind rows and 13 switching rows. `LaunchReturn` keeps the same stopping point, receipt, chronological rows and calibration formula as the measured device. `LaunchReplay` starts one service and threads its state through every resumption. `LaunchCoverage` chooses the common public history before the budget, retry cap, coefficient representation, FFT dispatch and scratch choices.
+
+#### Registered service from coefficient matrices
+
+`registeredLaunchSerial` and `registeredLaunchIndexed` use the existing sampled service bound without an extra loss for the initial key transform, key framing, registry callbacks or choice of call budgets. `serialLaunchWithAdvice` and `indexedLaunchWithAdvice` retain the finite selection charge. These statements use the explicit hash and private-word assumptions and the trusted installation model. Native execution is conditioned on the implementation contracts described above.
+
 #### Witness-derived comparison branches
 
 Use `gate::Comparisons::prove` for the registered pair. Supply the slot,
