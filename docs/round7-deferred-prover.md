@@ -18042,6 +18042,17 @@ representatives. `productEngine` instantiates them with the
 registered NTT models. The native wrapper dispatch remains
 source-checked separately.
 
+#### Flat product rows
+
+`ProductData.complete` proves execution of the extracted
+`product::multiply` function on the blind and switching geometries.
+Each nonterminal iteration reads its source with integer division
+by the number of levels and selects the digit by remainder. It
+accesses the corresponding key row, runs the 1024 digit writes,
+transforms the result, then accumulates both halves. The two final
+inverse calls use the accumulated rows. `ProductReceipt` retains
+the actual scratch buffers and the inner and outer loop lengths.
+
 #### Witness-derived comparison branches
 
 Use `gate::Comparisons::prove` for the registered pair. Supply the slot,
