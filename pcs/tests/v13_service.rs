@@ -3,6 +3,9 @@ use rand::{SeedableRng, rngs::StdRng};
 use sha3::Shake256;
 use sha3::digest::{ExtendableOutput, Update, XofReader};
 
+#[path = "v13_service/registered_batch.rs"]
+mod registered_batch;
+
 const VERIFY: u128 = 110_580_000_000_001;
 type Packet = [u8; 64];
 
