@@ -17324,6 +17324,18 @@ simultaneously for all finite runs and valid initial scratch states.
 The guarantee concerns the extracted controller and its modeled
 backends. It inherits their contracts and the service work prices.
 
+#### Keeping the first linear draw
+
+`Drawn.seal` checks the short-column indexing and linear challenge
+against a stand-alone verifier construction. `ThroughMix.seal` then
+traces both lookup columns, the two masked claims and the linear
+coefficient through the gate rounds, opening, batching, mask
+commitment, eta sampling and mixing. It gives equality of the entire
+verifier construction result, including failure. It is valid for
+every successful prefix up to mixing, independently of any honest
+input or challenge distribution. The final ledger still has to be
+built against the installed rows.
+
 #### Witness-derived comparison branches
 
 Use `gate::Comparisons::prove` for the registered pair. Supply the slot,
