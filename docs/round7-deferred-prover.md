@@ -16536,6 +16536,31 @@ its fields. These ledgers exclude CPU cycles, allocation,
 failed local proving attempts, PBS and setup costs. The logs
 are mathematical records kept out of the caller's view.
 
+#### Preparation after adaptive registration
+
+The adaptive completeness argument now retains the sampling
+and mining evidence used by the local verifier. The same
+event that proves honest delivery supplies it, including when
+the public registration packet influences the choice of plan.
+The concrete registration obligation still includes the
+successful full-plan proof and verification.
+
+`preparedSecurity` holds simultaneously over all prefixes of
+a classical machine whose prepaid bill is at most W. Its
+failure event includes any occupied entry for which the
+service cannot construct a reusable verifier and the
+corresponding proof. In the ideal experiment this event has
+measure at most W/2¹²⁸. `preparedLifetime` specializes the
+bound to 2⁻⁸⁰ for W = 2⁴⁸. The machine can adapt the pair
+and slot to prior replies and raw reads.
+
+The construction starts from the exact registry at the
+selected prefix, on the original key, salts and oracle
+histories. It prepares entries with the realized private pads
+for their slots. `prepareSet` constructs the finite sequence
+of successful preparations, at unchanged remote balance.
+`DeliveryTotals` accounts for their proof work separately.
+
 #### Witness-derived comparison branches
 
 Use `gate::Comparisons::prove` for the registered pair. Supply the slot,
