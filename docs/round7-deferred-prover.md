@@ -18097,6 +18097,20 @@ the consumed difference buffer becomes the next accumulator.
 The independent Rust row test checks the inverse lookups against
 forward monomial shifts and tests every output position.
 
+#### Coefficient updates and output extraction
+
+`differenceWritten` reads the signed rotation and subtracts the
+original polynomial. `combineWritten` writes the updated accumulator.
+`nonceWritten` negates the final mask for switching. Each receipt
+covers 1024 writes on an arbitrary destination of the correct size.
+
+`accOutputWords` proves that the Rust projection of the increment
+and biased body returns all 729 words of `packOutput`. It handles
+the zero position separately from indices 1 through 727, where
+sample extraction reverses the coefficient order and changes sign.
+The last word is the body. Both the canonicality check and unpacking
+succeed.
+
 #### Witness-derived comparison branches
 
 Use `gate::Comparisons::prove` for the registered pair. Supply the slot,
