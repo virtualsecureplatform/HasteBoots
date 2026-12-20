@@ -16561,6 +16561,35 @@ for their slots. `prepareSet` constructs the finite sequence
 of successful preparations, at unchanged remote balance.
 `DeliveryTotals` accounts for their proof work separately.
 
+#### From a classical prefix to an adaptive remote client
+
+`deploymentSecurity` combines the classical prefix guarantee
+with operation of the prepared service. On the same good
+history the service can install every occupied slot. For any
+finite continuation, the client can branch on all preceding
+answers, request raw prefixes and switch between slots.
+All previous preparations remain usable. A newly registered
+slot needs its own trusted preparation before it can accept.
+
+`Dialogue.existsRun`, `deterministic`, `resume` and
+`afterClose` cover client execution with a finite clock.
+The machine exposes the registration reply, decision or
+read result. The proof records and private plans are absent
+from the continuation arguments. Only an out-of-range or
+unaffordable command closes the interface. Charges, actual
+response calls and the final registry follow from the same
+history. `Dialogue.replayReady` applies to an open session
+with enough remaining credit.
+
+The probability bound covers the choice of the classical
+prefix and the ability to prepare its registry. The later
+typed dialogue has pointwise output integrity under those
+installations. No additional completeness probability is
+asserted here for fresh registrations made during that
+dialogue. Timing, a malicious operator and independent
+verification using only a public packet remain outside this
+result.
+
 #### Witness-derived comparison branches
 
 Use `gate::Comparisons::prove` for the registered pair. Supply the slot,
