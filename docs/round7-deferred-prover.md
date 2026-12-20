@@ -17234,6 +17234,16 @@ and all four top vectors. The model collects successful values in logical
 slot order, which is the order of the indexed parallel collection in
 Rust. It does not predict thread scheduling or memory allocation time.
 
+#### Live comparison branches
+
+`FracProduction.returned` obtains one concrete comparison result and
+its copied header. It uses the same live table draw, tree builder, layer
+state, terminal bank and final delta draw as the accepted branch. The
+copied bytes are the prefix through the top frame before the layer
+draws. They are compared with the stage anchor so the stage sampler
+can use the saved header. The terminal bank contract is indexed by
+branch and consumes the actual final point of this execution.
+
 #### Witness-derived comparison branches
 
 Use `gate::Comparisons::prove` for the registered pair. Supply the slot,
