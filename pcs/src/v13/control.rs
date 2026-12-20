@@ -433,6 +433,22 @@ pub(crate) fn proof_buffers<S: CoinSource>(source: &mut S) -> Option<ProofCoins>
     })
 }
 
+/// A job can enter the proof stages only with a complete draw. Move all
+/// buffers into the first stage and retain the advanced source on failure.
+#[inline]
+pub(crate) fn sampled_attempt<S: CoinSource, T>(
+    source: &mut S,
+    start: T,
+) -> Option<<(T, ProofCoins) as ProofStages>::Output>
+where
+    (T, ProofCoins): ProofStages,
+{
+    let Some(coins) = proof_buffers(source) else {
+        return None;
+    };
+    attempt((start, coins))
+}
+
 /// Local key operations with a separate private word stream.
 pub(crate) trait ProvingKey<R, P, D, Q, V> {
     fn produce(&self, rng: &mut R, slot: u64, pair: &P, salt: Salt, packet: &D) -> Option<(Q, V)>;

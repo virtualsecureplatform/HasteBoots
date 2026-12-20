@@ -99,12 +99,14 @@ impl RegisteredTrace<'_> {
         finish: impl FnOnce(crate::v13::gate::FinalRound<'_, '_>) -> Option<T>,
     ) -> Option<T> {
         let mut scratch = None;
-        kernel::control::attempt(Attempt {
-            input: self,
-            rng,
-            scratch: &mut scratch,
-            finish,
-        })
+        kernel::control::sampled_attempt(
+            &mut crate::v13::veil::Source(rng),
+            Attempt {
+                input: self,
+                scratch: &mut scratch,
+                finish,
+            },
+        )
     }
 }
 
@@ -113,14 +115,14 @@ use crate::v13::{fold, gate};
 type Column = Box<[fold::Cell; 32768]>;
 type Scratch = Option<(Column, Column)>;
 
-struct Attempt<'a, 'r, 'm, R, F> {
+struct Attempt<'a, 'm, F> {
     input: &'a RegisteredTrace<'a>,
-    rng: &'r mut R,
     scratch: &'m mut Scratch,
     finish: F,
 }
 
-impl<'a, 'm, R: rand::CryptoRng, F, T> kernel::control::ProofStages for Attempt<'a, '_, 'm, R, F>
+impl<'a, 'm, F, T> kernel::control::ProofStages
+    for (Attempt<'a, 'm, F>, kernel::control::ProofCoins)
 where
     F: FnOnce(gate::FinalRound<'a, 'm>) -> Option<T>,
 {
@@ -146,7 +148,13 @@ where
     type Output = T;
 
     fn record(self) -> Option<(Self::Recorded, Self::Work)> {
-        Some((self.input.record(self.rng)?, (self.scratch, self.finish)))
+        let (start, coins) = self;
+        let input = start.input;
+        let record = input
+            .trace
+            .prepare_draw(input.slot, input.salt, coins)?
+            .record(input.packet)?;
+        Some((record, (start.scratch, start.finish)))
     }
 
     fn install(x: Self::Recorded) -> Option<Self::Installed> {
@@ -296,7 +304,7 @@ impl<R: rand::CryptoRng> kernel::control::Installer<Pair, Packet, Request, Verif
 
 #[cfg(test)]
 mod tests {
-    use super::kernel::control::{ProofStages, attempt};
+    use super::kernel::control::{CoinSource, ProofCoins, ProofStages, sampled_attempt};
     use std::cell::Cell;
 
     // Every intermediate is linear. Detect a skipped or repeated phase and
@@ -317,40 +325,73 @@ mod tests {
         }
     }
 
+    struct Draws {
+        taken: u64,
+        stop: u64,
+    }
+
+    impl CoinSource for Draws {
+        fn take<const N: usize>(&mut self) -> Option<Box<[u64; N]>> {
+            self.taken += 1;
+            if self.stop == self.taken {
+                return None;
+            }
+            let mut buffer = vec![0; N];
+            buffer[0] = self.taken;
+            buffer.into_boxed_slice().try_into().ok()
+        }
+    }
+
     macro_rules! stage {
         ($name:ident, $ty:ident, $n:literal) => {
-            type $ty = Self;
-            fn $name(x: Self) -> Option<Self> {
+            type $ty = Self::Recorded;
+            fn $name(x: Self::Recorded) -> Option<Self::Recorded> {
                 x.step($n)
             }
         };
     }
 
-    impl ProofStages for Check<'_> {
+    impl<'a> ProofStages for (Check<'a>, ProofCoins) {
         type Work = usize;
         type Mode = usize;
         type Output = usize;
-        type Recorded = Self;
-        type Opened = Self;
-        type Committed = Self;
-        type Root = Self;
+        type Recorded = Check<'a>;
+        type Opened = Self::Recorded;
+        type Committed = Self::Recorded;
+        type Root = Self::Recorded;
 
-        fn record(self) -> Option<(Self, usize)> {
-            Some((self.step(1)?, 47))
+        fn record(self) -> Option<(Self::Recorded, usize)> {
+            let (job, coins) = self;
+            let veil = &coins.stages.veil;
+            assert_eq!(
+                [
+                    coins.first[0],
+                    coins.second[0],
+                    coins.final_mask[0],
+                    veil.auxiliary[0],
+                    veil.rotation[0],
+                    veil.switching[0],
+                    veil.rows[0],
+                    coins.stages.rotation_mask[0],
+                    coins.stages.switching_mask[0],
+                ],
+                [1, 2, 3, 4, 5, 6, 7, 8, 9]
+            );
+            Some((job.step(1)?, 47))
         }
 
         stage!(install, Installed, 2);
         stage!(begin_gate, GateStart, 3);
         stage!(prove, Gates, 4);
 
-        fn open(x: Self, work: usize) -> Option<(Self, usize)> {
+        fn open(x: Self::Recorded, work: usize) -> Option<(Self::Recorded, usize)> {
             assert_eq!(work, 47);
             Some((x.step(5)?, work + 1))
         }
 
         stage!(batch, Batched, 6);
 
-        fn commit_mask(x: Self) -> Self {
+        fn commit_mask(x: Self::Recorded) -> Self::Recorded {
             x.advance(7)
         }
 
@@ -358,7 +399,7 @@ mod tests {
         stage!(mix, Mixed, 9);
         stage!(first_fold, Fold, 10);
 
-        fn commit(x: Self) -> Self {
+        fn commit(x: Self::Recorded) -> Self::Recorded {
             x.advance(11)
         }
 
@@ -369,7 +410,7 @@ mod tests {
         stage!(remaining_shifts, Tail, 16);
         stage!(finish, Round, 17);
 
-        fn emit(x: Self, mode: usize) -> Option<usize> {
+        fn emit(x: Self::Recorded, mode: usize) -> Option<usize> {
             assert_eq!(mode, 48);
             x.step(18)?;
             Some(mode + 1)
@@ -377,10 +418,28 @@ mod tests {
     }
 
     #[test]
+    fn exhausted_draw_never_starts_the_proof() {
+        for stop in 1..=9 {
+            let mut source = Draws { taken: 0, stop };
+            let last = Cell::new(0);
+            let result = sampled_attempt(
+                &mut source,
+                Check {
+                    last: &last,
+                    fail: 0,
+                },
+            );
+            assert_eq!((source.taken, last.get(), result), (stop, 0, None));
+        }
+    }
+
+    #[test]
     fn aborts_at_each_fallible_stage() {
         for fail in 1..=19 {
             let last = Cell::new(0);
-            let result = attempt(Check { last: &last, fail });
+            let mut source = Draws { taken: 0, stop: 0 };
+            let result = sampled_attempt(&mut source, Check { last: &last, fail });
+            assert_eq!(source.taken, 9);
             if matches!(fail, 7 | 11 | 19) {
                 assert_eq!((last.get(), result), (18, Some(49)));
             } else {

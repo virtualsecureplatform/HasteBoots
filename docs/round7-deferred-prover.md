@@ -18925,6 +18925,18 @@ successful draw has one framed driver execution, replay and search
 invoice on the same recorded path. These are finite operational counts.
 The contract does not assign a CPU cost to a primitive call.
 
+#### Extracted sampling and the proof stages
+
+The registered trace now calls `control::sampled_attempt`. The sampler
+must finish before the extracted gates start and the controller moves
+all nine buffers into the record stage. No stage retains a reference to
+the private generator. `ServiceConfig.serialProgram` and
+`indexedProgram` apply the operation to a driver instantiated from
+the framed sponge and give equality with the entire service interpreter,
+including the returned private state. Their report theorems include
+early returns and failed preparations. The registered trace is still
+evaluated before the first draw, as charged by the transform report.
+
 #### Witness-derived comparison branches
 
 Use `gate::Comparisons::prove` for the registered pair. Supply the slot,

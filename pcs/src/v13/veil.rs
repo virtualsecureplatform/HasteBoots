@@ -6,7 +6,7 @@ use super::kernel::{VeilPlan, VeilSource, VeilWords};
 use super::rows::StageTrace;
 use algebra::{AbstractExtensionField, Field, Goldilocks as F, GoldilocksExtension4 as K};
 
-struct Source<'a, R>(&'a mut R);
+pub(super) struct Source<'a, R>(pub(super) &'a mut R);
 
 impl<R: rand::CryptoRng> super::kernel::control::CoinSource for Source<'_, R> {
     fn take<const N: usize>(&mut self) -> Option<Box<[u64; N]>> {

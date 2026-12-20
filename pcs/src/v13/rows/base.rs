@@ -180,7 +180,15 @@ impl<'a> StageTrace<'a> {
         salt: Salt,
         rng: &mut R,
     ) -> Option<Prepared<'a>> {
-        let coins = ProofCoins::sample(rng)?;
+        self.prepare_draw(slot, salt, ProofCoins::sample(rng)?)
+    }
+
+    pub(super) fn prepare_draw(
+        &'a self,
+        slot: u64,
+        salt: Salt,
+        coins: ProofCoins,
+    ) -> Option<Prepared<'a>> {
         let aux = &coins.stages.veil.auxiliary;
         let domain = Domain::Online(slot, salt).shake();
         let upfront = BaseTree::commit(&domain, aux);
