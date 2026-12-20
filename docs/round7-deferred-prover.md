@@ -18157,6 +18157,20 @@ The last state represents `capturedTrace` in both modes. Its log
 is empty for evaluation alone. When retention is requested the
 log corresponds entry by entry to the saved Lean rounds.
 
+#### The public computation and registered state
+
+`PbsKey.evaluate` starts from the packed 1458 input words and
+the prepared key. It proves the return of the extracted Rust
+controller for any plan satisfying the transform interface.
+The final switch runs the thirteen-level product on the negated
+mask. The extraction code then returns all 729 canonical words.
+
+`ServiceConfig.retention` identifies the terminal accumulator
+and output in both modes. `PacketBuild.evaluated` proves that
+the retained steps match the same list used for the registration
+commitments. This is a source-level theorem at the field and
+transform interfaces. It assumes normal memory allocation.
+
 #### Witness-derived comparison branches
 
 Use `gate::Comparisons::prove` for the registered pair. Supply the slot,
