@@ -19151,6 +19151,12 @@ Every successful attempt in the capped history has a public request with the ori
 
 The extracted client controller preserves the exact contents of an occupied registration. Its positive decision requires a match on the full pair, an installed verifier for that slot and salt, and an exact match on output and prefix. A positive byte decision also yields a complete transfer within 532,009 bytes. For a cache populated by bound local returns, either path recovers the canonical PBS output and the original input pair before the client continuation receives the decision.
 
+#### Positive decisions after failed attempts
+
+The serial and indexed histories carry a stable registry through every host instruction, including failed starts, retries and repeated invalid submissions. For every positive reply Lean identifies the registered pair, the local publication, the canonical PBS output and a retained check of the supplied fields. The same occupied entries persist through the end of the run.
+
+This statement uses the sponge and private word-source contracts and the trusted local installation interface. It concerns output correctness and admission. The stronger full-plan and honest-delivery guarantees remain separate.
+
 #### Witness-derived comparison branches
 
 Use `gate::Comparisons::prove` for the registered pair. Supply the slot,
