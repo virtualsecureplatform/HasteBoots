@@ -19177,6 +19177,10 @@ The extracted fork appends the actual seven finish fields to the retained byte v
 
 For any submission that reaches the opening challenge, Lean uses the actual values returned by the extracted matrix computation and the actual masked claim and root. The registered layout supplies the group table. The replay checks the appended bytes, the challenge draw, the scalar used in the next round, the 41,668-byte transcript length and the 243-trial bound. This step requires no successful prover transcript.
 
+#### Verifier weight computation
+
+The extracted public weight loop runs exactly 32,768 iterations. At each step it keeps earlier writes and the untouched suffix, reads the original auxiliary and gate values, and adds the two short columns with their padding and blind entries. The output agrees with the weighted sum of all four columns at every index. This proof accepts arbitrary input limbs and follows the field operations through their reduction.
+
 #### Witness-derived comparison branches
 
 Use `gate::Comparisons::prove` for the registered pair. Supply the slot,
