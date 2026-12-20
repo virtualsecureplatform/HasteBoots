@@ -18905,6 +18905,16 @@ driver refining one game tape with the configured mask transform,
 record and publication callbacks. This covers early exits and exact
 transcript buffers. The two callbacks are kept fixed in this equality.
 
+#### A shared frame for both comparisons
+
+Both recorded comparisons, their GKR cursors and masking draws now use the
+same incremental state as the guarded driver. `SpongeSpec.Frame.reuse`
+identifies its stages with the reuse driver and `SpongeSpec.Frame.result`
+identifies the whole extracted attempt at the registered packet history,
+including failures. This uses the stored publisher and the mathematical
+row trees. The primitive contract remains on the framed incremental
+sponge and its byte table.
+
 #### Witness-derived comparison branches
 
 Use `gate::Comparisons::prove` for the registered pair. Supply the slot,
