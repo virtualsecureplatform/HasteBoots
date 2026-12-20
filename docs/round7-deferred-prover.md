@@ -18208,6 +18208,21 @@ for the canonical conversion at each digit and flag access.
 the end of each range. These statements use the actual saved
 vector returned by the controller.
 
+#### From the flat key and saved vectors to the registered roots
+
+`ServiceConfig.keyReaders` and `PbsEvaluation.sessionReaders`
+prove that every in-range read succeeds and supplies the field
+value prescribed by the registered game. `PbsEvaluation.transform`
+uses those same readers to fill the rows, execute the encoding
+model and hash each tree. The result agrees with the registered
+root for any permitted row dispatch.
+
+`HostExecution.readout` uses the key readers once and selects the
+actual prepared pair at each fresh opening. Its single transform
+report covers both the ordered PBS executions and the butterflies
+of the corresponding registration batches, with room for the
+specified local preparations and retries.
+
 #### Witness-derived comparison branches
 
 Use `gate::Comparisons::prove` for the registered pair. Supply the slot,
