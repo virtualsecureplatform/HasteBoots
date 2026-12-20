@@ -1,6 +1,7 @@
 //! One trusted installation per registered slot. Only registration, public
 //! oracle reads and submissions belong to the remote interface.
 use super::kernel::Submitted;
+use super::kernel::retry::{self, RetryLimit};
 use super::{Native, Packet, Pair, PublicKey, Registered, kernel};
 use crate::v13::gate::RegisteredVerifier;
 use crate::v13::native::{RegisteredRequest, RegisteredSubmission};
@@ -16,37 +17,23 @@ pub struct PreparedVerifiers {
     limit: Option<RetryLimit>,
 }
 
-struct RetryLimit {
-    cap: u64,
-    remaining: u64,
-    used: Vec<bool>,
-}
-
 impl PreparedVerifiers {
     fn prepare<T: kernel::control::Installer<Pair, Packet, Request, Box<RegisteredVerifier>>>(
         &mut self,
         account: &kernel::control::Account,
         slots: &[Option<(Pair, crate::v13::Salt, Packet)>],
         index: usize,
-        mut inner: T,
+        inner: T,
     ) -> Option<Request> {
-        use kernel::control::{Capped, prepare};
-        match &mut self.limit {
-            None => prepare(account, slots, &mut self.entries, index, &mut inner),
-            Some(limit) => {
-                // Move the buffer without copying it. If the prover unwinds
-                // the empty buffer prevents any later local call from starting.
-                let mut capped = Capped {
-                    used: std::mem::take(&mut limit.used),
-                    retries: limit.remaining,
-                    inner,
-                };
-                let result = prepare(account, slots, &mut self.entries, index, &mut capped);
-                limit.used = capped.used;
-                limit.remaining = capped.retries;
-                result
-            }
-        }
+        retry::install(
+            account,
+            slots,
+            &mut self.entries,
+            index,
+            &mut self.limit,
+            inner,
+        )
+        .0
     }
 }
 
@@ -76,16 +63,7 @@ impl PublicKey {
         balance: u128,
         retries: u64,
     ) -> InstalledService<R> {
-        self.start_service(
-            rng,
-            count,
-            balance,
-            Some(RetryLimit {
-                cap: retries,
-                remaining: retries,
-                used: vec![false; count],
-            }),
-        )
+        self.start_service(rng, count, balance, Some(RetryLimit::new(count, retries)))
     }
 
     fn start_service<R: CryptoRng>(
@@ -172,7 +150,7 @@ impl<R: CryptoRng> InstalledService<R> {
     /// limit, including failed attempts. Return None in uncapped mode.
     /// Only the original limit and public counters enter these bounds.
     pub fn capped_work(&self) -> Option<(crate::v13::PrivateWork, crate::v13::TransformWork)> {
-        let cap = self.backend.tables().verifier.limit.as_ref()?.cap;
+        let cap = retry::allowance(&self.backend.tables().verifier.limit)?;
         Some((self.private_work_bound(cap), self.transform_work_bound(cap)))
     }
 
@@ -180,14 +158,14 @@ impl<R: CryptoRng> InstalledService<R> {
     /// Covers partial and exhausted searches, including failed preparations.
     /// Returns None when the registry has no enforced retry limit.
     pub fn capped_mining_work(&self) -> Option<crate::v13::MiningWork> {
-        let cap = self.backend.tables().verifier.limit.as_ref()?.cap;
+        let cap = retry::allowance(&self.backend.tables().verifier.limit)?;
         Some(self.work().mining_bound(cap))
     }
 
     /// Bound all local proof oracle traffic, including failed attempts.
     /// This includes `capped_mining_work`. Returns None without an enforced cap.
     pub fn capped_oracle_work(&self) -> Option<crate::v13::OracleWork> {
-        let cap = self.backend.tables().verifier.limit.as_ref()?.cap;
+        let cap = retry::allowance(&self.backend.tables().verifier.limit)?;
         Some(self.work().oracle_bound(cap))
     }
 
@@ -197,7 +175,7 @@ impl<R: CryptoRng> InstalledService<R> {
     /// installed slot. This includes `capped_oracle_work` and returns None
     /// without an enforced retry cap.
     pub fn capped_work_bound(&self) -> Option<crate::v13::WorkBound> {
-        let cap = self.backend.tables().verifier.limit.as_ref()?.cap;
+        let cap = retry::allowance(&self.backend.tables().verifier.limit)?;
         Some(self.work().capped_bound(cap))
     }
 
@@ -616,6 +594,77 @@ mod tests {
         );
         assert_eq!(entries, [None, Some(1), Some(5)]);
         assert_eq!(prover.0, 2);
+    }
+
+    #[test]
+    fn retry_storage_matches_the_live_controller() {
+        use kernel::control::{Capped, Installer, open, prepare};
+        #[derive(Debug, Default, PartialEq)]
+        struct Calls(Vec<u64>);
+        impl Installer<u8, u8, u8, u8> for Calls {
+            fn make(&mut self, i: u64, _: &u8, _: Salt, _: &u8) -> Option<(u8, u8)> {
+                self.0.push(i);
+                (i == 1 && self.0.len() > 1).then_some((4, 5))
+            }
+        }
+        let slots = [Some((1, [3; 32], 0)), Some((2, [4; 32], 0)), None];
+        for cap in [None, Some(0), Some(2), Some(u64::MAX)] {
+            let mut live = Capped {
+                used: vec![false; slots.len()],
+                retries: cap.unwrap_or_default(),
+                inner: Calls::default(),
+            };
+            let mut policy = cap.map(|value| RetryLimit::new(slots.len(), value));
+            let mut caller = Calls::default();
+            let mut actual = [None; 3];
+            let mut expected = actual;
+            let mut account = open(2);
+            for i in [usize::MAX, 2, 0, 0, 1, 0, 1, 0, 0] {
+                let predicted = if cap.is_some() {
+                    prepare(&account, &slots, &mut expected, i, &mut live)
+                } else {
+                    prepare(&account, &slots, &mut expected, i, &mut live.inner)
+                };
+                let (published, next) =
+                    retry::install(&account, &slots, &mut actual, i, &mut policy, caller);
+                caller = next;
+                assert_eq!(published, predicted);
+                assert_eq!(caller, live.inner);
+                assert_eq!(actual, expected);
+                assert_eq!(retry::allowance(&policy), cap);
+                if i == 1 && actual[1].is_some() && caller.0.len() >= 4 {
+                    account.stopped = true;
+                }
+            }
+        }
+    }
+
+    #[test]
+    #[cfg(panic = "unwind")]
+    fn interrupted_local_prover_closes_the_retry_path() {
+        use kernel::control::{Installer, open};
+        struct Interrupted;
+        impl Installer<u8, u8, u8, u8> for Interrupted {
+            fn make(&mut self, _: u64, _: &u8, _: Salt, _: &u8) -> Option<(u8, u8)> {
+                panic!("interrupted local proof")
+            }
+        }
+        let mut policy = Some(RetryLimit::new(2, 1));
+        let mut entries = [None; 2];
+        let slots = [Some((1, [3; 32], 0)), Some((2, [4; 32], 0))];
+        let account = open(2);
+        let halted = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            retry::install(&account, &slots, &mut entries, 0, &mut policy, Interrupted)
+        }));
+        assert!(halted.is_err());
+        for i in 0..2 {
+            assert_eq!(
+                retry::install(&account, &slots, &mut entries, i, &mut policy, Interrupted).0,
+                None
+            );
+        }
+        assert_eq!(entries, [None; 2]);
+        assert_eq!(retry::allowance(&policy), Some(1));
     }
 
     #[test]

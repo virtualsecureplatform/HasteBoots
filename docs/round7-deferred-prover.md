@@ -19207,6 +19207,12 @@ The serial and indexed theorems recover the unique registration and attempt hist
 
 These results assume the sponge interface and a total word source. They include unsuccessful attempts and negative answers. They do not require an honest delivery event or a separate upper bound on checker traffic. The units count logical work, with no conversion to machine cycles.
 
+#### Persistent retry state
+
+The registered wrapper uses the extracted installer for both capped and uncapped service. Its capped branch moves the existing flags, runs the controller and saves the resulting flags and remaining tickets. The initial limit is immutable. Lean proves that the installer returns exactly the updated stream, verifier slots and retry state of the live controller regardless of success. It also checks the initial all-false vector and the uncapped branch.
+
+The differential Rust test covers disabled, zero, finite and maximum retry caps. A separate unwind test checks that an interrupted local proof leaves further capped preparations disabled. The Lean statement concerns the translated return semantics.
+
 #### Witness-derived comparison branches
 
 Use `gate::Comparisons::prove` for the registered pair. Supply the slot,
