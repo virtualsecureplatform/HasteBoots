@@ -522,12 +522,13 @@ fn tree(
             .par_chunks_exact(2)
             .enumerate()
             .map(|(i, children)| {
-                let (tag, index) = kernel::parent(level as u8, i as u32);
-                let mut h = domain.clone();
-                h.update(&tag);
-                h.update(&index);
-                h.update(&children[0].0);
-                digest(h, &children[1].0)
+                Digest512(kernel::merkle::join(
+                    domain,
+                    level as u8,
+                    i as u32,
+                    &children[0].0,
+                    &children[1].0,
+                ))
             })
             .collect();
     }
@@ -614,6 +615,23 @@ impl<V: Verifier<Q>, Q> Tables<Q> for Native<V> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn registration_parent_framing() {
+        let left = std::array::from_fn(|i| i as u8);
+        let right = std::array::from_fn(|i| 255 - i as u8);
+        let domain = Domain::Setup(731, [0xa5; 32]).shake();
+        for (level, index) in [(1, 0), (19, 0), (1, 262143), (255, u32::MAX)] {
+            let mut state = domain.clone();
+            state.update(&[1, level]);
+            state.update(&index.to_le_bytes());
+            state.update(&left);
+            assert_eq!(
+                kernel::merkle::join(&domain, level, index, &left, &right),
+                digest(state, &right).0,
+            );
+        }
+    }
 
     #[test]
     fn rotation_and_gadgets() {

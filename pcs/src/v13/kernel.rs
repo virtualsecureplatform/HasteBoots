@@ -3310,13 +3310,7 @@ fn whir_parent<D: ForkOracle>(
     index: usize,
     children: &(body::Hash, body::Hash),
 ) -> body::Hash {
-    let (tag, offset) = parent(height, index as u32);
-    let mut input = Vec::with_capacity(134);
-    input.extend_from_slice(&tag);
-    input.extend_from_slice(&offset);
-    input = emit_block(input, &children.0);
-    input = emit_block(input, &children.1);
-    domain.read64(&input)
+    merkle::join(domain, height, index as u32, &children.0, &children.1)
 }
 
 fn whir_hash_level<D: ForkOracle>(
@@ -5120,3 +5114,6 @@ pub(crate) mod retained;
 
 #[path = "groups.rs"]
 pub(crate) mod groups;
+
+#[path = "merkle.rs"]
+pub(crate) mod merkle;

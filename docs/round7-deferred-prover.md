@@ -17897,6 +17897,17 @@ Tree construction is charged separately within those same terms.
 This is a source-level result with the stated hash and tree
 interfaces. It does not time the machine or verify the compiler.
 
+#### A single Merkle parent operation
+
+The registration trees, retained opening trees and verifier all
+call `merkle::join`. `merkleJoin` proves the exact 134-byte frame
+and oracle result. `authParent` now uses it without allocating a
+temporary vector. `parentLayers` covers every child pair, height
+and parent index through depth 19. `MerklePass.count` recovers
+exactly `2^h - 1` calls for a complete tree of height `h`. Parallel
+scheduling must evaluate one callback per prescribed position and
+collect in index order.
+
 #### Witness-derived comparison branches
 
 Use `gate::Comparisons::prove` for the registered pair. Supply the slot,

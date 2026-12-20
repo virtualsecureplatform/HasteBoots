@@ -29,7 +29,7 @@ impl Roots {
     }
 }
 
-fn put(dest: &mut [u8], offset: usize, bytes: &[u8]) -> usize {
+pub(super) fn put(dest: &mut [u8], offset: usize, bytes: &[u8]) -> usize {
     let end = offset + bytes.len();
     dest[offset..end].copy_from_slice(bytes);
     end

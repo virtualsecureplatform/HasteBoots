@@ -137,12 +137,7 @@ impl<T: Copy, const HEIGHT: usize> OpeningTree<T, HEIGHT> {
                 .par_chunks_exact(2)
                 .enumerate()
                 .map(|(i, pair)| {
-                    let (tag, index) = kernel::parent(level as u8, i as u32);
-                    let mut h = domain.clone();
-                    h.update(&tag);
-                    h.update(&index);
-                    h.update(&pair[0]);
-                    digest(h, &pair[1]).0
+                    kernel::merkle::join(domain, level as u8, i as u32, &pair[0], &pair[1])
                 })
                 .collect();
             layers.push(layer);
