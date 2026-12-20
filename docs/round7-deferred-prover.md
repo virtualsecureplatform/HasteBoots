@@ -18793,6 +18793,17 @@ determined by the initial private state and ordered jobs.
 These fees cover mining. Other transcript traffic requires its
 own accounting.
 
+#### Incremental SHAKE boundary
+
+The new `kernel::xof` module owns the framing, snapshots, cached
+requests and receipt streams. The Rust adapter for SHAKE256
+implements five operations. `SpongeSpec` specifies them over a
+shared byte table. `byteSpongeSpec` realizes the interface for
+each such table. `SpongeSpec.raw` and `SpongeSpec.framed` verify
+the output buffer and the complete registered domain bytes.
+The key takes one byte. Setup and online each take 42 bytes.
+These proofs leave SHAKE256 and the randomness model external.
+
 #### Witness-derived comparison branches
 
 Use `gate::Comparisons::prove` for the registered pair. Supply the slot,

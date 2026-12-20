@@ -5135,3 +5135,6 @@ pub(crate) mod key_setup;
 
 #[path = "mining.rs"]
 pub(crate) mod mining;
+
+#[path = "xof.rs"]
+pub(crate) mod xof;

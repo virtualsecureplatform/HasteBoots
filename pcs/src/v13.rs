@@ -27,18 +27,34 @@ use rand::CryptoRng;
 use sha3::Shake256;
 use sha3::digest::{ExtendableOutput, Update, XofReader};
 
+impl kernel::xof::Sponge for Shake256 {
+    type Reader = sha3::Shake256Reader;
+
+    fn empty() -> Self {
+        Self::default()
+    }
+
+    fn snapshot(&self) -> Self {
+        self.clone()
+    }
+
+    fn push(&mut self, input: &[u8]) {
+        self.update(input);
+    }
+
+    fn reader(self) -> Self::Reader {
+        self.finalize_xof()
+    }
+
+    fn read(reader: &mut Self::Reader, output: &mut [u8]) {
+        reader.read(output);
+    }
+}
+
 impl Domain {
     /// Start a fresh oracle input. Append the message without another length prefix.
     pub fn shake(self) -> Shake256 {
-        let (domain, session) = kernel::domain_prefix(self);
-        let mut hash = Shake256::default();
-        hash.update(&[domain]);
-        if let Some((slot, salt, tag)) = session {
-            hash.update(&slot);
-            hash.update(&salt);
-            hash.update(&[tag]);
-        }
-        hash
+        kernel::xof::framed(self)
     }
 }
 
@@ -54,9 +70,7 @@ struct RawShake;
 
 impl kernel::control::Oracle for RawShake {
     fn prefix(&self, message: &[u8], output: &mut [u8]) {
-        let mut hash = Shake256::default();
-        hash.update(message);
-        hash.finalize_xof().read(output);
+        kernel::xof::raw::<Shake256>(message, output);
     }
 }
 

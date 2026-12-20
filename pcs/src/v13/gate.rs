@@ -6,10 +6,9 @@ use super::{
     fold::{self, Auxiliary, Cell, Gate, GateExpr, GateTable},
     kernel,
 };
-use sha3::{
-    Shake256,
-    digest::{ExtendableOutput, Update, XofReader},
-};
+use sha3::Shake256;
+#[cfg(test)]
+use sha3::digest::{ExtendableOutput, Update, XofReader};
 
 pub use kernel::{ForkFinish, WhirCounts, WhirReport};
 
@@ -189,32 +188,6 @@ impl kernel::WhirColumns for CachedColumns {
     }
 }
 
-impl kernel::ChallengeOracle for Shake256 {
-    fn bytes<const N: usize>(&self, input: &[u8]) -> [u8; N] {
-        let mut state = self.clone();
-        state.update(input);
-        let mut out = [0; N];
-        state.finalize_xof().read(&mut out);
-        out
-    }
-}
-
-impl kernel::ForkOracle for Shake256 {
-    fn read64(&self, input: &[u8]) -> [u8; 64] {
-        let mut state = self.clone();
-        state.update(input);
-        let mut out = [0; 64];
-        state.finalize_xof().read(&mut out);
-        out
-    }
-
-    fn start(&self, input: &[u8]) {
-        let mut state = self.clone();
-        state.update(input);
-        let _ = state.finalize_xof();
-    }
-}
-
 /// Exact child transcript growth for a completed segment, including receipts.
 pub const SEGMENT_BYTES: usize = 35907;
 
@@ -247,42 +220,7 @@ pub struct Segment<'a> {
     trials: usize,
 }
 
-pub(crate) struct Streams {
-    reader: sha3::Shake256Reader,
-    receipt: Shake256,
-    receipt_len: usize,
-}
-
-impl kernel::LiveXof<Streams> for Shake256 {
-    fn open(&self, pending: &[u8], tag: &[u8; 34]) -> Streams {
-        let mut request = self.clone();
-        request.update(pending);
-        let mut receipt = self.clone();
-        receipt.update(tag);
-        Streams {
-            reader: request.finalize_xof(),
-            receipt,
-            receipt_len: tag.len(),
-        }
-    }
-
-    fn trial(&self, state: &mut Streams) -> [u8; 8] {
-        let mut bytes = [0; 8];
-        state.reader.read(&mut bytes);
-        bytes
-    }
-
-    fn absorb(&self, state: &mut Streams, bytes: &[u8; 8]) {
-        state.receipt.update(bytes);
-        state.receipt_len += bytes.len();
-    }
-
-    fn digest(&self, state: Streams) -> [u8; 64] {
-        let mut digest = [0; 64];
-        state.receipt.finalize_xof().read(&mut digest);
-        digest
-    }
-}
+pub(crate) type Streams = kernel::xof::Stream<Shake256>;
 
 struct Engine<'a> {
     aux: &'a Auxiliary,

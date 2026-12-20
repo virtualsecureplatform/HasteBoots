@@ -13,10 +13,7 @@ use crate::v13::{
     rows::StageTrace,
 };
 use rayon::prelude::*;
-use sha3::{
-    Shake256,
-    digest::{ExtendableOutput, Update},
-};
+use sha3::{Shake256, digest::Update};
 
 pub use crate::v13::fold::chain::LayerProof;
 
@@ -163,13 +160,7 @@ impl kernel::LiveXof<super::Streams> for Recording {
             return self.domain.open(pending, tag);
         }
         kernel::cache_request(&self.domain, &mut cache, pending);
-        let mut receipt = self.domain.clone();
-        receipt.update(tag);
-        super::Streams {
-            reader: cache.saved.clone().finalize_xof(),
-            receipt,
-            receipt_len: tag.len(),
-        }
+        kernel::xof::from_request(&self.domain, cache.saved.clone(), tag)
     }
 
     fn trial(&self, state: &mut super::Streams) -> [u8; 8] {

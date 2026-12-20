@@ -9,10 +9,9 @@ use crate::utils::hash::Digest512;
 use crate::whir::{evals_to_monomial_coeffs_serial, fft_bit_reversed_ntt_serial_from_coeffs};
 use algebra::{Field, Goldilocks as F, NTTField, transformation::AbstractNTT};
 use rayon::prelude::*;
-use sha3::{
-    Shake256,
-    digest::{ExtendableOutput, Update, XofReader},
-};
+use sha3::Shake256;
+#[cfg(test)]
+use sha3::digest::{ExtendableOutput, Update, XofReader};
 
 mod base;
 mod registered;
@@ -375,11 +374,8 @@ fn encode_in_place(row: &mut [F], depth: u32, width: usize) -> Vec<F> {
     fft_bit_reversed_ntt_serial_from_coeffs(row, size, root)
 }
 
-fn digest(mut hash: Shake256, bytes: &[u8]) -> Digest512 {
-    hash.update(bytes);
-    let mut d = Digest512::default();
-    hash.finalize_xof().read(&mut d.0);
-    d
+fn digest(hash: Shake256, bytes: &[u8]) -> Digest512 {
+    Digest512(kernel::xof::digest(hash, bytes))
 }
 
 fn tree(domain: &Shake256, ctx: Digest512, source: impl row_access::Rows<F> + Sync) -> Digest512 {
@@ -426,14 +422,6 @@ fn tree(domain: &Shake256, ctx: Digest512, source: impl row_access::Rows<F> + Sy
             .collect();
     }
     layer[0]
-}
-
-impl kernel::merkle::Prefix for Shake256 {
-    fn absorb(&self, input: &[u8]) -> Self {
-        let mut next = self.clone();
-        next.update(input);
-        next
-    }
 }
 
 impl kernel::merkle::Word for F {
