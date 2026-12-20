@@ -18024,6 +18024,24 @@ uniformity claim. The distributional security statements still
 use their own sampler assumptions. The registration RNG and
 `CryptoRng` adapters remain outside the extracted word source.
 
+#### One digit workspace per PBS
+
+`rows::PublicKey` carries a single 1024-word digit buffer through
+728 rotation rounds and the final switching call. This removes 728
+per-product scratch allocations per evaluation. No digit is reused
+across transforms. The source passes one buffer through the same
+11,661 forward transforms.
+
+`decomposeWritten` proves that the extracted loop reads the
+canonical representative of every coefficient and overwrites all
+1024 words, regardless of the previous contents. `productAdded`
+proves two separate 1024-entry pointwise multiply-add loops on
+the two key halves. `ProductEngine` specifies the transform
+callbacks at field values, so a backend may return noncanonical
+representatives. `productEngine` instantiates them with the
+registered NTT models. The native wrapper dispatch remains
+source-checked separately.
+
 #### Witness-derived comparison branches
 
 Use `gate::Comparisons::prove` for the registered pair. Supply the slot,

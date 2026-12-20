@@ -186,7 +186,8 @@ impl PublicKey {
         } else {
             Vec::new()
         };
-        let (acc, steps) = kernel::blind_rounds(&round, (acc, steps));
+        // Each of the 11,661 decompositions writes every element before use.
+        let (acc, steps, mut digit) = kernel::blind_rounds(&round, (acc, steps, vec![zero(); N]));
         let nonce = acc[0].iter().map(|v| -*v).collect::<Vec<_>>();
         let increment = multiply(
             &self.table,
@@ -194,6 +195,7 @@ impl PublicKey {
             std::slice::from_ref(&nonce),
             5,
             13,
+            &mut digit,
         );
         let trace = Trace {
             steps,
@@ -216,8 +218,10 @@ impl<const SAVE: bool> Blind<'_, SAVE> {
     }
 }
 
-impl<const SAVE: bool> kernel::RotationRound<(Cipher, Vec<Step>)> for Blind<'_, SAVE> {
-    fn advance(&self, i: usize, (mut acc, mut steps): (Cipher, Vec<Step>)) -> (Cipher, Vec<Step>) {
+type RoundState = (Cipher, Vec<Step>, Vec<F>);
+
+impl<const SAVE: bool> kernel::RotationRound<RoundState> for Blind<'_, SAVE> {
+    fn advance(&self, i: usize, (mut acc, mut steps, mut digit): RoundState) -> RoundState {
         let e = self.rotation(i);
         let mut delta = empty();
         for h in 0..2 {
@@ -233,6 +237,7 @@ impl<const SAVE: bool> kernel::RotationRound<(Cipher, Vec<Step>)> for Blind<'_, 
             &delta,
             8,
             8,
+            &mut digit,
         );
         // Evaluation alone can update the accumulator in place.
         let before = SAVE.then(|| acc.clone());
@@ -248,7 +253,36 @@ impl<const SAVE: bool> kernel::RotationRound<(Cipher, Vec<Step>)> for Blind<'_, 
                 product,
             });
         }
-        (acc, steps)
+        (acc, steps, digit)
+    }
+}
+
+impl kernel::product::Word for F {
+    #[inline]
+    fn canonical(&self) -> u64 {
+        self.value()
+    }
+
+    #[inline]
+    fn small(value: u64) -> Self {
+        F::new(value)
+    }
+
+    #[inline]
+    fn plus_product(&self, a: &Self, b: &Self) -> Self {
+        *self + *a * *b
+    }
+}
+
+impl kernel::product::Plan<F> for Transform {
+    #[inline]
+    fn forward(&self, x: &mut [F]) {
+        self.transform_slice(x);
+    }
+
+    #[inline]
+    fn inverse(&self, x: &mut [F]) {
+        self.inverse_transform_slice(x);
     }
 }
 
@@ -258,26 +292,9 @@ fn multiply(
     source: &[Vec<F>],
     bits: usize,
     levels: usize,
+    digit: &mut [F],
 ) -> Cipher {
-    let mut result = empty();
-    let mut digit = vec![zero(); N];
-    for (level, row) in key.iter().enumerate() {
-        let poly = &source[level / levels];
-        let index = level % levels;
-        for (d, x) in digit.iter_mut().zip(poly) {
-            *d = F::new(kernel::gadget_digit(x.value(), bits, index));
-        }
-        table.transform_slice(&mut digit);
-        for h in 0..2 {
-            for i in 0..N {
-                result[h][i] += digit[i] * row[h][i];
-            }
-        }
-    }
-    for poly in &mut result {
-        table.inverse_transform_slice(poly);
-    }
-    result
+    kernel::product::multiply(table, key, source, bits, levels, empty(), digit)
 }
 
 struct Step {
@@ -712,10 +729,59 @@ mod tests {
         }
         let mut source = vec![zero(); N];
         source[N - 1] = F::new(35);
-        let product = multiply(&table, &key, &[source], 5, 13);
+        let product = multiply(&table, &key, &[source], 5, 13, &mut vec![zero(); N]);
         assert_eq!(product[0][0].value(), MODULUS - 3);
         assert_eq!(product[1][N - 1].value(), 2);
         assert!(product[0][1..].iter().all(|v| v.value() == 0));
+    }
+
+    #[test]
+    fn both_product_layouts_overwrite_scratch() {
+        use rand::{RngCore, SeedableRng, rngs::StdRng};
+        let mut rng = StdRng::from_seed([31; 32]);
+        let table = transform().unwrap();
+        let mut scratch = vec![F::new(u64::MAX); N];
+        for (bits, levels, halves) in [(8, 8, 2), (5, 13, 1), (8, 8, 2)] {
+            let mut key = vec![empty(); halves * levels];
+            for p in key.iter_mut().flatten() {
+                p.iter_mut()
+                    .for_each(|x| *x = F::new(rng.next_u64()).canonicalized());
+                table.transform_slice(p);
+            }
+            let mut source = vec![vec![zero(); N]; halves];
+            for p in &mut source {
+                p.iter_mut().for_each(|x| *x = F::new(rng.next_u64()));
+                p[0] = F::new(MODULUS);
+                p[1] = F::new(u64::MAX);
+                p[N - 1] = F::new(MODULUS - 1);
+            }
+
+            let product = multiply(&table, &key, &source, bits, levels, &mut scratch);
+            let mut expected = empty();
+            for (h, p) in source.iter().enumerate() {
+                for j in 0..levels {
+                    let mut d: Vec<_> = p
+                        .iter()
+                        .map(|x| F::new((x.value() >> (j * bits)) & ((1u64 << bits) - 1)))
+                        .collect();
+                    table.transform_slice(&mut d);
+                    if h + 1 == halves && j + 1 == levels {
+                        assert_eq!(d, scratch);
+                    }
+                    for (half, result) in expected.iter_mut().enumerate() {
+                        for ((out, a), b) in
+                            result.iter_mut().zip(&d).zip(&key[h * levels + j][half])
+                        {
+                            *out += *a * *b;
+                        }
+                    }
+                }
+            }
+            for p in &mut expected {
+                table.inverse_transform_slice(p);
+            }
+            assert_eq!(product, expected);
+        }
     }
 
     #[test]

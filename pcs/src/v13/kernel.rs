@@ -5117,3 +5117,6 @@ pub(crate) mod groups;
 
 #[path = "merkle.rs"]
 pub(crate) mod merkle;
+
+#[path = "product.rs"]
+pub(crate) mod product;
