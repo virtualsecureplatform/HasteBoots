@@ -18463,6 +18463,19 @@ to `publicCall` for every set of 23 packet digests, including the
 noncanonical field representatives, the negated tail and a wrapping
 biased body.
 
+#### Public serialization allowance
+
+`ServiceConfig.PacketBuild.serialized` ties the saved rounds and
+public arrays to the same PBS evaluation. `EncodedEvaluations` allows
+one full pair of arrays per chronological evaluation, with exactly
+2,777 word writes per pair alongside its product counts.
+`HostExecution.publicArrays` bounds this allowance by
+`2777 * evaluations`. Fresh registrations only need their trees.
+For local preparations, including failed starts,
+`LocalCharges.publicArrays` sharpens the reserve to
+`2777 * (installations + retry_cap)`. These counts exclude byte
+framing and allocator overhead.
+
 #### Witness-derived comparison branches
 
 Use `gate::Comparisons::prove` for the registered pair. Supply the slot,
