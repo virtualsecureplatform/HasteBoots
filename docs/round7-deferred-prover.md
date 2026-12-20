@@ -19039,6 +19039,13 @@ entries yields the original guarded search log. Publishing reads
 the retained opening data. The meter is a proof interpreter and
 adds no Rust per-request counters.
 
+#### Full-width position requests
+
+At most 848, 624, 376 and 272 position bytes can be requested in
+order. The trace therefore uses at most 2,120 bytes for positions.
+This bound covers every early exit. The width comes from the
+challenge call, before positions are decoded or used in a shift.
+
 #### Witness-derived comparison branches
 
 Use `gate::Comparisons::prove` for the registered pair. Supply the slot,
