@@ -18838,6 +18838,16 @@ and every logical charge. Subtracting and adding back the saved
 blocks recovers the original upper bound of 1,224,759 rate blocks
 including the roots.
 
+#### Oracle independence of the retained response
+
+`oracleWhirRespond` identifies the entire extracted
+`whir_respond` function with the game-oracle version when
+the three interface laws hold. It is uniform in the arithmetic
+and column builders and has no validity hypothesis on the body.
+`StreamSpec.loopGame` covers every scalar trial, including
+rejection, exhaustion and arithmetic failure. All authentication
+levels and the final report use the same world.
+
 #### Witness-derived comparison branches
 
 Use `gate::Comparisons::prove` for the registered pair. Supply the slot,
