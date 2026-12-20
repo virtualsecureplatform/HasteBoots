@@ -17074,6 +17074,22 @@ on the common input streams are increasing because
 a successful run truncates with its supplied bytes
 unchanged. Taking the union costs no extra factor.
 
+#### Instantiating the sequential experiment
+
+With the hash fixed, renumbering preserves the pool
+of independent salts separately at each private input.
+`streamEndToEnd` gives the bound `W / 2^128 + δH + δR`
+for any stopping point using the same `HostHashBound`
+as the indexed experiment. `StreamSamplerBound` concerns
+the actual distribution of the **sequential** input.
+A coupling with probability of disagreement at most
+`δR` suffices. No independence of the real sampler
+is inferred from equality of individual marginals.
+
+`streamLifetime` gives `2^-80` in the ideal model at
+`W ≤ 2^48`. A fixed-hash deployment needs room for
+both instantiation terms inside its target bound.
+
 #### Witness-derived comparison branches
 
 Use `gate::Comparisons::prove` for the registered pair. Supply the slot,
