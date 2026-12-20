@@ -16400,6 +16400,23 @@ plus the plan cost equals the verifier cap. A local response
 check does not itself run the whole interpreter. The separate
 response bound starts at the installed prefix.
 
+#### Instantiating the verifier in the oracle game
+
+`gameDriver` uses the same shared history for stream draws,
+receipt digests, detached forks and challenge bytes. A stream
+tracks the request input, offset and exact accumulated receipt.
+`gameInterfaces` constructs the reader contracts at every
+world. The scalar descriptor, fork parts and lookup frames
+are built from the Lean definitions at their exact Rust lengths.
+
+For a fixed valid registration packet and pads,
+`gameIssuedBound` bounds the probability of failing to obtain
+the registered request and an agreeing installed verifier
+by 2⁻¹²⁸ over the online oracle. There is no premise supplying
+an abstract oracle implementation or prevalidated frames.
+The bound is in the ideal oracle game. The Rust SHAKE256
+adapter, coins, storage and compiler are distinct boundaries.
+
 #### Witness-derived comparison branches
 
 Use `gate::Comparisons::prove` for the registered pair. Supply the slot,
