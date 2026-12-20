@@ -1370,16 +1370,14 @@ impl FinalRound<'_, '_> {
 }
 
 impl<'a> FinalRound<'a, '_> {
-    /// Emit only the registered public statement and proof fields. Move the
-    /// prior frames from the original job, before the private gate fork.
+    /// Emit only the registered public statement and proof fields.
     pub fn into_request(
         self,
     ) -> Option<crate::v13::native::RegisteredRequest<super::body::Fields>> {
-        let (request, ()) = self.emit(|job, _| {
-            let (output, prefix) = job.into_public();
-            Some((output, prefix, ()))
-        })?;
-        Some(request)
+        let (job, _, proof) = self.close()?;
+        let finish = job.finish();
+        let (output, prefix) = job.into_public();
+        Some(proof.request(&finish, output, prefix))
     }
 
     /// Check the emitted response locally before dropping the installed rows.
@@ -1387,38 +1385,37 @@ impl<'a> FinalRound<'a, '_> {
     pub fn into_checked_request(
         self,
     ) -> Option<crate::v13::native::RegisteredRequest<super::body::Fields>> {
-        let (request, job) = self.emit(|job, _| {
-            let record = job.recorded();
-            Some((record.output().clone(), record.prefix().to_vec(), job))
-        })?;
+        let (job, _, proof) = self.close()?;
+        let record = job.recorded();
+        let request = proof.request(
+            &job.finish(),
+            record.output().clone(),
+            record.prefix().to_vec(),
+        );
         job.verify_response(&request)?;
         Some(request)
     }
 
-    /// Release the same response together with a local verifier for this
-    /// specific installation. Never accept a verifier from the proving peer.
+    /// Release the response together with the local verifier for this
+    /// installation. Derive all registered fields from that verifier.
     pub fn into_request_with_verifier(
         self,
     ) -> Option<(
         crate::v13::native::RegisteredRequest<super::body::Fields>,
         RegisteredVerifier,
     )> {
-        self.emit(|job, inputs| {
-            let output = job.recorded().output().clone();
-            let frozen = job.seal(inputs)?;
-            Some((output, frozen.0.prefix.clone(), frozen))
-        })
+        let (job, inputs, proof) = self.close()?;
+        let verifier = job.seal(inputs)?;
+        let request = proof.publish(&verifier.0);
+        Some((request, verifier))
     }
 
-    fn emit<T>(
+    fn close(
         self,
-        split: impl FnOnce(
-            Installed<'a>,
-            VerifierInputs,
-        ) -> Option<(crate::v13::native::ClaimedOutput, Vec<u8>, T)>,
     ) -> Option<(
-        crate::v13::native::RegisteredRequest<super::body::Fields>,
-        T,
+        Installed<'a>,
+        VerifierInputs,
+        kernel::retained::ClosingProof,
     )> {
         let (first_path, second_path, third_path, opening) = self.openings();
         let poly = self.folded().0.try_into().ok()?;
@@ -1438,28 +1435,23 @@ impl<'a> FinalRound<'a, '_> {
         let committed = first_root.folded.state.proof;
         let root = committed.tree.root();
         let batch = committed.batch;
-        let groups = batch.installed.descriptors();
-        let (output, prefix, decoder) = split(batch.installed, batch.inputs)?;
-        let proof = kernel::whir_fields(
-            prefix,
-            batch.stage.proof,
-            batch.stage.cross,
-            groups,
+        let proof = kernel::retained::ClosingProof {
+            gates: batch.stage.proof,
+            cross: batch.stage.cross,
             root,
-            batch.mask,
+            mask: batch.mask,
             initial,
-            second.stage,
-            third.stage,
-            self.terminal,
+            second: second.stage,
+            third: third.stage,
+            terminal: self.terminal,
             first_path,
             second_path,
             third_path,
             poly,
-            self.nonce,
+            nonce: self.nonce,
             opening,
-        );
-        let request = crate::v13::native::RegisteredRequest { output, proof };
-        Some((request, decoder))
+        };
+        Some((batch.installed, batch.inputs, proof))
     }
 }
 

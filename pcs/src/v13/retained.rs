@@ -3,7 +3,7 @@
 use super::{
     ChallengeOracle, Domain, ForkFinish, ForkFrames, ForkOracle, LiveXof, Salt, StoredBody,
     WhirColumns, WhirDomain, WhirField, WhirMatrix, WhirMix, WhirReport, WhirScale, WhirWeights,
-    body::{Body, Scalar},
+    body::{self, Body, Scalar},
     whir_respond,
 };
 
@@ -206,5 +206,79 @@ impl<L> Record<L> {
             claims: inputs.claims,
             source,
         }
+    }
+}
+
+fn singleton(tree: body::Hash) -> body::Descriptor {
+    body::Descriptor {
+        tree,
+        slot: 0,
+        count: 1,
+    }
+}
+
+/// The first three response trees and the replacement gate tree, in wire order.
+pub(crate) fn descriptors(finish: &ForkFinish) -> [body::Descriptor; 4] {
+    [
+        singleton(finish.aux),
+        singleton(finish.rotation),
+        singleton(finish.switching),
+        singleton(finish.gate_c),
+    ]
+}
+
+/// Response data produced by the completed rounds. Only the installation
+/// can supply the statement, the prefix and the four response roots.
+pub(crate) struct ClosingProof {
+    pub(crate) gates: body::Gate,
+    pub(crate) cross: [Scalar; 12],
+    pub(crate) root: body::Hash,
+    pub(crate) mask: Scalar,
+    pub(crate) initial: body::Stage<2>,
+    pub(crate) second: body::Stage<3>,
+    pub(crate) third: body::Stage<3>,
+    pub(crate) terminal: body::Polynomial,
+    pub(crate) first_path: body::Base,
+    pub(crate) second_path: body::Opening<8>,
+    pub(crate) third_path: body::Opening<8>,
+    pub(crate) poly: [Scalar; 64],
+    pub(crate) nonce: u64,
+    pub(crate) opening: body::Opening<2>,
+}
+
+impl ClosingProof {
+    pub(crate) fn request(
+        self,
+        finish: &ForkFinish,
+        output: ClaimedOutput,
+        prefix: Vec<u8>,
+    ) -> RegisteredRequest<body::Fields> {
+        let proof = super::whir_fields(
+            prefix,
+            self.gates,
+            self.cross,
+            descriptors(finish),
+            self.root,
+            self.mask,
+            self.initial,
+            self.second,
+            self.third,
+            self.terminal,
+            self.first_path,
+            self.second_path,
+            self.third_path,
+            self.poly,
+            self.nonce,
+            self.opening,
+        );
+        RegisteredRequest { output, proof }
+    }
+
+    /// Take the public fields from the sealed verifier. Only the prior
+    /// bytes need a second allocation. All openings move into the request.
+    pub(crate) fn publish<L>(self, verifier: &Record<L>) -> RegisteredRequest<body::Fields> {
+        let mut prefix = Vec::with_capacity(verifier.prefix.len());
+        prefix.extend_from_slice(&verifier.prefix);
+        self.request(&verifier.finish, ClaimedOutput(verifier.output), prefix)
     }
 }

@@ -418,11 +418,7 @@ impl<'a> Installed<'a> {
 
     /// Singleton descriptors for the response wire, in row order.
     pub fn descriptors(&self) -> [Descriptor; 4] {
-        self.trees().map(|tree| Descriptor {
-            tree: tree.root(),
-            slot: 0,
-            count: 1,
-        })
+        kernel::retained::descriptors(&self.finish())
     }
 
     pub(crate) fn ledger_angles(&self) -> [usize; 728] {

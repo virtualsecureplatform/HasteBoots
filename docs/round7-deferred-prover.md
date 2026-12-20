@@ -19495,6 +19495,15 @@ short columns and the claims into one record. The ledger uses the linear
 challenge retained from that draw. Lean recovers the same frozen job
 from every successful construction, and both paths agree on failures.
 
+#### Publish from the sealed verifier
+
+The completed rounds supply the proof material. The response roots,
+claimed output and prefix for a local installation come directly from
+the retained record. The byte prefix is copied once for the caller.
+The other two emission modes use the same descriptor order and closing
+routine. Lean checks the output and retained job against the registered
+publication function, including its failure behavior and proof size.
+
 #### Witness-derived comparison branches
 
 Use `gate::Comparisons::prove` for the registered pair. Supply the slot,
