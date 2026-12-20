@@ -19840,6 +19840,65 @@ exposed to the program. The selection variants, `serialDeviceWithAdvice`
 and `indexedDeviceWithAdvice`, allow correlated selection from a finite
 family. The same hash, word-source and native callback conditions apply.
 
+#### Typed submission measurements
+
+`Fields::payload_size` reads vector lengths, including the nested
+authentication path lengths. It allocates no output buffer.
+`payloadSizeExact` computes the structural encoding length, with `None`
+exactly for an unrepresentable result, even for malformed typed values.
+`payloadEncoded` and `ProperTransfer.payload` identify the same size in the
+encoder and in a correctly transferred registered proof. This metric
+does not by itself validate a proof or allow one to skip validation.
+
+#### Full-width transfer counters
+
+`Transfers` records two 256-bit totals. `WeightedCost::checked_sum`
+performs exact addition, accounting for the carry across the 128-bit
+limbs. `transferSum` and `transferExceeded` prove the combined amount
+in both directions and characterize failure exactly, including when
+just one counter exceeds capacity.
+
+#### Measuring registered contacts
+
+`measure_serial` and `measure_indexed` opt in to counting every request
+and response, retaining the same clock and state as the ordinary methods.
+The clock counts the operation itself. Transfers include statement words,
+raw input, submitted proof bytes (including malformed offers), read output,
+issued salt and digest bytes, decision bytes, and locally prepared output
+words and proofs. A denied call still delivers its input to the adapter.
+No slot, code, tag, capacity or allocator overhead is included as payload.
+`measuredPayload` derives the count from the actual request and reply.
+`measuredErases` removes observation on the same single dispatch, including
+any failure. The monitor cannot change the reply.
+
+#### No change in state or instruction scheduling
+
+`ServiceConfig.runMeasuredExact` removes the meter from a whole invocation,
+including errors and nonreturn. `ServiceConfig.measureIff` recovers a
+unique observed run with the very same ticks and device state.
+`measuredContactReceipt` identifies both amounts from the real call. Each
+available amount is bounded by 2⁶⁵ bytes, even for a submission rejected
+before verification.
+
+#### Transfer capacity
+
+`measuredSteps` recovers a chronological `PayloadTrace` from the same
+measured execution. Each paid or denied contact contributes one item,
+including a final denial. `PayloadTrace.limits` bounds the entire payload
+by less than 2¹⁹³ bytes per direction for any u128 horizon.
+`PayloadTrace.counted` and `payloadReport` show that the two wide totals
+are exact. An unavailable report in this range corresponds precisely
+to an unrepresentable structural length.
+
+#### Independent segment reports
+
+A caller can use fresh measurement counters on each resumption.
+`MeterSegments.combined` proves that summing the returned clock records
+and the transfer reports yields the identical answer, device, ticks and
+payload report as a single invocation with the combined u128 budget.
+`PayloadTrace.continuing` concatenates the actual contacts, also when the
+program has already halted. A denied call cannot be resumed.
+
 #### Witness-derived comparison branches
 
 Use `gate::Comparisons::prove` for the registered pair. Supply the slot,

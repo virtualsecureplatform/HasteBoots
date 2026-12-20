@@ -5156,3 +5156,6 @@ pub(crate) mod commitments;
 
 #[path = "device.rs"]
 pub(crate) mod device;
+
+#[path = "traffic.rs"]
+pub(crate) mod traffic;

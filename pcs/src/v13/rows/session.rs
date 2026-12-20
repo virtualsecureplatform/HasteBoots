@@ -307,6 +307,53 @@ impl<R: CryptoRng> InstalledService<R> {
             kernel::device::Port::new(self, kernel::device::Indexed(streams), crate::v13::RawShake);
         clock::run(&mut port, state, fuel)
     }
+    /// Run the serial clock and measure payloads on this segment. Counts
+    /// include typed proof shapes and denied requests. A local proof
+    /// receipt includes its output and proof. The report is None for
+    /// a structural encoding larger than usize. Counters, replies and
+    /// stream updates are identical to `run_serial`.
+    pub fn measure_serial<P, S, Q, T>(
+        &mut self,
+        rng: &mut P,
+        state: S,
+        fuel: u128,
+    ) -> (Option<S>, clock::Ticks, Option<crate::v13::Transfers>)
+    where
+        P: CryptoRng,
+        S: clock::Machine<Q, clock::Request<T>>,
+        Q: FnOnce(&PublicKey) -> S,
+        T: clock::Resume<S, Packet>,
+    {
+        let port =
+            kernel::device::Port::new(self, kernel::device::Serial(rng), crate::v13::RawShake);
+        let mut meter = kernel::traffic::Meter::new(port);
+        let (next, used) = clock::run(&mut meter, state, fuel);
+        (next, used, meter.log)
+    }
+
+    /// Run the per-slot clock and measure payloads on this segment. Counts
+    /// include typed proof shapes and denied requests. A local proof
+    /// receipt includes its output and proof. The report is None for
+    /// a structural encoding larger than usize. Counters, replies and
+    /// stream updates are identical to `run_indexed`.
+    pub fn measure_indexed<P, S, Q, T>(
+        &mut self,
+        streams: &mut [P],
+        state: S,
+        fuel: u128,
+    ) -> (Option<S>, clock::Ticks, Option<crate::v13::Transfers>)
+    where
+        P: CryptoRng,
+        S: clock::Machine<Q, clock::Request<T>>,
+        Q: FnOnce(&PublicKey) -> S,
+        T: clock::Resume<S, Packet>,
+    {
+        let port =
+            kernel::device::Port::new(self, kernel::device::Indexed(streams), crate::v13::RawShake);
+        let mut meter = kernel::traffic::Meter::new(port);
+        let (next, used) = clock::run(&mut meter, state, fuel);
+        (next, used, meter.log)
+    }
 }
 
 #[cfg(test)]
@@ -319,6 +366,16 @@ mod tests {
     #[test]
     #[ignore = "one full registered proof in each clocked execution mode, run in release mode"]
     fn clocked_registration() {
+        run_registration(false);
+    }
+
+    #[test]
+    #[ignore = "checks transfer counts on a full serial and indexed proof"]
+    fn measured_registration() {
+        run_registration(true);
+    }
+
+    fn run_registration(measured: bool) {
         use super::super::{D, empty};
         use clock::{Instruction, Request as Call};
         use sha3::digest::{ExtendableOutput, Update, XofReader};
@@ -418,13 +475,22 @@ mod tests {
             );
             let mut pool = [StdRng::from_seed([65; 32])];
             let mut run = |state, fuel| {
-                if indexed {
-                    service.run_indexed(&mut pool, state, fuel)
+                if measured {
+                    if indexed {
+                        service.measure_indexed(&mut pool, state, fuel)
+                    } else {
+                        service.measure_serial(&mut pool[0], state, fuel)
+                    }
                 } else {
-                    service.run_serial(&mut pool[0], state, fuel)
+                    let (next, ticks) = if indexed {
+                        service.run_indexed(&mut pool, state, fuel)
+                    } else {
+                        service.run_serial(&mut pool[0], state, fuel)
+                    };
+                    (next, ticks, None)
                 }
             };
-            let (state, used) = run(Start, 4);
+            let (state, used, opened) = run(Start, 4);
             assert!(matches!(state, Some(Prepare)));
             assert_eq!(
                 used,
@@ -435,7 +501,7 @@ mod tests {
                 }
             );
             let first = used;
-            let (state, used) = run(state.unwrap(), u128::MAX);
+            let (state, used, closed) = run(state.unwrap(), u128::MAX);
             assert!(state.is_none());
             assert_eq!(
                 used,
@@ -450,6 +516,22 @@ mod tests {
             let sum = first.checked_sum(&used).unwrap();
             let price = service.program_cost(&sum, b"code", 17);
             let expected = 4 + 17 + 10 + (3 * SUBMIT + 4) + (3 + 140) + bill.offered.low as u128;
+            if measured {
+                let a = opened.unwrap();
+                let b = closed.unwrap();
+                // Both the typed and encoded submissions carry the same
+                // proof. A third submission is truncated to zero bytes.
+                let n = bill.offered.low as u128;
+                assert_eq!(a.sent.low, 3 + 8 * 1458);
+                assert_eq!(a.received.low, 140 + 32 + 95 * 64);
+                // The final denied read still sends its three input bytes.
+                assert_eq!(b.sent.low, 3 * 8 * (1458 + 729) + 2 * n + 3);
+                assert_eq!(b.received.low, 8 * 729 + n + 3);
+                let total = a.checked_sum(&b).unwrap();
+                assert_eq!((total.sent.high, total.received.high), (0, 0));
+                assert_eq!(total.sent.low, a.sent.low + b.sent.low);
+                assert_eq!(total.received.low, a.received.low + b.received.low);
+            }
             assert_eq!(bill.offered.high, 0);
             assert_eq!((price.high, price.low), (0, expected));
             assert_eq!(
