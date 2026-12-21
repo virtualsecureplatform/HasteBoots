@@ -19,6 +19,11 @@ pub(crate) struct Record<L> {
     pub(crate) source: L,
 }
 
+/// Reserve the retained prefix plus the verifier's appended frame bytes.
+pub(crate) fn prefix_capacity(length: usize) -> Option<usize> {
+    length.checked_add(578)
+}
+
 /// Heap allocation, the hash implementation and the arithmetic backend
 /// stay outside the kernel. No method receives candidate proof data.
 pub(crate) trait Context {

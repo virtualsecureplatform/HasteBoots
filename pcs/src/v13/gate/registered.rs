@@ -1674,7 +1674,7 @@ impl kernel::retained::Context for RegisteredVerifier {
 
     fn reserve_prefix(&self, length: usize) -> Option<Vec<u8>> {
         let mut prior = Vec::new();
-        prior.try_reserve_exact(length.checked_add(578)?).ok()?;
+        prior.try_reserve_exact(kernel::retained::prefix_capacity(length)?).ok()?;
         Some(prior)
     }
 }
