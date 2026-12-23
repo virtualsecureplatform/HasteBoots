@@ -19,6 +19,18 @@ pub struct BatchFoldProof<F, E, O> {
     pub lift_proof: whir::LiftMultiRootProof<F, E, O>,
 }
 
+/// Sparse degree-2 sumcheck Single-Point Claim Aggregation for deferred `Plain` WHIR
+/// (e.g., Role-2 key-switch across 1 or `K` batched PBS gates, eliminating `O(K^2)` `cross_evals`).
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct PlainBatchFoldProof<F, E, O> {
+    /// Constant and quadratic coefficients per sumcheck round (`p.num_vars` rounds).
+    pub rounds: Vec<[E; 2]>,
+    /// Common-point MLE evaluations `table_u(r^*)` for each committed table `u`.
+    pub openings: Vec<E>,
+    /// Shared multi-root WHIR authentication of `openings` at `eq(r^*, .)`.
+    pub shared_proof: whir::SharedMultiRootProof<F, E, O>,
+}
+
 // Sparse support comes from the verifier's stages and layouts, never the proof.
 struct Term<E> {
     table: usize,
@@ -87,12 +99,9 @@ where
 fn round<E: Field>(pairs: &[(Vec<E>, Vec<E>)]) -> [E; 2] {
     let add = |[a, b]: [E; 2], [x, y]: [E; 2]| [a + x, b + y];
     let zero = || [E::zero(); 2];
-    let eval = |(a, b): (&[E], &[E])| {
-        a.chunks_exact(2)
-            .zip(b.chunks_exact(2))
-            .fold(zero(), |[v, c], (f, g)| {
-                [v + f[0] * g[0], c + (f[1] - f[0]) * (g[1] - g[0])]
-            })
+    let eval = |(a, b): (&[E], &[E])| -> [E; 2] {
+        let (s0, s2) = E::sumcheck_quad_pairs(a, b);
+        [s0, s2]
     };
     if pairs[0].0.len() < 4096 {
         return pairs.iter().map(|(a, b)| eval((a, b))).fold(zero(), add);
@@ -109,11 +118,114 @@ fn round<E: Field>(pairs: &[(Vec<E>, Vec<E>)]) -> [E; 2] {
 }
 
 fn bind<E: Field>(v: &mut Vec<E>, x: E) {
-    for j in 0..v.len() / 2 {
+    let half = v.len() / 2;
+    if half >= 16384 {
+        let out: Vec<E> = v
+            .par_chunks_exact(2 * 2048)
+            .flat_map_iter(|chunk| {
+                chunk.chunks_exact(2).map(move |pair| {
+                    let a = pair[0];
+                    a + x * (pair[1] - a)
+                })
+            })
+            .collect();
+        if out.len() == half {
+            *v = out;
+            return;
+        }
+    }
+    for j in 0..half {
         let a = v[2 * j];
         v[j] = a + x * (v[2 * j + 1] - a);
     }
-    v.truncate(v.len() / 2);
+    v.truncate(half);
+}
+
+/// Streaming L2-cache-tiled Round-0 sumcheck over base-field rows (ZERO full-length `Vec<E>` alloc).
+fn round0_stream<F, E, H>(
+    terms: &[Vec<Term<E>>],
+    weights: &[Vec<E>],
+    states: &[&whir::LiftState<F, E, H>],
+    len: usize,
+) -> [E; 2]
+where
+    F: NTTField,
+    E: AbstractExtensionField<F>,
+    H: Hash + Send + Sync,
+{
+    const TILE: usize = 1024; // even-aligned (512 pairs), L2-resident
+    let add = |[a, b]: [E; 2], [x, y]: [E; 2]| [a + x, b + y];
+    let zero = || [E::zero(); 2];
+    let num_tiles = len / TILE;
+    terms
+        .iter()
+        .zip(weights.iter())
+        .map(|(stage_terms, w)| {
+            let scales: Vec<E> = stage_terms.iter().map(|t| t.scale).collect();
+            let rows: Vec<&[F]> = stage_terms
+                .iter()
+                .map(|t| &states[t.table].evals[t.row * len..(t.row + 1) * len])
+                .collect();
+            (0..num_tiles)
+                .into_par_iter()
+                .fold(
+                    || (vec![E::zero(); TILE], Vec::with_capacity(rows.len()), [E::zero(); 2]),
+                    |(mut buf, mut slices, acc), ti| {
+                        let start = ti * TILE;
+                        buf.fill(E::zero());
+                        slices.clear();
+                        slices.extend(rows.iter().map(|row| &row[start..start + TILE]));
+                        E::combine_base_rows(&mut buf, &scales, &slices);
+                        let (s0, s2) = E::sumcheck_quad_pairs(&buf, &w[start..start + TILE]);
+                        (buf, slices, [acc[0] + s0, acc[1] + s2])
+                    },
+                )
+                .map(|(_, _, acc)| acc)
+                .reduce(zero, add)
+        })
+        .fold(zero(), add)
+}
+
+/// Fused L2-tiled `mix` + Round-0 `bind(x0)` writing directly into `len / 2` elements!
+fn mix_and_bind0<F, E, H>(
+    terms: &[Term<E>],
+    states: &[&whir::LiftState<F, E, H>],
+    len: usize,
+    x0: E,
+) -> Vec<E>
+where
+    F: NTTField,
+    E: AbstractExtensionField<F>,
+    H: Hash + Send + Sync,
+{
+    const TILE_HALF: usize = 512;
+    const TILE: usize = 2 * TILE_HALF;
+    let half = len / 2;
+    let scales: Vec<E> = terms.iter().map(|t| t.scale).collect();
+    let rows: Vec<&[F]> = terms
+        .iter()
+        .map(|t| &states[t.table].evals[t.row * len..(t.row + 1) * len])
+        .collect();
+    let mut out = vec![E::zero(); half];
+    out.par_chunks_mut(TILE_HALF)
+        .enumerate()
+        .for_each_init(
+            || (vec![E::zero(); TILE], Vec::with_capacity(rows.len())),
+            |(buf, slices), (ti, dst)| {
+                let src_start = ti * TILE;
+                let src_len = dst.len() * 2;
+                let b = &mut buf[..src_len];
+                b.fill(E::zero());
+                slices.clear();
+                slices.extend(rows.iter().map(|row| &row[src_start..src_start + src_len]));
+                E::combine_base_rows(b, &scales, slices);
+                for (o, pair) in dst.iter_mut().zip(b.chunks_exact(2)) {
+                    let a0 = pair[0];
+                    *o = a0 + x0 * (pair[1] - a0);
+                }
+            },
+        );
+    out
 }
 
 fn challenge<E: Field + Serialize>(
@@ -146,10 +258,8 @@ fn final_cube<E: Field>(point: &[E], prefix: &[E], remaining: usize) -> Result<V
     Ok(cube)
 }
 
-/// Virtual coefficient query on consecutive packed blocks. The low bits
-/// select the coefficient and the high bits select the block. At N=1024
-/// both weight vectors fit in 40 KiB for a 2^18-word Goldilocks row.
-/// This is the split-field case of ePrint 2026/2878 §3, with no extra oracle.
+/// Virtual coefficient query on consecutive packed blocks (retained for unit equivalence test).
+#[cfg(test)]
 fn unpack<F: NTTField, E: AbstractExtensionField<F>>(row: &[F], lo: &[E], hi: &[E]) -> E {
     debug_assert_eq!(lo.len() * hi.len(), row.len());
     row.chunks_exact(lo.len())
@@ -179,26 +289,52 @@ where
     let (terms, mut sum) = statement(stages, layouts, &row_evals, width, gamma, rho);
     let vars = lp.inner.num_vars;
     let len = 1usize << vars;
-    let mut pairs: Vec<_> = weights
-        .into_par_iter()
-        .zip(terms.par_iter())
-        .map(|(w, t)| (mix(t, states, len), w))
-        .collect();
     let mut rounds = Vec::with_capacity(vars);
     let mut point = Vec::with_capacity(vars);
-    for step in 0..vars {
+    let (mut pairs, start_step) = if vars >= 1 && len >= 4096 && len % 1024 == 0 {
+        let coeff0 = round0_stream(&terms, &weights, states, len);
+        let x0 = challenge(child, &mut sum, 0, coeff0);
+        rounds.push(coeff0);
+        point.push(x0);
+        let pairs: Vec<(Vec<E>, Vec<E>)> = weights
+            .into_iter()
+            .zip(terms.iter())
+            .map(|(mut w, t)| {
+                let a = mix_and_bind0(t, states, len, x0);
+                bind(&mut w, x0);
+                w.shrink_to_fit();
+                (a, w)
+            })
+            .collect();
+        (pairs, 1usize)
+    } else {
+        let pairs: Vec<_> = weights
+            .into_par_iter()
+            .zip(terms.par_iter())
+            .map(|(w, t)| (mix(t, states, len), w))
+            .collect();
+        (pairs, 0usize)
+    };
+    for step in start_step..vars {
         let coeff = round(&pairs);
         let x = challenge(child, &mut sum, step, coeff);
         rounds.push(coeff);
         point.push(x);
-        let fold = |(a, b): &mut (Vec<E>, Vec<E>)| {
-            bind(a, x);
-            bind(b, x);
-        };
-        if pairs[0].0.len() >= 4096 {
-            pairs.par_iter_mut().for_each(fold);
+        if pairs[0].0.len() >= 32768 {
+            for (a, b) in &mut pairs {
+                bind(a, x);
+                bind(b, x);
+            }
+        } else if pairs[0].0.len() >= 4096 {
+            pairs.par_iter_mut().for_each(|(a, b)| {
+                bind(a, x);
+                bind(b, x);
+            });
         } else {
-            pairs.iter_mut().for_each(fold);
+            for (a, b) in &mut pairs {
+                bind(a, x);
+                bind(b, x);
+            }
         }
     }
     let end = pairs.iter().fold(E::zero(), |v, (a, b)| v + a[0] * b[0]);
@@ -206,20 +342,31 @@ where
         return Err(Error("BatchFold inconsistent row claim"));
     }
     drop(pairs);
-    let cut = vars.min(10);
-    let lo = whir::build_eq_table(&point[..cut]);
-    let hi = whir::build_eq_table(&point[cut..]);
-    let openings: Vec<Vec<E>> = states
+    // Build `eq` once and evaluate all physical rows via flat work-stealing `E::dot_base`
+    // (`goldilocks_dot_base_160`: 1 reduction per coordinate across the entire row instead of 32).
+    let eq = whir::build_eq_table(&point);
+    let mut row_offsets = Vec::with_capacity(states.len());
+    let mut flat_tasks: Vec<(usize, usize)> = Vec::new();
+    for (t, st) in states.iter().enumerate() {
+        row_offsets.push(flat_tasks.len());
+        let pr = st.evals.len() / len;
+        for r in 0..pr {
+            flat_tasks.push((t, r));
+        }
+    }
+    let flat_openings: Vec<E> = flat_tasks
         .par_iter()
-        .map(|st| {
-            st.evals
-                .par_chunks_exact(len)
-                .map(|row| unpack(row, &lo, &hi))
-                .collect()
+        .map(|&(t, r)| E::dot_base(&eq, &states[t].evals[r * len..(r + 1) * len]))
+        .collect();
+    let openings: Vec<Vec<E>> = states
+        .iter()
+        .enumerate()
+        .map(|(t, st)| {
+            let pr = st.evals.len() / len;
+            flat_openings[row_offsets[t]..row_offsets[t] + pr].to_vec()
         })
         .collect();
     // LiftWHIR still needs a single common weight vector for authentication.
-    let eq = whir::build_eq_table(&point);
     let lift_proof = whir::lift_prove_multi_root::<F, E, H>(lp, child, states, eq, &openings)?;
     Ok(BatchFoldProof {
         row_evals,
@@ -292,6 +439,161 @@ where
         &proof.openings,
         &proof.lift_proof,
         |prefix| final_cube(&point, prefix, lp.inner.final_vars),
+    )
+}
+
+fn plain_statement<F: NTTField, E: AbstractExtensionField<F>>(
+    stages: &[DeferredStageClaim<F>],
+    canon_stage_values: &[Vec<Vec<Vec<F>>>],
+    gamma: E,
+    rho: E,
+) -> (Vec<Vec<(usize, E)>>, E) {
+    let mut scale = E::one();
+    let mut sum = E::zero();
+    let mut support = Vec::with_capacity(stages.len());
+    for (stage, stage_vals) in stages.iter().zip(canon_stage_values) {
+        let mut terms = Vec::with_capacity(stage.table_indices.len());
+        for (pos, &u) in stage.table_indices.iter().enumerate() {
+            let mut claim = E::zero();
+            let mut gp = E::one();
+            for value in &stage_vals[pos] {
+                for &v in value {
+                    claim += gp * E::from_base(v);
+                    gp *= gamma;
+                }
+            }
+            sum += scale * claim;
+            terms.push((u, scale));
+            scale *= rho;
+        }
+        support.push(terms);
+    }
+    (support, sum)
+}
+
+pub(super) fn prove_plain<F, E, H>(
+    p: &whir::Parameters<F, E>,
+    child: &mut Transcript<E>,
+    states: &[&whir::State<F, H>],
+    stages: &[DeferredStageClaim<F>],
+    canon_stage_values: &[Vec<Vec<Vec<F>>>],
+    weights: Vec<Vec<E>>,
+    gamma: E,
+) -> Result<PlainBatchFoldProof<F, E, H::Output>, Error>
+where
+    F: NTTField + Serialize,
+    E: AbstractExtensionField<F> + Serialize,
+    H: Hash + Send + Sync,
+{
+    let rho = child.get_challenge(b"WHIR plain sparse BatchFold table v1");
+    let (support, mut sum) = plain_statement::<F, E>(stages, canon_stage_values, gamma, rho);
+    let vars = p.num_vars;
+    let len = 1usize << vars;
+    let mut pairs: Vec<(Vec<E>, Vec<E>)> = weights
+        .into_par_iter()
+        .zip(support.par_iter())
+        .map(|(w, terms)| {
+            let scales: Vec<E> = terms.iter().map(|&(_, sc)| sc).collect();
+            let rows: Vec<&[F]> = terms
+                .iter()
+                .map(|&(u, _)| states[u].evals.as_slice())
+                .collect();
+            let mut mixed = vec![E::zero(); len];
+            E::combine_base_rows(&mut mixed, &scales, &rows);
+            (mixed, w)
+        })
+        .collect();
+    let mut rounds = Vec::with_capacity(vars);
+    let mut point = Vec::with_capacity(vars);
+    for step in 0..vars {
+        let coeff = round(&pairs);
+        let x = challenge(child, &mut sum, step, coeff);
+        rounds.push(coeff);
+        point.push(x);
+        let fold = |(a, b): &mut (Vec<E>, Vec<E>)| {
+            bind(a, x);
+            bind(b, x);
+        };
+        if pairs[0].0.len() >= 4096 {
+            pairs.par_iter_mut().for_each(fold);
+        } else {
+            pairs.iter_mut().for_each(fold);
+        }
+    }
+    let end = pairs.iter().fold(E::zero(), |v, (a, b)| v + a[0] * b[0]);
+    if end != sum {
+        return Err(Error("PlainBatchFold inconsistent table claim"));
+    }
+    drop(pairs);
+    let eq = whir::build_eq_table(&point);
+    let openings: Vec<E> = states
+        .par_iter()
+        .map(|st| E::dot_base(&eq, &st.evals))
+        .collect();
+    let shared_proof =
+        whir::prove_shared_multi_root::<F, E, H>(p, child, states, eq, &openings)?;
+    Ok(PlainBatchFoldProof {
+        rounds,
+        openings,
+        shared_proof,
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn verify_plain<F, E, H>(
+    params: &Parameters<F, E>,
+    p: &whir::Parameters<F, E>,
+    child: &mut Transcript<E>,
+    commitments: &[whir::Commitment<H::Output>],
+    stages: &[DeferredStageClaim<F>],
+    canon_stage_values: &[Vec<Vec<Vec<F>>>],
+    queries: &[Vec<Vec<MatrixPair<F>>>],
+    gamma: E,
+    proof: &PlainBatchFoldProof<F, E, H::Output>,
+) -> Result<(), Error>
+where
+    F: NTTField + Serialize,
+    E: AbstractExtensionField<F> + Serialize,
+    H: Hash + Send + Sync,
+{
+    if proof.rounds.len() != p.num_vars || proof.openings.len() != commitments.len() {
+        return Err(Error("PlainBatchFold proof dimensions"));
+    }
+    let rho = child.get_challenge(b"WHIR plain sparse BatchFold table v1");
+    let (support, mut sum) = plain_statement::<F, E>(stages, canon_stage_values, gamma, rho);
+    let point: Vec<_> = proof
+        .rounds
+        .iter()
+        .enumerate()
+        .map(|(step, &coeff)| challenge(child, &mut sum, step, coeff))
+        .collect();
+    let mut terminal = E::zero();
+    for (s, terms) in support.iter().enumerate() {
+        let refs: Vec<&[MatrixPair<F>]> = queries[s].iter().map(Vec::as_slice).collect();
+        let weight = params.eval_batched_weights_on_final_cube_with_ntt(
+            params.logical_vars,
+            p.num_vars,
+            0,
+            &refs,
+            gamma,
+            &point,
+            stages[s].ntt_poly_size,
+        )?[0];
+        let tbl = terms
+            .iter()
+            .fold(E::zero(), |v, &(u, sc)| v + sc * proof.openings[u]);
+        terminal += weight * tbl;
+    }
+    if terminal != sum {
+        return Err(Error("PlainBatchFold terminal equation"));
+    }
+    whir::verify_shared_multi_root::<F, E, H, _>(
+        p,
+        child,
+        commitments,
+        &proof.openings,
+        &proof.shared_proof,
+        |prefix| final_cube(&point, prefix, p.final_vars),
     )
 }
 #[cfg(test)]
@@ -493,5 +795,132 @@ mod tests {
             }
             assert!(check(&bad).is_err(), "accepted case {case}");
         }
+    }
+
+    #[test]
+    fn unit_columns_lifted_and_plain_roundtrip_and_halve_columns() {
+        let mut p_k1 = Parameters::<F, E>::new(12, 4, 4, 24).unwrap();
+        p_k1.enable_batchfold().unwrap();
+        let mut p_k0 = Parameters::<F, E>::new(12, 4, 4, 24).unwrap();
+        p_k0.enable_batchfold().unwrap();
+        p_k0.enable_unit_columns().unwrap();
+        assert_eq!(p_k0.whir().folding_factors[0], 0);
+        assert_eq!(p_k0.whir().domain_shifts[0], 0);
+
+        let layouts = [LiftRowLayout::dense(8), LiftRowLayout::dense(8)];
+        let tables: Vec<_> = (0..2)
+            .map(|i| {
+                let cells = (0..8 * 2048)
+                    .map(|j| F::from(19 + i * 37 + j * 13))
+                    .collect::<Vec<_>>();
+                PackedTable::new(12, 4, cells).unwrap()
+            })
+            .collect();
+        let q0 = query(7);
+        let stages = vec![DeferredStageClaim {
+            table_indices: vec![0, 1],
+            values_per_table: vec![
+                vec![tables[0].evaluate(&q0).unwrap()],
+                vec![tables[1].evaluate(&q0).unwrap()],
+            ],
+            queries: vec![q0],
+            ntt_poly_size: None,
+        }];
+        let fresh = || Transcript::<F>::new_classical(&[55; 64]);
+        let mut rng = StdRng::seed_from_u64(404);
+        let (r1, s1) = p_k1
+            .commit_group_with_layouts_rng::<H, _>(&tables, &layouts, Some(&mut rng))
+            .unwrap();
+        let proof_k1 = p_k1
+            .open_deferred_multi_root_with_layouts::<H>(
+                &mut fresh(),
+                &r1.iter().collect::<Vec<_>>(),
+                &s1.iter().collect::<Vec<_>>(),
+                &stages,
+                &layouts,
+            )
+            .unwrap();
+
+        let (r0, s0) = p_k0
+            .commit_group_with_layouts_rng::<H, _>(&tables, &layouts, Some(&mut rng))
+            .unwrap();
+        let r0_refs = r0.iter().collect::<Vec<_>>();
+        let s0_refs = s0.iter().collect::<Vec<_>>();
+        let proof_k0 = p_k0
+            .open_deferred_multi_root_with_layouts::<H>(
+                &mut fresh(),
+                &r0_refs,
+                &s0_refs,
+                &stages,
+                &layouts,
+            )
+            .unwrap();
+        p_k0.verify_deferred_multi_root_with_layouts::<H>(
+            &mut fresh(),
+            &r0_refs,
+            &stages,
+            &layouts,
+            &proof_k0,
+        )
+        .unwrap();
+
+        let MultiRootProof::BatchFold(bf1) = &proof_k1 else {
+            panic!("expected BatchFold");
+        };
+        let MultiRootProof::BatchFold(bf0) = &proof_k0 else {
+            panic!("expected BatchFold");
+        };
+        assert_eq!(bf1.lift_proof.column_values[0][0].len(), 16); // 8 rows * 2^1
+        assert_eq!(bf0.lift_proof.column_values[0][0].len(), 8); // 8 rows * 2^0 (halved!)
+        assert!(bf0.lift_proof.initial_sumcheck.is_empty());
+
+        // Plain WHIR (Role-2) with k0 = 0 + PlainBatchFold:
+        let mut plain_k0 = Parameters::<F, E>::new(7, 4, 4, 24).unwrap();
+        plain_k0.enable_any_batchfold().unwrap();
+        plain_k0.enable_unit_columns().unwrap();
+        assert_eq!(plain_k0.whir().folding_factors[0], 0);
+        let ptables: Vec<_> = (0..2)
+            .map(|i| {
+                let cells = (0..(1 << 9))
+                    .map(|j| F::from(11 + i * 29 + j * 5))
+                    .collect::<Vec<_>>();
+                PackedTable::new(7, 4, cells).unwrap()
+            })
+            .collect();
+        let pq: Vec<_> = query(9).into_iter().take(7).collect();
+        let pstages = vec![DeferredStageClaim {
+            table_indices: vec![0, 1],
+            values_per_table: vec![
+                vec![ptables[0].evaluate(&pq).unwrap()],
+                vec![ptables[1].evaluate(&pq).unwrap()],
+            ],
+            queries: vec![pq],
+            ntt_poly_size: None,
+        }];
+        use crate::matrix_weighted::backend::CanonicalPcs;
+        let (pr, ps) =
+            CanonicalPcs::<F, H>::commit_group(&plain_k0, &ptables, &mut rng).unwrap();
+        let pr_refs = pr.iter().collect::<Vec<_>>();
+        let ps_refs = ps.iter().collect::<Vec<_>>();
+        let pproof = CanonicalPcs::<F, H>::open_deferred_multi_root(
+            &plain_k0,
+            &mut fresh(),
+            &pr_refs,
+            &ps_refs,
+            &pstages,
+        )
+        .unwrap();
+        let MultiRootProof::PlainBatchFold(pbf) = &pproof else {
+            panic!("expected PlainBatchFold");
+        };
+        assert_eq!(pbf.shared_proof.base_blocks[0][0].len(), 1); // 4x smaller than k0=2!
+        CanonicalPcs::<F, H>::verify_deferred_multi_root(
+            &plain_k0,
+            &mut fresh(),
+            &pr_refs,
+            &pstages,
+            &pproof,
+        )
+        .unwrap();
     }
 }

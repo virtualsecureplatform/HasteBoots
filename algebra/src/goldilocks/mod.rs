@@ -204,6 +204,120 @@ impl Field for Goldilocks {
     }
 
     #[inline]
+    fn butterfly_add_sub_slice(left: &mut [Self], right: &mut [Self]) {
+        #[cfg(target_arch = "x86_64")]
+        {
+            if left.len().min(right.len()) >= 16
+                && std::arch::is_x86_feature_detected!("avx512f")
+                && std::arch::is_x86_feature_detected!("avx512dq")
+                && std::arch::is_x86_feature_detected!("avx512vl")
+            {
+                unsafe {
+                    simd_avx512::butterfly_add_sub_inplace_avx512(left, right);
+                }
+                return;
+            }
+        }
+        let len = left.len().min(right.len());
+        for i in 0..len {
+            let a = left[i];
+            let b = right[i];
+            left[i] = a + b;
+            right[i] = a - b;
+        }
+    }
+
+    #[inline]
+    fn add_scaled_slice(dst: &mut [Self], src: &[Self], scale: Self) {
+        #[cfg(target_arch = "x86_64")]
+        {
+            if dst.len().min(src.len()) >= 16
+                && std::arch::is_x86_feature_detected!("avx512f")
+                && std::arch::is_x86_feature_detected!("avx512dq")
+                && std::arch::is_x86_feature_detected!("avx512vl")
+            {
+                unsafe {
+                    simd_avx512::add_scaled_slice_avx512(dst, src, scale);
+                }
+                return;
+            }
+        }
+        for (d, &s) in dst.iter_mut().zip(src.iter()) {
+            *d += scale * s;
+        }
+    }
+
+    #[inline]
+    fn mul_geom_slice(buf: &mut [Self], start: Self, step: Self) {
+        #[cfg(target_arch = "x86_64")]
+        {
+            if buf.len() >= 16
+                && std::arch::is_x86_feature_detected!("avx512f")
+                && std::arch::is_x86_feature_detected!("avx512dq")
+                && std::arch::is_x86_feature_detected!("avx512vl")
+            {
+                unsafe {
+                    simd_avx512::mul_geom_inplace_avx512(buf, start, step);
+                }
+                return;
+            }
+        }
+        let mut p = start;
+        for x in buf.iter_mut() {
+            *x *= p;
+            p *= step;
+        }
+    }
+
+    #[inline]
+    fn mul_slice_twiddle(dst: &mut [Self], src: &[Self], twiddles: &[Self], stride: usize) {
+        #[cfg(target_arch = "x86_64")]
+        {
+            if dst.len().min(src.len()) >= 16
+                && std::arch::is_x86_feature_detected!("avx512f")
+                && std::arch::is_x86_feature_detected!("avx512dq")
+                && std::arch::is_x86_feature_detected!("avx512vl")
+            {
+                unsafe {
+                    simd_avx512::mul_slice_twiddle_avx512(dst, src, twiddles, stride);
+                }
+                return;
+            }
+        }
+        let len = dst.len().min(src.len());
+        for i in 0..len {
+            dst[i] = src[i] * twiddles[i * stride];
+        }
+    }
+
+    #[inline]
+    fn sub_mul_slice_twiddle(
+        dst: &mut [Self],
+        a: &[Self],
+        b: &[Self],
+        twiddles: &[Self],
+        stride: usize,
+    ) {
+        #[cfg(target_arch = "x86_64")]
+        {
+            if dst.len().min(a.len()).min(b.len()) >= 16
+                && std::arch::is_x86_feature_detected!("avx512f")
+                && std::arch::is_x86_feature_detected!("avx512dq")
+                && std::arch::is_x86_feature_detected!("avx512vl")
+            {
+                unsafe {
+                    simd_avx512::sub_mul_slice_twiddle_avx512(dst, a, b, twiddles, stride);
+                }
+                return;
+            }
+        }
+        let len = dst.len().min(a.len()).min(b.len());
+        for i in 0..len {
+            dst[i] = (a[i] - b[i]) * twiddles[i * stride];
+        }
+    }
+
+    #[inline]
     fn wide_dot_slice(a: &[Self], b: &[Self]) -> Self {
         let len = a.len().min(b.len());
         let mut lo0 = 0u128;

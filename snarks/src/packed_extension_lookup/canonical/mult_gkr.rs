@@ -288,7 +288,7 @@ where
     P: CanonicalPcs<F, H>,
     R: Rng + CryptoRng,
 {
-    let (proof, _all_rhos, claims) = prove_inner_algebra::<F, EF, H, P, R>(
+    let (proof, _all_rhos, _cur_r, claims) = prove_inner_algebra::<F, EF, H, P, R>(
         parent,
         helper,
         sources,
@@ -316,7 +316,7 @@ where
     H: Hash + Send + Sync,
     P: CanonicalPcs<F, H>,
 {
-    let (_all_rhos, claims) = verify_inner_algebra::<F, EF, H, P, _>(
+    let (_all_rhos, _cur_r, claims) = verify_inner_algebra::<F, EF, H, P, _>(
         parent,
         helper,
         sources,
@@ -363,7 +363,7 @@ where
             rng,
         )
         .map_err(|e| error(&e))?;
-    let (inner, all_rhos, claims) = prove_inner_algebra::<F, EF, H, P, R>(
+    let (inner, all_rhos, _cur_r, claims) = prove_inner_algebra::<F, EF, H, P, R>(
         parent,
         helper,
         sources,
@@ -438,7 +438,7 @@ where
     H: Hash + Send + Sync,
     P: CanonicalPcs<F, H>,
 {
-    let (all_rhos, claims) = verify_inner_algebra::<F, EF, H, P, _>(
+    let (all_rhos, _cur_r, claims) = verify_inner_algebra::<F, EF, H, P, _>(
         parent,
         helper,
         sources,
@@ -505,7 +505,7 @@ fn prove_inner_algebra<F, EF, H, P, R>(
     statistics: &mut ProverStatistics,
     _rng: &mut R,
     zk_cfg: Option<(&[zk::ZkLayerMask<EF>], &[EF], H::Output)>,
-) -> Result<(Proof<F, EF, ()>, Vec<Vec<EF>>, DeferredClaims<F>), Error>
+) -> Result<(Proof<F, EF, ()>, Vec<Vec<EF>>, Vec<EF>, DeferredClaims<F>), Error>
 where
     F: PrimeField + Serialize,
     EF: AbstractExtensionField<F> + Serialize,
@@ -644,16 +644,28 @@ where
                         let v: u128 = row[0].value().as_into();
                         lut[v as usize] = i as u16;
                     }
+                    let mut pos_slices = Vec::new();
+                    let mut neg_slices = Vec::new();
+                    let mut gen_slices = Vec::new();
+                    for &(coeff, sl) in &slices {
+                        if coeff == F::one() {
+                            pos_slices.push(sl);
+                        } else if coeff == -F::one() {
+                            neg_slices.push(sl);
+                        } else {
+                            gen_slices.push((coeff, sl));
+                        }
+                    }
                     for row in 0..active_len {
                         let mut acc = vl.constant;
-                        for &(coeff, sl) in &slices {
-                            if coeff == F::one() {
-                                acc += sl[row];
-                            } else if coeff == -F::one() {
-                                acc -= sl[row];
-                            } else {
-                                acc += coeff * sl[row];
-                            }
+                        for &sl in &pos_slices {
+                            acc += sl[row];
+                        }
+                        for &sl in &neg_slices {
+                            acc -= sl[row];
+                        }
+                        for &(coeff, sl) in &gen_slices {
+                            acc += coeff * sl[row];
                         }
                         let v: u128 = acc.canonicalized().value().as_into();
                         let idx = if v < 2048 { lut[v as usize] } else { u16::MAX };
@@ -841,7 +853,9 @@ where
     enum LeafKind<'a, F: Field, EF: Field> {
         VirtualLinear {
             constant: F,
-            terms: Vec<(F, &'a [F])>,
+            pos_slices: Vec<&'a [F]>,
+            neg_slices: Vec<&'a [F]>,
+            gen_terms: Vec<(F, &'a [F])>,
             p0: EF,
             r: EF,
             z_lut: Box<[EF; 2048]>,
@@ -878,16 +892,22 @@ where
     }
     impl<'a, F: PrimeField, EF: AbstractExtensionField<F>> LeafKind<'a, F, EF> {
         #[inline(always)]
-        fn eval_virtual_base(constant: F, terms: &[(F, &[F])], j: usize) -> F {
+        fn eval_virtual_base(
+            constant: F,
+            pos_slices: &[&[F]],
+            neg_slices: &[&[F]],
+            gen_terms: &[(F, &[F])],
+            j: usize,
+        ) -> F {
             let mut acc = constant;
-            for &(coeff, sl) in terms {
-                if coeff == F::one() {
-                    acc += sl[j];
-                } else if coeff == -F::one() {
-                    acc -= sl[j];
-                } else {
-                    acc += coeff * sl[j];
-                }
+            for &sl in pos_slices {
+                acc += sl[j];
+            }
+            for &sl in neg_slices {
+                acc -= sl[j];
+            }
+            for &(coeff, sl) in gen_terms {
+                acc += coeff * sl[j];
             }
             acc
         }
@@ -907,9 +927,17 @@ where
             p12: EF,
         ) -> EF {
             match self {
-                LeafKind::VirtualLinear { constant, terms, .. } => {
-                    let x0 = Self::eval_virtual_base(*constant, terms, j0);
-                    let x1 = Self::eval_virtual_base(*constant, terms, j1);
+                LeafKind::VirtualLinear {
+                    constant,
+                    pos_slices,
+                    neg_slices,
+                    gen_terms,
+                    ..
+                } => {
+                    let x0 =
+                        Self::eval_virtual_base(*constant, pos_slices, neg_slices, gen_terms, j0);
+                    let x1 =
+                        Self::eval_virtual_base(*constant, pos_slices, neg_slices, gen_terms, j1);
                     r2 + rp0 * (x0 + x1) + p02 * (x0 * x1)
                 }
                 LeafKind::Slots1 { s0, .. } => {
@@ -972,17 +1000,17 @@ where
         #[inline(always)]
         fn eval_at(&self, j: usize) -> EF {
             match self {
-                LeafKind::VirtualLinear { constant, terms, p0, r, z_lut } => {
-                    let mut acc = *constant;
-                    for &(coeff, sl) in terms {
-                        if coeff == F::one() {
-                            acc += sl[j];
-                        } else if coeff == -F::one() {
-                            acc -= sl[j];
-                        } else {
-                            acc += coeff * sl[j];
-                        }
-                    }
+                LeafKind::VirtualLinear {
+                    constant,
+                    pos_slices,
+                    neg_slices,
+                    gen_terms,
+                    p0,
+                    r,
+                    z_lut,
+                } => {
+                    let acc =
+                        Self::eval_virtual_base(*constant, pos_slices, neg_slices, gen_terms, j);
                     let val: u128 = acc.canonicalized().value().as_into();
                     if val < 2048 {
                         z_lut[val as usize]
@@ -1051,11 +1079,19 @@ where
             let r = c.r;
             if let Some(Some(vl)) = virtual_linear.get(req_idx) {
                 let p0 = powers[0];
-                let terms: Vec<(F, &[F])> = vl
-                    .terms
-                    .iter()
-                    .map(|&(coeff, slot)| (coeff, witness[slot].values()))
-                    .collect();
+                let mut pos_slices = Vec::new();
+                let mut neg_slices = Vec::new();
+                let mut gen_terms = Vec::new();
+                for &(coeff, slot) in &vl.terms {
+                    let sl = witness[slot].values();
+                    if coeff == F::one() {
+                        pos_slices.push(sl);
+                    } else if coeff == -F::one() {
+                        neg_slices.push(sl);
+                    } else {
+                        gen_terms.push((coeff, sl));
+                    }
+                }
                 let mut z_lut = Box::new([EF::zero(); 2048]);
                 let mut cur = r;
                 for slot in z_lut.iter_mut() {
@@ -1064,7 +1100,9 @@ where
                 }
                 return LeafKind::VirtualLinear {
                     constant: vl.constant,
-                    terms,
+                    pos_slices,
+                    neg_slices,
+                    gen_terms,
                     p0,
                     r,
                     z_lut,
@@ -1139,14 +1177,22 @@ where
                 let cpad = child_pads_n[ci];
                 let active_k = alen.div_ceil(2);
                 let full_pairs = alen / 2;
-                let mut out = vec![EF::zero(); active_k];
-                for x in 0..full_pairs {
-                    out[x] = lo.eval_pair_prod(2 * x, 2 * x + 1, r2, rp0, p02, rp1, p0p1, p12);
+                let eval_one = |x: usize| -> EF {
+                    if x < full_pairs {
+                        lo.eval_pair_prod(2 * x, 2 * x + 1, r2, rp0, p02, rp1, p0p1, p12)
+                    } else {
+                        lo.eval_at(2 * full_pairs) * cpad
+                    }
+                };
+                if active_k >= 8192 {
+                    (0..active_k)
+                        .into_par_iter()
+                        .with_min_len(4096)
+                        .map(eval_one)
+                        .collect()
+                } else {
+                    (0..active_k).map(eval_one).collect()
                 }
-                if active_k > full_pairs {
-                    out[full_pairs] = lo.eval_at(2 * full_pairs) * cpad;
-                }
-                out
             })
             .collect();
         pad_pows[n - 1] = next_pads_n;
@@ -1162,14 +1208,22 @@ where
                     let cpad = child_pads[ci];
                     let active_k = cv.len().div_ceil(2);
                     let full_pairs = cv.len() / 2;
-                    let mut out = vec![EF::zero(); active_k];
-                    for x in 0..full_pairs {
-                        out[x] = cv[2 * x] * cv[2 * x + 1];
+                    let eval_one = |x: usize| -> EF {
+                        if x < full_pairs {
+                            cv[2 * x] * cv[2 * x + 1]
+                        } else {
+                            cv[2 * full_pairs] * cpad
+                        }
+                    };
+                    if active_k >= 8192 {
+                        (0..active_k)
+                            .into_par_iter()
+                            .with_min_len(4096)
+                            .map(eval_one)
+                            .collect()
+                    } else {
+                        (0..active_k).map(eval_one).collect()
                     }
-                    if active_k > full_pairs {
-                        out[full_pairs] = cv[2 * full_pairs] * cpad;
-                    }
-                    out
                 })
                 .collect();
             pad_pows[layer] = next_pads;
@@ -1227,8 +1281,19 @@ where
 
     // 4. Layers k = 1 .. n - 1: batched `eq`-tensor factored degree-3 sumchecks
     //    over `v_0(x) * v_1(x)` with constant-padding tail shortcut!
+    //    Grow flat cache-contiguous ping-pong `[v0, v1]` pair buffers lazily on demand
+    //    AFTER freeing consumed `tree_v[layer]` layers so peak RSS stays bounded by `tree_v`.
+    let mut flat_cur_pairs: Vec<[EF; 2]> = Vec::new();
+    let mut flat_next_pairs: Vec<[EF; 2]> = Vec::new();
+
     for layer in 1..n {
         let is_leaf_layer = layer + 1 == n;
+        let (tree_up_to_layer, tree_after_layer) = tree_v.split_at_mut(layer + 1);
+        let child_tree_layer: &[Vec<EF>] = if is_leaf_layer {
+            &[]
+        } else {
+            &tree_after_layer[0]
+        };
         let batch_alpha: EF = child.get_challenge(b"Mult-GKR layer batch alpha");
         let fold_alpha = !batch_alpha.is_zero();
         let mut alphas = Vec::with_capacity(count);
@@ -1274,7 +1339,7 @@ where
             if is_leaf_layer {
                 leaf_active_lens[ci]
             } else {
-                tree_v[layer + 1][ci].len()
+                child_tree_layer[ci].len()
             }
         };
 
@@ -1296,7 +1361,7 @@ where
                         if len > 1 { lo.eval_at(1) } else { pad },
                     )
                 } else {
-                    let cv = &tree_v[layer + 1][ci];
+                    let cv = &child_tree_layer[ci];
                     (
                         cv.first().copied().unwrap_or(pad),
                         cv.get(1).copied().unwrap_or(pad),
@@ -1384,8 +1449,9 @@ where
             let mut sinf = EF::zero();
             if is_leaf_layer {
                 let lo = &leaf_oracles[ci];
-                let parent_v = if layer < tree_v.len() && ci < tree_v[layer].len() {
-                    Some(tree_v[layer][ci].as_slice())
+                let parent_layer = &tree_up_to_layer[layer];
+                let parent_v = if ci < parent_layer.len() {
+                    Some(parent_layer[ci].as_slice())
                 } else {
                     None
                 };
@@ -1393,61 +1459,105 @@ where
                     // Parent-Reuse (`s0`/`s1` read directly from `tree_v[layer]`, ZERO `EF*EF` muls!)
                     // + Small-Value Sum-Check (`refs/2026-587.pdf`) base-field accumulation for `dv0 * dv1`!
                     if let Some(pv) = parent_v {
-                        for b in start..full_b0 {
-                            let w = tail_eq0[b];
-                            s0 += w * pv[2 * b];
-                            if need_g1_0 {
-                                s1 += w * pv[2 * b + 1];
-                            }
+                        let w_slice = &tail_eq0[start..full_b0];
+                        s0 += EF::dot_ext_stride2(w_slice, &pv[2 * start..2 * full_b0]);
+                        if need_g1_0 {
+                            s1 += EF::dot_ext_stride2(w_slice, &pv[2 * start + 1..2 * full_b0]);
                         }
                         match lo {
                             LeafKind::Slots1 { s0: sl0, p0, .. } => {
+                                let mut prod_buf = [F::zero(); 256];
                                 let mut acc00 = EF::zero();
-                                for b in start..full_b0 {
-                                    let base = 4 * b;
-                                    let dx0 = sl0[base + 2] - sl0[base];
-                                    let dx1 = sl0[base + 3] - sl0[base + 1];
-                                    if !dx0.is_zero() && !dx1.is_zero() {
-                                        acc00 += tail_eq0[b] * (dx0 * dx1);
+                                let mut b0 = start;
+                                while b0 < full_b0 {
+                                    let len = (full_b0 - b0).min(256);
+                                    for i in 0..len {
+                                        let base = 4 * (b0 + i);
+                                        prod_buf[i] =
+                                            (sl0[base + 2] - sl0[base]) * (sl0[base + 3] - sl0[base + 1]);
                                     }
+                                    acc00 += EF::dot_base(&tail_eq0[b0..b0 + len], &prod_buf[..len]);
+                                    b0 += len;
                                 }
                                 sinf += (*p0 * *p0) * acc00;
                             }
-                            LeafKind::VirtualLinear { constant, terms, p0, .. } => {
+                            LeafKind::VirtualLinear {
+                                constant,
+                                pos_slices,
+                                neg_slices,
+                                gen_terms,
+                                p0,
+                                ..
+                            } => {
+                                let mut prod_buf = [F::zero(); 256];
                                 let mut acc00 = EF::zero();
-                                for b in start..full_b0 {
-                                    let base = 4 * b;
-                                    let dx0 = LeafKind::<F, EF>::eval_virtual_base(*constant, terms, base + 2)
-                                        - LeafKind::<F, EF>::eval_virtual_base(*constant, terms, base);
-                                    let dx1 = LeafKind::<F, EF>::eval_virtual_base(*constant, terms, base + 3)
-                                        - LeafKind::<F, EF>::eval_virtual_base(*constant, terms, base + 1);
-                                    if !dx0.is_zero() && !dx1.is_zero() {
-                                        acc00 += tail_eq0[b] * (dx0 * dx1);
+                                let mut b0 = start;
+                                while b0 < full_b0 {
+                                    let len = (full_b0 - b0).min(256);
+                                    for i in 0..len {
+                                        let base = 4 * (b0 + i);
+                                        let dx0 = LeafKind::<F, EF>::eval_virtual_base(
+                                            *constant,
+                                            pos_slices,
+                                            neg_slices,
+                                            gen_terms,
+                                            base + 2,
+                                        ) - LeafKind::<F, EF>::eval_virtual_base(
+                                            *constant,
+                                            pos_slices,
+                                            neg_slices,
+                                            gen_terms,
+                                            base,
+                                        );
+                                        let dx1 = LeafKind::<F, EF>::eval_virtual_base(
+                                            *constant,
+                                            pos_slices,
+                                            neg_slices,
+                                            gen_terms,
+                                            base + 3,
+                                        ) - LeafKind::<F, EF>::eval_virtual_base(
+                                            *constant,
+                                            pos_slices,
+                                            neg_slices,
+                                            gen_terms,
+                                            base + 1,
+                                        );
+                                        prod_buf[i] = dx0 * dx1;
                                     }
+                                    acc00 += EF::dot_base(&tail_eq0[b0..b0 + len], &prod_buf[..len]);
+                                    b0 += len;
                                 }
                                 sinf += (*p0 * *p0) * acc00;
                             }
                             LeafKind::Slots2 { s0: sl0, s1: sl1, p0, p1, .. } => {
+                                let mut prod00_buf = [F::zero(); 256];
                                 let mut acc00 = EF::zero();
                                 let mut acc01 = EF::zero();
                                 let mut acc11 = EF::zero();
-                                for b in start..full_b0 {
-                                    let base = 4 * b;
-                                    let w = tail_eq0[b];
-                                    let dx0 = sl0[base + 2] - sl0[base];
-                                    let dx1 = sl0[base + 3] - sl0[base + 1];
-                                    let db0 = sl1[base + 2] - sl1[base];
-                                    let db1 = sl1[base + 3] - sl1[base + 1];
-                                    if !dx0.is_zero() && !dx1.is_zero() {
-                                        acc00 += w * (dx0 * dx1);
+                                let mut b0 = start;
+                                while b0 < full_b0 {
+                                    let len = (full_b0 - b0).min(256);
+                                    for i in 0..len {
+                                        let b = b0 + i;
+                                        let base = 4 * b;
+                                        let dx0 = sl0[base + 2] - sl0[base];
+                                        let dx1 = sl0[base + 3] - sl0[base + 1];
+                                        prod00_buf[i] = dx0 * dx1;
+                                        if sl1[base + 2] != sl1[base] || sl1[base + 3] != sl1[base + 1] {
+                                            let w = tail_eq0[b];
+                                            let db0 = sl1[base + 2] - sl1[base];
+                                            let db1 = sl1[base + 3] - sl1[base + 1];
+                                            let cross = dx0 * db1 + db0 * dx1;
+                                            if !cross.is_zero() {
+                                                acc01 += w * cross;
+                                            }
+                                            if !db0.is_zero() && !db1.is_zero() {
+                                                acc11 += w * (db0 * db1);
+                                            }
+                                        }
                                     }
-                                    let cross = dx0 * db1 + db0 * dx1;
-                                    if !cross.is_zero() {
-                                        acc01 += w * cross;
-                                    }
-                                    if !db0.is_zero() && !db1.is_zero() {
-                                        acc11 += w * (db0 * db1);
-                                    }
+                                    acc00 += EF::dot_base(&tail_eq0[b0..b0 + len], &prod00_buf[..len]);
+                                    b0 += len;
                                 }
                                 sinf += (*p0 * *p0) * acc00
                                     + (*p0 * *p1) * acc01
@@ -1495,23 +1605,20 @@ where
                     }
                 }
             } else {
-                let cv = &tree_v[layer + 1][ci];
-                let parent_v = if layer < tree_v.len() && ci < tree_v[layer].len() {
-                    Some(tree_v[layer][ci].as_slice())
+                let cv = &child_tree_layer[ci];
+                let parent_layer = &tree_up_to_layer[layer];
+                let parent_v = if ci < parent_layer.len() {
+                    Some(parent_layer[ci].as_slice())
                 } else {
                     None
                 };
                 if start < full_b0 {
                     if let Some(pv) = parent_v {
-                        for b in start..full_b0 {
-                            let w = tail_eq0[b];
-                            let dv0 = cv[4 * b + 2] - cv[4 * b];
-                            let dv1 = cv[4 * b + 3] - cv[4 * b + 1];
-                            s0 += w * pv[2 * b];
-                            sinf += w * (dv0 * dv1);
-                            if need_g1_0 {
-                                s1 += w * pv[2 * b + 1];
-                            }
+                        let w_slice = &tail_eq0[start..full_b0];
+                        s0 += EF::dot_ext_stride2(w_slice, &pv[2 * start..2 * full_b0]);
+                        sinf += EF::dot_ext_quad_diff(w_slice, &cv[4 * start..4 * full_b0]);
+                        if need_g1_0 {
+                            s1 += EF::dot_ext_stride2(w_slice, &pv[2 * start + 1..2 * full_b0]);
                         }
                     } else {
                         for b in start..full_b0 {
@@ -1575,6 +1682,14 @@ where
                 (acc.0 + v.0, acc.1 + v.1, acc.2 + v.2)
             })
         };
+        // `tree_v[layer]` was only needed for Parent-Reuse in Round 0 of `layer`; free it
+        // in parallel BEFORE allocating/growing Round-0 folding buffers!
+        {
+            let dead_parent = std::mem::take(&mut tree_up_to_layer[layer]);
+            if dead_parent.first().map_or(0, Vec::len) >= 4096 {
+                dead_parent.into_par_iter().for_each(drop);
+            }
+        }
 
         // Add exact constant-padding tail contribution `sum_ci alpha[ci] * pad^2 * sum_{b >= active_b0} tail_eq0[b]`.
         for ci in 0..count {
@@ -1647,145 +1762,751 @@ where
         let v0_pads: Vec<EF> = (0..count)
             .map(|ci| if fold_alpha { alphas[ci] * child_pads[ci] } else { child_pads[ci] })
             .collect();
-        let (mut v0_vecs, mut v1_vecs): (Vec<Vec<EF>>, Vec<Vec<EF>>) = (0..count)
-            .into_par_iter()
-            .map(|ci| {
-                let pad = child_pads[ci];
-                let alen = child_len(ci);
-                let active_b0 = active_b0_per_ci[ci];
-                let full_b0 = (alen / 4).min(active_b0);
-                let a_scale = if fold_alpha { alphas[ci] } else { EF::one() };
-                let mut v0_out = vec![EF::zero(); active_b0];
-                let mut v1_out = vec![EF::zero(); active_b0];
-                if is_leaf_layer {
-                    let lo = &leaf_oracles[ci];
-                    match lo {
+        let one_minus_rho0 = EF::one() - rho0;
+
+        enum R0LeafFold<'a, F: Field, EF: Field> {
+            Slots1 {
+                sl0: &'a [F],
+                a_r: EF,
+                a_1m_p0: EF,
+                a_rho_p0: EF,
+                r: EF,
+                b_1m_p0: EF,
+                b_rho_p0: EF,
+                lut0: Box<[EF; 256]>,
+                lut1: Box<[EF; 256]>,
+                blut0: Box<[EF; 256]>,
+                blut1: Box<[EF; 256]>,
+            },
+            Slots2 {
+                sl0: &'a [F],
+                sl1: &'a [F],
+                a_r: EF,
+                a_1m_p0: EF,
+                a_rho_p0: EF,
+                a_1m_p1: EF,
+                a_rho_p1: EF,
+                r: EF,
+                b_1m_p0: EF,
+                b_rho_p0: EF,
+                b_1m_p1: EF,
+                b_rho_p1: EF,
+                lut0: Box<[EF; 256]>,
+                lut1: Box<[EF; 256]>,
+                blut0: Box<[EF; 256]>,
+                blut1: Box<[EF; 256]>,
+            },
+            VirtualLinear {
+                constant: F,
+                pos_slices: &'a [&'a [F]],
+                neg_slices: &'a [&'a [F]],
+                gen_terms: &'a [(F, &'a [F])],
+                a_r: EF,
+                a_1m_p0: EF,
+                a_rho_p0: EF,
+                r: EF,
+                b_1m_p0: EF,
+                b_rho_p0: EF,
+                lut0: Box<[EF; 2048]>,
+                lut1: Box<[EF; 2048]>,
+                blut0: Box<[EF; 2048]>,
+                blut1: Box<[EF; 2048]>,
+            },
+            Fallback,
+        }
+
+        let r0_leaf_folds: Vec<R0LeafFold<'_, F, EF>> = if is_leaf_layer {
+            (0..count)
+                .map(|ci| {
+                    let a_scale = if fold_alpha { alphas[ci] } else { EF::one() };
+                    match &leaf_oracles[ci] {
                         LeafKind::Slots1 { s0: sl0, p0, r, .. } => {
                             let a_r = a_scale * *r;
-                            let a_p0 = a_scale * *p0;
-                            let a_rho_p0 = a_p0 * rho0;
-                            let rho_p0 = *p0 * rho0;
-                            let mut a_lut = [EF::zero(); 256];
-                            let mut cur = a_r;
-                            for slot in &mut a_lut {
-                                *slot = cur;
-                                cur += a_p0;
+                            let b_1m_p0 = one_minus_rho0 * *p0;
+                            let b_rho_p0 = rho0 * *p0;
+                            let a_1m_p0 = a_scale * b_1m_p0;
+                            let a_rho_p0 = a_scale * b_rho_p0;
+                            let mut lut0 = Box::new([EF::zero(); 256]);
+                            let mut lut1 = Box::new([EF::zero(); 256]);
+                            let mut blut0 = Box::new([EF::zero(); 256]);
+                            let mut blut1 = Box::new([EF::zero(); 256]);
+                            let (mut c0, mut c1, mut cb0, mut cb1) =
+                                (a_r, EF::zero(), *r, EF::zero());
+                            for d in 0..256 {
+                                lut0[d] = c0;
+                                lut1[d] = c1;
+                                blut0[d] = cb0;
+                                blut1[d] = cb1;
+                                c0 += a_1m_p0;
+                                c1 += a_rho_p0;
+                                cb0 += b_1m_p0;
+                                cb1 += b_rho_p0;
                             }
-                            for b in 0..full_b0 {
-                                let base = 4 * b;
-                                let x0 = sl0[base];
-                                let x1 = sl0[base + 1];
-                                let x2 = sl0[base + 2];
-                                let x3 = sl0[base + 3];
-                                let d0: u128 = x0.value().as_into();
-                                let a0s = if d0 < 256 { a_lut[d0 as usize] } else { a_r + a_p0 * x0 };
-                                let dx0 = x2 - x0;
-                                v0_out[b] = if dx0.is_zero() { a0s } else { a0s + a_rho_p0 * dx0 };
-                                let b0s = lo.eval_at(base + 1);
-                                let dx1 = x3 - x1;
-                                v1_out[b] = if dx1.is_zero() { b0s } else { b0s + rho_p0 * dx1 };
+                            R0LeafFold::Slots1 {
+                                sl0,
+                                a_r,
+                                a_1m_p0,
+                                a_rho_p0,
+                                r: *r,
+                                b_1m_p0,
+                                b_rho_p0,
+                                lut0,
+                                lut1,
+                                blut0,
+                                blut1,
                             }
                         }
-                        LeafKind::Slots2 { s0: sl0, s1: sl1, p0, p1, r, .. } => {
+                        LeafKind::Slots2 {
+                            s0: sl0,
+                            s1: sl1,
+                            p0,
+                            p1,
+                            r,
+                            ..
+                        } => {
                             let a_r = a_scale * *r;
-                            let a_p0 = a_scale * *p0;
-                            let a_p1 = a_scale * *p1;
-                            let a_rho_p0 = a_p0 * rho0;
-                            let a_rho_p1 = a_p1 * rho0;
-                            let rho_p0 = *p0 * rho0;
-                            let rho_p1 = *p1 * rho0;
-                            let mut a_lut = [EF::zero(); 256];
-                            let mut cur = a_r;
-                            for slot in &mut a_lut {
-                                *slot = cur;
-                                cur += a_p0;
+                            let b_1m_p0 = one_minus_rho0 * *p0;
+                            let b_rho_p0 = rho0 * *p0;
+                            let a_1m_p0 = a_scale * b_1m_p0;
+                            let a_rho_p0 = a_scale * b_rho_p0;
+                            let b_1m_p1 = one_minus_rho0 * *p1;
+                            let b_rho_p1 = rho0 * *p1;
+                            let a_1m_p1 = a_scale * b_1m_p1;
+                            let a_rho_p1 = a_scale * b_rho_p1;
+                            let mut lut0 = Box::new([EF::zero(); 256]);
+                            let mut lut1 = Box::new([EF::zero(); 256]);
+                            let mut blut0 = Box::new([EF::zero(); 256]);
+                            let mut blut1 = Box::new([EF::zero(); 256]);
+                            let (mut c0, mut c1, mut cb0, mut cb1) =
+                                (a_r, EF::zero(), *r, EF::zero());
+                            for d in 0..256 {
+                                lut0[d] = c0;
+                                lut1[d] = c1;
+                                blut0[d] = cb0;
+                                blut1[d] = cb1;
+                                c0 += a_1m_p0;
+                                c1 += a_rho_p0;
+                                cb0 += b_1m_p0;
+                                cb1 += b_rho_p0;
                             }
-                            for b in 0..full_b0 {
-                                let base = 4 * b;
-                                let x0 = sl0[base];
-                                let x1 = sl0[base + 1];
-                                let x2 = sl0[base + 2];
-                                let x3 = sl0[base + 3];
-                                let f0 = sl1[base];
-                                let f1 = sl1[base + 1];
-                                let f2 = sl1[base + 2];
-                                let f3 = sl1[base + 3];
-                                let d0: u128 = x0.value().as_into();
-                                let mut a0s = if d0 < 256 { a_lut[d0 as usize] } else { a_r + a_p0 * x0 };
-                                if f0 == F::one() {
-                                    a0s += a_p1;
-                                } else if !f0.is_zero() {
-                                    a0s += a_p1 * f0;
-                                }
-                                let dx0 = x2 - x0;
-                                if !dx0.is_zero() {
-                                    a0s += a_rho_p0 * dx0;
-                                }
-                                let df0 = f2 - f0;
-                                if df0 == F::one() {
-                                    a0s += a_rho_p1;
-                                } else if df0 == -F::one() {
-                                    a0s -= a_rho_p1;
-                                } else if !df0.is_zero() {
-                                    a0s += a_rho_p1 * df0;
-                                }
-                                v0_out[b] = a0s;
-
-                                let mut b0s = lo.eval_at(base + 1);
-                                let dx1 = x3 - x1;
-                                if !dx1.is_zero() {
-                                    b0s += rho_p0 * dx1;
-                                }
-                                let df1 = f3 - f1;
-                                if df1 == F::one() {
-                                    b0s += rho_p1;
-                                } else if df1 == -F::one() {
-                                    b0s -= rho_p1;
-                                } else if !df1.is_zero() {
-                                    b0s += rho_p1 * df1;
-                                }
-                                v1_out[b] = b0s;
+                            R0LeafFold::Slots2 {
+                                sl0,
+                                sl1,
+                                a_r,
+                                a_1m_p0,
+                                a_rho_p0,
+                                a_1m_p1,
+                                a_rho_p1,
+                                r: *r,
+                                b_1m_p0,
+                                b_rho_p0,
+                                b_1m_p1,
+                                b_rho_p1,
+                                lut0,
+                                lut1,
+                                blut0,
+                                blut1,
                             }
                         }
-                        _ => {
-                            for b in 0..full_b0 {
-                                let a0 = lo.eval_at(4 * b);
-                                let b0 = lo.eval_at(4 * b + 1);
-                                let a1 = lo.eval_at(4 * b + 2);
-                                let b1 = lo.eval_at(4 * b + 3);
-                                v0_out[b] = a_scale * (a0 + rho0 * (a1 - a0));
-                                v1_out[b] = b0 + rho0 * (b1 - b0);
+                        LeafKind::VirtualLinear {
+                            constant,
+                            pos_slices,
+                            neg_slices,
+                            gen_terms,
+                            p0,
+                            r,
+                            ..
+                        } => {
+                            let a_r = a_scale * *r;
+                            let b_1m_p0 = one_minus_rho0 * *p0;
+                            let b_rho_p0 = rho0 * *p0;
+                            let a_1m_p0 = a_scale * b_1m_p0;
+                            let a_rho_p0 = a_scale * b_rho_p0;
+                            let mut lut0 = Box::new([EF::zero(); 2048]);
+                            let mut lut1 = Box::new([EF::zero(); 2048]);
+                            let mut blut0 = Box::new([EF::zero(); 2048]);
+                            let mut blut1 = Box::new([EF::zero(); 2048]);
+                            let (mut c0, mut c1, mut cb0, mut cb1) =
+                                (a_r, EF::zero(), *r, EF::zero());
+                            for d in 0..2048 {
+                                lut0[d] = c0;
+                                lut1[d] = c1;
+                                blut0[d] = cb0;
+                                blut1[d] = cb1;
+                                c0 += a_1m_p0;
+                                c1 += a_rho_p0;
+                                cb0 += b_1m_p0;
+                                cb1 += b_rho_p0;
+                            }
+                            R0LeafFold::VirtualLinear {
+                                constant: *constant,
+                                pos_slices,
+                                neg_slices,
+                                gen_terms,
+                                a_r,
+                                a_1m_p0,
+                                a_rho_p0,
+                                r: *r,
+                                b_1m_p0,
+                                b_rho_p0,
+                                lut0,
+                                lut1,
+                                blut0,
+                                blut1,
+                            }
+                        }
+                        _ => R0LeafFold::Fallback,
+                    }
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
+
+        // Hoisted per-`ci` tile writer: matches enum ONCE per `(tile, ci)` instead of per `b`!
+        let fill_r0_ci_strided =
+            |ci: usize, b_start: usize, t_len: usize, stride: usize, col_off: usize, dst: &mut [[EF; 2]]| {
+                let pad = child_pads[ci];
+                let alen = child_len(ci);
+                let full_b0 = alen / 4;
+                let a_scale = if fold_alpha { alphas[ci] } else { EF::one() };
+                let full_end = (b_start + t_len).min(full_b0);
+                let full_cnt = full_end.saturating_sub(b_start);
+                if is_leaf_layer {
+                    if full_cnt > 0 {
+                        match &r0_leaf_folds[ci] {
+                            R0LeafFold::Slots1 {
+                                sl0,
+                                a_r,
+                                a_1m_p0,
+                                a_rho_p0,
+                                r,
+                                b_1m_p0,
+                                b_rho_p0,
+                                lut0,
+                                lut1,
+                                blut0,
+                                blut1,
+                            } => {
+                                for lb in 0..full_cnt {
+                                    let base = 4 * (b_start + lb);
+                                    let x0 = sl0[base];
+                                    let x1 = sl0[base + 1];
+                                    let x2 = sl0[base + 2];
+                                    let x3 = sl0[base + 3];
+                                    let d0: u128 = x0.value().as_into();
+                                    let d2: u128 = x2.value().as_into();
+                                    let v0 = (if d0 < 256 {
+                                        lut0[d0 as usize]
+                                    } else {
+                                        *a_r + *a_1m_p0 * x0
+                                    }) + (if d2 < 256 {
+                                        lut1[d2 as usize]
+                                    } else {
+                                        *a_rho_p0 * x2
+                                    });
+                                    let d1: u128 = x1.value().as_into();
+                                    let d3: u128 = x3.value().as_into();
+                                    let v1 = (if d1 < 256 {
+                                        blut0[d1 as usize]
+                                    } else {
+                                        *r + *b_1m_p0 * x1
+                                    }) + (if d3 < 256 {
+                                        blut1[d3 as usize]
+                                    } else {
+                                        *b_rho_p0 * x3
+                                    });
+                                    dst[lb * stride + col_off] = [v0, v1];
+                                }
+                            }
+                            R0LeafFold::Slots2 {
+                                sl0,
+                                sl1,
+                                a_r,
+                                a_1m_p0,
+                                a_rho_p0,
+                                a_1m_p1,
+                                a_rho_p1,
+                                r,
+                                b_1m_p0,
+                                b_rho_p0,
+                                b_1m_p1,
+                                b_rho_p1,
+                                lut0,
+                                lut1,
+                                blut0,
+                                blut1,
+                            } => {
+                                for lb in 0..full_cnt {
+                                    let base = 4 * (b_start + lb);
+                                    let x0 = sl0[base];
+                                    let x1 = sl0[base + 1];
+                                    let x2 = sl0[base + 2];
+                                    let x3 = sl0[base + 3];
+                                    let f0 = sl1[base];
+                                    let f1 = sl1[base + 1];
+                                    let f2 = sl1[base + 2];
+                                    let f3 = sl1[base + 3];
+                                    let d0: u128 = x0.value().as_into();
+                                    let d2: u128 = x2.value().as_into();
+                                    let mut v0 = (if d0 < 256 {
+                                        lut0[d0 as usize]
+                                    } else {
+                                        *a_r + *a_1m_p0 * x0
+                                    }) + (if d2 < 256 {
+                                        lut1[d2 as usize]
+                                    } else {
+                                        *a_rho_p0 * x2
+                                    });
+                                    if !f0.is_zero() {
+                                        v0 += if f0 == F::one() { *a_1m_p1 } else { *a_1m_p1 * f0 };
+                                    }
+                                    if !f2.is_zero() {
+                                        v0 += if f2 == F::one() { *a_rho_p1 } else { *a_rho_p1 * f2 };
+                                    }
+                                    let d1: u128 = x1.value().as_into();
+                                    let d3: u128 = x3.value().as_into();
+                                    let mut v1 = (if d1 < 256 {
+                                        blut0[d1 as usize]
+                                    } else {
+                                        *r + *b_1m_p0 * x1
+                                    }) + (if d3 < 256 {
+                                        blut1[d3 as usize]
+                                    } else {
+                                        *b_rho_p0 * x3
+                                    });
+                                    if !f1.is_zero() {
+                                        v1 += if f1 == F::one() { *b_1m_p1 } else { *b_1m_p1 * f1 };
+                                    }
+                                    if !f3.is_zero() {
+                                        v1 += if f3 == F::one() { *b_rho_p1 } else { *b_rho_p1 * f3 };
+                                    }
+                                    dst[lb * stride + col_off] = [v0, v1];
+                                }
+                            }
+                            R0LeafFold::VirtualLinear {
+                                constant,
+                                pos_slices,
+                                neg_slices,
+                                gen_terms,
+                                a_r,
+                                a_1m_p0,
+                                a_rho_p0,
+                                r,
+                                b_1m_p0,
+                                b_rho_p0,
+                                lut0,
+                                lut1,
+                                blut0,
+                                blut1,
+                            } => {
+                                for lb in 0..full_cnt {
+                                    let base = 4 * (b_start + lb);
+                                    let z0 = LeafKind::<F, EF>::eval_virtual_base(
+                                        *constant, pos_slices, neg_slices, gen_terms, base,
+                                    );
+                                    let z1 = LeafKind::<F, EF>::eval_virtual_base(
+                                        *constant,
+                                        pos_slices,
+                                        neg_slices,
+                                        gen_terms,
+                                        base + 1,
+                                    );
+                                    let z2 = LeafKind::<F, EF>::eval_virtual_base(
+                                        *constant,
+                                        pos_slices,
+                                        neg_slices,
+                                        gen_terms,
+                                        base + 2,
+                                    );
+                                    let z3 = LeafKind::<F, EF>::eval_virtual_base(
+                                        *constant,
+                                        pos_slices,
+                                        neg_slices,
+                                        gen_terms,
+                                        base + 3,
+                                    );
+                                    let d0: u128 = z0.value().as_into();
+                                    let d2: u128 = z2.value().as_into();
+                                    let v0 = (if d0 < 2048 {
+                                        lut0[d0 as usize]
+                                    } else {
+                                        *a_r + *a_1m_p0 * z0
+                                    }) + (if d2 < 2048 {
+                                        lut1[d2 as usize]
+                                    } else {
+                                        *a_rho_p0 * z2
+                                    });
+                                    let d1: u128 = z1.value().as_into();
+                                    let d3: u128 = z3.value().as_into();
+                                    let v1 = (if d1 < 2048 {
+                                        blut0[d1 as usize]
+                                    } else {
+                                        *r + *b_1m_p0 * z1
+                                    }) + (if d3 < 2048 {
+                                        blut1[d3 as usize]
+                                    } else {
+                                        *b_rho_p0 * z3
+                                    });
+                                    dst[lb * stride + col_off] = [v0, v1];
+                                }
+                            }
+                            R0LeafFold::Fallback => {
+                                let lo = &leaf_oracles[ci];
+                                for lb in 0..full_cnt {
+                                    let base = 4 * (b_start + lb);
+                                    let a0 = lo.eval_at(base);
+                                    let b0 = lo.eval_at(base + 1);
+                                    let a1 = lo.eval_at(base + 2);
+                                    let b1 = lo.eval_at(base + 3);
+                                    dst[lb * stride + col_off] = [
+                                        a_scale * (a0 + rho0 * (a1 - a0)),
+                                        b0 + rho0 * (b1 - b0),
+                                    ];
+                                }
                             }
                         }
                     }
-                    for b in full_b0..active_b0 {
+                    if full_cnt < t_len {
+                        let lo = &leaf_oracles[ci];
                         let get = |idx: usize| if idx < alen { lo.eval_at(idx) } else { pad };
-                        let a0 = get(4 * b);
-                        let b0 = get(4 * b + 1);
-                        let a1 = get(4 * b + 2);
-                        let b1 = get(4 * b + 3);
-                        v0_out[b] = a_scale * (a0 + rho0 * (a1 - a0));
-                        v1_out[b] = b0 + rho0 * (b1 - b0);
+                        for lb in full_cnt..t_len {
+                            let b = b_start + lb;
+                            let a0 = get(4 * b);
+                            let b0 = get(4 * b + 1);
+                            let a1 = get(4 * b + 2);
+                            let b1 = get(4 * b + 3);
+                            dst[lb * stride + col_off] = [
+                                a_scale * (a0 + rho0 * (a1 - a0)),
+                                b0 + rho0 * (b1 - b0),
+                            ];
+                        }
                     }
                 } else {
-                    let cv = &tree_v[layer + 1][ci];
-                    for b in 0..full_b0 {
-                        let a0 = cv[4 * b];
-                        let b0 = cv[4 * b + 1];
-                        let a1 = cv[4 * b + 2];
-                        let b1 = cv[4 * b + 3];
-                        v0_out[b] = a_scale * (a0 + rho0 * (a1 - a0));
-                        v1_out[b] = b0 + rho0 * (b1 - b0);
+                    let cv = &child_tree_layer[ci];
+                    for lb in 0..full_cnt {
+                        let base = 4 * (b_start + lb);
+                        let a0 = cv[base];
+                        let b0 = cv[base + 1];
+                        let a1 = cv[base + 2];
+                        let b1 = cv[base + 3];
+                        dst[lb * stride + col_off] = [
+                            a_scale * (a0 + rho0 * (a1 - a0)),
+                            b0 + rho0 * (b1 - b0),
+                        ];
                     }
-                    for b in full_b0..active_b0 {
+                    for lb in full_cnt..t_len {
+                        let b = b_start + lb;
                         let get = |idx: usize| if idx < cv.len() { cv[idx] } else { pad };
                         let a0 = get(4 * b);
                         let b0 = get(4 * b + 1);
                         let a1 = get(4 * b + 2);
                         let b1 = get(4 * b + 3);
-                        v0_out[b] = a_scale * (a0 + rho0 * (a1 - a0));
-                        v1_out[b] = b0 + rho0 * (b1 - b0);
+                        dst[lb * stride + col_off] = [
+                            a_scale * (a0 + rho0 * (a1 - a0)),
+                            b0 + rho0 * (b1 - b0),
+                        ];
                     }
+                }
+            };
+
+        let flat_b0 = if fold_alpha { uniform_b0 } else { None };
+        if let Some(b0_len) = flat_b0 {
+            // Cache-contiguous `[b][ci]` ping-pong path: L2-resident `r0_tile_b = 128` (`144 KiB`)
+            // Round-0 tiles, capacity-preserving buffer reuse, and 160-bit lazy `sumcheck_tile_pairs`!
+            let needed0 = b0_len * count;
+            if flat_cur_pairs.capacity() < needed0 && flat_next_pairs.capacity() >= needed0 {
+                std::mem::swap(&mut flat_cur_pairs, &mut flat_next_pairs);
+            }
+            if flat_cur_pairs.capacity() < needed0 {
+                // Keep the larger existing buffer in `flat_next_pairs` (exact fit for Round 1's `needed0 / 2`!).
+                if flat_cur_pairs.capacity() > flat_next_pairs.capacity() {
+                    std::mem::swap(&mut flat_cur_pairs, &mut flat_next_pairs);
+                }
+                drop(std::mem::take(&mut flat_cur_pairs));
+                flat_cur_pairs = if needed0 >= 4096 {
+                    (0..needed0)
+                        .into_par_iter()
+                        .with_min_len(4096)
+                        .map(|_| [EF::zero(); 2])
+                        .collect()
+                } else {
+                    vec![[EF::zero(); 2]; needed0]
+                };
+            } else if flat_cur_pairs.len() < needed0 {
+                flat_cur_pairs.resize(needed0, [EF::zero(); 2]);
+            }
+            let r0_tile_b = 128usize;
+            if needed0 >= 2048 {
+                flat_cur_pairs[..needed0]
+                    .par_chunks_mut(r0_tile_b * count)
+                    .enumerate()
+                    .for_each(|(ti, out_tile)| {
+                        let b_start = ti * r0_tile_b;
+                        let t_len = out_tile.len() / count;
+                        for ci in 0..count {
+                            fill_r0_ci_strided(ci, b_start, t_len, count, ci, out_tile);
+                        }
+                    });
+            } else {
+                for ci in 0..count {
+                    fill_r0_ci_strided(ci, 0, b0_len, count, ci, &mut flat_cur_pairs[..needed0]);
+                }
+            }
+
+            let pad_pairs: Vec<[EF; 2]> = (0..count)
+                .map(|ci| [v0_pads[ci], child_pads[ci]])
+                .collect();
+            let pad_sq_weighted = (0..count).fold(EF::zero(), |acc, ci| {
+                acc + alphas[ci] * (child_pads[ci] * child_pads[ci])
+            });
+            let mut cur_len = b0_len;
+
+            for round in 1..main_rounds {
+                let half = 1usize << (main_rounds - 1 - round);
+                let tail_eq = &eq_tables[main_rounds - 1 - round];
+                let r_j = cur_r[round];
+                let l0 = eq_prefix * (EF::one() - r_j);
+                let l1_at_1 = eq_prefix * r_j;
+                let need_g1 = l1_at_1.is_zero();
+
+                let active_b = cur_len.div_ceil(2).min(half);
+                let full_b = (cur_len / 2).min(active_b);
+
+                let (mut g0, mut g1_fallback, mut a2) = if full_b == 0 {
+                    (EF::zero(), EF::zero(), EF::zero())
+                } else if count * full_b >= 2048 {
+                    let tile_b = 512usize;
+                    let num_tiles = full_b.div_ceil(tile_b);
+                    (0..num_tiles)
+                        .into_par_iter()
+                        .map(|ti| {
+                            let s = ti * tile_b;
+                            let e = (s + tile_b).min(full_b);
+                            EF::sumcheck_tile_pairs(
+                                &tail_eq[s..e],
+                                &flat_cur_pairs[2 * s * count..2 * e * count],
+                                count,
+                                need_g1,
+                            )
+                        })
+                        .reduce(
+                            || (EF::zero(), EF::zero(), EF::zero()),
+                            |a, b| (a.0 + b.0, a.1 + b.1, a.2 + b.2),
+                        )
+                } else {
+                    EF::sumcheck_tile_pairs(
+                        &tail_eq[..full_b],
+                        &flat_cur_pairs[..2 * full_b * count],
+                        count,
+                        need_g1,
+                    )
+                };
+
+                for b in full_b..active_b {
+                    let row0 = if 2 * b < cur_len {
+                        &flat_cur_pairs[(2 * b) * count..(2 * b + 1) * count]
+                    } else {
+                        &pad_pairs[..]
+                    };
+                    let row1 = if 2 * b + 1 < cur_len {
+                        &flat_cur_pairs[(2 * b + 1) * count..(2 * b + 2) * count]
+                    } else {
+                        &pad_pairs[..]
+                    };
+                    let (p0, p1, pinf) = EF::sum_prod_and_diff_pairs(row0, row1, need_g1);
+                    let w = tail_eq[b];
+                    g0 += w * p0;
+                    a2 += w * pinf;
+                    if need_g1 {
+                        g1_fallback += w * p1;
+                    }
+                }
+
+                if active_b < half {
+                    let eq_sum = if half - active_b >= 8192 {
+                        tail_eq[active_b..half]
+                            .par_iter()
+                            .copied()
+                            .reduce(EF::zero, |a, b| a + b)
+                    } else {
+                        tail_eq[active_b..half]
+                            .iter()
+                            .copied()
+                            .fold(EF::zero(), |a, b| a + b)
+                    };
+                    let contrib = pad_sq_weighted * eq_sum;
+                    g0 += contrib;
+                    if need_g1 {
+                        g1_fallback += contrib;
+                    }
+                }
+
+                let a0 = g0;
+                let g1 = if need_g1 {
+                    g1_fallback
+                } else {
+                    (claim - l0 * a0) * l1_at_1.inv()
+                };
+                let a1 = g1 - a0 - a2;
+                let l1 = l1_at_1 - l0;
+                let poly = CubicPoly {
+                    c0: l0 * a0,
+                    c1: l0 * a1 + l1 * a0,
+                    c2: l0 * a2 + l1 * a1,
+                    c3: l1 * a2,
+                };
+                debug_assert_eq!(poly.boolean_sum(), claim);
+                let emitted = if let (Some((masks, _, _)), Some(zrho)) = (zk_cfg, zk_rho) {
+                    let mk = &masks[layer - 1];
+                    let [ma, mb, md] = mk.terms[round];
+                    mask_suffix -= ma + mb + md;
+                    let mp = mk.round_poly(round, mask_prefix, mask_suffix);
+                    CubicPoly {
+                        c0: poly.c0 + zrho * mp.c0,
+                        c1: poly.c1 + zrho * mp.c1,
+                        c2: poly.c2 + zrho * mp.c2,
+                        c3: poly.c3 + zrho * mp.c3,
+                    }
+                } else {
+                    poly.clone()
+                };
+                debug_assert_eq!(emitted.boolean_sum(), masked_claim);
+
+                child.append_message(
+                    b"Mult-GKR sumcheck poly v1",
+                    &(layer as u64, round as u64, &emitted),
+                );
+                let rho: EF = child.get_challenge(b"Mult-GKR sumcheck rho");
+                claim = poly.eval(rho);
+                masked_claim = emitted.eval(rho);
+                if let Some((masks, _, _)) = zk_cfg {
+                    let [ma, mb, md] = masks[layer - 1].terms[round];
+                    mask_prefix += rho * (ma + rho * (mb + rho * md));
+                }
+                eq_prefix *= eq_scalar(r_j, rho);
+                sumcheck.push(emitted);
+                rhos.push(rho);
+
+                let needed_next = active_b * count;
+                if flat_next_pairs.len() < needed_next {
+                    flat_next_pairs.resize(needed_next, [EF::zero(); 2]);
+                }
+                if count * full_b >= 2048 {
+                    let fold_tile_b = 512usize;
+                    flat_next_pairs[..full_b * count]
+                        .par_chunks_mut(fold_tile_b * count)
+                        .enumerate()
+                        .for_each(|(ti, dst_tile)| {
+                            let b_start = ti * fold_tile_b;
+                            let t_len = dst_tile.len() / count;
+                            let src =
+                                &flat_cur_pairs[2 * b_start * count..2 * (b_start + t_len) * count];
+                            for lb in 0..t_len {
+                                let r0 = &src[2 * lb * count..(2 * lb + 1) * count];
+                                let r1 = &src[(2 * lb + 1) * count..(2 * lb + 2) * count];
+                                let out = &mut dst_tile[lb * count..(lb + 1) * count];
+                                for ci in 0..count {
+                                    let [a0, b0] = r0[ci];
+                                    let [a1, b1] = r1[ci];
+                                    out[ci] = [a0 + rho * (a1 - a0), b0 + rho * (b1 - b0)];
+                                }
+                            }
+                        });
+                } else {
+                    for b in 0..full_b {
+                        let r0 = &flat_cur_pairs[(2 * b) * count..(2 * b + 1) * count];
+                        let r1 = &flat_cur_pairs[(2 * b + 1) * count..(2 * b + 2) * count];
+                        let out = &mut flat_next_pairs[b * count..(b + 1) * count];
+                        for ci in 0..count {
+                            let [a0, b0] = r0[ci];
+                            let [a1, b1] = r1[ci];
+                            out[ci] = [a0 + rho * (a1 - a0), b0 + rho * (b1 - b0)];
+                        }
+                    }
+                }
+                for b in full_b..active_b {
+                    let r0 = if 2 * b < cur_len {
+                        &flat_cur_pairs[(2 * b) * count..(2 * b + 1) * count]
+                    } else {
+                        &pad_pairs[..]
+                    };
+                    let r1 = if 2 * b + 1 < cur_len {
+                        &flat_cur_pairs[(2 * b + 1) * count..(2 * b + 2) * count]
+                    } else {
+                        &pad_pairs[..]
+                    };
+                    let out = &mut flat_next_pairs[b * count..(b + 1) * count];
+                    for ci in 0..count {
+                        let [a0, b0] = r0[ci];
+                        let [a1, b1] = r1[ci];
+                        out[ci] = [a0 + rho * (a1 - a0), b0 + rho * (b1 - b0)];
+                    }
+                }
+                std::mem::swap(&mut flat_cur_pairs, &mut flat_next_pairs);
+                cur_len = active_b;
+            }
+
+            let top_row = if cur_len > 0 {
+                &flat_cur_pairs[..count]
+            } else {
+                &pad_pairs[..]
+            };
+            if is_half_dup {
+                let round = layer - 1;
+                let r_j = cur_r[round];
+                let l0 = eq_prefix * (EF::one() - r_j);
+                let l1_at_1 = eq_prefix * r_j;
+                let l1 = l1_at_1 - l0;
+                let (a0, _, _) = EF::sum_prod_and_diff_pairs(top_row, top_row, false);
+                let poly = CubicPoly {
+                    c0: l0 * a0,
+                    c1: l1 * a0,
+                    c2: EF::zero(),
+                    c3: EF::zero(),
+                };
+                debug_assert_eq!(poly.boolean_sum(), claim);
+                let emitted = if let (Some((masks, _, _)), Some(zrho)) = (zk_cfg, zk_rho) {
+                    let mk = &masks[layer - 1];
+                    let [ma, mb, md] = mk.terms[round];
+                    mask_suffix -= ma + mb + md;
+                    let mp = mk.round_poly(round, mask_prefix, mask_suffix);
+                    CubicPoly {
+                        c0: poly.c0 + zrho * mp.c0,
+                        c1: poly.c1 + zrho * mp.c1,
+                        c2: poly.c2 + zrho * mp.c2,
+                        c3: poly.c3 + zrho * mp.c3,
+                    }
+                } else {
+                    poly.clone()
+                };
+                debug_assert_eq!(emitted.boolean_sum(), masked_claim);
+                child.append_message(
+                    b"Mult-GKR sumcheck poly v1",
+                    &(layer as u64, round as u64, &emitted),
+                );
+                let rho: EF = child.get_challenge(b"Mult-GKR sumcheck rho");
+                let _ = poly.eval(rho);
+                let _ = emitted.eval(rho);
+                sumcheck.push(emitted);
+                rhos.push(rho);
+            }
+
+            (0..count)
+                .map(|ci| [top_row[ci][0] * alphas[ci].inv(), top_row[ci][1]])
+                .collect()
+        } else {
+        let (mut v0_vecs, mut v1_vecs): (Vec<Vec<EF>>, Vec<Vec<EF>>) = (0..count)
+            .into_par_iter()
+            .map(|ci| {
+                let active_b0 = active_b0_per_ci[ci];
+                let mut pairs = vec![[EF::zero(); 2]; active_b0];
+                fill_r0_ci_strided(ci, 0, active_b0, 1, 0, &mut pairs);
+                let mut v0_out = Vec::with_capacity(active_b0);
+                let mut v1_out = Vec::with_capacity(active_b0);
+                for [v0, v1] in pairs {
+                    v0_out.push(v0);
+                    v1_out.push(v1);
                 }
                 (v0_out, v1_out)
             })
@@ -2105,6 +2826,7 @@ where
                 [e0, e1]
             })
             .collect()
+        }
         };
 
         all_rhos.push(rhos.clone());
@@ -2123,11 +2845,15 @@ where
             sumcheck,
             child_evals,
         });
-        // Keep `tree_v[layer + 1]` alive for 1 iteration (Parent-Reuse in Round 0 of `layer + 1`);
-        // drop consumed `tree_v[layer]` immediately!
-        if layer < tree_v.len() {
-            tree_v[layer] = Vec::new();
+        if !tree_up_to_layer[layer].is_empty() {
+            let dead_parent = std::mem::take(&mut tree_up_to_layer[layer]);
+            if dead_parent.first().map_or(0, Vec::len) >= 4096 {
+                dead_parent.into_par_iter().for_each(drop);
+            }
         }
+    }
+    if flat_cur_pairs.capacity() >= 4096 || flat_next_pairs.capacity() >= 4096 {
+        rayon::join(|| drop(flat_cur_pairs), || drop(flat_next_pairs));
     }
     drop(tree_v);
     drop(leaf_v);
@@ -2212,6 +2938,7 @@ where
             source_opening: (),
         },
         all_rhos,
+        cur_r,
         (reps, vec![norm_query], values_per_root),
     ))
 }
@@ -2225,7 +2952,7 @@ fn verify_inner_algebra<F, EF, H, P, M>(
     virtual_linear: &[Option<VirtualLinear<F>>],
     proof: &Proof<F, EF, M>,
     zk_cfg: Option<(H::Output, &[EF], &[EF])>,
-) -> Result<(Vec<Vec<EF>>, DeferredClaims<F>), Error>
+) -> Result<(Vec<Vec<EF>>, Vec<EF>, DeferredClaims<F>), Error>
 where
     F: PrimeField + Serialize,
     EF: AbstractExtensionField<F> + Serialize,
@@ -2428,5 +3155,264 @@ where
         values_per_root.push(vec![v]);
     }
     let norm_query = norm_query_opt.unwrap();
-    Ok((all_rhos, (reps, vec![norm_query], values_per_root)))
+    Ok((all_rhos, cur_r, (reps, vec![norm_query], values_per_root)))
+}
+
+struct StackedVirtualPcs<'a, P> {
+    base: &'a P,
+    num_vars: usize,
+    width: usize,
+}
+
+impl<F, H, P> CanonicalPcs<F, H> for StackedVirtualPcs<'_, P>
+where
+    F: PrimeField,
+    H: Hash + Send + Sync,
+    P: CanonicalPcs<F, H>,
+{
+    type State = PackedTable<F>;
+    type BatchProof = ();
+    type SingleProof = ();
+    type MultiRootProof = ();
+    type Error = Error;
+
+    const LINEAR_DOMAIN: &'static [u8] = P::LINEAR_DOMAIN;
+    const NTT_DOMAIN: &'static [u8] = P::NTT_DOMAIN;
+    const RELATION_DOMAIN: &'static [u8] = P::RELATION_DOMAIN;
+    const ACCUMULATOR_DOMAIN: &'static [u8] = P::ACCUMULATOR_DOMAIN;
+    const REGISTRY_DOMAIN: &'static [u8] = P::REGISTRY_DOMAIN;
+    const CLAIM_DOMAIN: &'static [u8] = P::CLAIM_DOMAIN;
+    const SEAL_DOMAIN: &'static [u8] = P::SEAL_DOMAIN;
+
+    fn num_vars(&self) -> usize {
+        self.num_vars
+    }
+    fn width(&self) -> usize {
+        self.width
+    }
+    fn context(&self) -> Result<H::Output, Self::Error> {
+        let base_ctx = self.base.context().map_err(convert)?;
+        let mut h = H::new();
+        h.update_hash_value(b"HasteBoots StackedVirtualPcs ctx v16");
+        h.update_hash_value(base_ctx.as_ref());
+        h.update_hash_value(&(self.num_vars as u64).to_le_bytes());
+        h.update_hash_value(&(self.width as u64).to_le_bytes());
+        Ok(h.output_reset())
+    }
+    fn normalize_claim(
+        &self,
+        query: Vec<algebra::matrix_weighted::MatrixPair<F>>,
+        values: Vec<F>,
+    ) -> Result<(Vec<algebra::matrix_weighted::MatrixPair<F>>, Vec<F>), Self::Error> {
+        Ok((query, self.base.normalize_values(values)))
+    }
+    fn normalize_values(&self, values: Vec<F>) -> Vec<F> {
+        self.base.normalize_values(values)
+    }
+    fn validate_values(&self, values: &[F]) -> Result<(), Self::Error> {
+        self.base.validate_values(values).map_err(convert)
+    }
+    fn table(state: &Self::State) -> &PackedTable<F> {
+        state
+    }
+    fn open(
+        &self,
+        _t: &mut Transcript<F>,
+        _root: &Commitment<H::Output>,
+        _state: &Self::State,
+        _query: &[algebra::matrix_weighted::MatrixPair<F>],
+        _value: &[F],
+    ) -> Result<(), Self::Error> {
+        Err(error("StackedVirtualPcs is deferred-only"))
+    }
+    fn verify(
+        &self,
+        _t: &mut Transcript<F>,
+        _root: &Commitment<H::Output>,
+        _query: &[algebra::matrix_weighted::MatrixPair<F>],
+        _value: &[F],
+        _proof: &(),
+    ) -> Result<(), Self::Error> {
+        Err(error("StackedVirtualPcs is deferred-only"))
+    }
+    fn commit<R: Rng + CryptoRng>(
+        &self,
+        _table: &PackedTable<F>,
+        _rng: &mut R,
+    ) -> Result<(Commitment<H::Output>, Self::State), Self::Error> {
+        Err(error("StackedVirtualPcs is deferred-only"))
+    }
+    fn open_many(
+        &self,
+        _t: &mut Transcript<F>,
+        _root: &Commitment<H::Output>,
+        _state: &Self::State,
+        _queries: &[Vec<algebra::matrix_weighted::MatrixPair<F>>],
+        _values: &[Vec<F>],
+    ) -> Result<(), Self::Error> {
+        Err(error("StackedVirtualPcs is deferred-only"))
+    }
+    fn verify_many(
+        &self,
+        _t: &mut Transcript<F>,
+        _root: &Commitment<H::Output>,
+        _queries: &[Vec<algebra::matrix_weighted::MatrixPair<F>>],
+        _values: &[Vec<F>],
+        _proof: &(),
+    ) -> Result<(), Self::Error> {
+        Err(error("StackedVirtualPcs is deferred-only"))
+    }
+    fn open_multi_root(
+        &self,
+        _t: &mut Transcript<F>,
+        _roots: &[&Commitment<H::Output>],
+        _states: &[&Self::State],
+        _queries: &[Vec<algebra::matrix_weighted::MatrixPair<F>>],
+        _values_per_root: &[Vec<Vec<F>>],
+    ) -> Result<(), Self::Error> {
+        Err(error("StackedVirtualPcs is deferred-only"))
+    }
+    fn verify_multi_root(
+        &self,
+        _t: &mut Transcript<F>,
+        _roots: &[&Commitment<H::Output>],
+        _queries: &[Vec<algebra::matrix_weighted::MatrixPair<F>>],
+        _values_per_root: &[Vec<Vec<F>>],
+        _proof: &(),
+    ) -> Result<(), Self::Error> {
+        Err(error("StackedVirtualPcs is deferred-only"))
+    }
+}
+
+fn stacked_virtual_slot_commitments<H: Hash>(
+    stacked_ctx: &H::Output,
+    num_slots: usize,
+) -> Vec<Commitment<H::Output>> {
+    (0..num_slots)
+        .map(|slot| {
+            let mut h = H::new();
+            h.update_hash_value(b"HasteBoots StackedVirtualPcs slot v16");
+            h.update_hash_value(stacked_ctx.as_ref());
+            h.update_hash_value(&(slot as u64).to_le_bytes());
+            Commitment {
+                root: h.output_reset(),
+            }
+        })
+        .collect()
+}
+
+/// Prove ONE fused Multiplicative-GKR instance over `stacked_tables` (`stacked_vars = base_vars + ell`),
+/// returning `(proof, cur_r)` where `cur_r` is the `(stacked_vars + log2(width))`-dimensional extension
+/// challenge point so the caller can reduce `proof.source_values` to ONE shared query on the individual
+/// `base_vars`-variable per-gate commitments!
+#[allow(clippy::too_many_arguments)]
+pub fn prove_stacked_virtual_with_statistics<F, EF, H, P, R>(
+    parent: &mut Transcript<F>,
+    base_pp: &P,
+    stacked_vars: usize,
+    stacked_tables: &[PackedTable<F>],
+    requests: &[Request<F>],
+    virtual_linear: &[Option<VirtualLinear<F>>],
+    statistics: &mut ProverStatistics,
+    rng: &mut R,
+) -> Result<(Proof<F, EF, ()>, Vec<EF>), Error>
+where
+    F: PrimeField + Serialize,
+    EF: AbstractExtensionField<F> + Serialize,
+    H: Hash + Send + Sync,
+    P: CanonicalPcs<F, H>,
+    R: Rng + CryptoRng,
+{
+    let width = base_pp.width();
+    let lane_bits = width
+        .checked_ilog2()
+        .ok_or_else(|| error("stacked mult-gkr width"))? as usize;
+    let src_pcs = StackedVirtualPcs {
+        base: base_pp,
+        num_vars: stacked_vars,
+        width,
+    };
+    let helper_pcs = StackedVirtualPcs {
+        base: base_pp,
+        num_vars: stacked_vars + lane_bits,
+        width,
+    };
+    let ctx = <StackedVirtualPcs<'_, P> as CanonicalPcs<F, H>>::context(&src_pcs)?;
+    let virtual_commits = stacked_virtual_slot_commitments::<H>(&ctx, stacked_tables.len());
+    let oracles: Vec<CanonicalProverOracle<'_, F, H, StackedVirtualPcs<'_, P>>> = virtual_commits
+        .iter()
+        .zip(stacked_tables.iter())
+        .map(|(commitment, state)| CanonicalProverOracle {
+            parameters: &src_pcs,
+            commitment,
+            state,
+        })
+        .collect();
+    let oracle_refs: Vec<_> = oracles.iter().collect();
+    let (proof, _all_rhos, cur_r, _claims) =
+        prove_inner_algebra::<F, EF, H, StackedVirtualPcs<'_, P>, R>(
+            parent,
+            &helper_pcs,
+            &oracle_refs,
+            requests,
+            virtual_linear,
+            statistics,
+            rng,
+            None,
+        )?;
+    Ok((proof, cur_r))
+}
+
+/// Verify ONE fused Multiplicative-GKR instance over `num_slots` virtual stacked tables,
+/// returning the terminal extension point `cur_r` (`len = stacked_vars + log2(width)`).
+pub fn verify_stacked_virtual<F, EF, H, P>(
+    parent: &mut Transcript<F>,
+    base_pp: &P,
+    stacked_vars: usize,
+    num_slots: usize,
+    requests: &[Request<F>],
+    virtual_linear: &[Option<VirtualLinear<F>>],
+    proof: &Proof<F, EF, ()>,
+) -> Result<Vec<EF>, Error>
+where
+    F: PrimeField + Serialize,
+    EF: AbstractExtensionField<F> + Serialize,
+    H: Hash + Send + Sync,
+    P: CanonicalPcs<F, H>,
+{
+    let width = base_pp.width();
+    let lane_bits = width
+        .checked_ilog2()
+        .ok_or_else(|| error("stacked mult-gkr width"))? as usize;
+    let src_pcs = StackedVirtualPcs {
+        base: base_pp,
+        num_vars: stacked_vars,
+        width,
+    };
+    let helper_pcs = StackedVirtualPcs {
+        base: base_pp,
+        num_vars: stacked_vars + lane_bits,
+        width,
+    };
+    let ctx = <StackedVirtualPcs<'_, P> as CanonicalPcs<F, H>>::context(&src_pcs)?;
+    let virtual_commits = stacked_virtual_slot_commitments::<H>(&ctx, num_slots);
+    let oracles: Vec<CanonicalVerifierOracle<'_, H::Output, StackedVirtualPcs<'_, P>>> =
+        virtual_commits
+            .iter()
+            .map(|commitment| CanonicalVerifierOracle {
+                parameters: &src_pcs,
+                commitment,
+            })
+            .collect();
+    let (_all_rhos, cur_r, _claims) =
+        verify_inner_algebra::<F, EF, H, StackedVirtualPcs<'_, P>, _>(
+            parent,
+            &helper_pcs,
+            &oracles,
+            requests,
+            virtual_linear,
+            proof,
+            None,
+        )?;
+    Ok(cur_r)
 }

@@ -199,6 +199,44 @@ impl<Q: NTTField> Evaluator<Q> {
         self.ek.bootstrap(c, lut)
     }
 
+    /// Public LUT polynomial coefficients for `nand` (length `N`).
+    pub fn nand_lut_coeffs(&self) -> Vec<Q> {
+        let p = self.parameters();
+        init_nand_lut(p.ring_dimension(), p.lut_step()).as_slice().to_vec()
+    }
+
+    /// Public LUT polynomial coefficients for `and` and `majority` (length `N`).
+    pub fn and_majority_lut_coeffs(&self) -> Vec<Q> {
+        let p = self.parameters();
+        init_and_majority_lut(p.ring_dimension(), p.lut_step())
+            .as_slice()
+            .to_vec()
+    }
+
+    /// Public LUT polynomial coefficients for `or` (length `N`).
+    pub fn or_lut_coeffs(&self) -> Vec<Q> {
+        let p = self.parameters();
+        init_or_lut(p.ring_dimension(), p.lut_step()).as_slice().to_vec()
+    }
+
+    /// Public LUT polynomial coefficients for `nor` (length `N`).
+    pub fn nor_lut_coeffs(&self) -> Vec<Q> {
+        let p = self.parameters();
+        init_nor_lut(p.ring_dimension(), p.lut_step()).as_slice().to_vec()
+    }
+
+    /// Public LUT polynomial coefficients for `xor` (length `N`).
+    pub fn xor_lut_coeffs(&self) -> Vec<Q> {
+        let p = self.parameters();
+        init_xor_lut(p.ring_dimension(), p.lut_step()).as_slice().to_vec()
+    }
+
+    /// Public LUT polynomial coefficients for `xnor` (length `N`).
+    pub fn xnor_lut_coeffs(&self) -> Vec<Q> {
+        let p = self.parameters();
+        init_xnor_lut(p.ring_dimension(), p.lut_step()).as_slice().to_vec()
+    }
+
     /// Performs the homomorphic not operation.
     ///
     /// # Arguments

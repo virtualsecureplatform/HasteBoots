@@ -263,6 +263,184 @@ where
     super::verify_deferred_gkr_inner::<F, EF, H, P>(trans, pp, key, acc, a, b, proof)
 }
 
+/// Virtual-Input deferred-Role-2 key-switch proof (`Protocol-16`): ZERO Role-2 `input` commitment
+/// and ZERO `packed_linear` subproof (`26` witness tables instead of `27`).
+pub type VirtualDeferredProof<F, EF, O, M> = super::VirtualDeferredBackendProof<
+    F,
+    O,
+    packed_relation::BatchedCanonicalRelationProof<F, ()>,
+    packed_decomposition::canonical::gkr::VirtualMultProof<F, EF, O, ()>,
+    M,
+    Extraction<F, ()>,
+>;
+
+/// Prove Virtual-Input deferred-Role-2 key-switch stage (`Protocol-16`).
+pub fn prove_virtual_deferred<F, EF, H, P, R>(
+    trans: &mut Transcript<F>,
+    pp: &Parameters<'_, P>,
+    key: &ProverKey<F, H, P>,
+    acc: &[F],
+    a: &[F],
+    b: F,
+    coefficients: &[PackedTable<F>],
+    rng: &mut R,
+) -> Result<VirtualDeferredProof<F, EF, H::Output, P::MultiRootProof>, Error>
+where
+    F: NTTField + Serialize,
+    EF: AbstractExtensionField<F> + Serialize,
+    H: Hash + Send + Sync,
+    P: CanonicalPcs<F, H>,
+    R: Rng + CryptoRng,
+{
+    super::prove_virtual_deferred_gkr_inner::<F, EF, H, P, R>(
+        trans,
+        pp,
+        key,
+        acc,
+        a,
+        b,
+        coefficients,
+        rng,
+    )
+}
+
+/// Verify Virtual-Input deferred-Role-2 key-switch stage (`Protocol-16`).
+pub fn verify_virtual_deferred<F, EF, H, P>(
+    trans: &mut Transcript<F>,
+    pp: &Parameters<'_, P>,
+    key: &ExpectedKey<H::Output>,
+    acc: &[F],
+    a: &[F],
+    b: F,
+    proof: &VirtualDeferredProof<F, EF, H::Output, P::MultiRootProof>,
+) -> Result<(), Error>
+where
+    F: NTTField + Serialize,
+    EF: AbstractExtensionField<F> + Serialize,
+    H: Hash + Send + Sync,
+    P: CanonicalPcs<F, H>,
+{
+    super::verify_virtual_deferred_gkr_inner::<F, EF, H, P>(trans, pp, key, acc, a, b, proof)
+}
+
+/// Fused `K`-gate Virtual-Input Role-2 key-switch proof (`Protocol-16` Multi-PBS).
+pub type BatchedVirtualFusedProof<F, EF, O, M> =
+    super::BatchedVirtualFusedBackendProof<F, EF, O, M>;
+
+/// Prove `K` key-switch instances with Virtual-Input, 3-Challenge Folded Shared-Key Product,
+/// Cross-Gate Fused Multiplicative-GKR, and ONE `role2_opening` (`Protocol-16`).
+#[allow(clippy::too_many_arguments)]
+pub fn prove_batch_virtual_fused<F, EF, H, P, R>(
+    trans: &mut Transcript<F>,
+    pp: &Parameters<'_, P>,
+    key: &ProverKey<F, H, P>,
+    accs: &[&[F]],
+    as_slice: &[&[F]],
+    bs_slice: &[F],
+    coefficients_per_gate: &[Vec<PackedTable<F>>],
+    rng: &mut R,
+) -> Result<BatchedVirtualFusedProof<F, EF, H::Output, P::MultiRootProof>, Error>
+where
+    F: NTTField + Serialize,
+    EF: AbstractExtensionField<F> + Serialize,
+    H: Hash + Send + Sync,
+    P: CanonicalPcs<F, H>,
+    R: Rng + CryptoRng,
+{
+    super::prove_batch_virtual_fused_gkr_inner::<F, EF, H, P, R>(
+        trans,
+        pp,
+        key,
+        accs,
+        as_slice,
+        bs_slice,
+        coefficients_per_gate,
+        rng,
+    )
+}
+
+/// Verify `K` fused Virtual-Input Role-2 key-switch instances (`Protocol-16`).
+pub fn verify_batch_virtual_fused<F, EF, H, P>(
+    trans: &mut Transcript<F>,
+    pp: &Parameters<'_, P>,
+    key: &ExpectedKey<H::Output>,
+    accs: &[&[F]],
+    as_slice: &[&[F]],
+    bs_slice: &[F],
+    proof: &BatchedVirtualFusedProof<F, EF, H::Output, P::MultiRootProof>,
+) -> Result<(), Error>
+where
+    F: NTTField + Serialize,
+    EF: AbstractExtensionField<F> + Serialize,
+    H: Hash + Send + Sync,
+    P: CanonicalPcs<F, H>,
+{
+    super::verify_batch_virtual_fused_gkr_inner::<F, EF, H, P>(
+        trans, pp, key, accs, as_slice, bs_slice, proof,
+    )
+}
+
+/// Shared-key `K`-gate batched Role-2 key-switch proof (`Protocol-15`).
+pub type BatchedDeferredProof<F, EF, O, M> = super::BatchedDeferredBackendProof<
+    O,
+    packed_relation::BatchedCanonicalRelationProof<F, ()>,
+    packed_decomposition::canonical::gkr::MultProof<F, EF, O, ()>,
+    M,
+    Extraction<F, ()>,
+>;
+
+/// Prove `K` key-switch instances sharing ONE joint Role-2 witness tree and ONE `role2_opening`.
+#[allow(clippy::too_many_arguments)]
+pub fn prove_batch_deferred<F, EF, H, P, R>(
+    trans: &mut Transcript<F>,
+    pp: &Parameters<'_, P>,
+    key: &ProverKey<F, H, P>,
+    accs: &[&[F]],
+    as_slice: &[&[F]],
+    bs_slice: &[F],
+    coefficients_per_gate: &[Vec<PackedTable<F>>],
+    rng: &mut R,
+) -> Result<BatchedDeferredProof<F, EF, H::Output, P::MultiRootProof>, Error>
+where
+    F: NTTField + Serialize,
+    EF: AbstractExtensionField<F> + Serialize,
+    H: Hash + Send + Sync,
+    P: CanonicalPcs<F, H>,
+    R: Rng + CryptoRng,
+{
+    super::prove_batch_deferred_gkr_inner::<F, EF, H, P, R>(
+        trans,
+        pp,
+        key,
+        accs,
+        as_slice,
+        bs_slice,
+        coefficients_per_gate,
+        rng,
+    )
+}
+
+/// Verify `K` key-switch instances sharing ONE `role2_opening`.
+pub fn verify_batch_deferred<F, EF, H, P>(
+    trans: &mut Transcript<F>,
+    pp: &Parameters<'_, P>,
+    key: &ExpectedKey<H::Output>,
+    accs: &[&[F]],
+    as_slice: &[&[F]],
+    bs_slice: &[F],
+    proof: &BatchedDeferredProof<F, EF, H::Output, P::MultiRootProof>,
+) -> Result<(), Error>
+where
+    F: NTTField + Serialize,
+    EF: AbstractExtensionField<F> + Serialize,
+    H: Hash + Send + Sync,
+    P: CanonicalPcs<F, H>,
+{
+    super::verify_batch_deferred_gkr_inner::<F, EF, H, P>(
+        trans, pp, key, accs, as_slice, bs_slice, proof,
+    )
+}
+
 /// Deferred-Role-2 ZK key-switch proof (`Protocol-14`): Virtual-NTT (ZERO `ks.ev` / `ks.ntt`),
 /// single `role2_opening` (19 tables), ZK-masked `product` + ZK-masked `extraction` +
 /// Committed-RHS ZK LogUp-GKR (ZERO plaintext multiplicities!).

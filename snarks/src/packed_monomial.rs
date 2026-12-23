@@ -100,8 +100,10 @@ impl Plan {
         let vars = self.variables(width)?;
         let n = self.polynomial_size;
         ntt_table::<F>(n)?;
-        let mut half = vec![F::zero(); self.padded_rounds * n];
-        half.par_chunks_exact_mut(n)
+        let half_len = self.padded_rounds * n;
+        let mut values = vec![F::zero(); 2 * half_len];
+        values[..half_len]
+            .par_chunks_exact_mut(n)
             .enumerate()
             .try_for_each(|(row, poly)| {
                 if let Some(&rotation) = self.rotations.get(row) {
@@ -112,7 +114,8 @@ impl Plan {
                 }
                 Ok::<(), Error>(())
             })?;
-        PackedTable::new(vars, width, half.iter().chain(&half).copied().collect()).map_err(convert)
+        values.copy_within(..half_len, half_len);
+        PackedTable::new(vars, width, values).map_err(convert)
     }
     /// Evaluate the public NTT table in O(L*k²*log(N/k)+M*k²) field work,
     /// keeping row and half matrix order. Native outputs are bit-reversed.
@@ -163,6 +166,121 @@ impl Plan {
                 }
                 out.copy_from_slice(&value);
             });
+        let value = PackedTable::new(self.padded_rounds.ilog2() as usize, width, rows)
+            .map_err(convert)?
+            .evaluate(&query[coefficient..vars - 1])
+            .map_err(convert)?;
+        let mut result = vec![F::zero(); width];
+        query[vars - 1].zero.add_mul(&value, &mut result);
+        query[vars - 1].one.add_mul(&value, &mut result);
+        Ok(result)
+    }
+    /// Materialize the shifted public monomial delta table `NTT_N(X^{rot} - 1)` on active rounds
+    /// and `0` on padded rounds (`Protocol-17` prefix-sum virtual accumulator).
+    pub fn delta_table<F: NTTField>(&self, width: usize) -> Result<PackedTable<F>, Error> {
+        let vars = self.variables(width)?;
+        let n = self.polynomial_size;
+        ntt_table::<F>(n)?;
+        let half_len = self.padded_rounds * n;
+        let mut values = vec![F::zero(); 2 * half_len];
+        values[..half_len]
+            .par_chunks_exact_mut(n)
+            .enumerate()
+            .try_for_each(|(row, poly)| {
+                if let Some(&rotation) = self.rotations.get(row) {
+                    poly[rotation % n] += if rotation < n { F::one() } else { -F::one() };
+                    poly[0] -= F::one();
+                    if poly.iter().any(|v| !v.is_zero()) {
+                        F::get_ntt_table(n.ilog2())
+                            .map_err(convert)?
+                            .transform_slice(poly);
+                    }
+                }
+                Ok::<(), Error>(())
+            })?;
+        values.copy_within(..half_len, half_len);
+        PackedTable::new(vars, width, values).map_err(convert)
+    }
+    /// Evaluate `NTT_N(X^{rot_r} - 1)` for every round `r < padded_rounds` folded through
+    /// the polynomial-axis query `q_poly` (length `c_vars`), returning `padded_rounds * width` values.
+    pub fn evaluate_delta_rows<F: NTTField>(
+        &self,
+        width: usize,
+        q_poly: &[MatrixPair<F>],
+    ) -> Result<Vec<F>, Error> {
+        let nbits = self.polynomial_size.ilog2();
+        let lane_bits = width.ilog2();
+        let coefficient = (nbits - lane_bits) as usize;
+        if q_poly.len() != coefficient {
+            return Err(error("public monomial delta q_poly variable count"));
+        }
+        for pair in q_poly {
+            pair.validate(width).map_err(convert)?;
+        }
+        let root = ntt_table::<F>(self.polynomial_size)?.root();
+        let mut one_folded = vec![F::one(); width];
+        for pair in q_poly {
+            let mut next = vec![F::zero(); width];
+            pair.zero.add_mul(&one_folded, &mut next);
+            pair.one.add_mul(&one_folded, &mut next);
+            one_folded = next;
+        }
+        let mut rows = vec![F::zero(); self.padded_rounds * width];
+        rows.par_chunks_exact_mut(width)
+            .enumerate()
+            .for_each(|(row, out)| {
+                let Some(&rotation) = self.rotations.get(row) else {
+                    return;
+                };
+                if rotation == 0 {
+                    return;
+                }
+                let phase = power(root, rotation);
+                let mut value: Vec<_> = (0..width)
+                    .map(|lane| {
+                        let reversed = if nbits == 0 {
+                            0
+                        } else {
+                            lane.reverse_bits() >> (usize::BITS - nbits)
+                        };
+                        power(phase, 2 * reversed + 1)
+                    })
+                    .collect();
+                for (bit, pair) in q_poly.iter().enumerate() {
+                    let multiplier = power(phase, 1usize << (nbits - lane_bits - bit as u32));
+                    let mut zero = vec![F::zero(); width];
+                    let mut one = zero.clone();
+                    pair.zero.add_mul(&value, &mut zero);
+                    pair.one.add_mul(&value, &mut one);
+                    for (a, b) in zero.iter_mut().zip(one) {
+                        *a += multiplier * b;
+                    }
+                    value = zero;
+                }
+                for (o, (&v, &u)) in out.iter_mut().zip(value.iter().zip(&one_folded)) {
+                    *o = v - u;
+                }
+            });
+        Ok(rows)
+    }
+    /// Evaluate `delta_table` (`NTT_N(X^{rot} - 1)` on active rounds, `0` on padded rounds)
+    /// directly at `query` without materializing the full table.
+    pub fn evaluate_delta<F: NTTField>(
+        &self,
+        width: usize,
+        query: &[MatrixPair<F>],
+    ) -> Result<Vec<F>, Error> {
+        let vars = self.variables(width)?;
+        if query.len() != vars {
+            return Err(error("public monomial delta query variable count"));
+        }
+        for pair in query {
+            pair.validate(width).map_err(convert)?;
+        }
+        let nbits = self.polynomial_size.ilog2();
+        let lane_bits = width.ilog2();
+        let coefficient = (nbits - lane_bits) as usize;
+        let rows = self.evaluate_delta_rows(width, &query[..coefficient])?;
         let value = PackedTable::new(self.padded_rounds.ilog2() as usize, width, rows)
             .map_err(convert)?
             .evaluate(&query[coefficient..vars - 1])

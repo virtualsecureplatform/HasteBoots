@@ -789,6 +789,50 @@ where
         proof: &Self::DeferredMonomial,
     ) -> Result<relation::DeferredClaims<F>, Error>;
 
+    fn precompute_pair_borrows(
+        _cfg: &decomp::Config,
+        _num_vars: usize,
+        _width: usize,
+        _sources: [&PackedTable<F>; 2],
+        _digits: [&[PackedTable<F>]; 2],
+    ) -> Result<Option<Vec<PackedTable<F>>>, Error> {
+        Ok(None)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn decompose_pair_deferred_precommitted<R: Rng + CryptoRng>(
+        trans: &mut Transcript<F>,
+        cfg: &decomp::Config,
+        sources: [&CanonicalProverOracle<'_, F, H, P>; 2],
+        borrow: &P,
+        helper: &P,
+        digits: [&[&CanonicalProverOracle<'_, F, H, P>]; 2],
+        borrow_layout: Option<&pcs::matrix_weighted::backend::LiftRowLayout>,
+        precommitted: Option<(Vec<Commitment<H::Output>>, Vec<P::State>)>,
+        statistics: &mut crate::packed_extension_lookup::ProverStatistics,
+        rng: &mut R,
+    ) -> Result<
+        (
+            Self::DeferredDecomposition,
+            Vec<P::State>,
+            gkr_radix::DeferredPairClaims<F>,
+        ),
+        Error,
+    > {
+        debug_assert!(precommitted.is_none());
+        Self::decompose_pair_deferred(
+            trans,
+            cfg,
+            sources,
+            borrow,
+            helper,
+            digits,
+            borrow_layout,
+            statistics,
+            rng,
+        )
+    }
+
     fn decompose_pair_deferred<R: Rng + CryptoRng>(
         trans: &mut Transcript<F>,
         cfg: &decomp::Config,
@@ -916,6 +960,53 @@ where
             evaluation_parameters,
             coefficients,
             proof,
+        )
+        .map_err(convert)
+    }
+
+    fn precompute_pair_borrows(
+        cfg: &decomp::Config,
+        num_vars: usize,
+        width: usize,
+        sources: [&PackedTable<F>; 2],
+        digits: [&[PackedTable<F>]; 2],
+    ) -> Result<Option<Vec<PackedTable<F>>>, Error> {
+        gkr_radix::precompute_pair_borrow_tables::<F>(cfg, num_vars, width, sources, digits)
+            .map(Some)
+            .map_err(convert)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn decompose_pair_deferred_precommitted<R: Rng + CryptoRng>(
+        trans: &mut Transcript<F>,
+        cfg: &decomp::Config,
+        sources: [&CanonicalProverOracle<'_, F, H, P>; 2],
+        borrow: &P,
+        helper: &P,
+        digits: [&[&CanonicalProverOracle<'_, F, H, P>]; 2],
+        borrow_layout: Option<&pcs::matrix_weighted::backend::LiftRowLayout>,
+        precommitted: Option<(Vec<Commitment<H::Output>>, Vec<P::State>)>,
+        statistics: &mut crate::packed_extension_lookup::ProverStatistics,
+        rng: &mut R,
+    ) -> Result<
+        (
+            Self::DeferredDecomposition,
+            Vec<P::State>,
+            gkr_radix::DeferredPairClaims<F>,
+        ),
+        Error,
+    > {
+        gkr_radix::prove_pair_deferred_precommitted_with_statistics::<F, EF, H, P, R>(
+            trans,
+            cfg,
+            sources,
+            borrow,
+            helper,
+            digits,
+            borrow_layout,
+            precommitted,
+            statistics,
+            rng,
         )
         .map_err(convert)
     }

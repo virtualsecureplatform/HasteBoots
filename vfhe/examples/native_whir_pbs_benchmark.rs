@@ -5,13 +5,16 @@
 //!      at full native TFHE role dimensions (`m_0 = 21, 23, 11, 13`).
 
 use algebra::{
-    AbstractExtensionField, AsInto, Field, Goldilocks, GoldilocksExtension4, GoldilocksExtension6,
+    AbstractExtensionField, AsInto, Field, Goldilocks, GoldilocksExtension3, GoldilocksExtension4,
+    GoldilocksExtension5, GoldilocksExtension6,
     utils::{Block, Prg},
 };
 use fhe_core::SecretKeyPack;
 use pcs::{
     classical_profile::{Backend, ClassicalProfile, HashSuite, Role, Specification},
-    utils::hash::{Blake3Hash, Digest512, Hash, Shake256Hash},
+    utils::hash::{
+        Blake3_256Hash, Blake3Hash, Digest512, Hash, Shake256_256Hash, Shake256Hash,
+    },
 };
 use rand::{SeedableRng, rngs::StdRng};
 use serde::{Serialize, de::DeserializeOwned};
@@ -24,7 +27,9 @@ use vfhe::{
 };
 
 type F = Goldilocks;
+type E3 = GoldilocksExtension3;
 type E4 = GoldilocksExtension4;
+type E5 = GoldilocksExtension5;
 type E6 = GoldilocksExtension6;
 
 fn peak_rss_mib() -> f64 {
@@ -42,6 +47,292 @@ fn peak_rss_mib() -> f64 {
     0.0
 }
 
+#[allow(clippy::too_many_arguments)]
+fn run_benchmark_v16_with_hash<Ext, H>(
+    ext_label: &str,
+    hash_label: &str,
+    hash_suite: HashSuite,
+    width: usize,
+    blowup: usize,
+    queries: usize,
+    pow_bits: usize,
+    batch_gates: usize,
+) where
+    Ext: AbstractExtensionField<F> + Serialize + DeserializeOwned,
+    H: Hash + Send + Sync,
+    H::Output: Serialize + DeserializeOwned,
+{
+    let cfg = pbs::Config::new::<F>(1024, 728, 8, 5, 1, 1).unwrap();
+    let dims = cfg.variables(width).unwrap();
+    let batchfold = std::env::args().any(|arg| arg == "--batchfold");
+    let no_unit_cols = std::env::args().any(|arg| arg == "--no-unit-cols");
+    let unit_cols = !no_unit_cols;
+    println!(
+        "=== Native 128-bit Goldilocks TFHE PBS v16 ({}, hash={}, N=1024, lwe=728, width={}, dims={:?}, B={}, t0={}, pow_bits={}, batchfold={}, unit_cols={}, gates={}) ===",
+        ext_label,
+        hash_label,
+        width,
+        dims,
+        blowup,
+        queries,
+        pow_bits,
+        batchfold,
+        unit_cols,
+        batch_gates
+    );
+
+    let roles = dims.map(|num_vars| Role {
+        num_vars,
+        width,
+        queries,
+        left_vars: None,
+        block_width: None,
+    });
+    let specification = Specification {
+        backend: Backend::Whir,
+        roles,
+        blowup,
+        fragment_vars: None,
+    };
+    let profile = ClassicalProfile::new_atomic_columns::<F, Ext>(specification)
+        .unwrap()
+        .with_hash_suite(hash_suite);
+    let bundle = if pow_bits > 0 {
+        profile
+            .whir_parameters_with_pow_bits::<F, Ext>(pow_bits)
+            .unwrap()
+    } else {
+        profile.whir_parameters::<F, Ext>().unwrap()
+    };
+    let bundle = if batchfold {
+        bundle.with_batchfold().unwrap()
+    } else {
+        bundle
+    };
+    let bundle = if unit_cols {
+        bundle.with_unit_columns().unwrap()
+    } else {
+        bundle
+    };
+
+    let native_params = *GOLDILOCKS_BINARY_128_BITS_PARAMETERS;
+    let sk = SecretKeyPack::with_rng(native_params, Prg::from_seed(Block::from([42u8; 16])));
+    let encryptor = Encryptor::new(sk.clone());
+    let decryptor = Decryptor::new(sk.clone());
+    let evaluator =
+        Evaluator::from_public_evaluation_key(Evaluator::new(&sk).public_evaluation_key());
+
+    let t_pre = Instant::now();
+    let setup = classical::preprocess_gkr_with_hash::<F, Ext, H, _, _>(
+        &bundle,
+        cfg,
+        evaluator.binary_bootstrap_key().unwrap(),
+        evaluator.rlwe_key_switching_key().unwrap().as_slice(),
+        &mut StdRng::seed_from_u64(941),
+    )
+    .unwrap();
+    let pre_s = t_pre.elapsed().as_secs_f64();
+    let expected = setup.verifier();
+    println!(
+        "[Native WHIR PBS v16] preprocess={:.2}s, peak_rss={:.1} MiB",
+        pre_s,
+        peak_rss_mib()
+    );
+
+    if batch_gates > 1 {
+        let t_fhe_all = Instant::now();
+        let mut pairs = Vec::with_capacity(batch_gates);
+        let mut traces = Vec::with_capacity(batch_gates);
+        for g in 0..batch_gates {
+            let b0 = g & 1;
+            let b1 = (g >> 1) & 1;
+            let xg = encryptor.encrypt(b0.as_into());
+            let yg = encryptor.encrypt(b1.as_into());
+            let (og, trg) = evaluator.nand(&xg, &yg);
+            let expected_val: <F as Field>::Value = (1usize - b0 * b1).as_into();
+            assert_eq!(decryptor.decrypt_with_noise(&og).0, expected_val);
+            pairs.push((xg, yg, og));
+            traces.push(trg);
+        }
+        println!(
+            "[Native WHIR v16 Batch-{} PBS] {}x TFHE NAND traces={:.1}ms ({:.1}ms/gate)",
+            batch_gates,
+            batch_gates,
+            t_fhe_all.elapsed().as_secs_f64() * 1e3,
+            t_fhe_all.elapsed().as_secs_f64() * 1e3 / (batch_gates as f64),
+        );
+        let statements: Vec<pbs::Statement<'_, F>> = pairs
+            .iter()
+            .map(|(xg, yg, og)| pbs::Statement {
+                left_a: xg.a(),
+                left_b: xg.b(),
+                right_a: yg.a(),
+                right_b: yg.b(),
+                output_a: og.a(),
+                output_b: og.b(),
+            })
+            .collect();
+        let mut stats = pbs::ProverStatistics::default();
+        let t_prove = Instant::now();
+        let proof = classical::prove_batch_v16_with_hash_consuming::<F, Ext, H, _, _>(
+            &bundle,
+            &setup,
+            &statements,
+            traces,
+            &mut StdRng::seed_from_u64(951),
+            &mut stats,
+        )
+        .unwrap();
+        let prove_s = t_prove.elapsed().as_secs_f64();
+        let bytes = bincode::serde::encode_to_vec(&proof, bincode::config::standard()).unwrap();
+        let (decoded, used): (
+            classical::BatchedVirtualGkrProof<
+                F,
+                Ext,
+                pcs::matrix_weighted::whir::Proof<F, Ext, H::Output>,
+                pcs::matrix_weighted::whir::Proof<F, Ext, H::Output>,
+                pcs::matrix_weighted::whir::MultiRootProof<F, Ext, H::Output>,
+                H::Output,
+            >,
+            usize,
+        ) = bincode::serde::decode_from_slice(&bytes, bincode::config::standard()).unwrap();
+        assert_eq!(used, bytes.len());
+        let t_verify = Instant::now();
+        classical::verify_batch_v16_with_hash::<F, Ext, H, _>(
+            &bundle,
+            &expected,
+            &statements,
+            &decoded,
+        )
+        .unwrap();
+        let verify_s = t_verify.elapsed().as_secs_f64();
+        let mode_label = match (batchfold, unit_cols) {
+            (true, true) => "v16 FusedBatch+VirtualCMux+UnitCols+BatchFold",
+            (true, false) => "v16 FusedBatch+VirtualCMux+BatchFold",
+            (false, true) => "v16 FusedBatch+VirtualCMux+UnitCols",
+            (false, false) => "v16 FusedBatch+VirtualCMux",
+        };
+        println!(
+            "[Native WHIR Batch-{} PBS breakdown ({}, {})] prep={:.2}s, hadamard={:.2}s, decomp={:.2}s (lookup: prep={:.2}s, sumcheck={:.2}s, term={:.2}s), acc={:.2}s, mono={:.2}s, role0_open={:.2}s, ks={:.2}s",
+            batch_gates,
+            mode_label,
+            hash_label,
+            stats.preparation.as_secs_f64(),
+            stats.hadamard.as_secs_f64(),
+            stats.decomposition.as_secs_f64(),
+            stats.canonical_lookup.preparation.as_secs_f64(),
+            stats.canonical_lookup.sumcheck.as_secs_f64(),
+            stats.canonical_lookup.terminal_evaluation.as_secs_f64(),
+            stats.accumulator.as_secs_f64(),
+            stats.monomial.as_secs_f64(),
+            stats.role0_opening.as_secs_f64(),
+            stats.key_switch.as_secs_f64(),
+        );
+        println!(
+            "[Native WHIR Batch-{} PBS ({}, {}, {}, B={}, t0={}, pow_bits={})] total: prove={:.2}s, verify={:.2}s, proof_size={} bytes ({:.2} MiB) | per-gate: prove={:.3}s/gate, verify={:.4}s/gate, proof_size={:.1} KiB/gate | peak_rss={:.1} MiB",
+            batch_gates,
+            mode_label,
+            ext_label,
+            hash_label,
+            blowup,
+            queries,
+            pow_bits,
+            prove_s,
+            verify_s,
+            bytes.len(),
+            bytes.len() as f64 / (1024.0 * 1024.0),
+            prove_s / (batch_gates as f64),
+            verify_s / (batch_gates as f64),
+            (bytes.len() as f64 / 1024.0) / (batch_gates as f64),
+            peak_rss_mib(),
+        );
+        return;
+    }
+
+    let x = encryptor.encrypt(1usize.as_into());
+    let y = encryptor.encrypt(1usize.as_into());
+    let t_fhe = Instant::now();
+    let (out, trace) = evaluator.nand(&x, &y);
+    let fhe_ms = t_fhe.elapsed().as_secs_f64() * 1e3;
+    let value: <F as Field>::Value = (1usize - 1usize * 1usize).as_into();
+    assert_eq!(decryptor.decrypt_with_noise(&out).0, value);
+    let statement = pbs::Statement {
+        left_a: x.a(),
+        left_b: x.b(),
+        right_a: y.a(),
+        right_b: y.b(),
+        output_a: out.a(),
+        output_b: out.b(),
+    };
+    println!("[Native WHIR PBS v16] TFHE NAND trace={:.1}ms", fhe_ms);
+
+    let mut stats = pbs::ProverStatistics::default();
+    let t_prove = Instant::now();
+    let proof = classical::prove_v16_with_hash_consuming::<F, Ext, H, _, _>(
+        &bundle,
+        &setup,
+        &statement,
+        trace,
+        &mut StdRng::seed_from_u64(951),
+        &mut stats,
+    )
+    .unwrap();
+    let prove_s = t_prove.elapsed().as_secs_f64();
+    let bytes = bincode::serde::encode_to_vec(&proof, bincode::config::standard()).unwrap();
+    let (decoded, used): (
+        classical::VirtualGkrProof<
+            F,
+            Ext,
+            pcs::matrix_weighted::whir::Proof<F, Ext, H::Output>,
+            pcs::matrix_weighted::whir::Proof<F, Ext, H::Output>,
+            pcs::matrix_weighted::whir::MultiRootProof<F, Ext, H::Output>,
+            H::Output,
+        >,
+        usize,
+    ) = bincode::serde::decode_from_slice(&bytes, bincode::config::standard()).unwrap();
+    assert_eq!(used, bytes.len());
+    let t_verify = Instant::now();
+    classical::verify_v16_with_hash::<F, Ext, H, _>(&bundle, &expected, &statement, &decoded)
+        .unwrap();
+    let verify_s = t_verify.elapsed().as_secs_f64();
+    let mode_label = match (batchfold, unit_cols) {
+        (true, true) => "v16 VirtualCMux+UnitCols+BatchFold",
+        (true, false) => "v16 VirtualCMux+BatchFold",
+        (false, true) => "v16 VirtualCMux+UnitCols",
+        (false, false) => "v16 VirtualCMux",
+    };
+    println!(
+        "[Native WHIR PBS breakdown ({}, {})] prep={:.2}s, hadamard={:.2}s, decomp={:.2}s (lookup: prep={:.2}s, sumcheck={:.2}s, term={:.2}s), acc={:.2}s, mono={:.2}s, role0_open={:.2}s, ks={:.2}s",
+        mode_label,
+        hash_label,
+        stats.preparation.as_secs_f64(),
+        stats.hadamard.as_secs_f64(),
+        stats.decomposition.as_secs_f64(),
+        stats.canonical_lookup.preparation.as_secs_f64(),
+        stats.canonical_lookup.sumcheck.as_secs_f64(),
+        stats.canonical_lookup.terminal_evaluation.as_secs_f64(),
+        stats.accumulator.as_secs_f64(),
+        stats.monomial.as_secs_f64(),
+        stats.role0_opening.as_secs_f64(),
+        stats.key_switch.as_secs_f64(),
+    );
+    println!(
+        "[Native WHIR PBS ({}, {}, {}, B={}, t0={}, pow_bits={})] preprocess={:.2}s, prove={:.2}s, verify={:.2}s, proof_size={} bytes ({:.2} MiB), peak_rss={:.1} MiB",
+        mode_label,
+        ext_label,
+        hash_label,
+        blowup,
+        queries,
+        pow_bits,
+        pre_s,
+        prove_s,
+        verify_s,
+        bytes.len(),
+        bytes.len() as f64 / (1024.0 * 1024.0),
+        peak_rss_mib()
+    );
+}
+
 fn run_benchmark_with_hash<Ext, H>(
     ext_label: &str,
     hash_label: &str,
@@ -52,20 +343,18 @@ fn run_benchmark_with_hash<Ext, H>(
     pow_bits: usize,
     use_zk: bool,
     use_v12: bool,
+    batch_gates: usize,
 ) where
     Ext: AbstractExtensionField<F> + Serialize + DeserializeOwned,
     H: Hash<Output = Digest512> + Send + Sync,
 {
     let cfg = pbs::Config::new::<F>(1024, 728, 8, 5, 1, 1).unwrap();
     let dims = cfg.variables(width).unwrap();
-    let qualification = if std::env::args().any(|arg| arg == "--batchfold") {
-        "experimental BatchFold, unrated"
-    } else {
-        "128-bit"
-    };
+    let batchfold = std::env::args().any(|arg| arg == "--batchfold");
+    let qualification = "128-bit";
     println!(
-        "=== Native {qualification} Goldilocks TFHE PBS ({}, hash={}, N=1024, lwe=728, width={}, dims={:?}, B={}, t0={}, pow_bits={}, zk={}) ===",
-        ext_label, hash_label, width, dims, blowup, queries, pow_bits, use_zk
+        "=== Native {qualification} Goldilocks TFHE PBS ({}, hash={}, N=1024, lwe=728, width={}, dims={:?}, B={}, t0={}, pow_bits={}, zk={}, batchfold={}, gates={}) ===",
+        ext_label, hash_label, width, dims, blowup, queries, pow_bits, use_zk, batchfold, batch_gates
     );
 
     let roles = dims.map(|num_vars| Role {
@@ -94,11 +383,21 @@ fn run_benchmark_with_hash<Ext, H>(
         profile.whir_parameters::<F, Ext>().unwrap()
     };
 
-    let batchfold = std::env::args().any(|arg| arg == "--batchfold");
     let bundle = if batchfold {
-        assert!(!use_zk && !use_v12 && width == 4 && queries == 106 && pow_bits == 18,
-            "--batchfold requires the default unmasked v13 schedule");
-        bundle.experimental_batchfold().unwrap()
+        assert!(
+            !use_zk && !use_v12,
+            "--batchfold requires the non-hiding v13/v15 schedule"
+        );
+        bundle.with_batchfold().unwrap()
+    } else {
+        bundle
+    };
+    let bundle = if std::env::args().any(|arg| arg == "--unit-cols") {
+        assert!(
+            !use_zk && !use_v12,
+            "--unit-cols requires a non-hiding WHIR schedule"
+        );
+        bundle.with_unit_columns().unwrap()
     } else {
         bundle
     };
@@ -150,6 +449,118 @@ fn run_benchmark_with_hash<Ext, H>(
         pre_s,
         peak_rss_mib()
     );
+
+    if batch_gates > 1 {
+        assert!(
+            !use_v12 && !use_zk,
+            "--batch <K> currently targets non-hiding v13/v15"
+        );
+        let t_fhe_all = Instant::now();
+        let mut pairs = Vec::with_capacity(batch_gates);
+        let mut traces = Vec::with_capacity(batch_gates);
+        for g in 0..batch_gates {
+            let b0 = g & 1;
+            let b1 = (g >> 1) & 1;
+            let xg = encryptor.encrypt(b0.as_into());
+            let yg = encryptor.encrypt(b1.as_into());
+            let (og, trg) = evaluator.nand(&xg, &yg);
+            let expected_val: <F as Field>::Value = (1usize - b0 * b1).as_into();
+            assert_eq!(decryptor.decrypt_with_noise(&og).0, expected_val);
+            pairs.push((xg, yg, og));
+            traces.push(trg);
+        }
+        println!(
+            "[Native WHIR Batch-{} PBS] {}x TFHE NAND traces={:.1}ms ({:.1}ms/gate)",
+            batch_gates,
+            batch_gates,
+            t_fhe_all.elapsed().as_secs_f64() * 1e3,
+            t_fhe_all.elapsed().as_secs_f64() * 1e3 / (batch_gates as f64),
+        );
+        let statements: Vec<pbs::Statement<'_, F>> = pairs
+            .iter()
+            .map(|(xg, yg, og)| pbs::Statement {
+                left_a: xg.a(),
+                left_b: xg.b(),
+                right_a: yg.a(),
+                right_b: yg.b(),
+                output_a: og.a(),
+                output_b: og.b(),
+            })
+            .collect();
+        let setup = setup_gkr.as_ref().unwrap();
+        let mut stats = pbs::ProverStatistics::default();
+        let t_prove = Instant::now();
+        let proof = classical::prove_batch_gkr_with_hash_consuming::<F, Ext, H, _, _>(
+            &bundle,
+            setup,
+            &statements,
+            traces,
+            &mut StdRng::seed_from_u64(951),
+            &mut stats,
+        )
+        .unwrap();
+        let prove_s = t_prove.elapsed().as_secs_f64();
+        let bytes = bincode::serde::encode_to_vec(&proof, bincode::config::standard()).unwrap();
+        let (decoded, used): (
+            classical::BatchedGkrProof<
+                F,
+                Ext,
+                pcs::matrix_weighted::whir::Proof<F, Ext, Digest512>,
+                pcs::matrix_weighted::whir::Proof<F, Ext, Digest512>,
+                pcs::matrix_weighted::whir::MultiRootProof<F, Ext, Digest512>,
+            >,
+            usize,
+        ) = bincode::serde::decode_from_slice(&bytes, bincode::config::standard()).unwrap();
+        assert_eq!(used, bytes.len());
+        let t_verify = Instant::now();
+        classical::verify_batch_gkr_with_hash::<F, Ext, H, _>(
+            &bundle,
+            &expected,
+            &statements,
+            &decoded,
+        )
+        .unwrap();
+        let verify_s = t_verify.elapsed().as_secs_f64();
+        let mode_label = if batchfold {
+            "v15 SharedKey-Batch+BatchFold+LiftWHIR+VirtualNTT+Mult-GKR"
+        } else {
+            "v15 SharedKey-Batch+LiftWHIR+VirtualNTT+Mult-GKR"
+        };
+        println!(
+            "[Native WHIR Batch-{} PBS breakdown ({}, {})] prep={:.2}s, hadamard={:.2}s, decomp={:.2}s (lookup: prep={:.2}s, sumcheck={:.2}s, term={:.2}s), acc={:.2}s, mono={:.2}s, role0_open={:.2}s, ks={:.2}s",
+            batch_gates,
+            mode_label,
+            hash_label,
+            stats.preparation.as_secs_f64(),
+            stats.hadamard.as_secs_f64(),
+            stats.decomposition.as_secs_f64(),
+            stats.canonical_lookup.preparation.as_secs_f64(),
+            stats.canonical_lookup.sumcheck.as_secs_f64(),
+            stats.canonical_lookup.terminal_evaluation.as_secs_f64(),
+            stats.accumulator.as_secs_f64(),
+            stats.monomial.as_secs_f64(),
+            stats.role0_opening.as_secs_f64(),
+            stats.key_switch.as_secs_f64(),
+        );
+        println!(
+            "[Native WHIR Batch-{} PBS ({}, {}, B={}, t0={}, pow_bits={})] total: prove={:.2}s, verify={:.2}s, proof_size={} bytes ({:.2} MiB) | per-gate: prove={:.3}s/gate, verify={:.4}s/gate, proof_size={:.1} KiB/gate | peak_rss={:.1} MiB",
+            batch_gates,
+            mode_label,
+            ext_label,
+            blowup,
+            queries,
+            pow_bits,
+            prove_s,
+            verify_s,
+            bytes.len(),
+            bytes.len() as f64 / (1024.0 * 1024.0),
+            prove_s / (batch_gates as f64),
+            verify_s / (batch_gates as f64),
+            (bytes.len() as f64 / 1024.0) / (batch_gates as f64),
+            peak_rss_mib(),
+        );
+        return;
+    }
 
     let x = encryptor.encrypt(1usize.as_into());
     let y = encryptor.encrypt(1usize.as_into());
@@ -263,7 +674,7 @@ fn run_benchmark_with_hash<Ext, H>(
             bytes,
             t_verify.elapsed().as_secs_f64(),
             if batchfold {
-                "experimental BatchFold+LiftWHIR+VirtualNTT+LogUp-GKR"
+                "v13+ BatchFold+LiftWHIR+VirtualNTT+Mult-GKR"
             } else {
                 "v13 LiftWHIR+VirtualNTT+LogUp-GKR"
             },
@@ -305,6 +716,716 @@ fn run_benchmark_with_hash<Ext, H>(
     );
 }
 
+#[allow(clippy::too_many_arguments)]
+fn run_benchmark_v17_with_hash<Ext, H>(
+    ext_label: &str,
+    hash_label: &str,
+    hash_suite: HashSuite,
+    width: usize,
+    blowup: usize,
+    queries: usize,
+    pow_bits: usize,
+    batch_gates: usize,
+    use_wired: bool,
+) where
+    Ext: AbstractExtensionField<F> + Serialize + DeserializeOwned,
+    H: Hash + Send + Sync,
+    H::Output: Serialize + DeserializeOwned,
+{
+    let cfg = pbs::Config::new::<F>(1024, 728, 8, 5, 1, 1).unwrap();
+    let dims = cfg.variables(width).unwrap();
+    let batchfold = std::env::args().any(|arg| arg == "--batchfold");
+    let unit_cols = !std::env::args().any(|arg| arg == "--no-unit-cols");
+    let use_beep = std::env::args().any(|arg| arg == "--beep");
+    println!(
+        "=== Native 128-bit Goldilocks TFHE PBS v17 (PrefixAcc+FusedMono, {}, hash={}, N=1024, lwe=728, width={}, dims={:?}, B={}, t0={}, pow_bits={}, batchfold={}, unit_cols={}, beep={}, wired={}, gates={}) ===",
+        ext_label,
+        hash_label,
+        width,
+        dims,
+        blowup,
+        queries,
+        pow_bits,
+        batchfold,
+        unit_cols,
+        use_beep,
+        use_wired,
+        batch_gates
+    );
+
+    let roles = dims.map(|num_vars| Role {
+        num_vars,
+        width,
+        queries,
+        left_vars: None,
+        block_width: None,
+    });
+    let specification = Specification {
+        backend: Backend::Whir,
+        roles,
+        blowup,
+        fragment_vars: None,
+    };
+    let profile = ClassicalProfile::new_atomic_columns::<F, Ext>(specification)
+        .unwrap()
+        .with_hash_suite(hash_suite);
+    let bundle = if pow_bits > 0 {
+        profile
+            .whir_parameters_with_pow_bits::<F, Ext>(pow_bits)
+            .unwrap()
+    } else {
+        profile.whir_parameters::<F, Ext>().unwrap()
+    };
+    let bundle = if batchfold {
+        bundle.with_batchfold().unwrap()
+    } else {
+        bundle
+    };
+    let bundle = if unit_cols {
+        bundle.with_unit_columns().unwrap()
+    } else {
+        bundle
+    };
+    let bundle = if use_beep {
+        bundle.with_beep(5).unwrap()
+    } else {
+        bundle
+    };
+
+    let native_params = *GOLDILOCKS_BINARY_128_BITS_PARAMETERS;
+    let sk = SecretKeyPack::with_rng(native_params, Prg::from_seed(Block::from([42u8; 16])));
+    let encryptor = Encryptor::new(sk.clone());
+    let decryptor = Decryptor::new(sk.clone());
+    let evaluator =
+        Evaluator::from_public_evaluation_key(Evaluator::new(&sk).public_evaluation_key());
+
+    let t_pre = Instant::now();
+    let setup = classical::preprocess_gkr_with_hash::<F, Ext, H, _, _>(
+        &bundle,
+        cfg.clone(),
+        evaluator.binary_bootstrap_key().unwrap(),
+        evaluator.rlwe_key_switching_key().unwrap().as_slice(),
+        &mut StdRng::seed_from_u64(941),
+    )
+    .unwrap();
+    let pre_s = t_pre.elapsed().as_secs_f64();
+    let expected = setup.verifier();
+    println!(
+        "[Native WHIR PBS v17] preprocess={:.2}s, peak_rss={:.1} MiB",
+        pre_s,
+        peak_rss_mib()
+    );
+
+    let mode_label = match (batchfold, unit_cols, use_wired) {
+        (true, true, true) => "v17 Wired+PrefixAcc+FusedMono+UnitCols+BatchFold",
+        (true, true, false) => "v17 PrefixAcc+FusedMono+UnitCols+BatchFold",
+        (true, false, true) => "v17 Wired+PrefixAcc+FusedMono+BatchFold",
+        (true, false, false) => "v17 PrefixAcc+FusedMono+BatchFold",
+        (false, true, true) => "v17 Wired+PrefixAcc+FusedMono+UnitCols",
+        (false, true, false) => "v17 PrefixAcc+FusedMono+UnitCols",
+        (false, false, true) => "v17 Wired+PrefixAcc+FusedMono",
+        (false, false, false) => "v17 PrefixAcc+FusedMono",
+    };
+
+    if use_wired {
+        use classical::{WireRef, WiredProgram};
+        let in0 = encryptor.encrypt(1usize.as_into());
+        let in1 = encryptor.encrypt(0usize.as_into());
+        let mut cur_bit = 1usize;
+        let mut cur_ct = in0.clone();
+        let mut gates = Vec::with_capacity(batch_gates);
+        let mut gate_outputs = Vec::with_capacity(batch_gates);
+        let mut traces = Vec::with_capacity(batch_gates);
+        let t_fhe = Instant::now();
+        for g in 0..batch_gates {
+            let (rhs_ref, rhs_bit, rhs_ct) = if g % 2 == 0 {
+                (WireRef::ProgramInput(1), 0usize, &in1)
+            } else {
+                (WireRef::ProgramInput(0), 1usize, &in0)
+            };
+            let lhs_ref = if g == 0 {
+                WireRef::ProgramInput(0)
+            } else {
+                WireRef::GateOutput(g - 1)
+            };
+            let (out, trace) = evaluator.nand(&cur_ct, rhs_ct);
+            cur_bit = 1 - cur_bit * rhs_bit;
+            assert_eq!(decryptor.decrypt_with_noise(&out).0, cur_bit.as_into());
+            gates.push((lhs_ref, rhs_ref));
+            gate_outputs.push((out.a().to_vec(), out.b()));
+            traces.push(trace);
+            cur_ct = out;
+        }
+        let fhe_ms = t_fhe.elapsed().as_secs_f64() * 1e3;
+        println!(
+            "[Native WHIR v17 Wired-{} PBS] {}x dependent TFHE NAND traces={:.1}ms ({:.1}ms/gate)",
+            batch_gates,
+            batch_gates,
+            fhe_ms,
+            fhe_ms / (batch_gates as f64)
+        );
+        let final_out = gate_outputs.last().unwrap().clone();
+        let program = WiredProgram {
+            inputs: vec![
+                (in0.a().to_vec(), in0.b()),
+                (in1.a().to_vec(), in1.b()),
+            ],
+            gates,
+            output_gates: vec![batch_gates - 1],
+            outputs: vec![final_out],
+        };
+        let mut stats = pbs::ProverStatistics::default();
+        let t_prove = Instant::now();
+        let proof = classical::prove_wired_v17_with_hash_consuming::<F, Ext, H, _, _>(
+            &bundle,
+            &setup,
+            &program,
+            gate_outputs,
+            traces,
+            &mut StdRng::seed_from_u64(951),
+            &mut stats,
+        )
+        .unwrap();
+        let prove_s = t_prove.elapsed().as_secs_f64();
+        let bytes = bincode::serde::encode_to_vec(&proof, bincode::config::standard()).unwrap();
+        let (decoded, used): (
+            classical::WiredPrefixVirtualGkrProof<
+                F,
+                Ext,
+                pcs::matrix_weighted::whir::Proof<F, Ext, H::Output>,
+                pcs::matrix_weighted::whir::Proof<F, Ext, H::Output>,
+                pcs::matrix_weighted::whir::MultiRootProof<F, Ext, H::Output>,
+                H::Output,
+            >,
+            usize,
+        ) = bincode::serde::decode_from_slice(&bytes, bincode::config::standard()).unwrap();
+        assert_eq!(used, bytes.len());
+        let t_verify = Instant::now();
+        classical::verify_wired_v17_with_hash::<F, Ext, H, _>(
+            &bundle, &expected, &program, &decoded,
+        )
+        .unwrap();
+        let verify_s = t_verify.elapsed().as_secs_f64();
+        println!(
+            "[Native WHIR Wired-{} PBS breakdown ({}, {})] prep={:.2}s, hadamard={:.2}s, decomp={:.2}s (lookup: prep={:.2}s, sumcheck={:.2}s, term={:.2}s), acc={:.2}s, mono={:.2}s, role0_open={:.2}s, ks={:.2}s",
+            batch_gates,
+            mode_label,
+            hash_label,
+            stats.preparation.as_secs_f64(),
+            stats.hadamard.as_secs_f64(),
+            stats.decomposition.as_secs_f64(),
+            stats.canonical_lookup.preparation.as_secs_f64(),
+            stats.canonical_lookup.sumcheck.as_secs_f64(),
+            stats.canonical_lookup.terminal_evaluation.as_secs_f64(),
+            stats.accumulator.as_secs_f64(),
+            stats.monomial.as_secs_f64(),
+            stats.role0_opening.as_secs_f64(),
+            stats.key_switch.as_secs_f64(),
+        );
+        println!(
+            "[Native WHIR Wired-{} PBS ({}, {}, {}, B={}, t0={}, pow_bits={})] total: prove={:.2}s, verify={:.2}s, proof_size={} bytes ({:.2} MiB) | per-gate: prove={:.3}s/gate, verify={:.4}s/gate, proof_size={:.1} KiB/gate | peak_rss={:.1} MiB",
+            batch_gates,
+            mode_label,
+            ext_label,
+            hash_label,
+            blowup,
+            queries,
+            pow_bits,
+            prove_s,
+            verify_s,
+            bytes.len(),
+            bytes.len() as f64 / (1024.0 * 1024.0),
+            prove_s / (batch_gates as f64),
+            verify_s / (batch_gates as f64),
+            (bytes.len() as f64 / 1024.0) / (batch_gates as f64),
+            peak_rss_mib(),
+        );
+        return;
+    }
+
+    let mut xs = Vec::with_capacity(batch_gates);
+    let mut ys = Vec::with_capacity(batch_gates);
+    let mut outs = Vec::with_capacity(batch_gates);
+    let mut traces = Vec::with_capacity(batch_gates);
+    let t_fhe = Instant::now();
+    for g in 0..batch_gates {
+        let lb = g & 1;
+        let rb = (g >> 1) & 1;
+        let x = encryptor.encrypt(lb.as_into());
+        let y = encryptor.encrypt(rb.as_into());
+        let (out, trace) = evaluator.nand(&x, &y);
+        let value: <F as Field>::Value = (1usize - lb * rb).as_into();
+        assert_eq!(decryptor.decrypt_with_noise(&out).0, value);
+        xs.push(x);
+        ys.push(y);
+        outs.push(out);
+        traces.push(trace);
+    }
+    let fhe_ms = t_fhe.elapsed().as_secs_f64() * 1e3;
+    println!(
+        "[Native WHIR v17 Batch-{} PBS] {}x TFHE NAND traces={:.1}ms ({:.1}ms/gate)",
+        batch_gates,
+        batch_gates,
+        fhe_ms,
+        fhe_ms / (batch_gates as f64)
+    );
+    let statements: Vec<pbs::Statement<'_, F>> = (0..batch_gates)
+        .map(|g| pbs::Statement {
+            left_a: xs[g].a(),
+            left_b: xs[g].b(),
+            right_a: ys[g].a(),
+            right_b: ys[g].b(),
+            output_a: outs[g].a(),
+            output_b: outs[g].b(),
+        })
+        .collect();
+    let mut stats = pbs::ProverStatistics::default();
+    let t_prove = Instant::now();
+    let proof = classical::prove_v17_with_hash_consuming::<F, Ext, H, _, _>(
+        &bundle,
+        &setup,
+        &statements,
+        traces,
+        &mut StdRng::seed_from_u64(951),
+        &mut stats,
+    )
+    .unwrap();
+    let prove_s = t_prove.elapsed().as_secs_f64();
+    let bytes = bincode::serde::encode_to_vec(&proof, bincode::config::standard()).unwrap();
+    let (decoded, used): (
+        classical::PrefixVirtualGkrProof<
+            F,
+            Ext,
+            pcs::matrix_weighted::whir::Proof<F, Ext, H::Output>,
+            pcs::matrix_weighted::whir::Proof<F, Ext, H::Output>,
+            pcs::matrix_weighted::whir::MultiRootProof<F, Ext, H::Output>,
+            H::Output,
+        >,
+        usize,
+    ) = bincode::serde::decode_from_slice(&bytes, bincode::config::standard()).unwrap();
+    assert_eq!(used, bytes.len());
+    let t_verify = Instant::now();
+    classical::verify_v17_with_hash::<F, Ext, H, _>(&bundle, &expected, &statements, &decoded)
+        .unwrap();
+    let verify_s = t_verify.elapsed().as_secs_f64();
+    println!(
+        "[Native WHIR Batch-{} PBS breakdown ({}, {})] prep={:.2}s, hadamard={:.2}s, decomp={:.2}s (lookup: prep={:.2}s, sumcheck={:.2}s, term={:.2}s), acc={:.2}s, mono={:.2}s, role0_open={:.2}s, ks={:.2}s",
+        batch_gates,
+        mode_label,
+        hash_label,
+        stats.preparation.as_secs_f64(),
+        stats.hadamard.as_secs_f64(),
+        stats.decomposition.as_secs_f64(),
+        stats.canonical_lookup.preparation.as_secs_f64(),
+        stats.canonical_lookup.sumcheck.as_secs_f64(),
+        stats.canonical_lookup.terminal_evaluation.as_secs_f64(),
+        stats.accumulator.as_secs_f64(),
+        stats.monomial.as_secs_f64(),
+        stats.role0_opening.as_secs_f64(),
+        stats.key_switch.as_secs_f64(),
+    );
+    println!(
+        "[Native WHIR Batch-{} PBS ({}, {}, {}, B={}, t0={}, pow_bits={})] total: prove={:.2}s, verify={:.2}s, proof_size={} bytes ({:.2} MiB) | per-gate: prove={:.3}s/gate, verify={:.4}s/gate, proof_size={:.1} KiB/gate | peak_rss={:.1} MiB",
+        batch_gates,
+        mode_label,
+        ext_label,
+        hash_label,
+        blowup,
+        queries,
+        pow_bits,
+        prove_s,
+        verify_s,
+        bytes.len(),
+        bytes.len() as f64 / (1024.0 * 1024.0),
+        prove_s / (batch_gates as f64),
+        verify_s / (batch_gates as f64),
+        (bytes.len() as f64 / 1024.0) / (batch_gates as f64),
+        peak_rss_mib(),
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_benchmark_v18_with_hash<Ext, H>(
+    ext_label: &str,
+    hash_label: &str,
+    hash_suite: HashSuite,
+    width: usize,
+    blowup: usize,
+    queries: usize,
+    pow_bits: usize,
+    use_zk: bool,
+    batch_gates: usize,
+    use_wired: bool,
+) where
+    Ext: AbstractExtensionField<F> + Serialize + DeserializeOwned,
+    H: Hash + Send + Sync,
+    H::Output: Serialize + DeserializeOwned,
+{
+    let cfg = pbs::Config::new::<F>(1024, 728, 8, 5, 1, 1).unwrap();
+    let dims = cfg.variables(width).unwrap();
+    let batchfold = !use_zk && std::env::args().any(|arg| arg == "--batchfold");
+    let unit_cols = !use_zk && !std::env::args().any(|arg| arg == "--no-unit-cols");
+    let use_beep = !use_zk && std::env::args().any(|arg| arg == "--beep");
+    println!(
+        "=== Native 128-bit Goldilocks TFHE PBS v18 (HypercubeStack, {}, hash={}, N=1024, lwe=728, width={}, dims={:?}, B={}, t0={}, pow_bits={}, zk={}, batchfold={}, unit_cols={}, beep={}, wired={}, gates={}) ===",
+        ext_label,
+        hash_label,
+        width,
+        dims,
+        blowup,
+        queries,
+        pow_bits,
+        use_zk,
+        batchfold,
+        unit_cols,
+        use_beep,
+        use_wired,
+        batch_gates
+    );
+
+    let roles = dims.map(|num_vars| Role {
+        num_vars,
+        width,
+        queries,
+        left_vars: None,
+        block_width: None,
+    });
+    let specification = Specification {
+        backend: Backend::Whir,
+        roles,
+        blowup,
+        fragment_vars: None,
+    };
+    let profile = ClassicalProfile::new_atomic_columns::<F, Ext>(specification)
+        .unwrap()
+        .with_hash_suite(hash_suite);
+    let bundle = if use_zk {
+        profile.whir_parameters_zk::<F, Ext>(pow_bits).unwrap()
+    } else {
+        let base = if pow_bits > 0 {
+            profile
+                .whir_parameters_with_pow_bits::<F, Ext>(pow_bits)
+                .unwrap()
+        } else {
+            profile.whir_parameters::<F, Ext>().unwrap()
+        };
+        let b = if batchfold {
+            base.with_batchfold().unwrap()
+        } else {
+            base
+        };
+        let b = if unit_cols {
+            b.with_unit_columns().unwrap()
+        } else {
+            b
+        };
+        if use_beep {
+            b.with_beep(5).unwrap()
+        } else {
+            b
+        }
+    };
+
+    let native_params = *GOLDILOCKS_BINARY_128_BITS_PARAMETERS;
+    let sk = SecretKeyPack::with_rng(native_params, Prg::from_seed(Block::from([42u8; 16])));
+    let encryptor = Encryptor::new(sk.clone());
+    let decryptor = Decryptor::new(sk.clone());
+    let evaluator =
+        Evaluator::from_public_evaluation_key(Evaluator::new(&sk).public_evaluation_key());
+
+    let t_pre = Instant::now();
+    let setup = classical::preprocess_gkr_with_hash::<F, Ext, H, _, _>(
+        &bundle,
+        cfg.clone(),
+        evaluator.binary_bootstrap_key().unwrap(),
+        evaluator.rlwe_key_switching_key().unwrap().as_slice(),
+        &mut StdRng::seed_from_u64(941),
+    )
+    .unwrap();
+    let pre_s = t_pre.elapsed().as_secs_f64();
+    let expected = setup.verifier();
+    println!(
+        "[Native WHIR PBS v18] preprocess={:.2}s, peak_rss={:.1} MiB",
+        pre_s,
+        peak_rss_mib()
+    );
+
+    let mode_label = match (use_zk, batchfold, unit_cols, use_wired) {
+        (true, _, _, true) => "v18 ZK+GeneralWired+Hypercube",
+        (true, _, _, false) => "v18 ZK+Hypercube",
+        (false, true, true, true) => "v18 GeneralWired+Hypercube+UnitCols+BatchFold",
+        (false, true, true, false) => "v18 Hypercube+UnitCols+BatchFold",
+        (false, true, false, true) => "v18 GeneralWired+Hypercube+BatchFold",
+        (false, true, false, false) => "v18 Hypercube+BatchFold",
+        (false, false, true, true) => "v18 GeneralWired+Hypercube+UnitCols",
+        (false, false, true, false) => "v18 Hypercube+UnitCols",
+        (false, false, false, true) => "v18 GeneralWired+Hypercube",
+        (false, false, false, false) => "v18 Hypercube",
+    };
+
+    if use_wired {
+        use classical::{GeneralWiredGate, GeneralWiredProgram, WireRef};
+        let in0 = encryptor.encrypt(1usize.as_into());
+        let in1 = encryptor.encrypt(0usize.as_into());
+        let lut_nand = evaluator.nand_lut_coeffs();
+        let lut_and_maj = evaluator.and_majority_lut_coeffs();
+        let lut_or = evaluator.or_lut_coeffs();
+        let lut_xor = evaluator.xor_lut_coeffs();
+        let one = F::from(1usize);
+        let two = F::from(2usize);
+        let neg_two = -two;
+        let mut cur_bit = 1usize;
+        let mut cur_ct = in0.clone();
+        let mut gates = Vec::with_capacity(batch_gates);
+        let mut gate_outputs = Vec::with_capacity(batch_gates);
+        let mut traces = Vec::with_capacity(batch_gates);
+        let t_fhe = Instant::now();
+        for g in 0..batch_gates {
+            let lhs_ref = if g == 0 {
+                WireRef::ProgramInput(0)
+            } else {
+                WireRef::GateOutput(g - 1)
+            };
+            let (rhs_ref, rhs_bit, rhs_ct) = if g % 2 == 0 {
+                (WireRef::ProgramInput(1), 0usize, &in1)
+            } else {
+                (WireRef::ProgramInput(0), 1usize, &in0)
+            };
+            // Cycle across NAND, XOR, OR, AND to benchmark mixed general-LUT circuits!
+            let (out, trace, gate_desc, next_bit) = match g % 4 {
+                0 => {
+                    let (o, tr) = evaluator.nand(&cur_ct, rhs_ct);
+                    let desc = GeneralWiredGate {
+                        linear_inputs: vec![(one, lhs_ref), (one, rhs_ref)],
+                        offset_b: F::from(0usize),
+                        lut: lut_nand.clone(),
+                    };
+                    (o, tr, desc, 1 - cur_bit * rhs_bit)
+                }
+                1 => {
+                    let (o, tr) = evaluator.xor(&cur_ct, rhs_ct);
+                    let desc = GeneralWiredGate {
+                        linear_inputs: vec![(two, lhs_ref), (neg_two, rhs_ref)],
+                        offset_b: F::from(0usize),
+                        lut: lut_xor.clone(),
+                    };
+                    (o, tr, desc, cur_bit ^ rhs_bit)
+                }
+                2 => {
+                    let (o, tr) = evaluator.or(&cur_ct, rhs_ct);
+                    let desc = GeneralWiredGate {
+                        linear_inputs: vec![(one, lhs_ref), (one, rhs_ref)],
+                        offset_b: F::from(0usize),
+                        lut: lut_or.clone(),
+                    };
+                    (o, tr, desc, cur_bit | rhs_bit)
+                }
+                _ => {
+                    let (o, tr) = evaluator.and(&cur_ct, rhs_ct);
+                    let desc = GeneralWiredGate {
+                        linear_inputs: vec![(one, lhs_ref), (one, rhs_ref)],
+                        offset_b: F::from(0usize),
+                        lut: lut_and_maj.clone(),
+                    };
+                    (o, tr, desc, cur_bit & rhs_bit)
+                }
+            };
+            cur_bit = next_bit;
+            assert_eq!(decryptor.decrypt_with_noise(&out).0, cur_bit.as_into());
+            gates.push(gate_desc);
+            gate_outputs.push((out.a().to_vec(), out.b()));
+            traces.push(trace);
+            cur_ct = out;
+        }
+        let fhe_ms = t_fhe.elapsed().as_secs_f64() * 1e3;
+        println!(
+            "[Native WHIR v18 GeneralWired-{} PBS] {}x dependent mixed-LUT (NAND/XOR/OR/AND) traces={:.1}ms ({:.1}ms/gate)",
+            batch_gates,
+            batch_gates,
+            fhe_ms,
+            fhe_ms / (batch_gates as f64)
+        );
+        let final_out = gate_outputs.last().unwrap().clone();
+        let program = GeneralWiredProgram {
+            inputs: vec![
+                (in0.a().to_vec(), in0.b()),
+                (in1.a().to_vec(), in1.b()),
+            ],
+            gates,
+            output_gates: vec![batch_gates - 1],
+            outputs: vec![final_out],
+        };
+        let mut stats = pbs::ProverStatistics::default();
+        let t_prove = Instant::now();
+        let proof = classical::prove_general_wired_v18_with_hash_consuming::<F, Ext, H, _, _>(
+            &bundle,
+            &setup,
+            &program,
+            gate_outputs,
+            traces,
+            &mut StdRng::seed_from_u64(981),
+            &mut stats,
+        )
+        .unwrap();
+        let prove_s = t_prove.elapsed().as_secs_f64();
+        let bytes = bincode::serde::encode_to_vec(&proof, bincode::config::standard()).unwrap();
+        let (decoded, used): (
+            classical::GeneralWiredHypercubeProof<
+                F,
+                Ext,
+                pcs::matrix_weighted::whir::Proof<F, Ext, H::Output>,
+                pcs::matrix_weighted::whir::Proof<F, Ext, H::Output>,
+                pcs::matrix_weighted::whir::MultiRootProof<F, Ext, H::Output>,
+                H::Output,
+            >,
+            usize,
+        ) = bincode::serde::decode_from_slice(&bytes, bincode::config::standard()).unwrap();
+        assert_eq!(used, bytes.len());
+        let t_verify = Instant::now();
+        classical::verify_general_wired_v18_with_hash::<F, Ext, H, _>(
+            &bundle, &expected, &program, &decoded,
+        )
+        .unwrap();
+        let verify_s = t_verify.elapsed().as_secs_f64();
+        println!(
+            "[Native WHIR GeneralWired-{} PBS breakdown ({}, {})] prep={:.2}s, hadamard={:.2}s, decomp={:.2}s (lookup: prep={:.2}s, sumcheck={:.2}s, term={:.2}s), acc={:.2}s, mono={:.2}s, role0_open={:.2}s, ks={:.2}s",
+            batch_gates,
+            mode_label,
+            hash_label,
+            stats.preparation.as_secs_f64(),
+            stats.hadamard.as_secs_f64(),
+            stats.decomposition.as_secs_f64(),
+            stats.canonical_lookup.preparation.as_secs_f64(),
+            stats.canonical_lookup.sumcheck.as_secs_f64(),
+            stats.canonical_lookup.terminal_evaluation.as_secs_f64(),
+            stats.accumulator.as_secs_f64(),
+            stats.monomial.as_secs_f64(),
+            stats.role0_opening.as_secs_f64(),
+            stats.key_switch.as_secs_f64(),
+        );
+        println!(
+            "[Native WHIR GeneralWired-{} PBS ({}, {}, {}, B={}, t0={}, pow_bits={})] total: prove={:.2}s, verify={:.2}s, proof_size={} bytes ({:.2} MiB) | per-gate: prove={:.3}s/gate, verify={:.4}s/gate, proof_size={:.1} KiB/gate | peak_rss={:.1} MiB",
+            batch_gates,
+            mode_label,
+            ext_label,
+            hash_label,
+            blowup,
+            queries,
+            pow_bits,
+            prove_s,
+            verify_s,
+            bytes.len(),
+            bytes.len() as f64 / (1024.0 * 1024.0),
+            prove_s / (batch_gates as f64),
+            verify_s / (batch_gates as f64),
+            (bytes.len() as f64 / 1024.0) / (batch_gates as f64),
+            peak_rss_mib(),
+        );
+        return;
+    }
+
+    let mut xs = Vec::with_capacity(batch_gates);
+    let mut ys = Vec::with_capacity(batch_gates);
+    let mut outs = Vec::with_capacity(batch_gates);
+    let mut traces = Vec::with_capacity(batch_gates);
+    let t_fhe = Instant::now();
+    for g in 0..batch_gates {
+        let lb = g & 1;
+        let rb = (g >> 1) & 1;
+        let x = encryptor.encrypt(lb.as_into());
+        let y = encryptor.encrypt(rb.as_into());
+        let (out, trace) = evaluator.nand(&x, &y);
+        let value: <F as Field>::Value = (1usize - lb * rb).as_into();
+        assert_eq!(decryptor.decrypt_with_noise(&out).0, value);
+        xs.push(x);
+        ys.push(y);
+        outs.push(out);
+        traces.push(trace);
+    }
+    let fhe_ms = t_fhe.elapsed().as_secs_f64() * 1e3;
+    println!(
+        "[Native WHIR v18 Batch-{} PBS] {}x TFHE NAND traces={:.1}ms ({:.1}ms/gate)",
+        batch_gates,
+        batch_gates,
+        fhe_ms,
+        fhe_ms / (batch_gates as f64)
+    );
+    let statements: Vec<pbs::Statement<'_, F>> = (0..batch_gates)
+        .map(|g| pbs::Statement {
+            left_a: xs[g].a(),
+            left_b: xs[g].b(),
+            right_a: ys[g].a(),
+            right_b: ys[g].b(),
+            output_a: outs[g].a(),
+            output_b: outs[g].b(),
+        })
+        .collect();
+    let mut stats = pbs::ProverStatistics::default();
+    let t_prove = Instant::now();
+    let proof = classical::prove_v18_with_hash_consuming::<F, Ext, H, _, _>(
+        &bundle,
+        &setup,
+        &statements,
+        traces,
+        &mut StdRng::seed_from_u64(981),
+        &mut stats,
+    )
+    .unwrap();
+    let prove_s = t_prove.elapsed().as_secs_f64();
+    let bytes = bincode::serde::encode_to_vec(&proof, bincode::config::standard()).unwrap();
+    let (decoded, used): (
+        classical::HypercubeVirtualGkrProof<
+            F,
+            Ext,
+            pcs::matrix_weighted::whir::Proof<F, Ext, H::Output>,
+            pcs::matrix_weighted::whir::Proof<F, Ext, H::Output>,
+            pcs::matrix_weighted::whir::MultiRootProof<F, Ext, H::Output>,
+            H::Output,
+        >,
+        usize,
+    ) = bincode::serde::decode_from_slice(&bytes, bincode::config::standard()).unwrap();
+    assert_eq!(used, bytes.len());
+    let t_verify = Instant::now();
+    classical::verify_v18_with_hash::<F, Ext, H, _>(&bundle, &expected, &statements, &decoded)
+        .unwrap();
+    let verify_s = t_verify.elapsed().as_secs_f64();
+    println!(
+        "[Native WHIR Batch-{} PBS breakdown ({}, {})] prep={:.2}s, hadamard={:.2}s, decomp={:.2}s (lookup: prep={:.2}s, sumcheck={:.2}s, term={:.2}s), acc={:.2}s, mono={:.2}s, role0_open={:.2}s, ks={:.2}s",
+        batch_gates,
+        mode_label,
+        hash_label,
+        stats.preparation.as_secs_f64(),
+        stats.hadamard.as_secs_f64(),
+        stats.decomposition.as_secs_f64(),
+        stats.canonical_lookup.preparation.as_secs_f64(),
+        stats.canonical_lookup.sumcheck.as_secs_f64(),
+        stats.canonical_lookup.terminal_evaluation.as_secs_f64(),
+        stats.accumulator.as_secs_f64(),
+        stats.monomial.as_secs_f64(),
+        stats.role0_opening.as_secs_f64(),
+        stats.key_switch.as_secs_f64(),
+    );
+    println!(
+        "[Native WHIR Batch-{} PBS ({}, {}, {}, B={}, t0={}, pow_bits={})] total: prove={:.2}s, verify={:.2}s, proof_size={} bytes ({:.2} MiB) | per-gate: prove={:.3}s/gate, verify={:.4}s/gate, proof_size={:.1} KiB/gate | peak_rss={:.1} MiB",
+        batch_gates,
+        mode_label,
+        ext_label,
+        hash_label,
+        blowup,
+        queries,
+        pow_bits,
+        prove_s,
+        verify_s,
+        bytes.len(),
+        bytes.len() as f64 / (1024.0 * 1024.0),
+        prove_s / (batch_gates as f64),
+        verify_s / (batch_gates as f64),
+        (bytes.len() as f64 / 1024.0) / (batch_gates as f64),
+        peak_rss_mib(),
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
 fn dispatch_hash<Ext>(
     hash_name: &str,
     ext_label: &str,
@@ -314,9 +1435,206 @@ fn dispatch_hash<Ext>(
     pow_bits: usize,
     use_zk: bool,
     use_v12: bool,
+    use_v16: bool,
+    use_v17: bool,
+    use_v18: bool,
+    use_wired: bool,
+    batch_gates: usize,
 ) where
     Ext: AbstractExtensionField<F> + Serialize + DeserializeOwned,
 {
+    if use_v18 {
+        assert!(
+            !use_v12,
+            "--v18 targets Hypercube-Stacked single, fused-batch, general-LUT wired & ZK schedules"
+        );
+        match hash_name {
+            "shake256-256" => run_benchmark_v18_with_hash::<Ext, Shake256_256Hash>(
+                ext_label,
+                "SHAKE256-256",
+                HashSuite::Shake256_256,
+                width,
+                blowup,
+                queries,
+                pow_bits,
+                use_zk,
+                batch_gates,
+                use_wired,
+            ),
+            "blake3-256" => run_benchmark_v18_with_hash::<Ext, Blake3_256Hash>(
+                ext_label,
+                "BLAKE3-256",
+                HashSuite::Blake3_256,
+                width,
+                blowup,
+                queries,
+                pow_bits,
+                use_zk,
+                batch_gates,
+                use_wired,
+            ),
+            "blake3" | "blake3-512" => run_benchmark_v18_with_hash::<Ext, Blake3Hash>(
+                ext_label,
+                "BLAKE3-512",
+                HashSuite::Blake3,
+                width,
+                blowup,
+                queries,
+                pow_bits,
+                use_zk,
+                batch_gates,
+                use_wired,
+            ),
+            "sha512" | "sha-512" => run_benchmark_v18_with_hash::<Ext, Sha512>(
+                ext_label,
+                "SHA-512",
+                HashSuite::Sha512,
+                width,
+                blowup,
+                queries,
+                pow_bits,
+                use_zk,
+                batch_gates,
+                use_wired,
+            ),
+            _ => run_benchmark_v18_with_hash::<Ext, Shake256Hash>(
+                ext_label,
+                "SHAKE256-512",
+                HashSuite::Shake256,
+                width,
+                blowup,
+                queries,
+                pow_bits,
+                use_zk,
+                batch_gates,
+                use_wired,
+            ),
+        }
+        return;
+    }
+    if use_v17 {
+        assert!(
+            !use_zk && !use_v12,
+            "--v17 targets non-hiding PrefixAcc+FusedMono single, fused-batch & wired schedules"
+        );
+        match hash_name {
+            "shake256-256" => run_benchmark_v17_with_hash::<Ext, Shake256_256Hash>(
+                ext_label,
+                "SHAKE256-256",
+                HashSuite::Shake256_256,
+                width,
+                blowup,
+                queries,
+                pow_bits,
+                batch_gates,
+                use_wired,
+            ),
+            "blake3-256" => run_benchmark_v17_with_hash::<Ext, Blake3_256Hash>(
+                ext_label,
+                "BLAKE3-256",
+                HashSuite::Blake3_256,
+                width,
+                blowup,
+                queries,
+                pow_bits,
+                batch_gates,
+                use_wired,
+            ),
+            "blake3" | "blake3-512" => run_benchmark_v17_with_hash::<Ext, Blake3Hash>(
+                ext_label,
+                "BLAKE3-512",
+                HashSuite::Blake3,
+                width,
+                blowup,
+                queries,
+                pow_bits,
+                batch_gates,
+                use_wired,
+            ),
+            "sha512" | "sha-512" => run_benchmark_v17_with_hash::<Ext, Sha512>(
+                ext_label,
+                "SHA-512",
+                HashSuite::Sha512,
+                width,
+                blowup,
+                queries,
+                pow_bits,
+                batch_gates,
+                use_wired,
+            ),
+            _ => run_benchmark_v17_with_hash::<Ext, Shake256Hash>(
+                ext_label,
+                "SHAKE256-512",
+                HashSuite::Shake256,
+                width,
+                blowup,
+                queries,
+                pow_bits,
+                batch_gates,
+                use_wired,
+            ),
+        }
+        return;
+    }
+    if use_v16 {
+        assert!(
+            !use_zk && !use_v12,
+            "--v16 currently targets non-hiding Virtual-CMux single & fused-batch schedules"
+        );
+        match hash_name {
+            "shake256-256" => run_benchmark_v16_with_hash::<Ext, Shake256_256Hash>(
+                ext_label,
+                "SHAKE256-256",
+                HashSuite::Shake256_256,
+                width,
+                blowup,
+                queries,
+                pow_bits,
+                batch_gates,
+            ),
+            "blake3-256" => run_benchmark_v16_with_hash::<Ext, Blake3_256Hash>(
+                ext_label,
+                "BLAKE3-256",
+                HashSuite::Blake3_256,
+                width,
+                blowup,
+                queries,
+                pow_bits,
+                batch_gates,
+            ),
+            "blake3" | "blake3-512" => run_benchmark_v16_with_hash::<Ext, Blake3Hash>(
+                ext_label,
+                "BLAKE3-512",
+                HashSuite::Blake3,
+                width,
+                blowup,
+                queries,
+                pow_bits,
+                batch_gates,
+            ),
+            "sha512" | "sha-512" => run_benchmark_v16_with_hash::<Ext, Sha512>(
+                ext_label,
+                "SHA-512",
+                HashSuite::Sha512,
+                width,
+                blowup,
+                queries,
+                pow_bits,
+                batch_gates,
+            ),
+            _ => run_benchmark_v16_with_hash::<Ext, Shake256Hash>(
+                ext_label,
+                "SHAKE256-512",
+                HashSuite::Shake256,
+                width,
+                blowup,
+                queries,
+                pow_bits,
+                batch_gates,
+            ),
+        }
+        return;
+    }
     match hash_name {
         "blake3" | "blake3-512" => run_benchmark_with_hash::<Ext, Blake3Hash>(
             ext_label,
@@ -328,6 +1646,7 @@ fn dispatch_hash<Ext>(
             pow_bits,
             use_zk,
             use_v12,
+            batch_gates,
         ),
         "sha512" | "sha-512" => run_benchmark_with_hash::<Ext, Sha512>(
             ext_label,
@@ -339,6 +1658,7 @@ fn dispatch_hash<Ext>(
             pow_bits,
             use_zk,
             use_v12,
+            batch_gates,
         ),
         _ => run_benchmark_with_hash::<Ext, Shake256Hash>(
             ext_label,
@@ -350,23 +1670,47 @@ fn dispatch_hash<Ext>(
             pow_bits,
             use_zk,
             use_v12,
+            batch_gates,
         ),
     }
 }
 
 fn main() {
     let args: Vec<String> = std::env::args().collect();
-    let blowup = 4usize;
+    let blowup: usize = args
+        .windows(2)
+        .find(|w| w[0] == "--blowup")
+        .and_then(|w| w[1].parse::<usize>().ok())
+        .unwrap_or(4usize);
+    assert!(
+        matches!(blowup, 2 | 4 | 8),
+        "--blowup must be 2, 4, or 8 for 128-bit calibrated schedules"
+    );
+    let batch_gates: usize = args
+        .windows(2)
+        .find(|w| w[0] == "--batch")
+        .and_then(|w| w[1].parse::<usize>().ok())
+        .unwrap_or(1usize);
+    assert!(batch_gates >= 1, "--batch must be >= 1");
     let use_johnson = args.iter().any(|a| a == "--johnson");
     let no_pow = args.iter().any(|a| a == "--no-pow");
     let use_zk = args.iter().any(|a| a == "--zk");
     let use_v12 = args.iter().any(|a| a == "--v12");
+    let use_v16 = args.iter().any(|a| a == "--v16");
+    let use_v17 = args.iter().any(|a| a == "--v17");
+    let use_v18 = args.iter().any(|a| a == "--v18");
+    let use_wired = args.iter().any(|a| a == "--wired");
     let use_pq128 = args.iter().any(|a| a == "--pq128");
+    let use_beep = args.iter().any(|a| a == "--beep");
     // Protocol 13 only. See FormalProof4FHETest/HasteBootsNoPow.lean.
     let pow17 = args.iter().any(|a| a == "--pow17");
     assert!(
-        !pow17 || !(use_johnson || no_pow || use_zk || use_v12 || use_pq128),
+        !pow17 || !(use_johnson || no_pow || use_zk || use_v12 || use_pq128 || use_beep),
         "--pow17 requires the classical Protocol 13 profile"
+    );
+    assert!(
+        !use_beep || !use_zk,
+        "--beep requires non-hiding v17/v18 profiles"
     );
     let hash_name: String = args
         .windows(2)
@@ -375,36 +1719,119 @@ fn main() {
         .unwrap_or_else(|| "shake256".to_string());
 
     if use_pq128 {
-        let (pq_queries, pq_pow) = if no_pow { (254usize, 0usize) } else { (244usize, 20usize) };
-        dispatch_hash::<E6>(
-            &hash_name,
-            "GoldilocksExtension6-PQ128",
-            8,
-            blowup,
-            pq_queries,
-            pq_pow,
-            use_zk,
-            use_v12,
+        assert!(
+            !matches!(hash_name.as_str(), "shake256-256" | "blake3-256"),
+            "--pq128 QROM 128-bit security requires a 512-bit hash (SHAKE256-512 or BLAKE3-512) against quantum BHT collision search"
         );
+        let (pq_queries, pq_pow) = if no_pow {
+            let t0 = match blowup {
+                2 => 576usize,
+                4 => 254usize,
+                8 => 168usize,
+                _ => unreachable!(),
+            };
+            (t0, 0usize)
+        } else {
+            let t0 = match blowup {
+                2 => 520usize,
+                4 => 244usize,
+                8 => 152usize,
+                _ => unreachable!(),
+            };
+            (t0, 20usize)
+        };
+        if use_beep {
+            dispatch_hash::<E5>(
+                &hash_name,
+                "GoldilocksExtension5-BEEP-PQ128",
+                8,
+                blowup,
+                pq_queries,
+                pq_pow,
+                use_zk,
+                use_v12,
+                use_v16,
+                use_v17,
+                use_v18,
+                use_wired,
+                batch_gates,
+            );
+        } else {
+            dispatch_hash::<E6>(
+                &hash_name,
+                "GoldilocksExtension6-PQ128",
+                8,
+                blowup,
+                pq_queries,
+                pq_pow,
+                use_zk,
+                use_v12,
+                use_v16,
+                use_v17,
+                use_v18,
+                use_wired,
+                batch_gates,
+            );
+        }
     } else {
         let (queries, pow_bits) = if use_johnson {
             (146usize, 0usize)
         } else if no_pow {
-            (122usize, 0usize)
+            // Protocol 18 opens preprocessed `br_key` separately from the stacked witness
+            // (3 WHIR openings total), so Lean `protocol18_classical_rbr_129` calibrates
+            // `t_0 = 123` (`B=4`) and `t_0 = 83` (`B=8`) for strict `≤ 2^(-129)` RBR error.
+            let t0 = match (use_v18, blowup) {
+                (_, 2) => 278usize,
+                (true, 4) => 123usize,
+                (false, 4) => 122usize,
+                (true, 8) => 83usize,
+                (false, 8) => 82usize,
+                _ => unreachable!(),
+            };
+            (t0, 0usize)
         } else if pow17 {
             (106usize, 17usize)
         } else {
-            (106usize, 18usize)
+            let t0 = match blowup {
+                2 => 242usize,
+                4 => 106usize,
+                8 => 71usize,
+                _ => unreachable!(),
+            };
+            (t0, 18usize)
         };
-        dispatch_hash::<E4>(
-            &hash_name,
-            "GoldilocksExtension4",
-            4,
-            blowup,
-            queries,
-            pow_bits,
-            use_zk,
-            use_v12,
-        );
+        if use_beep {
+            dispatch_hash::<E3>(
+                &hash_name,
+                "GoldilocksExtension3-BEEP",
+                4,
+                blowup,
+                queries,
+                pow_bits,
+                use_zk,
+                use_v12,
+                use_v16,
+                use_v17,
+                use_v18,
+                use_wired,
+                batch_gates,
+            );
+        } else {
+            dispatch_hash::<E4>(
+                &hash_name,
+                "GoldilocksExtension4",
+                4,
+                blowup,
+                queries,
+                pow_bits,
+                use_zk,
+                use_v12,
+                use_v16,
+                use_v17,
+                use_v18,
+                use_wired,
+                batch_gates,
+            );
+        }
     }
 }

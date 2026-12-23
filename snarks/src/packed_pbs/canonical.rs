@@ -1089,8 +1089,12 @@ pub(super) fn prepare_witness<F: NTTField>(
     width: usize,
     trace: &PBSTrace<F>,
 ) -> Result<PreparedWitness<F>, Error> {
-    let (co_tables, ac_tables, in_tables, final_acc) = witness(cfg, width, trace)?;
-    let ks_tables = ks::from_native(width, &trace.key_switching_trace).map_err(convert)?;
+    let (br_res, ks_res) = rayon::join(
+        || witness(cfg, width, trace),
+        || ks::from_native(width, &trace.key_switching_trace).map_err(convert),
+    );
+    let (co_tables, ac_tables, in_tables, final_acc) = br_res?;
+    let ks_tables = ks_res?;
     Ok(PreparedWitness {
         co_tables,
         ac_tables,
@@ -1208,19 +1212,33 @@ where
         .lift_logical_rows()
         .map(|num_rows| LiftRowLayout::pbs_padded_pair(cfg.lwe, num_rows));
 
-    // Commit `[co_tables, ac_tables, in_tables]` (23 tables) in ONE joint Merkle tree
-    // since all three are already materialized simultaneously and opened together in the
-    // single deferred Role-0 opening.
-    let mut first_group = Vec::with_capacity(2 * d + 7);
+    // Precompute paired decomposition borrow tables right away so `[co, ac, in, borrows]`
+    // (all 25 Role-0 witness tables!) share ONE single Joint Witness Merkle Tree — eliminating
+    // a separate borrow Merkle tree build AND an entire 122-query Merkle multiproof (~95 KiB)!
+    let decomp_cfg = cfg.decomposition::<F>()?;
+    let pre_borrow_tables = D::precompute_pair_borrows(
+        &decomp_cfg,
+        pp.borrows.num_vars(),
+        width,
+        [&in_tables[0], &in_tables[1]],
+        [&co_tables[..d], &co_tables[d..2 * d]],
+    )?;
+    let pre_borrow_cnt = pre_borrow_tables.as_ref().map_or(0, Vec::len);
+
+    let mut first_group = Vec::with_capacity(2 * d + 7 + pre_borrow_cnt);
     first_group.extend(co_tables);
     first_group.extend(ac_tables);
     first_group.extend(in_tables);
+    if let Some(bt) = pre_borrow_tables {
+        first_group.extend(bt);
+    }
     let (mut c_all, mut s_all) = if let Some((ref full_padded, ref half_dup)) = role0_layout_pair {
-        let mut first_layouts = Vec::with_capacity(2 * d + 7);
+        let mut first_layouts = Vec::with_capacity(2 * d + 7 + pre_borrow_cnt);
         first_layouts.extend((0..2 * d).map(|_| half_dup.clone()));
         first_layouts.push(full_padded.clone());
         first_layouts.extend((0..4).map(|_| full_padded.clone()));
         first_layouts.extend((0..2).map(|_| half_dup.clone()));
+        first_layouts.extend((0..pre_borrow_cnt).map(|_| half_dup.clone()));
         pp.coefficients
             .commit_group_with_layouts_owned(first_group, &first_layouts, rng)
             .map_err(convert)?
@@ -1228,6 +1246,13 @@ where
         pp.coefficients
             .commit_group(&first_group, rng)
             .map_err(convert)?
+    };
+    let precommitted_borrows = if pre_borrow_cnt > 0 {
+        let bc = c_all.split_off(2 * d + 7);
+        let bs = s_all.split_off(2 * d + 7);
+        Some((bc, bs))
+    } else {
+        None
     };
     let decomposition_inputs = c_all.split_off(2 * d + 5);
     let in_states = s_all.split_off(2 * d + 5);
@@ -1244,35 +1269,67 @@ where
     let eval_num_vars = pp.evaluations.num_vars();
     let poly_len = cfg.n;
     let active_len = cfg.n * cfg.lwe;
+    let ntt_batch = poly_len * 32;
     let ev_tables = co_slices
         .par_iter()
         .enumerate()
         .map(|(idx, &src)| {
-            let native = F::get_ntt_table(log_n).map_err(convert)?;
             let half = src.len() / 2;
             let mut v = vec![F::zero(); src.len()];
             if idx < 2 * d && active_len <= half {
                 // `co[0..2d]` is `[pad(x), pad(x)]`: NTT only `0..active_len`, then mirror.
                 v[..active_len].copy_from_slice(&src[..active_len]);
-                for poly in v[..active_len].chunks_exact_mut(poly_len) {
-                    native.transform_slice(poly);
-                }
+                v[..active_len]
+                    .par_chunks_mut(ntt_batch)
+                    .try_for_each(|batch| {
+                        let native = F::get_ntt_table(log_n).map_err(convert)?;
+                        for poly in batch.chunks_exact_mut(poly_len) {
+                            native.transform_slice(poly);
+                        }
+                        Ok::<(), Error>(())
+                    })?;
                 v.copy_within(0..active_len, half);
             } else if active_len <= half {
-                // `co[2d]` is `[pad(a), pad(b)]`: NTT only active prefix of each half.
-                v[..active_len].copy_from_slice(&src[..active_len]);
-                v[half..half + active_len].copy_from_slice(&src[half..half + active_len]);
-                for poly in v[..active_len].chunks_exact_mut(poly_len) {
-                    native.transform_slice(poly);
-                }
-                for poly in v[half..half + active_len].chunks_exact_mut(poly_len) {
-                    native.transform_slice(poly);
-                }
+                // `co[2d]` is `[pad(a), pad(b)]`: NTT both halves in parallel across work-stealing chunks
+                // so `co[2d]` never straggles on 1 thread!
+                let (lo_half, hi_half) = v.split_at_mut(half);
+                let (r0, r1) = rayon::join(
+                    || {
+                        lo_half[..active_len].copy_from_slice(&src[..active_len]);
+                        lo_half[..active_len]
+                            .par_chunks_mut(ntt_batch)
+                            .try_for_each(|batch| {
+                                let native = F::get_ntt_table(log_n).map_err(convert)?;
+                                for poly in batch.chunks_exact_mut(poly_len) {
+                                    native.transform_slice(poly);
+                                }
+                                Ok::<(), Error>(())
+                            })
+                    },
+                    || {
+                        hi_half[..active_len].copy_from_slice(&src[half..half + active_len]);
+                        hi_half[..active_len]
+                            .par_chunks_mut(ntt_batch)
+                            .try_for_each(|batch| {
+                                let native = F::get_ntt_table(log_n).map_err(convert)?;
+                                for poly in batch.chunks_exact_mut(poly_len) {
+                                    native.transform_slice(poly);
+                                }
+                                Ok::<(), Error>(())
+                            })
+                    },
+                );
+                r0?;
+                r1?;
             } else {
                 v.copy_from_slice(src);
-                for poly in v.chunks_exact_mut(poly_len) {
-                    native.transform_slice(poly);
-                }
+                v.par_chunks_mut(ntt_batch).try_for_each(|batch| {
+                    let native = F::get_ntt_table(log_n).map_err(convert)?;
+                    for poly in batch.chunks_exact_mut(poly_len) {
+                        native.transform_slice(poly);
+                    }
+                    Ok::<(), Error>(())
+                })?;
             }
             PackedTable::new(eval_num_vars, width, v).map_err(convert)
         })
@@ -1329,17 +1386,17 @@ where
     stats.hadamard += timer.elapsed();
 
     let timer = Instant::now();
-    let config = cfg.decomposition::<F>()?;
     let d0_refs: Vec<_> = co[..d].iter().collect();
     let d1_refs: Vec<_> = co[d..2 * d].iter().collect();
-    let (decomposition, borrow_states, decomp_claims) = D::decompose_pair_deferred(
+    let (decomposition, borrow_states, decomp_claims) = D::decompose_pair_deferred_precommitted(
         &mut trans,
-        &config,
+        &decomp_cfg,
         [&input[0], &input[1]],
         pp.borrows,
         pp.helper,
         [&d0_refs, &d1_refs],
         role0_layout_pair.as_ref().map(|(_, half_dup)| half_dup),
+        precommitted_borrows,
         &mut stats.canonical_lookup,
         rng,
     )?;
@@ -1429,12 +1486,20 @@ where
     };
     stats.role0_opening += timer.elapsed();
 
-    // Release all blind-rotation witness owners before allocating key-switch codewords.
+    // Release all blind-rotation witness owners in parallel before allocating key-switch codewords
+    // (eliminates ~0.11s single-threaded `munmap` stall on ~2.5 GiB of cached LiftWHIR states).
     drop(all_states);
     drop(all_roots);
     drop(bound_factors);
     drop((co, input, ac, key));
-    drop((co_states, in_states, ac_states, borrow_states));
+    P::drop_states(
+        co_states
+            .into_iter()
+            .chain(in_states)
+            .chain(ac_states)
+            .chain(borrow_states)
+            .collect(),
+    );
 
     let timer = Instant::now();
     let key_switch = D::deferred_key_switch(
@@ -2555,6 +2620,4997 @@ where
     .map_err(convert)?;
 
     aux.verify(&mut trans, &proof.aux_batch).map_err(convert)
+}
+
+/// Dedicated wire/transcript version for `K`-gate Shared-Key Batched Multi-PBS (`Protocol-15`).
+pub const PROTOCOL_VERSION_GKR_BATCH: u32 = 15;
+
+/// Shared-key `K`-gate complete TFHE PBS payload (`Protocol-15`):
+/// - All `K` gates' Role-0 witnesses (`25 * K` tables) share ONE Joint Role-0 Witness Merkle Tree
+/// - All `K` gates' Role-2 witnesses (`27 * K` tables) share ONE Joint Role-2 Witness Merkle Tree
+/// - Preprocessed `br_key` and `ks_key` are opened ONCE across all `K` gates in ONE `role0_opening`
+///   and ONE `key_switches.role2_opening`.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct BatchedDeferredGkrPayload<F: Field, EF: Field, O, M> {
+    pub protocol_version: u32,
+    pub gates: Vec<
+        DeferredGkrPayload<
+            F,
+            O,
+            decomp::canonical::gkr::MultProof<F, EF, O, ()>,
+            (),
+            (),
+        >,
+    >,
+    pub role0_opening: M,
+    pub key_switches: final_stage::gkr::BatchedDeferredProof<F, EF, O, M>,
+}
+
+#[inline]
+fn remap_role0_batch_idx(g: usize, d: usize, borrow_len: usize, num_gates: usize, idx: usize) -> usize {
+    let gate_witness_len = 2 * d + 7 + borrow_len;
+    let base_g = g * gate_witness_len;
+    let key_base = num_gates * gate_witness_len;
+    if idx < 2 * d + 7 {
+        base_g + idx
+    } else if idx < 4 * d + 7 {
+        key_base + (idx - (2 * d + 7))
+    } else {
+        base_g + (2 * d + 7) + (idx - (4 * d + 7))
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn prove_batch_deferred_gkr_prepared<F, EF, H, P, R>(
+    pp: &Parameters<'_, P>,
+    setup: &canonical_setup::ProverSetup<F, H, P>,
+    statements: &[Statement<'_, F>],
+    prepared_gates: Vec<PreparedWitness<F>>,
+    rng: &mut R,
+    stats: &mut ProverStatistics,
+    transcript: Option<Transcript<F>>,
+) -> Result<BatchedDeferredGkrPayload<F, EF, H::Output, P::MultiRootProof>, Error>
+where
+    F: NTTField + Serialize,
+    EF: AbstractExtensionField<F> + Serialize,
+    H: Hash + Send + Sync,
+    P: CanonicalPcs<F, H>,
+    R: Rng + CryptoRng,
+{
+    let timer = Instant::now();
+    let num_gates = statements.len();
+    if num_gates == 0 || prepared_gates.len() != num_gates {
+        return Err(error("batched PBS empty or statement/trace count mismatch"));
+    }
+    let expected = setup.verifier();
+    validate::<F, EF, H, P>(pp, &expected)?;
+    check_uniform_role0_context::<F, H, P>(pp)?;
+    for oracle in setup
+        .br_oracles(pp.key)
+        .map_err(convert)?
+        .into_iter()
+        .chain(setup.ks_oracles(pp.final_stage.key).map_err(convert)?)
+    {
+        if oracle
+            .parameters
+            .remaining_openings(oracle.state)
+            .map_err(convert)?
+            .is_some_and(|n| n < 1)
+        {
+            return Err(error("exhausted retained native key allowance"));
+        }
+    }
+    let cfg = &expected.config;
+    let width = pp.coefficients.width();
+    let d = cfg
+        .decomposition::<F>()?
+        .num_digits::<F>()
+        .map_err(convert)?;
+    let decomp_cfg = cfg.decomposition::<F>()?;
+    let role0_layout_pair = pp
+        .coefficients
+        .lift_logical_rows()
+        .map(|num_rows| LiftRowLayout::pbs_padded_pair(cfg.lwe, num_rows));
+
+    let normalized_stmts: Vec<_> = statements
+        .iter()
+        .map(|s| statement::<F, H, P>(pp.coefficients, s))
+        .collect();
+
+    // Precompute borrows for all `K` gates in parallel, then stack all `K * (2d + 7 + borrow_len)`
+    // witness tables into ONE single Role-0 Joint Witness Merkle Tree!
+    let borrow_num_vars = pp.borrows.num_vars();
+    let pre_borrows_all: Vec<Vec<PackedTable<F>>> = prepared_gates
+        .par_iter()
+        .map(|pw| {
+            if pw.co_tables.len() != 2 * d + 1 || pw.ac_tables.len() != 4 || pw.in_tables.len() != 2
+            {
+                return Err(error("native witness table count"));
+            }
+            decomp::canonical::gkr::precompute_pair_borrow_tables::<F>(
+                &decomp_cfg,
+                borrow_num_vars,
+                width,
+                [&pw.in_tables[0], &pw.in_tables[1]],
+                [&pw.co_tables[..d], &pw.co_tables[d..2 * d]],
+            )
+            .map_err(convert)
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    let borrow_len = pre_borrows_all[0].len();
+    let gate_witness_len = 2 * d + 7 + borrow_len;
+
+    let mut all_first_group = Vec::with_capacity(num_gates * gate_witness_len);
+    let mut final_accs = Vec::with_capacity(num_gates);
+    let mut ks_tables_per_gate = Vec::with_capacity(num_gates);
+    for (pw, bt) in prepared_gates.into_iter().zip(pre_borrows_all) {
+        if bt.len() != borrow_len {
+            return Err(error("inconsistent Role-0 borrow count across gates"));
+        }
+        all_first_group.extend(pw.co_tables);
+        all_first_group.extend(pw.ac_tables);
+        all_first_group.extend(pw.in_tables);
+        all_first_group.extend(bt);
+        final_accs.push(pp.coefficients.normalize_values(pw.final_acc));
+        ks_tables_per_gate.push(pw.ks_tables);
+    }
+
+    let (all_commits, all_states_owned) =
+        if let Some((ref full_padded, ref half_dup)) = role0_layout_pair {
+            let mut all_first_layouts = Vec::with_capacity(num_gates * gate_witness_len);
+            for _ in 0..num_gates {
+                all_first_layouts.extend((0..2 * d).map(|_| half_dup.clone()));
+                all_first_layouts.push(full_padded.clone());
+                all_first_layouts.extend((0..4).map(|_| full_padded.clone()));
+                all_first_layouts.extend((0..2).map(|_| half_dup.clone()));
+                all_first_layouts.extend((0..borrow_len).map(|_| half_dup.clone()));
+            }
+            pp.coefficients
+                .commit_group_with_layouts_owned(all_first_group, &all_first_layouts, rng)
+                .map_err(convert)?
+        } else {
+            pp.coefficients
+                .commit_group(&all_first_group, rng)
+                .map_err(convert)?
+        };
+
+    // Unpack per-gate commitments so the batch header binds all `K` statements & commitments upfront.
+    let mut gate_co_commits = Vec::with_capacity(num_gates);
+    let mut gate_ac_commits = Vec::with_capacity(num_gates);
+    let mut gate_in_commits = Vec::with_capacity(num_gates);
+    let mut gate_borrow_commits = Vec::with_capacity(num_gates);
+    for chunk in all_commits.chunks_exact(gate_witness_len) {
+        gate_co_commits.push(chunk[..2 * d + 1].to_vec());
+        gate_ac_commits.push(chunk[2 * d + 1..2 * d + 5].to_vec());
+        gate_in_commits.push(chunk[2 * d + 5..2 * d + 7].to_vec());
+        gate_borrow_commits.push(chunk[2 * d + 7..].to_vec());
+    }
+
+    let mut trans = transcript.unwrap_or_else(Transcript::new_direct);
+    trans.append_message(
+        b"HasteBoots Batched Virtual-NTT Role-0 v1",
+        &(
+            PROTOCOL_VERSION_GKR_BATCH,
+            num_gates as u64,
+            EF::D,
+            &expected,
+            contexts::<F, H, P>(pp)?,
+            &normalized_stmts,
+            &gate_co_commits,
+            &gate_in_commits,
+            &gate_ac_commits,
+            &final_accs,
+        ),
+    );
+    let key = setup.br_oracles(pp.key).map_err(convert)?;
+    let log_n = cfg.n.ilog2();
+    F::init_ntt_table(log_n).map_err(convert)?;
+    let eval_num_vars = pp.evaluations.num_vars();
+    let poly_len = cfg.n;
+    let active_len = cfg.n * cfg.lwe;
+    let ntt_batch = poly_len * 32;
+    stats.preparation += timer.elapsed();
+
+    let mut s_iter = all_states_owned.into_iter();
+    let mut kept_states: Vec<P::State> = Vec::with_capacity(num_gates * gate_witness_len);
+    let mut gate_payloads = Vec::with_capacity(num_gates);
+    let mut all_stage_claims: Vec<DeferredStageClaim<F>> = Vec::new();
+    let mut shared_had_key_queries = Vec::with_capacity(num_gates);
+    let mut shared_had_key_vals: Vec<Vec<Vec<F>>> = vec![Vec::with_capacity(num_gates); 2 * d];
+
+    for g in 0..num_gates {
+        let mut gs: Vec<P::State> = s_iter.by_ref().take(gate_witness_len).collect();
+        let pre_bs = gs.split_off(2 * d + 7);
+        let in_states = gs.split_off(2 * d + 5);
+        let ac_states = gs.split_off(2 * d + 1);
+        let co_states = gs;
+
+        let t_had = Instant::now();
+        let co_slices: Vec<&[F]> = co_states.iter().map(|st| P::table(st).values()).collect();
+        let ev_tables = co_slices
+            .par_iter()
+            .enumerate()
+            .map(|(idx, &src)| {
+                let half = src.len() / 2;
+                let mut v = vec![F::zero(); src.len()];
+                if idx < 2 * d && active_len <= half {
+                    v[..active_len].copy_from_slice(&src[..active_len]);
+                    v[..active_len]
+                        .par_chunks_mut(ntt_batch)
+                        .try_for_each(|batch| {
+                            let native = F::get_ntt_table(log_n).map_err(convert)?;
+                            for poly in batch.chunks_exact_mut(poly_len) {
+                                native.transform_slice(poly);
+                            }
+                            Ok::<(), Error>(())
+                        })?;
+                    v.copy_within(0..active_len, half);
+                } else if active_len <= half {
+                    let (lo_half, hi_half) = v.split_at_mut(half);
+                    let (r0, r1) = rayon::join(
+                        || {
+                            lo_half[..active_len].copy_from_slice(&src[..active_len]);
+                            lo_half[..active_len].par_chunks_mut(ntt_batch).try_for_each(
+                                |batch| {
+                                    let native = F::get_ntt_table(log_n).map_err(convert)?;
+                                    for poly in batch.chunks_exact_mut(poly_len) {
+                                        native.transform_slice(poly);
+                                    }
+                                    Ok::<(), Error>(())
+                                },
+                            )
+                        },
+                        || {
+                            hi_half[..active_len]
+                                .copy_from_slice(&src[half..half + active_len]);
+                            hi_half[..active_len].par_chunks_mut(ntt_batch).try_for_each(
+                                |batch| {
+                                    let native = F::get_ntt_table(log_n).map_err(convert)?;
+                                    for poly in batch.chunks_exact_mut(poly_len) {
+                                        native.transform_slice(poly);
+                                    }
+                                    Ok::<(), Error>(())
+                                },
+                            )
+                        },
+                    );
+                    r0?;
+                    r1?;
+                } else {
+                    v.copy_from_slice(src);
+                    v.par_chunks_mut(ntt_batch).try_for_each(|batch| {
+                        let native = F::get_ntt_table(log_n).map_err(convert)?;
+                        for poly in batch.chunks_exact_mut(poly_len) {
+                            native.transform_slice(poly);
+                        }
+                        Ok::<(), Error>(())
+                    })?;
+                }
+                PackedTable::new(eval_num_vars, width, v).map_err(convert)
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+
+        let co = oracles::<F, H, P>(pp.coefficients, &gate_co_commits[g], &co_states);
+        let ac: Vec<_> = gate_ac_commits[g]
+            .iter()
+            .zip(&ac_states)
+            .zip(pp.accumulators)
+            .map(
+                |((commitment, state), parameters)| CanonicalProverOracle::<F, H, P> {
+                    parameters,
+                    commitment,
+                    state,
+                },
+            )
+            .collect();
+        let input = oracles::<F, H, P>(pp.inputs, &gate_in_commits[g], &in_states);
+        let bound_factors: Vec<_> = (0..2 * d)
+            .flat_map(|i| [co[i].verifier(), key[i].verifier()])
+            .chain(std::iter::once(co[2 * d].verifier()))
+            .collect();
+        let eval_factors: Vec<&PackedTable<F>> = (0..2 * d)
+            .flat_map(|i| [&ev_tables[i], key[i].table()])
+            .chain(std::iter::once(&ev_tables[2 * d]))
+            .collect();
+        let (hadamard, hadamard_claims) =
+            <stages::ClassicalGkr as stages::DeferredGkrStages<F, EF, H, P>>::hadamard_deferred(
+                &mut trans,
+                &shape(eval_num_vars, width, 2 * d),
+                &bound_factors,
+                &eval_factors,
+                pp.helper,
+                rng,
+            )?;
+        drop(eval_factors);
+        drop(ev_tables);
+        stats.hadamard += t_had.elapsed();
+
+        let t_dec = Instant::now();
+        let d0_refs: Vec<_> = co[..d].iter().collect();
+        let d1_refs: Vec<_> = co[d..2 * d].iter().collect();
+        let (decomposition, borrow_states, decomp_claims) =
+            decomp::canonical::gkr::prove_pair_deferred_precommitted_with_statistics::<
+                F,
+                EF,
+                H,
+                P,
+                R,
+            >(
+                &mut trans,
+                &decomp_cfg,
+                [&input[0], &input[1]],
+                pp.borrows,
+                pp.helper,
+                [&d0_refs, &d1_refs],
+                role0_layout_pair.as_ref().map(|(_, half_dup)| half_dup),
+                Some((gate_borrow_commits[g].clone(), pre_bs)),
+                &mut stats.canonical_lookup,
+                rng,
+            )
+            .map_err(convert)?;
+        stats.decomposition += t_dec.elapsed();
+
+        let t_acc = Instant::now();
+        let s_borrowed = normalized_stmts[g].borrowed();
+        let (plan, initial) = public_inputs(cfg, &s_borrowed)?;
+        let sources = [
+            &ac[0],
+            &ac[1],
+            &ac[2],
+            &ac[3],
+            &co[2 * d],
+            &input[0],
+            &input[1],
+        ];
+        let (accumulator, acc_claims) = acc::prove_deferred_canonical::<F, H, P>(
+            &mut trans,
+            &acc::Shape::new(cfg.n, cfg.lwe).map_err(convert)?,
+            &initial,
+            &final_accs[g],
+            &sources,
+        )
+        .map_err(convert)?;
+        stats.accumulator += t_acc.elapsed();
+
+        let t_mono = Instant::now();
+        let (monomial, mono_claims) =
+            <stages::ClassicalGkr as stages::DeferredGkrStages<F, EF, H, P>>::monomial_deferred(
+                &mut trans,
+                &plan,
+                pp.monomial,
+                &[&ac[0], &ac[1]],
+                pp.helper,
+                rng,
+            )?;
+        stats.monomial += t_mono.elapsed();
+
+        drop(bound_factors);
+        drop((co, ac, input));
+
+        let mut gate_stages = build_role0_stage_claims(
+            d,
+            cfg.n,
+            borrow_len,
+            hadamard_claims,
+            decomp_claims,
+            acc_claims,
+            mono_claims,
+        )?;
+        // Stage 1 is `had_key` on `br_key[0..2d]` (`queries.len() == 1`, `ntt = None`):
+        // merge all `K` gates' `had_key` claims into ONE multi-query stage on shared `br_key`!
+        let key_stage = gate_stages.remove(1);
+        debug_assert_eq!(key_stage.queries.len(), 1);
+        shared_had_key_queries.push(key_stage.queries.into_iter().next().unwrap());
+        for (ki, mut kv) in key_stage.values_per_table.into_iter().enumerate() {
+            shared_had_key_vals[ki].push(kv.pop().unwrap());
+        }
+        for mut stg in gate_stages {
+            for idx in &mut stg.table_indices {
+                *idx = remap_role0_batch_idx(g, d, borrow_len, num_gates, *idx);
+            }
+            all_stage_claims.push(stg);
+        }
+
+        kept_states.extend(co_states);
+        kept_states.extend(ac_states);
+        kept_states.extend(in_states);
+        kept_states.extend(borrow_states);
+
+        gate_payloads.push(DeferredGkrPayload {
+            protocol_version: PROTOCOL_VERSION_GKR_BATCH,
+            coefficients: gate_co_commits[g].clone(),
+            decomposition_inputs: gate_in_commits[g].clone(),
+            accumulators: gate_ac_commits[g].clone(),
+            final_accumulator: final_accs[g].clone(),
+            hadamard,
+            decomposition,
+            accumulator,
+            monomial,
+            role0_opening: (),
+            key_switch: (),
+        });
+    }
+
+    let t_open = Instant::now();
+    let key_base = num_gates * gate_witness_len;
+    all_stage_claims.push(DeferredStageClaim {
+        table_indices: (key_base..key_base + 2 * d).collect(),
+        queries: shared_had_key_queries,
+        values_per_table: shared_had_key_vals,
+        ntt_poly_size: None,
+    });
+    let total_role0_tables = key_base + 2 * d;
+    let mut all_roots: Vec<&Commitment<H::Output>> = Vec::with_capacity(total_role0_tables);
+    let mut all_states: Vec<&P::State> = Vec::with_capacity(total_role0_tables);
+    for (c, st) in all_commits.iter().zip(&kept_states) {
+        all_roots.push(c);
+        all_states.push(st);
+    }
+    for k in &key {
+        all_roots.push(k.commitment);
+        all_states.push(k.state);
+    }
+    let role0_opening = if let Some((ref full_padded, ref half_dup)) = role0_layout_pair {
+        let mut all_layouts = Vec::with_capacity(total_role0_tables);
+        for _ in 0..num_gates {
+            all_layouts.extend((0..2 * d).map(|_| half_dup.clone()));
+            all_layouts.push(full_padded.clone());
+            all_layouts.extend((0..4).map(|_| full_padded.clone()));
+            all_layouts.extend((0..2).map(|_| half_dup.clone()));
+            all_layouts.extend((0..borrow_len).map(|_| half_dup.clone()));
+        }
+        all_layouts.extend((0..2 * d).map(|_| full_padded.clone()));
+        pp.coefficients
+            .open_deferred_multi_root_with_layouts(
+                &mut trans,
+                &all_roots,
+                &all_states,
+                &all_stage_claims,
+                &all_layouts,
+            )
+            .map_err(convert)?
+    } else {
+        pp.coefficients
+            .open_deferred_multi_root(&mut trans, &all_roots, &all_states, &all_stage_claims)
+            .map_err(convert)?
+    };
+    stats.role0_opening += t_open.elapsed();
+
+    drop(all_states);
+    drop(all_roots);
+    drop(key);
+    P::drop_states(kept_states);
+
+    let t_ks = Instant::now();
+    let acc_refs: Vec<&[F]> = final_accs.iter().map(Vec::as_slice).collect();
+    let out_as: Vec<&[F]> = normalized_stmts
+        .iter()
+        .map(|ns| ns.output_a.as_slice())
+        .collect();
+    let out_bs: Vec<F> = normalized_stmts.iter().map(|ns| ns.output_b).collect();
+    let key_switches = final_stage::gkr::prove_batch_deferred::<F, EF, H, P, R>(
+        &mut trans,
+        &pp.final_stage,
+        setup.switching_key(),
+        &acc_refs,
+        &out_as,
+        &out_bs,
+        &ks_tables_per_gate,
+        rng,
+    )
+    .map_err(convert)?;
+    stats.key_switch += t_ks.elapsed();
+
+    Ok(BatchedDeferredGkrPayload {
+        protocol_version: PROTOCOL_VERSION_GKR_BATCH,
+        gates: gate_payloads,
+        role0_opening,
+        key_switches,
+    })
+}
+
+fn verify_batch_deferred_gkr_inner<F, EF, H, P>(
+    pp: &Parameters<'_, P>,
+    setup: &VerifierSetup<H::Output>,
+    statements: &[Statement<'_, F>],
+    proof: &BatchedDeferredGkrPayload<F, EF, H::Output, P::MultiRootProof>,
+    transcript: Option<Transcript<F>>,
+) -> Result<(), Error>
+where
+    F: NTTField + Serialize,
+    EF: AbstractExtensionField<F> + Serialize,
+    H: Hash + Send + Sync,
+    P: CanonicalPcs<F, H>,
+{
+    if proof.protocol_version != PROTOCOL_VERSION_GKR_BATCH {
+        return Err(error("unsupported batched PBS protocol version"));
+    }
+    let num_gates = statements.len();
+    if num_gates == 0 || proof.gates.len() != num_gates {
+        return Err(error("batched PBS statement/proof gate count mismatch"));
+    }
+    validate::<F, EF, H, P>(pp, setup)?;
+    check_uniform_role0_context::<F, H, P>(pp)?;
+    let cfg = &setup.config;
+    let width = pp.coefficients.width();
+    let d = cfg
+        .decomposition::<F>()?
+        .num_digits::<F>()
+        .map_err(convert)?;
+
+    let normalized_stmts: Vec<_> = statements
+        .iter()
+        .map(|s| statement::<F, H, P>(pp.coefficients, s))
+        .collect();
+    let mut gate_co_commits = Vec::with_capacity(num_gates);
+    let mut gate_in_commits = Vec::with_capacity(num_gates);
+    let mut gate_ac_commits = Vec::with_capacity(num_gates);
+    let mut final_accs = Vec::with_capacity(num_gates);
+
+    for gp in &proof.gates {
+        if gp.protocol_version != PROTOCOL_VERSION_GKR_BATCH
+            || gp.coefficients.len() != 2 * d + 1
+            || gp.decomposition_inputs.len() != 2
+            || gp.accumulators.len() != 4
+            || gp.final_accumulator.len() != 2 * cfg.n
+        {
+            return Err(error("batched PBS gate commitment or accumulator dimensions"));
+        }
+        pp.coefficients
+            .validate_values(&gp.final_accumulator)
+            .map_err(convert)?;
+        gate_co_commits.push(gp.coefficients.clone());
+        gate_in_commits.push(gp.decomposition_inputs.clone());
+        gate_ac_commits.push(gp.accumulators.clone());
+        final_accs.push(gp.final_accumulator.clone());
+    }
+
+    let mut trans = transcript.unwrap_or_else(Transcript::new_direct);
+    trans.append_message(
+        b"HasteBoots Batched Virtual-NTT Role-0 v1",
+        &(
+            PROTOCOL_VERSION_GKR_BATCH,
+            num_gates as u64,
+            EF::D,
+            setup,
+            contexts::<F, H, P>(pp)?,
+            &normalized_stmts,
+            &gate_co_commits,
+            &gate_in_commits,
+            &gate_ac_commits,
+            &final_accs,
+        ),
+    );
+    drop((gate_co_commits, gate_in_commits, gate_ac_commits, final_accs));
+
+    let key = bk::canonical::public_oracles::<F, H, P>(pp.key, &setup.br).map_err(convert)?;
+    let decomp_cfg = cfg.decomposition::<F>()?;
+    let borrow_len = proof.gates[0].decomposition.borrow_commitments.len();
+    let gate_witness_len = 2 * d + 7 + borrow_len;
+
+    let mut all_roots: Vec<&Commitment<H::Output>> =
+        Vec::with_capacity(num_gates * gate_witness_len + 2 * d);
+    let mut all_stage_claims: Vec<DeferredStageClaim<F>> = Vec::new();
+    let mut shared_had_key_queries = Vec::with_capacity(num_gates);
+    let mut shared_had_key_vals: Vec<Vec<Vec<F>>> = vec![Vec::with_capacity(num_gates); 2 * d];
+
+    for g in 0..num_gates {
+        let gp = &proof.gates[g];
+        if gp.decomposition.borrow_commitments.len() != borrow_len {
+            return Err(error("inconsistent Role-0 borrow commitment count across gates"));
+        }
+        let co = public(pp.coefficients, &gp.coefficients);
+        let input = public(pp.inputs, &gp.decomposition_inputs);
+        let factors: Vec<_> = (0..2 * d)
+            .flat_map(|i| [&co[i], &key[i]])
+            .chain(std::iter::once(&co[2 * d]))
+            .map(|s| CanonicalVerifierOracle {
+                parameters: s.parameters,
+                commitment: s.commitment,
+            })
+            .collect();
+        let hadamard_claims =
+            <stages::ClassicalGkr as stages::DeferredGkrStages<F, EF, H, P>>::verify_hadamard_deferred(
+                &mut trans,
+                &shape(pp.evaluations.num_vars(), width, 2 * d),
+                &factors,
+                pp.helper,
+                &gp.hadamard,
+            )?;
+        let d0_pub: Vec<_> = co[..d]
+            .iter()
+            .map(|s| CanonicalVerifierOracle {
+                parameters: s.parameters,
+                commitment: s.commitment,
+            })
+            .collect();
+        let d1_pub: Vec<_> = co[d..2 * d]
+            .iter()
+            .map(|s| CanonicalVerifierOracle {
+                parameters: s.parameters,
+                commitment: s.commitment,
+            })
+            .collect();
+        let decomp_claims = decomp::canonical::gkr::verify_pair_deferred::<F, EF, H, P>(
+            &mut trans,
+            &decomp_cfg,
+            [&input[0], &input[1]],
+            pp.borrows,
+            pp.helper,
+            [&d0_pub, &d1_pub],
+            &gp.decomposition,
+        )
+        .map_err(convert)?;
+        let ac: Vec<_> = gp
+            .accumulators
+            .iter()
+            .zip(pp.accumulators)
+            .map(|(commitment, parameters)| CanonicalVerifierOracle {
+                parameters,
+                commitment,
+            })
+            .collect();
+        let s_borrowed = normalized_stmts[g].borrowed();
+        let (plan, initial) = public_inputs(cfg, &s_borrowed)?;
+        let sources = [
+            &ac[0],
+            &ac[1],
+            &ac[2],
+            &ac[3],
+            &co[2 * d],
+            &input[0],
+            &input[1],
+        ]
+        .into_iter()
+        .map(|s| CanonicalVerifierOracle {
+            parameters: s.parameters,
+            commitment: s.commitment,
+        })
+        .collect::<Vec<_>>();
+        let acc_claims = acc::verify_deferred_canonical::<F, H, P>(
+            &mut trans,
+            &acc::Shape::new(cfg.n, cfg.lwe).map_err(convert)?,
+            &initial,
+            &gp.final_accumulator,
+            &sources,
+            &gp.accumulator,
+        )
+        .map_err(convert)?;
+        let mono_claims =
+            <stages::ClassicalGkr as stages::DeferredGkrStages<F, EF, H, P>>::verify_monomial_deferred(
+                &mut trans,
+                &plan,
+                pp.monomial,
+                &ac[..2]
+                    .iter()
+                    .map(|s| CanonicalVerifierOracle {
+                        parameters: s.parameters,
+                        commitment: s.commitment,
+                    })
+                    .collect::<Vec<_>>(),
+                pp.helper,
+                &gp.monomial,
+            )?;
+
+        let mut gate_stages = build_role0_stage_claims(
+            d,
+            cfg.n,
+            borrow_len,
+            hadamard_claims,
+            decomp_claims,
+            acc_claims,
+            mono_claims,
+        )?;
+        let key_stage = gate_stages.remove(1);
+        shared_had_key_queries.push(key_stage.queries.into_iter().next().unwrap());
+        for (ki, mut kv) in key_stage.values_per_table.into_iter().enumerate() {
+            shared_had_key_vals[ki].push(kv.pop().unwrap());
+        }
+        for mut stg in gate_stages {
+            for idx in &mut stg.table_indices {
+                *idx = remap_role0_batch_idx(g, d, borrow_len, num_gates, *idx);
+            }
+            all_stage_claims.push(stg);
+        }
+
+        all_roots.extend(gp.coefficients.iter());
+        all_roots.extend(gp.accumulators.iter());
+        all_roots.extend(gp.decomposition_inputs.iter());
+        all_roots.extend(gp.decomposition.borrow_commitments.iter());
+    }
+
+    let key_base = num_gates * gate_witness_len;
+    all_roots.extend(key.iter().map(|k| k.commitment));
+    all_stage_claims.push(DeferredStageClaim {
+        table_indices: (key_base..key_base + 2 * d).collect(),
+        queries: shared_had_key_queries,
+        values_per_table: shared_had_key_vals,
+        ntt_poly_size: None,
+    });
+
+    if let Some(num_rows) = pp.coefficients.lift_logical_rows() {
+        let (full_padded, half_dup) = LiftRowLayout::pbs_padded_pair(cfg.lwe, num_rows);
+        let mut all_layouts = Vec::with_capacity(key_base + 2 * d);
+        for _ in 0..num_gates {
+            all_layouts.extend((0..2 * d).map(|_| half_dup.clone()));
+            all_layouts.push(full_padded.clone());
+            all_layouts.extend((0..4).map(|_| full_padded.clone()));
+            all_layouts.extend((0..2).map(|_| half_dup.clone()));
+            all_layouts.extend((0..borrow_len).map(|_| half_dup.clone()));
+        }
+        all_layouts.extend((0..2 * d).map(|_| full_padded.clone()));
+        pp.coefficients
+            .verify_deferred_multi_root_with_layouts(
+                &mut trans,
+                &all_roots,
+                &all_stage_claims,
+                &all_layouts,
+                &proof.role0_opening,
+            )
+            .map_err(convert)?;
+    } else {
+        pp.coefficients
+            .verify_deferred_multi_root(
+                &mut trans,
+                &all_roots,
+                &all_stage_claims,
+                &proof.role0_opening,
+            )
+            .map_err(convert)?;
+    }
+
+    let acc_refs: Vec<&[F]> = proof
+        .gates
+        .iter()
+        .map(|gp| gp.final_accumulator.as_slice())
+        .collect();
+    let out_as: Vec<&[F]> = normalized_stmts
+        .iter()
+        .map(|ns| ns.output_a.as_slice())
+        .collect();
+    let out_bs: Vec<F> = normalized_stmts.iter().map(|ns| ns.output_b).collect();
+    final_stage::gkr::verify_batch_deferred::<F, EF, H, P>(
+        &mut trans,
+        &pp.final_stage,
+        &setup.ks,
+        &acc_refs,
+        &out_as,
+        &out_bs,
+        &proof.key_switches,
+    )
+    .map_err(convert)
+}
+
+/// Dedicated wire/transcript version for Virtual-CMux + Virtual-Input Complete PBS (`Protocol-16`):
+/// - Drops the 5 algebraically redundant Role-0 witness tables (`ac[1..4], in[0..2]` = `48` physical rows,
+///   shrinking Role-0 committed witness rows from `180 -> 132` = `-26.7%`!)
+/// - Drops Role-2's `input` commitment (`27 -> 26` witness tables)
+/// - Eliminates BOTH Role-0 and Role-2 `packed_linear` subproofs and reuses Hadamard digit NTTs in Monomial!
+pub const PROTOCOL_VERSION_GKR_VIRTUAL: u32 = 16;
+
+/// Complete PBS payload for `Protocol-16` (`PROTOCOL_VERSION_GKR_VIRTUAL = 16`).
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct VirtualGkrPayload<F: Field, EF: Field, O, M> {
+    pub protocol_version: u32,
+    /// `2d + 1` Role-0 CMux digit & sum-product roots (`co[0..2d+1]`).
+    pub coefficients: Vec<Commitment<O>>,
+    /// Single Role-0 `INPUT_ACC` (`ac[0]`) commitment (`ac[1..4]` and `in[0..2]` are virtual!).
+    pub input_accumulator: Commitment<O>,
+    pub final_accumulator: Vec<F>,
+    pub hadamard: relation::BatchedCanonicalRelationProof<F, ()>,
+    pub decomposition: decomp::canonical::gkr::VirtualMultProof<F, EF, O, ()>,
+    pub accumulator: acc::VirtualCmuxProof<F>,
+    pub monomial: mono::canonical::VirtualCmuxDeferredProof<F>,
+    pub role0_opening: M,
+    pub key_switch: final_stage::gkr::VirtualDeferredProof<F, EF, O, M>,
+}
+
+pub(super) struct PreparedVirtualWitness<F> {
+    pub(super) co_tables: Vec<PackedTable<F>>,
+    pub(super) ac0_table: PackedTable<F>,
+    pub(super) final_acc: Vec<F>,
+    pub(super) ks_tables: Vec<PackedTable<F>>,
+}
+
+fn usize_to_field_pbs<F: Field>(mut n: usize) -> F {
+    let mut out = F::zero();
+    let mut base = F::one();
+    while n > 0 {
+        if (n & 1) == 1 {
+            out += base;
+        }
+        n >>= 1;
+        if n > 0 {
+            base = base + base;
+        }
+    }
+    out
+}
+
+/// Extract ONLY the independent witness tables `(co[0..2d+1], ac[0], final_acc, ks_tables)` for
+/// `Protocol-16`, skipping allocation & copying of `ac[1..4]` and `in[0..2]` (~80 MiB saved/gate).
+pub(super) fn prepare_virtual_witness<F: NTTField>(
+    cfg: &Config,
+    width: usize,
+    trace: &PBSTrace<F>,
+) -> Result<PreparedVirtualWitness<F>, Error> {
+    let extract_br = || -> Result<(Vec<PackedTable<F>>, PackedTable<F>, Vec<F>), Error> {
+        let shape = acc::Shape::new(cfg.n, cfg.lwe).map_err(convert)?;
+        let active = cfg.n * cfg.lwe;
+        let half = cfg.n * shape.padded_rounds();
+        let vars = (2 * half / width).ilog2() as usize;
+        let pair = |a: &[F], b: &[F]| -> Result<PackedTable<F>, Error> {
+            if (a.len() != active && a.len() != half) || (b.len() != active && b.len() != half) {
+                return Err(error("native active/padded source length"));
+            }
+            let mut v = vec![F::zero(); 2 * half];
+            v[..active].copy_from_slice(&a[..active]);
+            v[half..half + active].copy_from_slice(&b[..active]);
+            PackedTable::new(vars, width, v).map_err(convert)
+        };
+        let h = &trace.blind_rotation_trace.hadamard_trace;
+        let d = cfg
+            .decomposition::<F>()?
+            .num_digits::<F>()
+            .map_err(convert)?;
+        if h.num_hadamard != 2 * d || h.vec_hadamard.len() != 2 * d {
+            return Err(error("native blind-rotation digit count"));
+        }
+        let (co_res, ac0_res) = rayon::join(
+            || -> Result<(Vec<PackedTable<F>>, PackedTable<F>), Error> {
+                let digits = h
+                    .vec_hadamard
+                    .par_iter()
+                    .map(|hv| pair(&hv.bit.poly, &hv.bit.poly))
+                    .collect::<Result<Vec<_>, _>>()?;
+                let sp = pair(&h.sum_prod.poly.0, &h.sum_prod.poly.1)?;
+                Ok((digits, sp))
+            },
+            || {
+                let a = &trace.blind_rotation_trace.acc_trace;
+                pair(&a.input_acc.poly.0, &a.input_acc.poly.1)
+            },
+        );
+        let (mut co, sum_prod) = co_res?;
+        co.push(sum_prod);
+        let ac0 = ac0_res?;
+        let a = &trace.blind_rotation_trace.acc_trace;
+        if a.final_acc.poly.0.len() != cfg.n || a.final_acc.poly.1.len() != cfg.n {
+            return Err(error("native final accumulator length"));
+        }
+        let final_acc = a
+            .final_acc
+            .poly
+            .0
+            .iter()
+            .chain(&a.final_acc.poly.1)
+            .copied()
+            .collect();
+        Ok((co, ac0, final_acc))
+    };
+    let (br_res, ks_res) = rayon::join(extract_br, || {
+        ks::from_native(width, &trace.key_switching_trace).map_err(convert)
+    });
+    let (co_tables, ac0_table, final_acc) = br_res?;
+    let ks_tables = ks_res?;
+    Ok(PreparedVirtualWitness {
+        co_tables,
+        ac0_table,
+        final_acc,
+        ks_tables,
+    })
+}
+
+fn build_role0_virtual_layouts(
+    d: usize,
+    borrow_len: usize,
+    full_padded: &LiftRowLayout,
+    half_dup: &LiftRowLayout,
+) -> Vec<LiftRowLayout> {
+    let mut layouts = Vec::with_capacity(4 * d + 2 + borrow_len);
+    // co[0..2d] (`half_dup`, 96 rows) + co[2d] (`full_padded`, 12 rows)
+    layouts.extend((0..2 * d).map(|_| half_dup.clone()));
+    layouts.push(full_padded.clone());
+    // ac[0] (`full_padded`, 12 rows)
+    layouts.push(full_padded.clone());
+    // br_key[0..2d] (`full_padded`, 192 preprocessed rows)
+    layouts.extend((0..2 * d).map(|_| full_padded.clone()));
+    // borrows[0..borrow_len] (`half_dup`, 12 rows)
+    layouts.extend((0..borrow_len).map(|_| half_dup.clone()));
+    layouts
+}
+
+/// Deterministic Virtual-CMux Role-0 stage-claim builder (`Protocol-16`).
+/// Registry order (`36` tables for `d = 8, borrow_len = 2` -> `132` committed witness rows):
+///   `0..2d+1`                 -> `co[0..2d+1]`
+///   `2d+1`                    -> `ac[0]`
+///   `2d+2..4d+2`              -> `br_key[0..2d]`
+///   `4d+2..4d+2+borrow_len`   -> `borrows[0..borrow_len]`
+#[allow(clippy::too_many_arguments)]
+fn build_role0_virtual_stage_claims<F: NTTField>(
+    d: usize,
+    width: usize,
+    poly_size: usize,
+    borrow_len: usize,
+    has_lift_half_dup: bool,
+    hadamard_claims: relation::DeferredClaims<F>,
+    gkr_claims: crate::packed_extension_lookup::canonical::gkr::DeferredClaims<F>,
+    acc_claims: acc::VirtualCmuxDeferredClaims<F>,
+    mono_claims: mono::canonical::VirtualCmuxMonoClaims<F>,
+) -> Result<Vec<DeferredStageClaim<F>>, Error> {
+    use algebra::matrix_weighted::{Matrix, MatrixPair};
+    let ac0_idx = 2 * d + 1;
+    let key_off = 2 * d + 2;
+    let borrow_off = 4 * d + 2;
+
+    let (had_q, had_v) = hadamard_claims;
+    if had_v.len() != 4 * d + 1 {
+        return Err(error("virtual Role-0 hadamard factor count mismatch"));
+    }
+    let had_ev_idx: Vec<usize> = (0..2 * d + 1).collect();
+    let had_key_idx: Vec<usize> = (key_off..key_off + 2 * d).collect();
+    let mut had_ev_v = Vec::with_capacity(2 * d + 1);
+    let mut had_key_v = Vec::with_capacity(2 * d);
+    for i in 0..2 * d {
+        had_ev_v.push(had_v[2 * i].clone());
+        had_key_v.push(had_v[2 * i + 1].clone());
+    }
+    had_ev_v.push(had_v[4 * d].clone());
+
+    let (gkr_reps, gkr_q, gkr_v) = gkr_claims;
+    let gkr_idx: Vec<usize> = gkr_reps
+        .into_iter()
+        .map(|reg_idx| {
+            if reg_idx < 2 * d {
+                Ok(reg_idx)
+            } else if reg_idx - 2 * d < borrow_len {
+                Ok(borrow_off + (reg_idx - 2 * d))
+            } else {
+                Err(error("virtual Role-0 GKR registry index out of range"))
+            }
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+
+    let ((acc_ac0_q, acc_ac0_v), (acc_sp_q, acc_sp_v), acc_base_q) = acc_claims;
+    let ((mono_ac0_q, mono_ac0_v), (mono_da_q, mono_da_v), (mono_db_q, mono_db_v)) = mono_claims;
+
+    let mut stages = vec![
+        DeferredStageClaim {
+            table_indices: had_ev_idx,
+            queries: had_q.clone(),
+            values_per_table: had_ev_v,
+            ntt_poly_size: Some(poly_size),
+        },
+        DeferredStageClaim {
+            table_indices: had_key_idx,
+            queries: had_q,
+            values_per_table: had_key_v,
+            ntt_poly_size: None,
+        },
+        DeferredStageClaim {
+            table_indices: gkr_idx,
+            queries: gkr_q,
+            values_per_table: gkr_v,
+            ntt_poly_size: None,
+        },
+        DeferredStageClaim {
+            table_indices: vec![ac0_idx],
+            queries: acc_ac0_q,
+            values_per_table: acc_ac0_v,
+            ntt_poly_size: None,
+        },
+        DeferredStageClaim {
+            table_indices: vec![2 * d],
+            queries: acc_sp_q,
+            values_per_table: acc_sp_v,
+            ntt_poly_size: None,
+        },
+        DeferredStageClaim {
+            table_indices: vec![ac0_idx],
+            queries: mono_ac0_q,
+            values_per_table: mono_ac0_v,
+            ntt_poly_size: Some(poly_size),
+        },
+        DeferredStageClaim {
+            table_indices: (0..d).collect(),
+            queries: mono_da_q,
+            values_per_table: mono_da_v,
+            ntt_poly_size: Some(poly_size),
+        },
+        DeferredStageClaim {
+            table_indices: (d..2 * d).collect(),
+            queries: mono_db_q,
+            values_per_table: mono_db_v,
+            ntt_poly_size: Some(poly_size),
+        },
+    ];
+
+    // On generic non-LiftWHIR PCS backends without `half_dup` layout enforcement, bind a zero-byte
+    // half-equality claim `co[j](acc_base[..m-1], (I, -I)) == 0` for all `j in 0..2d`.
+    if !has_lift_half_dup {
+        let id = Matrix::identity(width).map_err(convert)?;
+        let neg_id = Matrix::new(
+            width,
+            id.values().iter().map(|v: &F| -*v).collect(),
+        )
+        .map_err(convert)?;
+        let mut q_diff = acc_base_q;
+        *q_diff
+            .last_mut()
+            .ok_or_else(|| error("missing top half variable"))? = MatrixPair {
+            zero: id,
+            one: neg_id,
+        };
+        stages.push(DeferredStageClaim {
+            table_indices: (0..2 * d).collect(),
+            queries: vec![q_diff],
+            values_per_table: vec![vec![vec![F::zero(); width]]; 2 * d],
+            ntt_poly_size: None,
+        });
+    }
+    Ok(stages)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn prove_virtual_gkr_prepared<F, EF, H, P, R>(
+    pp: &Parameters<'_, P>,
+    setup: &canonical_setup::ProverSetup<F, H, P>,
+    s: &Statement<'_, F>,
+    prepared: PreparedVirtualWitness<F>,
+    rng: &mut R,
+    stats: &mut ProverStatistics,
+    transcript: Option<Transcript<F>>,
+) -> Result<VirtualGkrPayload<F, EF, H::Output, P::MultiRootProof>, Error>
+where
+    F: NTTField + Serialize,
+    EF: AbstractExtensionField<F> + Serialize,
+    H: Hash + Send + Sync,
+    P: CanonicalPcs<F, H>,
+    R: Rng + CryptoRng,
+{
+    let timer = Instant::now();
+    let expected = setup.verifier();
+    validate::<F, EF, H, P>(pp, &expected)?;
+    check_uniform_role0_context::<F, H, P>(pp)?;
+    for oracle in setup
+        .br_oracles(pp.key)
+        .map_err(convert)?
+        .into_iter()
+        .chain(setup.ks_oracles(pp.final_stage.key).map_err(convert)?)
+    {
+        if oracle
+            .parameters
+            .remaining_openings(oracle.state)
+            .map_err(convert)?
+            .is_some_and(|n| n < 1)
+        {
+            return Err(error("exhausted retained native key allowance"));
+        }
+    }
+    let cfg = &expected.config;
+    let width = pp.coefficients.width();
+    let decomp_cfg = cfg.decomposition::<F>()?;
+    let d = decomp_cfg.num_digits::<F>().map_err(convert)?;
+    let radix = usize_to_field_pbs::<F>(decomp_cfg.radix().map_err(convert)?);
+    let normalized = statement::<F, H, P>(pp.coefficients, s);
+    let s_borrowed = normalized.borrowed();
+    let (plan, initial) = public_inputs(cfg, &s_borrowed)?;
+    let PreparedVirtualWitness {
+        co_tables,
+        ac0_table,
+        final_acc,
+        ks_tables,
+    } = prepared;
+    if co_tables.len() != 2 * d + 1 {
+        return Err(error("virtual witness coefficient table count"));
+    }
+    let final_acc = pp.coefficients.normalize_values(final_acc);
+
+    let role0_layout_pair = pp
+        .coefficients
+        .lift_logical_rows()
+        .map(|num_rows| LiftRowLayout::pbs_padded_pair(cfg.lwe, num_rows));
+
+    let pre_borrows = decomp::canonical::gkr::precompute_pair_borrow_tables_from_digits::<F>(
+        &decomp_cfg,
+        pp.borrows.num_vars(),
+        width,
+        [&co_tables[..d], &co_tables[d..2 * d]],
+    )
+    .map_err(convert)?;
+    let pre_borrow_cnt = pre_borrows.len();
+
+    // Commit ONLY `[co[0..2d+1], ac[0], borrows[0..2]]` (`20` tables = `132` physical rows!)
+    // in ONE single Role-0 Joint Witness Merkle Tree!
+    let mut first_group = Vec::with_capacity(2 * d + 2 + pre_borrow_cnt);
+    first_group.extend(co_tables);
+    first_group.push(ac0_table);
+    first_group.extend(pre_borrows);
+
+    let (mut c_all, mut s_all) = if let Some((ref full_padded, ref half_dup)) = role0_layout_pair {
+        let mut first_layouts = Vec::with_capacity(2 * d + 2 + pre_borrow_cnt);
+        first_layouts.extend((0..2 * d).map(|_| half_dup.clone()));
+        first_layouts.push(full_padded.clone());
+        first_layouts.push(full_padded.clone());
+        first_layouts.extend((0..pre_borrow_cnt).map(|_| half_dup.clone()));
+        pp.coefficients
+            .commit_group_with_layouts_owned(first_group, &first_layouts, rng)
+            .map_err(convert)?
+    } else {
+        pp.coefficients
+            .commit_group(&first_group, rng)
+            .map_err(convert)?
+    };
+
+    let precommitted_borrows = if pre_borrow_cnt > 0 {
+        let bc = c_all.split_off(2 * d + 2);
+        let bs = s_all.split_off(2 * d + 2);
+        Some((bc, bs))
+    } else {
+        None
+    };
+    let input_accumulator = c_all.pop().unwrap();
+    let ac0_state = s_all.pop().unwrap();
+    let coefficients = c_all;
+    let co_states = s_all;
+
+    let log_n = cfg.n.ilog2();
+    F::init_ntt_table(log_n).map_err(convert)?;
+    let co_slices: Vec<&[F]> = co_states.iter().map(|st| P::table(st).values()).collect();
+    let eval_num_vars = pp.evaluations.num_vars();
+    let poly_len = cfg.n;
+    let active_len = cfg.n * cfg.lwe;
+    let ntt_batch = poly_len * 32;
+    let ev_tables = co_slices
+        .par_iter()
+        .enumerate()
+        .map(|(idx, &src)| {
+            let half = src.len() / 2;
+            let mut v = vec![F::zero(); src.len()];
+            if idx < 2 * d && active_len <= half {
+                v[..active_len].copy_from_slice(&src[..active_len]);
+                v[..active_len]
+                    .par_chunks_mut(ntt_batch)
+                    .try_for_each(|batch| {
+                        let native = F::get_ntt_table(log_n).map_err(convert)?;
+                        for poly in batch.chunks_exact_mut(poly_len) {
+                            native.transform_slice(poly);
+                        }
+                        Ok::<(), Error>(())
+                    })?;
+                v.copy_within(0..active_len, half);
+            } else if active_len <= half {
+                let (lo_half, hi_half) = v.split_at_mut(half);
+                let (r0, r1) = rayon::join(
+                    || {
+                        lo_half[..active_len].copy_from_slice(&src[..active_len]);
+                        lo_half[..active_len]
+                            .par_chunks_mut(ntt_batch)
+                            .try_for_each(|batch| {
+                                let native = F::get_ntt_table(log_n).map_err(convert)?;
+                                for poly in batch.chunks_exact_mut(poly_len) {
+                                    native.transform_slice(poly);
+                                }
+                                Ok::<(), Error>(())
+                            })
+                    },
+                    || {
+                        hi_half[..active_len].copy_from_slice(&src[half..half + active_len]);
+                        hi_half[..active_len]
+                            .par_chunks_mut(ntt_batch)
+                            .try_for_each(|batch| {
+                                let native = F::get_ntt_table(log_n).map_err(convert)?;
+                                for poly in batch.chunks_exact_mut(poly_len) {
+                                    native.transform_slice(poly);
+                                }
+                                Ok::<(), Error>(())
+                            })
+                    },
+                );
+                r0?;
+                r1?;
+            } else {
+                v.copy_from_slice(src);
+                v.par_chunks_mut(ntt_batch).try_for_each(|batch| {
+                    let native = F::get_ntt_table(log_n).map_err(convert)?;
+                    for poly in batch.chunks_exact_mut(poly_len) {
+                        native.transform_slice(poly);
+                    }
+                    Ok::<(), Error>(())
+                })?;
+            }
+            PackedTable::new(eval_num_vars, width, v).map_err(convert)
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+
+    let mut trans = transcript.unwrap_or_else(Transcript::new_direct);
+    trans.append_message(
+        b"HasteBoots Virtual-CMux Role-0 v16",
+        &(
+            PROTOCOL_VERSION_GKR_VIRTUAL,
+            EF::D,
+            &expected,
+            contexts::<F, H, P>(pp)?,
+            &normalized,
+            &coefficients,
+            &input_accumulator,
+            &final_acc,
+        ),
+    );
+    let co = oracles::<F, H, P>(pp.coefficients, &coefficients, &co_states);
+    let ac0 = CanonicalProverOracle::<F, H, P> {
+        parameters: pp.accumulators[0],
+        commitment: &input_accumulator,
+        state: &ac0_state,
+    };
+    let key = setup.br_oracles(pp.key).map_err(convert)?;
+    stats.preparation += timer.elapsed();
+
+    let timer = Instant::now();
+    let bound_factors: Vec<_> = (0..2 * d)
+        .flat_map(|i| [co[i].verifier(), key[i].verifier()])
+        .chain(std::iter::once(co[2 * d].verifier()))
+        .collect();
+    let eval_factors: Vec<&PackedTable<F>> = (0..2 * d)
+        .flat_map(|i| [&ev_tables[i], key[i].table()])
+        .chain(std::iter::once(&ev_tables[2 * d]))
+        .collect();
+    let (hadamard, hadamard_claims) =
+        <stages::ClassicalGkr as stages::DeferredGkrStages<F, EF, H, P>>::hadamard_deferred(
+            &mut trans,
+            &shape(eval_num_vars, width, 2 * d),
+            &bound_factors,
+            &eval_factors,
+            pp.helper,
+            rng,
+        )?;
+    drop(eval_factors);
+    stats.hadamard += timer.elapsed();
+
+    let timer = Instant::now();
+    let d0_refs: Vec<_> = co[..d].iter().collect();
+    let d1_refs: Vec<_> = co[d..2 * d].iter().collect();
+    let (decomposition, borrow_states, gkr_claims) =
+        decomp::canonical::gkr::prove_pair_virtual_deferred_precommitted_with_statistics::<
+            F,
+            EF,
+            H,
+            P,
+            R,
+        >(
+            &mut trans,
+            &decomp_cfg,
+            pp.borrows,
+            pp.helper,
+            [&d0_refs, &d1_refs],
+            role0_layout_pair.as_ref().map(|(_, half_dup)| half_dup),
+            precommitted_borrows,
+            &mut stats.canonical_lookup,
+            rng,
+        )
+        .map_err(convert)?;
+    stats.decomposition += timer.elapsed();
+
+    let timer = Instant::now();
+    let (accumulator, acc_claims) = acc::prove_virtual_cmux_deferred::<F, H, P>(
+        &mut trans,
+        &acc::Shape::new(cfg.n, cfg.lwe).map_err(convert)?,
+        &initial,
+        &final_acc,
+        [&ac0, &co[2 * d]],
+    )
+    .map_err(convert)?;
+    stats.accumulator += timer.elapsed();
+
+    let timer = Instant::now();
+    let (monomial, mono_claims) = mono::canonical::prove_virtual_cmux_deferred::<F, H, P>(
+        &mut trans,
+        &plan,
+        pp.monomial,
+        &ac0,
+        &d0_refs,
+        &d1_refs,
+        &ev_tables[..d],
+        &ev_tables[d..2 * d],
+        radix,
+    )
+    .map_err(convert)?;
+    drop(ev_tables);
+    stats.monomial += timer.elapsed();
+
+    let timer = Instant::now();
+    let borrow_len = decomposition.borrow_commitments.len();
+    let stage_claims = build_role0_virtual_stage_claims(
+        d,
+        width,
+        cfg.n,
+        borrow_len,
+        role0_layout_pair.is_some(),
+        hadamard_claims,
+        gkr_claims,
+        acc_claims,
+        mono_claims,
+    )?;
+    let total_tables = 4 * d + 2 + borrow_len;
+    let mut all_roots: Vec<&Commitment<H::Output>> = Vec::with_capacity(total_tables);
+    let mut all_states: Vec<&P::State> = Vec::with_capacity(total_tables);
+    for (c, st) in coefficients.iter().zip(&co_states) {
+        all_roots.push(c);
+        all_states.push(st);
+    }
+    all_roots.push(&input_accumulator);
+    all_states.push(&ac0_state);
+    for k in &key {
+        all_roots.push(k.commitment);
+        all_states.push(k.state);
+    }
+    for (c, st) in decomposition.borrow_commitments.iter().zip(&borrow_states) {
+        all_roots.push(c);
+        all_states.push(st);
+    }
+    let role0_opening = if let Some((ref full_padded, ref half_dup)) = role0_layout_pair {
+        let all_layouts = build_role0_virtual_layouts(d, borrow_len, full_padded, half_dup);
+        pp.coefficients
+            .open_deferred_multi_root_with_layouts(
+                &mut trans,
+                &all_roots,
+                &all_states,
+                &stage_claims,
+                &all_layouts,
+            )
+            .map_err(convert)?
+    } else {
+        pp.coefficients
+            .open_deferred_multi_root(&mut trans, &all_roots, &all_states, &stage_claims)
+            .map_err(convert)?
+    };
+    stats.role0_opening += timer.elapsed();
+
+    drop(all_states);
+    drop(all_roots);
+    drop(bound_factors);
+    drop((d0_refs, d1_refs));
+    drop((co, ac0, key));
+    P::drop_states(
+        co_states
+            .into_iter()
+            .chain(std::iter::once(ac0_state))
+            .chain(borrow_states)
+            .collect(),
+    );
+
+    let timer = Instant::now();
+    let key_switch = final_stage::gkr::prove_virtual_deferred::<F, EF, H, P, R>(
+        &mut trans,
+        &pp.final_stage,
+        setup.switching_key(),
+        &final_acc,
+        s_borrowed.output_a,
+        s_borrowed.output_b,
+        &ks_tables,
+        rng,
+    )
+    .map_err(convert)?;
+    stats.key_switch += timer.elapsed();
+
+    Ok(VirtualGkrPayload {
+        protocol_version: PROTOCOL_VERSION_GKR_VIRTUAL,
+        coefficients,
+        input_accumulator,
+        final_accumulator: final_acc,
+        hadamard,
+        decomposition,
+        accumulator,
+        monomial,
+        role0_opening,
+        key_switch,
+    })
+}
+
+pub(super) fn verify_virtual_gkr_inner<F, EF, H, P>(
+    pp: &Parameters<'_, P>,
+    setup: &VerifierSetup<H::Output>,
+    s: &Statement<'_, F>,
+    proof: &VirtualGkrPayload<F, EF, H::Output, P::MultiRootProof>,
+    transcript: Option<Transcript<F>>,
+) -> Result<(), Error>
+where
+    F: NTTField + Serialize,
+    EF: AbstractExtensionField<F> + Serialize,
+    H: Hash + Send + Sync,
+    P: CanonicalPcs<F, H>,
+{
+    if proof.protocol_version != PROTOCOL_VERSION_GKR_VIRTUAL {
+        return Err(error("unsupported virtual-cmux complete PBS protocol version"));
+    }
+    validate::<F, EF, H, P>(pp, setup)?;
+    check_uniform_role0_context::<F, H, P>(pp)?;
+    pp.coefficients
+        .validate_values(&proof.final_accumulator)
+        .map_err(convert)?;
+    let cfg = &setup.config;
+    let width = pp.coefficients.width();
+    let decomp_cfg = cfg.decomposition::<F>()?;
+    let d = decomp_cfg.num_digits::<F>().map_err(convert)?;
+    let radix = usize_to_field_pbs::<F>(decomp_cfg.radix().map_err(convert)?);
+    if proof.coefficients.len() != 2 * d + 1 || proof.final_accumulator.len() != 2 * cfg.n {
+        return Err(error("virtual-cmux Role-0 source or endpoint counts"));
+    }
+    let normalized = statement::<F, H, P>(pp.coefficients, s);
+    let s_borrowed = normalized.borrowed();
+    let (plan, initial) = public_inputs(cfg, &s_borrowed)?;
+
+    let mut trans = transcript.unwrap_or_else(Transcript::new_direct);
+    trans.append_message(
+        b"HasteBoots Virtual-CMux Role-0 v16",
+        &(
+            PROTOCOL_VERSION_GKR_VIRTUAL,
+            EF::D,
+            setup,
+            contexts::<F, H, P>(pp)?,
+            &normalized,
+            &proof.coefficients,
+            &proof.input_accumulator,
+            &proof.final_accumulator,
+        ),
+    );
+
+    let co = public(pp.coefficients, &proof.coefficients);
+    let ac0 = CanonicalVerifierOracle {
+        parameters: pp.accumulators[0],
+        commitment: &proof.input_accumulator,
+    };
+    let key = bk::canonical::public_oracles::<F, H, P>(pp.key, &setup.br).map_err(convert)?;
+    let factors: Vec<_> = (0..2 * d)
+        .flat_map(|i| [&co[i], &key[i]])
+        .chain(std::iter::once(&co[2 * d]))
+        .map(|s| CanonicalVerifierOracle {
+            parameters: s.parameters,
+            commitment: s.commitment,
+        })
+        .collect();
+    let hadamard_claims =
+        <stages::ClassicalGkr as stages::DeferredGkrStages<F, EF, H, P>>::verify_hadamard_deferred(
+            &mut trans,
+            &shape(pp.evaluations.num_vars(), width, 2 * d),
+            &factors,
+            pp.helper,
+            &proof.hadamard,
+        )?;
+    let d0_pub: Vec<_> = co[..d]
+        .iter()
+        .map(|s| CanonicalVerifierOracle {
+            parameters: s.parameters,
+            commitment: s.commitment,
+        })
+        .collect();
+    let d1_pub: Vec<_> = co[d..2 * d]
+        .iter()
+        .map(|s| CanonicalVerifierOracle {
+            parameters: s.parameters,
+            commitment: s.commitment,
+        })
+        .collect();
+    let gkr_claims = decomp::canonical::gkr::verify_pair_virtual_deferred::<F, EF, H, P>(
+        &mut trans,
+        &decomp_cfg,
+        pp.borrows,
+        pp.helper,
+        [&d0_pub, &d1_pub],
+        &proof.decomposition,
+    )
+    .map_err(convert)?;
+    let acc_claims = acc::verify_virtual_cmux_deferred::<F, H, P>(
+        &mut trans,
+        &acc::Shape::new(cfg.n, cfg.lwe).map_err(convert)?,
+        &initial,
+        &proof.final_accumulator,
+        [
+            CanonicalVerifierOracle {
+                parameters: ac0.parameters,
+                commitment: ac0.commitment,
+            },
+            CanonicalVerifierOracle {
+                parameters: co[2 * d].parameters,
+                commitment: co[2 * d].commitment,
+            },
+        ],
+        &proof.accumulator,
+    )
+    .map_err(convert)?;
+    let mono_claims = mono::canonical::verify_virtual_cmux_deferred::<F, H, P>(
+        &mut trans,
+        &plan,
+        pp.monomial,
+        &ac0,
+        &d0_pub,
+        &d1_pub,
+        radix,
+        &proof.monomial,
+    )
+    .map_err(convert)?;
+
+    let borrow_len = proof.decomposition.borrow_commitments.len();
+    let has_lift = pp.coefficients.lift_logical_rows().is_some();
+    let stage_claims = build_role0_virtual_stage_claims(
+        d,
+        width,
+        cfg.n,
+        borrow_len,
+        has_lift,
+        hadamard_claims,
+        gkr_claims,
+        acc_claims,
+        mono_claims,
+    )?;
+    let total_tables = 4 * d + 2 + borrow_len;
+    let mut all_roots: Vec<&Commitment<H::Output>> = Vec::with_capacity(total_tables);
+    all_roots.extend(proof.coefficients.iter());
+    all_roots.push(&proof.input_accumulator);
+    all_roots.extend(key.iter().map(|k| k.commitment));
+    all_roots.extend(proof.decomposition.borrow_commitments.iter());
+    if let Some(num_rows) = pp.coefficients.lift_logical_rows() {
+        let (full_padded, half_dup) = LiftRowLayout::pbs_padded_pair(cfg.lwe, num_rows);
+        let all_layouts = build_role0_virtual_layouts(d, borrow_len, &full_padded, &half_dup);
+        pp.coefficients
+            .verify_deferred_multi_root_with_layouts(
+                &mut trans,
+                &all_roots,
+                &stage_claims,
+                &all_layouts,
+                &proof.role0_opening,
+            )
+            .map_err(convert)?;
+    } else {
+        pp.coefficients
+            .verify_deferred_multi_root(
+                &mut trans,
+                &all_roots,
+                &stage_claims,
+                &proof.role0_opening,
+            )
+            .map_err(convert)?;
+    }
+
+    final_stage::gkr::verify_virtual_deferred::<F, EF, H, P>(
+        &mut trans,
+        &pp.final_stage,
+        &setup.ks,
+        &proof.final_accumulator,
+        s_borrowed.output_a,
+        s_borrowed.output_b,
+        &proof.key_switch,
+    )
+    .map_err(convert)
+}
+
+/// Fused `K`-gate Shared-Key Virtual-CMux Complete TFHE PBS Payload (`Protocol-16` Multi-PBS):
+/// - ONE Joint Role-0 Witness Merkle Tree (`20 * K` tables = `132 * K` physical rows, `-26.7%` vs `v15`)
+/// - ONE 3-Challenge Shared-Key Folded Hadamard proof (`<= 3` Virtual-NTT ZeroChecks instead of `K`!)
+/// - ONE Cross-Gate Fused `(21 + ceil(log2(K)))`-layer Role-0 Multiplicative-GKR proof (`O(log K)` layers!)
+/// - Per-gate Virtual-CMux Accumulator (`16` vectors/gate) & Coefficient-Domain Virtual-CMux Monomial (`2` NTTs/gate)
+/// - ONE `role0_opening` + ONE Fused `K`-Gate Virtual-Input `key_switches` (`role2_opening`)!
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct BatchedVirtualGkrPayload<F: Field, EF: Field, O, M> {
+    pub protocol_version: u32,
+    pub coefficients_per_gate: Vec<Vec<Commitment<O>>>,
+    pub input_accumulators_per_gate: Vec<Commitment<O>>,
+    pub final_accumulators_per_gate: Vec<Vec<F>>,
+    pub fused_hadamard: final_stage::SharedKeyFoldedRelationProof<F>,
+    pub fused_decomposition: decomp::canonical::gkr::FusedBatchVirtualMultProof<F, EF, O>,
+    pub accumulators_per_gate: Vec<acc::VirtualCmuxProof<F>>,
+    pub monomials_per_gate: Vec<mono::canonical::VirtualCmuxDeferredProof<F>>,
+    pub role0_opening: M,
+    pub key_switches: final_stage::gkr::BatchedVirtualFusedProof<F, EF, O, M>,
+}
+
+#[inline]
+fn remap_role0_virtual_batch_witness(
+    g: usize,
+    d: usize,
+    borrow_len: usize,
+    local_idx: usize,
+) -> usize {
+    let gate_witness_len = 2 * d + 2 + borrow_len;
+    g * gate_witness_len + local_idx
+}
+
+fn build_role0_fold_tau_powers<F: Field>(
+    trans: &mut Transcript<F>,
+    num_gates: usize,
+    ext_deg: usize,
+) -> Vec<Vec<F>> {
+    if num_gates <= 1 {
+        return vec![vec![F::one(); num_gates]];
+    }
+    let num_taus = if ext_deg >= 6 { 6 } else { 3 };
+    let taus = trans.get_vec_challenge(b"HasteBoots Role-0 shared-key fold taus v16", num_taus);
+    taus.into_iter()
+        .map(|tau| {
+            let mut pows = Vec::with_capacity(num_gates);
+            let mut cur = F::one();
+            for _ in 0..num_gates {
+                pows.push(cur);
+                cur *= tau;
+            }
+            pows
+        })
+        .collect()
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn prove_batch_virtual_gkr_prepared<F, EF, H, P, R>(
+    pp: &Parameters<'_, P>,
+    setup: &canonical_setup::ProverSetup<F, H, P>,
+    statements: &[Statement<'_, F>],
+    prepared_gates: Vec<PreparedVirtualWitness<F>>,
+    rng: &mut R,
+    stats: &mut ProverStatistics,
+    transcript: Option<Transcript<F>>,
+) -> Result<BatchedVirtualGkrPayload<F, EF, H::Output, P::MultiRootProof>, Error>
+where
+    F: NTTField + Serialize,
+    EF: AbstractExtensionField<F> + Serialize,
+    H: Hash + Send + Sync,
+    P: CanonicalPcs<F, H>,
+    R: Rng + CryptoRng,
+{
+    use crate::packed_monomial::canonical::VirtualNttQueryPlan;
+    use sumcheck::packed_zero;
+
+    let timer = Instant::now();
+    let num_gates = statements.len();
+    if num_gates == 0 || prepared_gates.len() != num_gates {
+        return Err(error("batched v16 PBS empty or statement/trace count mismatch"));
+    }
+    let expected = setup.verifier();
+    validate::<F, EF, H, P>(pp, &expected)?;
+    check_uniform_role0_context::<F, H, P>(pp)?;
+    for oracle in setup
+        .br_oracles(pp.key)
+        .map_err(convert)?
+        .into_iter()
+        .chain(setup.ks_oracles(pp.final_stage.key).map_err(convert)?)
+    {
+        if oracle
+            .parameters
+            .remaining_openings(oracle.state)
+            .map_err(convert)?
+            .is_some_and(|n| n < 1)
+        {
+            return Err(error("exhausted retained native key allowance"));
+        }
+    }
+    let cfg = &expected.config;
+    let width = pp.coefficients.width();
+    let decomp_cfg = cfg.decomposition::<F>()?;
+    let d = decomp_cfg.num_digits::<F>().map_err(convert)?;
+    let radix = usize_to_field_pbs::<F>(decomp_cfg.radix().map_err(convert)?);
+    let role0_layout_pair = pp
+        .coefficients
+        .lift_logical_rows()
+        .map(|num_rows| LiftRowLayout::pbs_padded_pair(cfg.lwe, num_rows));
+
+    let normalized_stmts: Vec<_> = statements
+        .iter()
+        .map(|s| statement::<F, H, P>(pp.coefficients, s))
+        .collect();
+
+    let borrow_num_vars = pp.borrows.num_vars();
+    let pre_borrows_all: Vec<Vec<PackedTable<F>>> = prepared_gates
+        .par_iter()
+        .map(|pw| {
+            if pw.co_tables.len() != 2 * d + 1 {
+                return Err(error("virtual witness coefficient table count"));
+            }
+            decomp::canonical::gkr::precompute_pair_borrow_tables_from_digits::<F>(
+                &decomp_cfg,
+                borrow_num_vars,
+                width,
+                [&pw.co_tables[..d], &pw.co_tables[d..2 * d]],
+            )
+            .map_err(convert)
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    let borrow_len = pre_borrows_all[0].len();
+    let gate_witness_len = 2 * d + 2 + borrow_len;
+
+    let mut all_first_group = Vec::with_capacity(num_gates * gate_witness_len);
+    let mut final_accs = Vec::with_capacity(num_gates);
+    let mut ks_tables_per_gate = Vec::with_capacity(num_gates);
+    for (pw, bt) in prepared_gates.into_iter().zip(pre_borrows_all) {
+        if bt.len() != borrow_len {
+            return Err(error("inconsistent Role-0 borrow count across gates"));
+        }
+        all_first_group.extend(pw.co_tables);
+        all_first_group.push(pw.ac0_table);
+        all_first_group.extend(bt);
+        final_accs.push(pp.coefficients.normalize_values(pw.final_acc));
+        ks_tables_per_gate.push(pw.ks_tables);
+    }
+
+    let (all_commits, all_states_owned) =
+        if let Some((ref full_padded, ref half_dup)) = role0_layout_pair {
+            let mut all_first_layouts = Vec::with_capacity(num_gates * gate_witness_len);
+            for _ in 0..num_gates {
+                all_first_layouts.extend((0..2 * d).map(|_| half_dup.clone()));
+                all_first_layouts.push(full_padded.clone());
+                all_first_layouts.push(full_padded.clone());
+                all_first_layouts.extend((0..borrow_len).map(|_| half_dup.clone()));
+            }
+            pp.coefficients
+                .commit_group_with_layouts_owned(all_first_group, &all_first_layouts, rng)
+                .map_err(convert)?
+        } else {
+            pp.coefficients
+                .commit_group(&all_first_group, rng)
+                .map_err(convert)?
+        };
+
+    let mut gate_co_commits = Vec::with_capacity(num_gates);
+    let mut gate_ac0_commits = Vec::with_capacity(num_gates);
+    let mut gate_borrow_commits = Vec::with_capacity(num_gates);
+    for chunk in all_commits.chunks_exact(gate_witness_len) {
+        gate_co_commits.push(chunk[..2 * d + 1].to_vec());
+        gate_ac0_commits.push(chunk[2 * d + 1].clone());
+        gate_borrow_commits.push(chunk[2 * d + 2..].to_vec());
+    }
+
+    let mut trans = transcript.unwrap_or_else(Transcript::new_direct);
+    trans.append_message(
+        b"HasteBoots Fused Batched Virtual-CMux Role-0 v16",
+        &(
+            PROTOCOL_VERSION_GKR_VIRTUAL,
+            num_gates as u64,
+            EF::D,
+            &expected,
+            contexts::<F, H, P>(pp)?,
+            &normalized_stmts,
+            &gate_co_commits,
+            &gate_ac0_commits,
+            &gate_borrow_commits,
+            &final_accs,
+        ),
+    );
+    let key = setup.br_oracles(pp.key).map_err(convert)?;
+    let log_n = cfg.n.ilog2();
+    F::init_ntt_table(log_n).map_err(convert)?;
+    let eval_num_vars = pp.evaluations.num_vars();
+    let poly_len = cfg.n;
+    let active_len = cfg.n * cfg.lwe;
+    let ntt_batch = poly_len * 32;
+    let table_len = (1usize << eval_num_vars) * width;
+    let half_len = table_len / 2;
+    stats.preparation += timer.elapsed();
+
+    // 1. 3-Challenge Shared-Key Folded Hadamard (`1` fold for K=1, `3` folds for K>=2 — `5.3x` faster at K=16!).
+    let t_had = Instant::now();
+    let tau_powers = build_role0_fold_tau_powers(&mut trans, num_gates, EF::D);
+    let num_folds = tau_powers.len();
+    let had_shape = shape(eval_num_vars, width, 2 * d);
+
+    let gate_co_tables: Vec<Vec<&PackedTable<F>>> = (0..num_gates)
+        .map(|g| {
+            let base = g * gate_witness_len;
+            (0..2 * d + 1)
+                .map(|i| P::table(&all_states_owned[base + i]))
+                .collect()
+        })
+        .collect();
+
+    let mut had_checks = Vec::with_capacity(num_folds);
+    let mut had_queries = Vec::with_capacity(num_folds);
+    let mut had_key_values: Vec<Vec<Vec<F>>> = vec![Vec::with_capacity(num_folds); 2 * d];
+
+    for c in 0..num_folds {
+        let tp = &tau_powers[c];
+        let folded_ev: Vec<PackedTable<F>> = (0..2 * d + 1)
+            .into_par_iter()
+            .map(|idx| {
+                let mut v = vec![F::zero(); table_len];
+                if idx < 2 * d && active_len <= half_len {
+                    v[..active_len]
+                        .par_chunks_mut(4096)
+                        .enumerate()
+                        .for_each(|(ci, dst)| {
+                            let off = ci * 4096;
+                            for g in 0..num_gates {
+                                let scale = tp[g];
+                                let src = &gate_co_tables[g][idx].values()[off..off + dst.len()];
+                                F::add_scaled_slice(dst, src, scale);
+                            }
+                        });
+                    v[..active_len]
+                        .par_chunks_mut(ntt_batch)
+                        .try_for_each(|batch| {
+                            let native = F::get_ntt_table(log_n).map_err(convert)?;
+                            for poly in batch.chunks_exact_mut(poly_len) {
+                                native.transform_slice(poly);
+                            }
+                            Ok::<(), Error>(())
+                        })?;
+                    v.copy_within(0..active_len, half_len);
+                } else if active_len <= half_len {
+                    let (lo_half, hi_half) = v.split_at_mut(half_len);
+                    let (r0, r1) = rayon::join(
+                        || {
+                            lo_half[..active_len]
+                                .par_chunks_mut(4096)
+                                .enumerate()
+                                .for_each(|(ci, dst)| {
+                                    let off = ci * 4096;
+                                    for g in 0..num_gates {
+                                        let scale = tp[g];
+                                        let src =
+                                            &gate_co_tables[g][idx].values()[off..off + dst.len()];
+                                        for (o, &s) in dst.iter_mut().zip(src.iter()) {
+                                            *o += scale * s;
+                                        }
+                                    }
+                                });
+                            lo_half[..active_len]
+                                .par_chunks_mut(ntt_batch)
+                                .try_for_each(|batch| {
+                                    let native = F::get_ntt_table(log_n).map_err(convert)?;
+                                    for poly in batch.chunks_exact_mut(poly_len) {
+                                        native.transform_slice(poly);
+                                    }
+                                    Ok::<(), Error>(())
+                                })
+                        },
+                        || {
+                            hi_half[..active_len]
+                                .par_chunks_mut(4096)
+                                .enumerate()
+                                .for_each(|(ci, dst)| {
+                                    let off = half_len + ci * 4096;
+                                    for g in 0..num_gates {
+                                        let scale = tp[g];
+                                        let src =
+                                            &gate_co_tables[g][idx].values()[off..off + dst.len()];
+                                        for (o, &s) in dst.iter_mut().zip(src.iter()) {
+                                            *o += scale * s;
+                                        }
+                                    }
+                                });
+                            hi_half[..active_len]
+                                .par_chunks_mut(ntt_batch)
+                                .try_for_each(|batch| {
+                                    let native = F::get_ntt_table(log_n).map_err(convert)?;
+                                    for poly in batch.chunks_exact_mut(poly_len) {
+                                        native.transform_slice(poly);
+                                    }
+                                    Ok::<(), Error>(())
+                                })
+                        },
+                    );
+                    r0?;
+                    r1?;
+                } else {
+                    for g in 0..num_gates {
+                        let scale = tp[g];
+                        let src = gate_co_tables[g][idx].values();
+                        for (o, &s) in v.iter_mut().zip(src.iter()) {
+                            *o += scale * s;
+                        }
+                    }
+                    v.par_chunks_mut(ntt_batch).try_for_each(|batch| {
+                        let native = F::get_ntt_table(log_n).map_err(convert)?;
+                        for poly in batch.chunks_exact_mut(poly_len) {
+                            native.transform_slice(poly);
+                        }
+                        Ok::<(), Error>(())
+                    })?;
+                }
+                PackedTable::new(eval_num_vars, width, v).map_err(convert)
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+
+        let eval_factors: Vec<&PackedTable<F>> = (0..2 * d)
+            .flat_map(|i| [&folded_ev[i], key[i].table()])
+            .chain(std::iter::once(&folded_ev[2 * d]))
+            .collect();
+        let (zero, subclaim, terminals) = packed_zero::prove_with_borrowed_terminal_values(
+            &mut trans,
+            &had_shape,
+            &eval_factors,
+        )
+        .map_err(convert)?;
+        for i in 0..2 * d {
+            had_key_values[i].push(pp.key.normalize_values(terminals[2 * i + 1].clone()));
+        }
+        had_checks.push(zero);
+        had_queries.push(subclaim.query);
+    }
+
+    let had_plans: Vec<VirtualNttQueryPlan<F>> = had_queries
+        .iter()
+        .map(|q| VirtualNttQueryPlan::new(poly_len, width, q).map_err(convert))
+        .collect::<Result<Vec<_>, _>>()?;
+    let flat_co_pairs: Vec<(usize, usize, &PackedTable<F>)> = (0..num_gates)
+        .flat_map(|g| (0..2 * d + 1).map(move |i| (g, i)))
+        .map(|(g, i)| (g, i, gate_co_tables[g][i]))
+        .collect();
+    let flat_co_evals: Vec<Vec<Vec<F>>> = flat_co_pairs
+        .par_iter()
+        .map(|&(_, _, t)| {
+            had_plans
+                .iter()
+                .map(|pl| pl.evaluate(t).map_err(convert))
+                .collect::<Result<Vec<_>, _>>()
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    let mut gate_coeff_ntt_values: Vec<Vec<Vec<Vec<F>>>> = Vec::with_capacity(num_gates);
+    for gate_chunk in flat_co_evals.chunks_exact(2 * d + 1) {
+        gate_coeff_ntt_values.push(
+            gate_chunk
+                .iter()
+                .map(|it| {
+                    it.iter()
+                        .map(|v| pp.coefficients.normalize_values(v.clone()))
+                        .collect()
+                })
+                .collect(),
+        );
+    }
+    trans.append_message(
+        b"HasteBoots fused Role-0 shared-key hadamard evals v16",
+        &(&had_key_values, &gate_coeff_ntt_values),
+    );
+    let fused_hadamard = final_stage::SharedKeyFoldedRelationProof {
+        checks: had_checks,
+        key_values: had_key_values.clone(),
+        gate_coeff_ntt_values: gate_coeff_ntt_values.clone(),
+    };
+    stats.hadamard += t_had.elapsed();
+
+    // 2. Cross-Gate Fused `(21 + ceil(log2(K)))`-layer Role-0 Multiplicative-GKR!
+    let t_dec = Instant::now();
+    let all_co_oracles: Vec<Vec<CanonicalProverOracle<'_, F, H, P>>> = (0..num_gates)
+        .map(|g| {
+            let base = g * gate_witness_len;
+            oracles::<F, H, P>(
+                pp.coefficients,
+                &gate_co_commits[g],
+                &all_states_owned[base..base + 2 * d + 1],
+            )
+        })
+        .collect();
+    let all_ac0_oracles: Vec<CanonicalProverOracle<'_, F, H, P>> = (0..num_gates)
+        .map(|g| {
+            let idx = g * gate_witness_len + 2 * d + 1;
+            CanonicalProverOracle {
+                parameters: pp.accumulators[0],
+                commitment: &gate_ac0_commits[g],
+                state: &all_states_owned[idx],
+            }
+        })
+        .collect();
+    let digits_a_per_gate: Vec<Vec<&CanonicalProverOracle<'_, F, H, P>>> = all_co_oracles
+        .iter()
+        .map(|co| co[..d].iter().collect())
+        .collect();
+    let digits_b_per_gate: Vec<Vec<&CanonicalProverOracle<'_, F, H, P>>> = all_co_oracles
+        .iter()
+        .map(|co| co[d..2 * d].iter().collect())
+        .collect();
+    let borrow_tables_per_gate: Vec<Vec<&PackedTable<F>>> = (0..num_gates)
+        .map(|g| {
+            let base = g * gate_witness_len + 2 * d + 2;
+            (0..borrow_len)
+                .map(|b| P::table(&all_states_owned[base + b]))
+                .collect()
+        })
+        .collect();
+    let (fused_decomposition, shared_gkr_query) =
+        decomp::canonical::gkr::prove_batch_pair_virtual_fused_round_outer_deferred::<F, EF, H, P, R>(
+            &mut trans,
+            &decomp_cfg,
+            pp.coefficients,
+            cfg.n,
+            &digits_a_per_gate,
+            &digits_b_per_gate,
+            gate_borrow_commits,
+            &borrow_tables_per_gate,
+            &mut stats.canonical_lookup,
+            rng,
+        )
+        .map_err(convert)?;
+    stats.decomposition += t_dec.elapsed();
+
+    // 3. Per-gate Virtual-CMux Accumulator (`16` vectors/gate) & Coefficient-Domain Monomial (`2` NTTs/gate)!
+    let acc_shape = acc::Shape::new(cfg.n, cfg.lwe).map_err(convert)?;
+    let mut accumulators_per_gate = Vec::with_capacity(num_gates);
+    let mut monomials_per_gate = Vec::with_capacity(num_gates);
+    let mut per_gate_acc_mono_stages: Vec<DeferredStageClaim<F>> = Vec::new();
+    let has_lift = role0_layout_pair.is_some();
+
+    for g in 0..num_gates {
+        let s_borrowed = normalized_stmts[g].borrowed();
+        let (plan, initial) = public_inputs(cfg, &s_borrowed)?;
+
+        let t_acc = Instant::now();
+        let (acc_proof, ((ac0_q, ac0_v), (sp_q, sp_v), acc_base_q)) =
+            acc::prove_virtual_cmux_deferred::<F, H, P>(
+                &mut trans,
+                &acc_shape,
+                &initial,
+                &final_accs[g],
+                [&all_ac0_oracles[g], &all_co_oracles[g][2 * d]],
+            )
+            .map_err(convert)?;
+        stats.accumulator += t_acc.elapsed();
+
+        let t_mono = Instant::now();
+        let (mono_proof, ((m_ac0_q, m_ac0_v), (m_da_q, m_da_v), (m_db_q, m_db_v))) =
+            mono::canonical::prove_virtual_cmux_from_coeff_deferred::<F, H, P>(
+                &mut trans,
+                &plan,
+                pp.monomial,
+                &all_ac0_oracles[g],
+                &digits_a_per_gate[g],
+                &digits_b_per_gate[g],
+                radix,
+            )
+            .map_err(convert)?;
+        stats.monomial += t_mono.elapsed();
+
+        let ac0_global = remap_role0_virtual_batch_witness(g, d, borrow_len, 2 * d + 1);
+        let sp_global = remap_role0_virtual_batch_witness(g, d, borrow_len, 2 * d);
+        per_gate_acc_mono_stages.push(DeferredStageClaim {
+            table_indices: vec![ac0_global],
+            queries: ac0_q,
+            values_per_table: ac0_v,
+            ntt_poly_size: None,
+        });
+        per_gate_acc_mono_stages.push(DeferredStageClaim {
+            table_indices: vec![sp_global],
+            queries: sp_q,
+            values_per_table: sp_v,
+            ntt_poly_size: None,
+        });
+        per_gate_acc_mono_stages.push(DeferredStageClaim {
+            table_indices: vec![ac0_global],
+            queries: m_ac0_q,
+            values_per_table: m_ac0_v,
+            ntt_poly_size: Some(cfg.n),
+        });
+        per_gate_acc_mono_stages.push(DeferredStageClaim {
+            table_indices: (0..d)
+                .map(|j| remap_role0_virtual_batch_witness(g, d, borrow_len, j))
+                .collect(),
+            queries: m_da_q,
+            values_per_table: m_da_v,
+            ntt_poly_size: Some(cfg.n),
+        });
+        per_gate_acc_mono_stages.push(DeferredStageClaim {
+            table_indices: (d..2 * d)
+                .map(|j| remap_role0_virtual_batch_witness(g, d, borrow_len, j))
+                .collect(),
+            queries: m_db_q,
+            values_per_table: m_db_v,
+            ntt_poly_size: Some(cfg.n),
+        });
+        if !has_lift {
+            use algebra::matrix_weighted::{Matrix, MatrixPair};
+            let id = Matrix::identity(width).map_err(convert)?;
+            let neg_id =
+                Matrix::new(width, id.values().iter().map(|v: &F| -*v).collect()).map_err(convert)?;
+            let mut q_diff = acc_base_q;
+            *q_diff.last_mut().unwrap() = MatrixPair {
+                zero: id,
+                one: neg_id,
+            };
+            per_gate_acc_mono_stages.push(DeferredStageClaim {
+                table_indices: (0..2 * d)
+                    .map(|j| remap_role0_virtual_batch_witness(g, d, borrow_len, j))
+                    .collect(),
+                queries: vec![q_diff],
+                values_per_table: vec![vec![vec![F::zero(); width]]; 2 * d],
+                ntt_poly_size: None,
+            });
+        }
+
+        accumulators_per_gate.push(acc_proof);
+        monomials_per_gate.push(mono_proof);
+    }
+    drop((digits_a_per_gate, digits_b_per_gate));
+    drop((all_co_oracles, all_ac0_oracles, gate_co_tables));
+
+    // 4. Assemble global Role-0 stage claims (1 fused Hadamard coeff stage + 1 shared `br_key` stage
+    //    + 1 fused GKR stage + per-gate acc/mono stages) and run ONE `role0_opening`!
+    let t_open = Instant::now();
+    let key_base = num_gates * gate_witness_len;
+    let mut all_stage_claims: Vec<DeferredStageClaim<F>> =
+        Vec::with_capacity(3 + per_gate_acc_mono_stages.len());
+
+    let mut had_co_indices = Vec::with_capacity(num_gates * (2 * d + 1));
+    let mut had_co_vals = Vec::with_capacity(num_gates * (2 * d + 1));
+    for g in 0..num_gates {
+        for i in 0..2 * d + 1 {
+            had_co_indices.push(remap_role0_virtual_batch_witness(g, d, borrow_len, i));
+            had_co_vals.push(gate_coeff_ntt_values[g][i].clone());
+        }
+    }
+    all_stage_claims.push(DeferredStageClaim {
+        table_indices: had_co_indices,
+        queries: had_queries.clone(),
+        values_per_table: had_co_vals,
+        ntt_poly_size: Some(cfg.n),
+    });
+    all_stage_claims.push(DeferredStageClaim {
+        table_indices: (key_base..key_base + 2 * d).collect(),
+        queries: had_queries,
+        values_per_table: had_key_values,
+        ntt_poly_size: None,
+    });
+
+    let mut gkr_indices = Vec::with_capacity(num_gates * (2 * d + borrow_len));
+    let mut gkr_vals = Vec::with_capacity(num_gates * (2 * d + borrow_len));
+    for g in 0..num_gates {
+        for j in 0..2 * d {
+            gkr_indices.push(remap_role0_virtual_batch_witness(g, d, borrow_len, j));
+            gkr_vals.push(vec![fused_decomposition.per_gate_evals[g][j].clone()]);
+        }
+        for b in 0..borrow_len {
+            gkr_indices.push(remap_role0_virtual_batch_witness(
+                g,
+                d,
+                borrow_len,
+                2 * d + 2 + b,
+            ));
+            gkr_vals.push(vec![fused_decomposition.per_gate_evals[g][2 * d + b].clone()]);
+        }
+    }
+    all_stage_claims.push(DeferredStageClaim {
+        table_indices: gkr_indices,
+        queries: vec![shared_gkr_query],
+        values_per_table: gkr_vals,
+        ntt_poly_size: None,
+    });
+    all_stage_claims.extend(per_gate_acc_mono_stages);
+
+    let total_role0_tables = key_base + 2 * d;
+    let mut all_roots: Vec<&Commitment<H::Output>> = Vec::with_capacity(total_role0_tables);
+    let mut all_states: Vec<&P::State> = Vec::with_capacity(total_role0_tables);
+    for (c, st) in all_commits.iter().zip(&all_states_owned) {
+        all_roots.push(c);
+        all_states.push(st);
+    }
+    for k in &key {
+        all_roots.push(k.commitment);
+        all_states.push(k.state);
+    }
+    let role0_opening = if let Some((ref full_padded, ref half_dup)) = role0_layout_pair {
+        let mut all_layouts = Vec::with_capacity(total_role0_tables);
+        for _ in 0..num_gates {
+            all_layouts.extend((0..2 * d).map(|_| half_dup.clone()));
+            all_layouts.push(full_padded.clone());
+            all_layouts.push(full_padded.clone());
+            all_layouts.extend((0..borrow_len).map(|_| half_dup.clone()));
+        }
+        all_layouts.extend((0..2 * d).map(|_| full_padded.clone()));
+        pp.coefficients
+            .open_deferred_multi_root_with_layouts(
+                &mut trans,
+                &all_roots,
+                &all_states,
+                &all_stage_claims,
+                &all_layouts,
+            )
+            .map_err(convert)?
+    } else {
+        pp.coefficients
+            .open_deferred_multi_root(&mut trans, &all_roots, &all_states, &all_stage_claims)
+            .map_err(convert)?
+    };
+    stats.role0_opening += t_open.elapsed();
+
+    drop(all_states);
+    drop(all_roots);
+    drop(key);
+    P::drop_states(all_states_owned);
+
+    // 5. Fused `K`-Gate Virtual-Input Role-2 Key-Switch!
+    let t_ks = Instant::now();
+    let acc_refs: Vec<&[F]> = final_accs.iter().map(Vec::as_slice).collect();
+    let out_as: Vec<&[F]> = normalized_stmts
+        .iter()
+        .map(|ns| ns.output_a.as_slice())
+        .collect();
+    let out_bs: Vec<F> = normalized_stmts.iter().map(|ns| ns.output_b).collect();
+    let key_switches = final_stage::gkr::prove_batch_virtual_fused::<F, EF, H, P, R>(
+        &mut trans,
+        &pp.final_stage,
+        setup.switching_key(),
+        &acc_refs,
+        &out_as,
+        &out_bs,
+        &ks_tables_per_gate,
+        rng,
+    )
+    .map_err(convert)?;
+    stats.key_switch += t_ks.elapsed();
+
+    Ok(BatchedVirtualGkrPayload {
+        protocol_version: PROTOCOL_VERSION_GKR_VIRTUAL,
+        coefficients_per_gate: gate_co_commits,
+        input_accumulators_per_gate: gate_ac0_commits,
+        final_accumulators_per_gate: final_accs,
+        fused_hadamard,
+        fused_decomposition,
+        accumulators_per_gate,
+        monomials_per_gate,
+        role0_opening,
+        key_switches,
+    })
+}
+
+pub(super) fn verify_batch_virtual_gkr_inner<F, EF, H, P>(
+    pp: &Parameters<'_, P>,
+    setup: &VerifierSetup<H::Output>,
+    statements: &[Statement<'_, F>],
+    proof: &BatchedVirtualGkrPayload<F, EF, H::Output, P::MultiRootProof>,
+    transcript: Option<Transcript<F>>,
+) -> Result<(), Error>
+where
+    F: NTTField + Serialize,
+    EF: AbstractExtensionField<F> + Serialize,
+    H: Hash + Send + Sync,
+    P: CanonicalPcs<F, H>,
+{
+    use sumcheck::packed_zero;
+
+    if proof.protocol_version != PROTOCOL_VERSION_GKR_VIRTUAL {
+        return Err(error("unsupported fused batched v16 PBS protocol version"));
+    }
+    let num_gates = statements.len();
+    if num_gates == 0
+        || proof.coefficients_per_gate.len() != num_gates
+        || proof.input_accumulators_per_gate.len() != num_gates
+        || proof.final_accumulators_per_gate.len() != num_gates
+        || proof.accumulators_per_gate.len() != num_gates
+        || proof.monomials_per_gate.len() != num_gates
+        || proof
+            .fused_decomposition
+            .borrow_commitments_per_gate
+            .len()
+            != num_gates
+    {
+        return Err(error("fused batched v16 PBS gate count mismatch"));
+    }
+    validate::<F, EF, H, P>(pp, setup)?;
+    check_uniform_role0_context::<F, H, P>(pp)?;
+    let cfg = &setup.config;
+    let width = pp.coefficients.width();
+    let decomp_cfg = cfg.decomposition::<F>()?;
+    let d = decomp_cfg.num_digits::<F>().map_err(convert)?;
+    let radix = usize_to_field_pbs::<F>(decomp_cfg.radix().map_err(convert)?);
+    let borrow_len = proof.fused_decomposition.borrow_commitments_per_gate[0].len();
+
+    for g in 0..num_gates {
+        if proof.coefficients_per_gate[g].len() != 2 * d + 1
+            || proof.final_accumulators_per_gate[g].len() != 2 * cfg.n
+            || proof.fused_decomposition.borrow_commitments_per_gate[g].len() != borrow_len
+        {
+            return Err(error("fused batched v16 PBS per-gate commitment or endpoint counts"));
+        }
+        pp.coefficients
+            .validate_values(&proof.final_accumulators_per_gate[g])
+            .map_err(convert)?;
+    }
+
+    let normalized_stmts: Vec<_> = statements
+        .iter()
+        .map(|s| statement::<F, H, P>(pp.coefficients, s))
+        .collect();
+    let mut trans = transcript.unwrap_or_else(Transcript::new_direct);
+    trans.append_message(
+        b"HasteBoots Fused Batched Virtual-CMux Role-0 v16",
+        &(
+            PROTOCOL_VERSION_GKR_VIRTUAL,
+            num_gates as u64,
+            EF::D,
+            setup,
+            contexts::<F, H, P>(pp)?,
+            &normalized_stmts,
+            &proof.coefficients_per_gate,
+            &proof.input_accumulators_per_gate,
+            &proof.fused_decomposition.borrow_commitments_per_gate,
+            &proof.final_accumulators_per_gate,
+        ),
+    );
+    let key = bk::canonical::public_oracles::<F, H, P>(pp.key, &setup.br).map_err(convert)?;
+
+    // 1. Verify 3-Challenge Shared-Key Folded Hadamard!
+    let tau_powers = build_role0_fold_tau_powers(&mut trans, num_gates, EF::D);
+    let num_folds = tau_powers.len();
+    let fh = &proof.fused_hadamard;
+    if fh.checks.len() != num_folds
+        || fh.key_values.len() != 2 * d
+        || fh
+            .key_values
+            .iter()
+            .any(|kv| kv.len() != num_folds || kv.iter().any(|v| v.len() != width))
+        || fh.gate_coeff_ntt_values.len() != num_gates
+        || fh.gate_coeff_ntt_values.iter().any(|gt| {
+            gt.len() != 2 * d + 1
+                || gt
+                    .iter()
+                    .any(|it| it.len() != num_folds || it.iter().any(|v| v.len() != width))
+        })
+    {
+        return Err(error("fused Role-0 hadamard proof shape mismatch"));
+    }
+    for kv in &fh.key_values {
+        for v in kv {
+            pp.key.validate_values(v).map_err(convert)?;
+        }
+    }
+    for gt in &fh.gate_coeff_ntt_values {
+        for it in gt {
+            for v in it {
+                pp.coefficients.validate_values(v).map_err(convert)?;
+            }
+        }
+    }
+
+    let had_shape = shape(pp.evaluations.num_vars(), width, 2 * d);
+    let mut had_queries = Vec::with_capacity(num_folds);
+    for c in 0..num_folds {
+        let subclaim = packed_zero::verify(&mut trans, &had_shape, &fh.checks[c]).map_err(convert)?;
+        let tp = &tau_powers[c];
+        let mut folded_ev_vals = Vec::with_capacity(2 * d + 1);
+        for i in 0..2 * d + 1 {
+            let mut acc_v = vec![F::zero(); width];
+            for g in 0..num_gates {
+                let scale = tp[g];
+                let gv = &fh.gate_coeff_ntt_values[g][i][c];
+                for lane in 0..width {
+                    acc_v[lane] += scale * gv[lane];
+                }
+            }
+            folded_ev_vals.push(pp.coefficients.normalize_values(acc_v));
+        }
+        let mut full_terminals = Vec::with_capacity(4 * d + 1);
+        for i in 0..2 * d {
+            full_terminals.push(folded_ev_vals[i].clone());
+            full_terminals.push(fh.key_values[i][c].clone());
+        }
+        full_terminals.push(folded_ev_vals[2 * d].clone());
+        subclaim
+            .check(&had_shape, &full_terminals)
+            .map_err(convert)?;
+        had_queries.push(subclaim.query);
+    }
+    trans.append_message(
+        b"HasteBoots fused Role-0 shared-key hadamard evals v16",
+        &(&fh.key_values, &fh.gate_coeff_ntt_values),
+    );
+
+    // 2. Verify Cross-Gate Fused Role-0 Round-Outer Multiplicative-GKR!
+    let shared_gkr_query =
+        decomp::canonical::gkr::verify_batch_pair_virtual_fused_round_outer_deferred::<F, EF, H, P>(
+            &mut trans,
+            &decomp_cfg,
+            pp.coefficients,
+            cfg.n,
+            num_gates,
+            &proof.fused_decomposition,
+        )
+        .map_err(convert)?;
+
+    // 3. Verify per-gate Virtual-CMux Accumulator & Monomial!
+    let acc_shape = acc::Shape::new(cfg.n, cfg.lwe).map_err(convert)?;
+    let has_lift = pp.coefficients.lift_logical_rows().is_some();
+    let mut per_gate_acc_mono_stages: Vec<DeferredStageClaim<F>> = Vec::new();
+
+    for g in 0..num_gates {
+        let s_borrowed = normalized_stmts[g].borrowed();
+        let (plan, initial) = public_inputs(cfg, &s_borrowed)?;
+        let co = public(pp.coefficients, &proof.coefficients_per_gate[g]);
+        let ac0 = CanonicalVerifierOracle {
+            parameters: pp.accumulators[0],
+            commitment: &proof.input_accumulators_per_gate[g],
+        };
+        let ((ac0_q, ac0_v), (sp_q, sp_v), acc_base_q) =
+            acc::verify_virtual_cmux_deferred::<F, H, P>(
+                &mut trans,
+                &acc_shape,
+                &initial,
+                &proof.final_accumulators_per_gate[g],
+                [
+                    CanonicalVerifierOracle {
+                        parameters: ac0.parameters,
+                        commitment: ac0.commitment,
+                    },
+                    CanonicalVerifierOracle {
+                        parameters: co[2 * d].parameters,
+                        commitment: co[2 * d].commitment,
+                    },
+                ],
+                &proof.accumulators_per_gate[g],
+            )
+            .map_err(convert)?;
+        let d0_pub: Vec<_> = co[..d]
+            .iter()
+            .map(|s| CanonicalVerifierOracle {
+                parameters: s.parameters,
+                commitment: s.commitment,
+            })
+            .collect();
+        let d1_pub: Vec<_> = co[d..2 * d]
+            .iter()
+            .map(|s| CanonicalVerifierOracle {
+                parameters: s.parameters,
+                commitment: s.commitment,
+            })
+            .collect();
+        let ((m_ac0_q, m_ac0_v), (m_da_q, m_da_v), (m_db_q, m_db_v)) =
+            mono::canonical::verify_virtual_cmux_deferred::<F, H, P>(
+                &mut trans,
+                &plan,
+                pp.monomial,
+                &ac0,
+                &d0_pub,
+                &d1_pub,
+                radix,
+                &proof.monomials_per_gate[g],
+            )
+            .map_err(convert)?;
+
+        let ac0_global = remap_role0_virtual_batch_witness(g, d, borrow_len, 2 * d + 1);
+        let sp_global = remap_role0_virtual_batch_witness(g, d, borrow_len, 2 * d);
+        per_gate_acc_mono_stages.push(DeferredStageClaim {
+            table_indices: vec![ac0_global],
+            queries: ac0_q,
+            values_per_table: ac0_v,
+            ntt_poly_size: None,
+        });
+        per_gate_acc_mono_stages.push(DeferredStageClaim {
+            table_indices: vec![sp_global],
+            queries: sp_q,
+            values_per_table: sp_v,
+            ntt_poly_size: None,
+        });
+        per_gate_acc_mono_stages.push(DeferredStageClaim {
+            table_indices: vec![ac0_global],
+            queries: m_ac0_q,
+            values_per_table: m_ac0_v,
+            ntt_poly_size: Some(cfg.n),
+        });
+        per_gate_acc_mono_stages.push(DeferredStageClaim {
+            table_indices: (0..d)
+                .map(|j| remap_role0_virtual_batch_witness(g, d, borrow_len, j))
+                .collect(),
+            queries: m_da_q,
+            values_per_table: m_da_v,
+            ntt_poly_size: Some(cfg.n),
+        });
+        per_gate_acc_mono_stages.push(DeferredStageClaim {
+            table_indices: (d..2 * d)
+                .map(|j| remap_role0_virtual_batch_witness(g, d, borrow_len, j))
+                .collect(),
+            queries: m_db_q,
+            values_per_table: m_db_v,
+            ntt_poly_size: Some(cfg.n),
+        });
+        if !has_lift {
+            use algebra::matrix_weighted::{Matrix, MatrixPair};
+            let id = Matrix::identity(width).map_err(convert)?;
+            let neg_id =
+                Matrix::new(width, id.values().iter().map(|v: &F| -*v).collect()).map_err(convert)?;
+            let mut q_diff = acc_base_q;
+            *q_diff.last_mut().unwrap() = MatrixPair {
+                zero: id,
+                one: neg_id,
+            };
+            per_gate_acc_mono_stages.push(DeferredStageClaim {
+                table_indices: (0..2 * d)
+                    .map(|j| remap_role0_virtual_batch_witness(g, d, borrow_len, j))
+                    .collect(),
+                queries: vec![q_diff],
+                values_per_table: vec![vec![vec![F::zero(); width]]; 2 * d],
+                ntt_poly_size: None,
+            });
+        }
+    }
+
+    // 4. Verify single `role0_opening`!
+    let gate_witness_len = 2 * d + 2 + borrow_len;
+    let key_base = num_gates * gate_witness_len;
+    let mut all_stage_claims: Vec<DeferredStageClaim<F>> =
+        Vec::with_capacity(3 + per_gate_acc_mono_stages.len());
+
+    let mut had_co_indices = Vec::with_capacity(num_gates * (2 * d + 1));
+    let mut had_co_vals = Vec::with_capacity(num_gates * (2 * d + 1));
+    for g in 0..num_gates {
+        for i in 0..2 * d + 1 {
+            had_co_indices.push(remap_role0_virtual_batch_witness(g, d, borrow_len, i));
+            had_co_vals.push(fh.gate_coeff_ntt_values[g][i].clone());
+        }
+    }
+    all_stage_claims.push(DeferredStageClaim {
+        table_indices: had_co_indices,
+        queries: had_queries.clone(),
+        values_per_table: had_co_vals,
+        ntt_poly_size: Some(cfg.n),
+    });
+    all_stage_claims.push(DeferredStageClaim {
+        table_indices: (key_base..key_base + 2 * d).collect(),
+        queries: had_queries,
+        values_per_table: fh.key_values.clone(),
+        ntt_poly_size: None,
+    });
+
+    let mut gkr_indices = Vec::with_capacity(num_gates * (2 * d + borrow_len));
+    let mut gkr_vals = Vec::with_capacity(num_gates * (2 * d + borrow_len));
+    for g in 0..num_gates {
+        for j in 0..2 * d {
+            gkr_indices.push(remap_role0_virtual_batch_witness(g, d, borrow_len, j));
+            gkr_vals.push(vec![proof.fused_decomposition.per_gate_evals[g][j].clone()]);
+        }
+        for b in 0..borrow_len {
+            gkr_indices.push(remap_role0_virtual_batch_witness(
+                g,
+                d,
+                borrow_len,
+                2 * d + 2 + b,
+            ));
+            gkr_vals.push(vec![
+                proof.fused_decomposition.per_gate_evals[g][2 * d + b].clone(),
+            ]);
+        }
+    }
+    all_stage_claims.push(DeferredStageClaim {
+        table_indices: gkr_indices,
+        queries: vec![shared_gkr_query],
+        values_per_table: gkr_vals,
+        ntt_poly_size: None,
+    });
+    all_stage_claims.extend(per_gate_acc_mono_stages);
+
+    let mut all_roots: Vec<&Commitment<H::Output>> = Vec::with_capacity(key_base + 2 * d);
+    for g in 0..num_gates {
+        all_roots.extend(proof.coefficients_per_gate[g].iter());
+        all_roots.push(&proof.input_accumulators_per_gate[g]);
+        all_roots.extend(
+            proof.fused_decomposition.borrow_commitments_per_gate[g].iter(),
+        );
+    }
+    all_roots.extend(key.iter().map(|k| k.commitment));
+
+    if let Some(num_rows) = pp.coefficients.lift_logical_rows() {
+        let (full_padded, half_dup) = LiftRowLayout::pbs_padded_pair(cfg.lwe, num_rows);
+        let mut all_layouts = Vec::with_capacity(key_base + 2 * d);
+        for _ in 0..num_gates {
+            all_layouts.extend((0..2 * d).map(|_| half_dup.clone()));
+            all_layouts.push(full_padded.clone());
+            all_layouts.push(full_padded.clone());
+            all_layouts.extend((0..borrow_len).map(|_| half_dup.clone()));
+        }
+        all_layouts.extend((0..2 * d).map(|_| full_padded.clone()));
+        pp.coefficients
+            .verify_deferred_multi_root_with_layouts(
+                &mut trans,
+                &all_roots,
+                &all_stage_claims,
+                &all_layouts,
+                &proof.role0_opening,
+            )
+            .map_err(convert)?;
+    } else {
+        pp.coefficients
+            .verify_deferred_multi_root(
+                &mut trans,
+                &all_roots,
+                &all_stage_claims,
+                &proof.role0_opening,
+            )
+            .map_err(convert)?;
+    }
+
+    // 5. Verify Fused `K`-Gate Virtual-Input Role-2 Key-Switch!
+    let acc_refs: Vec<&[F]> = proof
+        .final_accumulators_per_gate
+        .iter()
+        .map(Vec::as_slice)
+        .collect();
+    let out_as: Vec<&[F]> = normalized_stmts
+        .iter()
+        .map(|ns| ns.output_a.as_slice())
+        .collect();
+    let out_bs: Vec<F> = normalized_stmts.iter().map(|ns| ns.output_b).collect();
+    final_stage::gkr::verify_batch_virtual_fused::<F, EF, H, P>(
+        &mut trans,
+        &pp.final_stage,
+        &setup.ks,
+        &acc_refs,
+        &out_as,
+        &out_bs,
+        &proof.key_switches,
+    )
+    .map_err(convert)
+}
+
+
+/// Protocol version 17: Auditorus-inspired Prefix-Sum Virtual Accumulator (`gt(ι_s, i')`) +
+/// Cross-Gate Fused Monomial ZeroCheck + Zero `ac[0]` Commitment (`19 * K` Role-0 tables =
+/// `60 * K` physical rows at `lift_vars = 3`, CONSTANT 7 `BatchFold` stages for ANY `K >= 1`).
+pub const PROTOCOL_VERSION_GKR_PREFIX: u32 = 17;
+
+/// Pre-extracted Protocol-17 witness for one gate: ONLY `co[0..2d+1]` (`17` Role-0 tables),
+/// `final_acc`, and Role-2 `ks_tables` — ZERO `ac[0..4]` and ZERO `in[0..2]` extraction!
+pub(super) struct PreparedPrefixWitness<F: Field> {
+    pub co_tables: Vec<PackedTable<F>>,
+    pub final_acc: Vec<F>,
+    pub ks_coefficients: Vec<PackedTable<F>>,
+}
+
+pub(super) fn prepare_prefix_witness<F: NTTField>(
+    cfg: &Config,
+    width: usize,
+    trace: &PBSTrace<F>,
+) -> Result<PreparedPrefixWitness<F>, Error> {
+    let extract_br = || -> Result<(Vec<PackedTable<F>>, Vec<F>), Error> {
+        let shape = acc::Shape::new(cfg.n, cfg.lwe).map_err(convert)?;
+        let active = cfg.n * cfg.lwe;
+        let half = cfg.n * shape.padded_rounds();
+        let vars = (2 * half / width).ilog2() as usize;
+        let pair = |a: &[F], b: &[F]| -> Result<PackedTable<F>, Error> {
+            if (a.len() != active && a.len() != half) || (b.len() != active && b.len() != half) {
+                return Err(error("native active/padded source length"));
+            }
+            let mut v = vec![F::zero(); 2 * half];
+            v[..active].copy_from_slice(&a[..active]);
+            v[half..half + active].copy_from_slice(&b[..active]);
+            PackedTable::new(vars, width, v).map_err(convert)
+        };
+        let h = &trace.blind_rotation_trace.hadamard_trace;
+        let d = cfg
+            .decomposition::<F>()?
+            .num_digits::<F>()
+            .map_err(convert)?;
+        if h.num_hadamard != 2 * d || h.vec_hadamard.len() != 2 * d {
+            return Err(error("native blind-rotation digit count"));
+        }
+        let mut co: Vec<PackedTable<F>> = h
+            .vec_hadamard
+            .par_iter()
+            .map(|hv| pair(&hv.bit.poly, &hv.bit.poly))
+            .collect::<Result<Vec<_>, _>>()?;
+        co.push(pair(&h.sum_prod.poly.0, &h.sum_prod.poly.1)?);
+        let a = &trace.blind_rotation_trace.acc_trace;
+        if a.final_acc.poly.0.len() != cfg.n || a.final_acc.poly.1.len() != cfg.n {
+            return Err(error("native final accumulator length"));
+        }
+        let final_acc = a
+            .final_acc
+            .poly
+            .0
+            .iter()
+            .chain(&a.final_acc.poly.1)
+            .copied()
+            .collect();
+        Ok((co, final_acc))
+    };
+    let (br_res, ks_res) = rayon::join(extract_br, || {
+        ks::from_native(width, &trace.key_switching_trace).map_err(convert)
+    });
+    let (co_tables, final_acc) = br_res?;
+    let ks_tables = ks_res?;
+    Ok(PreparedPrefixWitness {
+        co_tables,
+        final_acc,
+        ks_coefficients: ks_tables,
+    })
+}
+
+/// Complete unified `K >= 1` gate `Protocol-17` payload (handles BOTH Single-PBS `K = 1` AND
+/// Fused Multi-PBS `K >= 2` with ZERO `ac[0]` commitments, ZERO `VirtualCmuxProof`, and
+/// CONSTANT 7 Role-0 `BatchFold` stages independent of `K`!).
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct PrefixVirtualGkrPayload<F: Field, EF: Field, O, M> {
+    pub protocol_version: u32,
+    pub num_gates: u32,
+    /// Per-gate Role-0 coefficient commitments `coefficients_per_gate[g][0..2d+1]` (`17 * K`).
+    pub coefficients_per_gate: Vec<Vec<Commitment<O>>>,
+    /// Per-gate public handoff `final_accumulator` (`2 * N` scalars per gate).
+    pub final_accumulators_per_gate: Vec<Vec<F>>,
+    /// Shared-Key Folded Hadamard (`1` fold for `K=1`, `3` for `E4`, `6` for `E6`).
+    pub fused_hadamard: final_stage::SharedKeyFoldedRelationProof<F>,
+    /// Cross-Gate Fused Role-0 `(21 + ceil(log2 K))`-layer Multiplicative-GKR.
+    pub fused_decomposition: decomp::canonical::gkr::FusedBatchVirtualMultProof<F, EF, O>,
+    /// Cross-Gate Fused Prefix-Sum Virtual-Accumulator Monomial proof (replaces `ac[0]` + `VirtualCmux`!).
+    pub fused_monomial: mono::canonical::FusedPrefixMonomialProof<F>,
+    /// Single unified Role-0 opening over CONSTANT 7 `BatchFold` stages (independent of `K`!).
+    pub role0_opening: M,
+    /// Fused `K`-Gate Virtual-Input Role-2 key-switch proof (`ks_key` opened ONCE).
+    pub key_switches: final_stage::BatchedVirtualFusedBackendProof<F, EF, O, M>,
+}
+
+#[inline]
+fn remap_role0_prefix_batch_witness(
+    g: usize,
+    d: usize,
+    borrow_len: usize,
+    local_idx: usize,
+) -> usize {
+    let gate_witness_len = 2 * d + 1 + borrow_len;
+    g * gate_witness_len + local_idx
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn prove_prefix_virtual_gkr_prepared<F, EF, H, P, R>(
+    pp: &Parameters<'_, P>,
+    setup: &canonical_setup::ProverSetup<F, H, P>,
+    statements: &[GeneralPbsStatement<F>],
+    prepared_gates: Vec<PreparedPrefixWitness<F>>,
+    rng: &mut R,
+    stats: &mut ProverStatistics,
+    transcript: Option<Transcript<F>>,
+) -> Result<PrefixVirtualGkrPayload<F, EF, H::Output, P::MultiRootProof>, Error>
+where
+    F: NTTField + Serialize,
+    EF: AbstractExtensionField<F> + Serialize,
+    H: Hash + Send + Sync,
+    P: CanonicalPcs<F, H>,
+    R: Rng + CryptoRng,
+{
+    use crate::packed_monomial::canonical::VirtualNttQueryPlan;
+    use algebra::matrix_weighted::{Matrix, MatrixPair};
+    use sumcheck::packed::challenge_pair;
+    use sumcheck::packed_zero;
+
+    let timer = Instant::now();
+    let num_gates = statements.len();
+    if num_gates == 0 || prepared_gates.len() != num_gates {
+        return Err(error("v17 PBS empty or statement/trace count mismatch"));
+    }
+    let expected = setup.verifier();
+    validate::<F, EF, H, P>(pp, &expected)?;
+    check_uniform_role0_context::<F, H, P>(pp)?;
+    for oracle in setup
+        .br_oracles(pp.key)
+        .map_err(convert)?
+        .into_iter()
+        .chain(setup.ks_oracles(pp.final_stage.key).map_err(convert)?)
+    {
+        if oracle
+            .parameters
+            .remaining_openings(oracle.state)
+            .map_err(convert)?
+            .is_some_and(|n| n < 1)
+        {
+            return Err(error("exhausted retained native key allowance"));
+        }
+    }
+    let cfg = &expected.config;
+    let width = pp.coefficients.width();
+    let decomp_cfg = cfg.decomposition::<F>()?;
+    let d = decomp_cfg.num_digits::<F>().map_err(convert)?;
+    let radix = usize_to_field_pbs::<F>(decomp_cfg.radix().map_err(convert)?);
+    let acc_shape = acc::Shape::new(cfg.n, cfg.lwe).map_err(convert)?;
+    let padded_rounds = acc_shape.padded_rounds();
+    let c_vars = (cfg.n / width).ilog2() as usize;
+    let role0_layout_pair = pp
+        .coefficients
+        .lift_logical_rows()
+        .map(|num_rows| LiftRowLayout::pbs_padded_pair(cfg.lwe, num_rows));
+
+    let normalized_stmts: Vec<GeneralPbsStatement<F>> = statements
+        .iter()
+        .map(|s| normalize_general_statement::<F, H, P>(pp.coefficients, s))
+        .collect();
+    let mut plans = Vec::with_capacity(num_gates);
+    let mut initials = Vec::with_capacity(num_gates);
+    for ns in &normalized_stmts {
+        let (plan, initial) = public_inputs_general(cfg, ns)?;
+        plans.push(plan);
+        initials.push(initial);
+    }
+
+    let t_prep = Instant::now();
+    let mut all_co_tables: Vec<Vec<PackedTable<F>>> = Vec::with_capacity(num_gates);
+    let mut final_accs: Vec<Vec<F>> = Vec::with_capacity(num_gates);
+    let mut all_ks_co: Vec<Vec<PackedTable<F>>> = Vec::with_capacity(num_gates);
+    for gate in prepared_gates {
+        if gate.co_tables.len() != 2 * d + 1 {
+            return Err(error("v17 gate Role-0 coefficient table count mismatch"));
+        }
+        all_co_tables.push(gate.co_tables);
+        final_accs.push(pp.coefficients.normalize_values(gate.final_acc));
+        all_ks_co.push(gate.ks_coefficients);
+    }
+
+    // Precompute borrows for all K gates in parallel.
+    let borrow_num_vars = pp.borrows.num_vars();
+    let borrows_per_gate: Vec<Vec<PackedTable<F>>> = all_co_tables
+        .par_iter()
+        .map(|co| {
+            decomp::canonical::gkr::precompute_pair_borrow_tables_from_digits::<F>(
+                &decomp_cfg,
+                borrow_num_vars,
+                width,
+                [&co[..d], &co[d..2 * d]],
+            )
+            .map_err(convert)
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    let borrow_len = borrows_per_gate[0].len();
+    let gate_witness_len = 2 * d + 1 + borrow_len;
+
+    // Commit ALL `19 * K` Role-0 witness tables (`co[0..2d+1]` + `borrows`, ZERO `ac[0]`!) in ONE joint tree!
+    let mut all_witness_tables: Vec<PackedTable<F>> = Vec::with_capacity(num_gates * gate_witness_len);
+    for (co_g, bor_g) in all_co_tables.into_iter().zip(borrows_per_gate.into_iter()) {
+        all_witness_tables.extend(co_g);
+        all_witness_tables.extend(bor_g);
+    }
+    let (all_commits_owned, all_states_owned) = if let Some((full_padded, half_dup)) = &role0_layout_pair {
+        let mut layouts = Vec::with_capacity(all_witness_tables.len());
+        for _ in 0..num_gates {
+            layouts.extend((0..2 * d).map(|_| half_dup.clone()));
+            layouts.push(full_padded.clone());
+            layouts.extend((0..borrow_len).map(|_| half_dup.clone()));
+        }
+        pp.coefficients
+            .commit_group_with_layouts_owned(all_witness_tables, &layouts, rng)
+            .map_err(convert)?
+    } else {
+        pp.coefficients
+            .commit_group(&all_witness_tables, rng)
+            .map_err(convert)?
+    };
+    stats.preparation += t_prep.elapsed();
+
+    let mut gate_co_commits: Vec<Vec<Commitment<H::Output>>> = Vec::with_capacity(num_gates);
+    let mut gate_borrow_commits: Vec<Vec<Commitment<H::Output>>> = Vec::with_capacity(num_gates);
+    for g in 0..num_gates {
+        let base = g * gate_witness_len;
+        gate_co_commits.push(all_commits_owned[base..base + 2 * d + 1].to_vec());
+        gate_borrow_commits.push(
+            all_commits_owned[base + 2 * d + 1..base + gate_witness_len].to_vec(),
+        );
+    }
+
+    let mut trans = transcript.unwrap_or_else(Transcript::new);
+    trans.append_message(
+        b"HasteBoots v17 prefix-acc fused multi-pbs v1",
+        &(
+            PROTOCOL_VERSION_GKR_PREFIX,
+            num_gates as u32,
+            EF::D as u64,
+            &expected,
+            contexts::<F, H, P>(pp)?,
+            &normalized_stmts,
+            &gate_co_commits,
+            &gate_borrow_commits,
+            &final_accs,
+        ),
+    );
+
+    let key = setup.br_oracles(pp.key).map_err(convert)?;
+
+    // 1. Shared-Key Folded Hadamard (`1` fold for `K=1`, `3` for `E4`, `6` for `E6`)!
+    let t_had = Instant::now();
+    let tau_powers = build_role0_fold_tau_powers(&mut trans, num_gates, EF::D);
+    let num_folds = tau_powers.len();
+    let eval_num_vars = pp.evaluations.num_vars();
+    let had_shape = shape(eval_num_vars, width, 2 * d);
+    let poly_len = cfg.n;
+    let log_n = poly_len.ilog2();
+    F::init_ntt_table(log_n).map_err(convert)?;
+    let table_len = (1usize << eval_num_vars) * width;
+    let half_len = table_len / 2;
+    let active_len = cfg.lwe * poly_len;
+    let ntt_batch = (16 * poly_len).min(active_len).max(poly_len);
+
+    let gate_co_tables: Vec<Vec<&PackedTable<F>>> = (0..num_gates)
+        .map(|g| {
+            let base = g * gate_witness_len;
+            (0..2 * d + 1)
+                .map(|i| P::table(&all_states_owned[base + i]))
+                .collect()
+        })
+        .collect();
+
+    let mut had_checks = Vec::with_capacity(num_folds);
+    let mut had_queries = Vec::with_capacity(num_folds);
+    let mut had_key_values: Vec<Vec<Vec<F>>> = vec![Vec::with_capacity(num_folds); 2 * d];
+
+    for c in 0..num_folds {
+        let tp = &tau_powers[c];
+        let folded_ev: Vec<PackedTable<F>> = (0..2 * d + 1)
+            .map(|idx| -> Result<PackedTable<F>, Error> {
+                let mut v = vec![F::zero(); table_len];
+                if idx < 2 * d {
+                    v[..active_len]
+                        .par_chunks_mut(4096)
+                        .enumerate()
+                        .for_each(|(ci, dst)| {
+                            let off = ci * 4096;
+                            for g in 0..num_gates {
+                                let scale = tp[g];
+                                let src = &gate_co_tables[g][idx].values()[off..off + dst.len()];
+                                F::add_scaled_slice(dst, src, scale);
+                            }
+                        });
+                    v[..active_len]
+                        .par_chunks_mut(ntt_batch)
+                        .try_for_each(|batch| {
+                            let native = F::get_ntt_table(log_n).map_err(convert)?;
+                            for poly in batch.chunks_exact_mut(poly_len) {
+                                native.transform_slice(poly);
+                            }
+                            Ok::<(), Error>(())
+                        })?;
+                    let (lo, hi) = v.split_at_mut(half_len);
+                    hi[..active_len].copy_from_slice(&lo[..active_len]);
+                } else {
+                    let (lo_half, hi_half) = v.split_at_mut(half_len);
+                    let (r0, r1) = rayon::join(
+                        || {
+                            lo_half[..active_len]
+                                .par_chunks_mut(4096)
+                                .enumerate()
+                                .for_each(|(ci, dst)| {
+                                    let off = ci * 4096;
+                                    for g in 0..num_gates {
+                                        let scale = tp[g];
+                                        let src =
+                                            &gate_co_tables[g][idx].values()[off..off + dst.len()];
+                                        for (o, &s) in dst.iter_mut().zip(src.iter()) {
+                                            *o += scale * s;
+                                        }
+                                    }
+                                });
+                            lo_half[..active_len]
+                                .par_chunks_mut(ntt_batch)
+                                .try_for_each(|batch| {
+                                    let native = F::get_ntt_table(log_n).map_err(convert)?;
+                                    for poly in batch.chunks_exact_mut(poly_len) {
+                                        native.transform_slice(poly);
+                                    }
+                                    Ok::<(), Error>(())
+                                })
+                        },
+                        || {
+                            hi_half[..active_len]
+                                .par_chunks_mut(4096)
+                                .enumerate()
+                                .for_each(|(ci, dst)| {
+                                    let off = half_len + ci * 4096;
+                                    for g in 0..num_gates {
+                                        let scale = tp[g];
+                                        let src =
+                                            &gate_co_tables[g][idx].values()[off..off + dst.len()];
+                                        for (o, &s) in dst.iter_mut().zip(src.iter()) {
+                                            *o += scale * s;
+                                        }
+                                    }
+                                });
+                            hi_half[..active_len]
+                                .par_chunks_mut(ntt_batch)
+                                .try_for_each(|batch| {
+                                    let native = F::get_ntt_table(log_n).map_err(convert)?;
+                                    for poly in batch.chunks_exact_mut(poly_len) {
+                                        native.transform_slice(poly);
+                                    }
+                                    Ok::<(), Error>(())
+                                })
+                        },
+                    );
+                    r0?;
+                    r1?;
+                }
+                PackedTable::new(eval_num_vars, width, v).map_err(convert)
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+
+        let eval_factors: Vec<&PackedTable<F>> = (0..2 * d)
+            .flat_map(|i| [&folded_ev[i], key[i].table()])
+            .chain(std::iter::once(&folded_ev[2 * d]))
+            .collect();
+        let (zero, subclaim, terminals) = packed_zero::prove_with_borrowed_terminal_values(
+            &mut trans,
+            &had_shape,
+            &eval_factors,
+        )
+        .map_err(convert)?;
+        for i in 0..2 * d {
+            had_key_values[i].push(pp.key.normalize_values(terminals[2 * i + 1].clone()));
+        }
+        had_checks.push(zero);
+        had_queries.push(subclaim.query);
+    }
+
+    let had_plans: Vec<VirtualNttQueryPlan<F>> = had_queries
+        .iter()
+        .map(|q| VirtualNttQueryPlan::new(poly_len, width, q).map_err(convert))
+        .collect::<Result<Vec<_>, _>>()?;
+    let flat_co_pairs: Vec<&PackedTable<F>> = gate_co_tables
+        .iter()
+        .flat_map(|gt| gt.iter().copied())
+        .collect();
+    let flat_co_evals: Vec<Vec<Vec<F>>> = flat_co_pairs
+        .par_iter()
+        .map(|&t| {
+            had_plans
+                .iter()
+                .map(|pl| pl.evaluate(t).map_err(convert))
+                .collect::<Result<Vec<_>, _>>()
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    let mut gate_coeff_ntt_values: Vec<Vec<Vec<Vec<F>>>> = Vec::with_capacity(num_gates);
+    for gate_chunk in flat_co_evals.chunks_exact(2 * d + 1) {
+        gate_coeff_ntt_values.push(
+            gate_chunk
+                .iter()
+                .map(|it| {
+                    it.iter()
+                        .map(|v| pp.coefficients.normalize_values(v.clone()))
+                        .collect()
+                })
+                .collect(),
+        );
+    }
+    trans.append_message(
+        b"HasteBoots v17 fused Role-0 shared-key hadamard evals",
+        &(&had_key_values, &gate_coeff_ntt_values),
+    );
+    let fused_hadamard = final_stage::SharedKeyFoldedRelationProof {
+        checks: had_checks,
+        key_values: had_key_values.clone(),
+        gate_coeff_ntt_values: gate_coeff_ntt_values.clone(),
+    };
+    stats.hadamard += t_had.elapsed();
+
+    // 2. Cross-Gate Fused Role-0 Multiplicative-GKR!
+    let t_dec = Instant::now();
+    let all_co_oracles: Vec<Vec<CanonicalProverOracle<'_, F, H, P>>> = (0..num_gates)
+        .map(|g| {
+            let base = g * gate_witness_len;
+            oracles::<F, H, P>(
+                pp.coefficients,
+                &gate_co_commits[g],
+                &all_states_owned[base..base + 2 * d + 1],
+            )
+        })
+        .collect();
+    let digits_a_per_gate: Vec<Vec<&CanonicalProverOracle<'_, F, H, P>>> = all_co_oracles
+        .iter()
+        .map(|co| co[..d].iter().collect())
+        .collect();
+    let digits_b_per_gate: Vec<Vec<&CanonicalProverOracle<'_, F, H, P>>> = all_co_oracles
+        .iter()
+        .map(|co| co[d..2 * d].iter().collect())
+        .collect();
+    let borrow_tables_per_gate: Vec<Vec<&PackedTable<F>>> = (0..num_gates)
+        .map(|g| {
+            let base = g * gate_witness_len + 2 * d + 1;
+            (0..borrow_len)
+                .map(|b| P::table(&all_states_owned[base + b]))
+                .collect()
+        })
+        .collect();
+    let (fused_decomposition, shared_gkr_query) =
+        decomp::canonical::gkr::prove_batch_pair_virtual_fused_round_outer_deferred::<F, EF, H, P, R>(
+            &mut trans,
+            &decomp_cfg,
+            pp.coefficients,
+            cfg.n,
+            &digits_a_per_gate,
+            &digits_b_per_gate,
+            gate_borrow_commits,
+            &borrow_tables_per_gate,
+            &mut stats.canonical_lookup,
+            rng,
+        )
+        .map_err(convert)?;
+    stats.decomposition += t_dec.elapsed();
+    drop(digits_a_per_gate);
+    drop(digits_b_per_gate);
+    drop(all_co_oracles);
+
+    // 3. Cross-Gate Fused Prefix-Sum Virtual-Accumulator Monomial Proof (ZERO `ac[0]`, ZERO `VirtualCmux`!)
+    let t_mono = Instant::now();
+    let init_refs: Vec<&[F]> = initials.iter().map(Vec::as_slice).collect();
+    let (fused_monomial, gt_queries, q_h0, q_h1) =
+        mono::canonical::prove_prefix_monomial_batch::<F, H, P>(
+            &mut trans,
+            &plans,
+            &init_refs,
+            pp.monomial,
+            &gate_co_tables,
+            d,
+            radix,
+        )
+        .map_err(convert)?;
+    stats.monomial += t_mono.elapsed();
+    drop(gate_co_tables);
+
+    // 4. Shared Final-Accumulator Sum Check (`sum_{j < 2^r} co[2d][g, j] == final_acc[g] - init[g]`,
+    //    0 extra proof bytes — verifier computes exact target from `final_accs` and `initials`!)
+    let q_fin_poly: Vec<MatrixPair<F>> = (0..c_vars)
+        .map(|_| {
+            challenge_pair(&trans.get_vec_challenge(b"HasteBoots v17 final_acc poly q", width))
+                .map_err(convert)
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    let q_fin_half =
+        challenge_pair(&trans.get_vec_challenge(b"HasteBoots v17 final_acc half q", width))
+            .map_err(convert)?;
+    let q_fin_sum =
+        mono::canonical::sum_all_rounds_query(cfg.n, padded_rounds, width, &q_fin_poly, &q_fin_half)
+            .map_err(convert)?;
+    let mut fin_small_q = q_fin_poly.clone();
+    fin_small_q.push(q_fin_half);
+    let fin_expected_per_gate: Vec<Vec<Vec<F>>> = (0..num_gates)
+        .map(|g| -> Result<Vec<Vec<F>>, Error> {
+            let diff: Vec<F> = final_accs[g]
+                .iter()
+                .zip(&initials[g])
+                .map(|(&f, &i)| f - i)
+                .collect();
+            let v = PackedTable::new(c_vars + 1, width, diff)
+                .map_err(convert)?
+                .evaluate(&fin_small_q)
+                .map_err(convert)?;
+            Ok(vec![pp.coefficients.normalize_values(v)])
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+
+    // 5. Assemble CONSTANT 7 Role-0 `BatchFold` stages (independent of `K`!) and run ONE `role0_opening`!
+    let t_open = Instant::now();
+    let key_base = num_gates * gate_witness_len;
+    let has_lift = role0_layout_pair.is_some();
+    let mut all_stage_claims: Vec<DeferredStageClaim<F>> = Vec::with_capacity(8);
+
+    // Stage 1: Hadamard Virtual-NTT on `co[0..2d+1]`
+    let mut had_co_indices = Vec::with_capacity(num_gates * (2 * d + 1));
+    let mut had_co_vals = Vec::with_capacity(num_gates * (2 * d + 1));
+    for g in 0..num_gates {
+        for i in 0..2 * d + 1 {
+            had_co_indices.push(remap_role0_prefix_batch_witness(g, d, borrow_len, i));
+            had_co_vals.push(gate_coeff_ntt_values[g][i].clone());
+        }
+    }
+    all_stage_claims.push(DeferredStageClaim {
+        table_indices: had_co_indices,
+        queries: had_queries.clone(),
+        values_per_table: had_co_vals,
+        ntt_poly_size: Some(cfg.n),
+    });
+    // Stage 2: Shared `br_key[0..2d]`
+    all_stage_claims.push(DeferredStageClaim {
+        table_indices: (key_base..key_base + 2 * d).collect(),
+        queries: had_queries,
+        values_per_table: had_key_values,
+        ntt_poly_size: None,
+    });
+    // Stage 3: Fused Role-0 Multiplicative-GKR (`co[0..2d]` + `borrows`)
+    let mut gkr_indices = Vec::with_capacity(num_gates * (2 * d + borrow_len));
+    let mut gkr_vals = Vec::with_capacity(num_gates * (2 * d + borrow_len));
+    for g in 0..num_gates {
+        for j in 0..2 * d {
+            gkr_indices.push(remap_role0_prefix_batch_witness(g, d, borrow_len, j));
+            gkr_vals.push(vec![fused_decomposition.per_gate_evals[g][j].clone()]);
+        }
+        for b in 0..borrow_len {
+            gkr_indices.push(remap_role0_prefix_batch_witness(
+                g,
+                d,
+                borrow_len,
+                2 * d + 1 + b,
+            ));
+            gkr_vals.push(vec![
+                fused_decomposition.per_gate_evals[g][2 * d + b].clone(),
+            ]);
+        }
+    }
+    all_stage_claims.push(DeferredStageClaim {
+        table_indices: gkr_indices,
+        queries: vec![shared_gkr_query],
+        values_per_table: gkr_vals,
+        ntt_poly_size: None,
+    });
+    // Stage 4: Prefix-Sum Monomial `co[2d]` at `gt_queries` (Virtual-NTT)
+    let co2d_indices: Vec<usize> = (0..num_gates)
+        .map(|g| remap_role0_prefix_batch_witness(g, d, borrow_len, 2 * d))
+        .collect();
+    all_stage_claims.push(DeferredStageClaim {
+        table_indices: co2d_indices.clone(),
+        queries: gt_queries,
+        values_per_table: fused_monomial.co2d_gt_ntt_values.clone(),
+        ntt_poly_size: Some(cfg.n),
+    });
+    // Stage 5: Prefix-Sum Monomial `co[0..d]` at `q_h0` (Virtual-NTT)
+    let mut da_indices = Vec::with_capacity(num_gates * d);
+    let mut da_vals = Vec::with_capacity(num_gates * d);
+    for g in 0..num_gates {
+        for j in 0..d {
+            da_indices.push(remap_role0_prefix_batch_witness(g, d, borrow_len, j));
+            da_vals.push(vec![fused_monomial.digit_a_ntt_values[g][j].clone()]);
+        }
+    }
+    all_stage_claims.push(DeferredStageClaim {
+        table_indices: da_indices,
+        queries: vec![q_h0],
+        values_per_table: da_vals,
+        ntt_poly_size: Some(cfg.n),
+    });
+    // Stage 6: Prefix-Sum Monomial `co[d..2d]` at `q_h1` (Virtual-NTT)
+    let mut db_indices = Vec::with_capacity(num_gates * d);
+    let mut db_vals = Vec::with_capacity(num_gates * d);
+    for g in 0..num_gates {
+        for j in 0..d {
+            db_indices.push(remap_role0_prefix_batch_witness(g, d, borrow_len, d + j));
+            db_vals.push(vec![fused_monomial.digit_b_ntt_values[g][j].clone()]);
+        }
+    }
+    all_stage_claims.push(DeferredStageClaim {
+        table_indices: db_indices,
+        queries: vec![q_h1],
+        values_per_table: db_vals,
+        ntt_poly_size: Some(cfg.n),
+    });
+    // Stage 7: Final-Accumulator Sum Check on `co[2d]` (`sum_j co[2d][j] == final_acc - init`)
+    all_stage_claims.push(DeferredStageClaim {
+        table_indices: co2d_indices,
+        queries: vec![q_fin_sum],
+        values_per_table: fin_expected_per_gate,
+        ntt_poly_size: None,
+    });
+    // Non-LiftWHIR half-duplication enforcement on `co[0..2d]` (`1` shared stage, 0 proof bytes).
+    if !has_lift {
+        let id = Matrix::identity(width).map_err(convert)?;
+        let neg_id =
+            Matrix::new(width, id.values().iter().map(|v: &F| -*v).collect()).map_err(convert)?;
+        let mut q_diff: Vec<MatrixPair<F>> = (0..pp.coefficients.num_vars() - 1)
+            .map(|_| {
+                challenge_pair(&trans.get_vec_challenge(b"HasteBoots v17 half_dup q", width))
+                    .map_err(convert)
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        q_diff.push(MatrixPair {
+            zero: id,
+            one: neg_id,
+        });
+        let all_digit_indices: Vec<usize> = (0..num_gates)
+            .flat_map(|g| (0..2 * d).map(move |j| remap_role0_prefix_batch_witness(g, d, borrow_len, j)))
+            .collect();
+        let zero_vals = vec![vec![vec![F::zero(); width]]; all_digit_indices.len()];
+        all_stage_claims.push(DeferredStageClaim {
+            table_indices: all_digit_indices,
+            queries: vec![q_diff],
+            values_per_table: zero_vals,
+            ntt_poly_size: None,
+        });
+    }
+
+    let mut all_roots: Vec<&Commitment<H::Output>> = Vec::with_capacity(key_base + 2 * d);
+    let mut all_states: Vec<&P::State> = Vec::with_capacity(key_base + 2 * d);
+    for (c, st) in all_commits_owned.iter().zip(&all_states_owned) {
+        all_roots.push(c);
+        all_states.push(st);
+    }
+    for k in &key {
+        all_roots.push(k.commitment);
+        all_states.push(k.state);
+    }
+
+    let role0_opening = if let Some((full_padded, half_dup)) = &role0_layout_pair {
+        let mut all_layouts = Vec::with_capacity(key_base + 2 * d);
+        for _ in 0..num_gates {
+            all_layouts.extend((0..2 * d).map(|_| half_dup.clone()));
+            all_layouts.push(full_padded.clone());
+            all_layouts.extend((0..borrow_len).map(|_| half_dup.clone()));
+        }
+        all_layouts.extend((0..2 * d).map(|_| full_padded.clone()));
+        pp.coefficients
+            .open_deferred_multi_root_with_layouts(
+                &mut trans,
+                &all_roots,
+                &all_states,
+                &all_stage_claims,
+                &all_layouts,
+            )
+            .map_err(convert)?
+    } else {
+        pp.coefficients
+            .open_deferred_multi_root(&mut trans, &all_roots, &all_states, &all_stage_claims)
+            .map_err(convert)?
+    };
+    stats.role0_opening += t_open.elapsed();
+    drop(all_states);
+    drop(all_roots);
+    drop(key);
+    drop(all_commits_owned);
+    P::drop_states(all_states_owned);
+
+    // 6. Fused `K`-Gate Virtual-Input Role-2 Key-Switch!
+    let t_ks = Instant::now();
+    let acc_refs: Vec<&[F]> = final_accs.iter().map(Vec::as_slice).collect();
+    let out_as: Vec<&[F]> = normalized_stmts
+        .iter()
+        .map(|ns| ns.output_a.as_slice())
+        .collect();
+    let out_bs: Vec<F> = normalized_stmts.iter().map(|ns| ns.output_b).collect();
+    let key_switches = final_stage::gkr::prove_batch_virtual_fused::<F, EF, H, P, R>(
+        &mut trans,
+        &pp.final_stage,
+        setup.switching_key(),
+        &acc_refs,
+        &out_as,
+        &out_bs,
+        &all_ks_co,
+        rng,
+    )
+    .map_err(convert)?;
+    stats.key_switch += t_ks.elapsed();
+    let _ = timer;
+
+    Ok(PrefixVirtualGkrPayload {
+        protocol_version: PROTOCOL_VERSION_GKR_PREFIX,
+        num_gates: num_gates as u32,
+        coefficients_per_gate: gate_co_commits,
+        final_accumulators_per_gate: final_accs,
+        fused_hadamard,
+        fused_decomposition,
+        fused_monomial,
+        role0_opening,
+        key_switches,
+    })
+}
+
+pub(super) fn verify_prefix_virtual_gkr_inner<F, EF, H, P>(
+    pp: &Parameters<'_, P>,
+    setup: &VerifierSetup<H::Output>,
+    statements: &[GeneralPbsStatement<F>],
+    proof: &PrefixVirtualGkrPayload<F, EF, H::Output, P::MultiRootProof>,
+    transcript: Option<Transcript<F>>,
+) -> Result<(), Error>
+where
+    F: NTTField + Serialize,
+    EF: AbstractExtensionField<F> + Serialize,
+    H: Hash + Send + Sync,
+    P: CanonicalPcs<F, H>,
+{
+    use algebra::matrix_weighted::{Matrix, MatrixPair};
+    use sumcheck::packed::challenge_pair;
+    use sumcheck::packed_zero;
+
+    if proof.protocol_version != PROTOCOL_VERSION_GKR_PREFIX {
+        return Err(error("unsupported v17 protocol version"));
+    }
+    let num_gates = statements.len();
+    if num_gates == 0 || proof.num_gates as usize != num_gates {
+        return Err(error("v17 gate count mismatch"));
+    }
+    validate::<F, EF, H, P>(pp, setup)?;
+    check_uniform_role0_context::<F, H, P>(pp)?;
+    let cfg = &setup.config;
+    let width = pp.coefficients.width();
+    let decomp_cfg = cfg.decomposition::<F>()?;
+    let d = decomp_cfg.num_digits::<F>().map_err(convert)?;
+    let radix = usize_to_field_pbs::<F>(decomp_cfg.radix().map_err(convert)?);
+    let acc_shape = acc::Shape::new(cfg.n, cfg.lwe).map_err(convert)?;
+    let padded_rounds = acc_shape.padded_rounds();
+    let c_vars = (cfg.n / width).ilog2() as usize;
+
+    if proof.coefficients_per_gate.len() != num_gates
+        || proof.final_accumulators_per_gate.len() != num_gates
+        || proof.fused_decomposition.borrow_commitments_per_gate.len() != num_gates
+        || proof.coefficients_per_gate.iter().any(|c| c.len() != 2 * d + 1)
+        || proof
+            .final_accumulators_per_gate
+            .iter()
+            .any(|fa| fa.len() != 2 * cfg.n)
+    {
+        return Err(error("v17 proof dimensions mismatch"));
+    }
+    let borrow_len = proof.fused_decomposition.borrow_commitments_per_gate[0].len();
+    if proof
+        .fused_decomposition
+        .borrow_commitments_per_gate
+        .iter()
+        .any(|bc| bc.len() != borrow_len)
+    {
+        return Err(error("v17 borrow count mismatch across gates"));
+    }
+    for fa in &proof.final_accumulators_per_gate {
+        pp.coefficients.validate_values(fa).map_err(convert)?;
+    }
+
+    let normalized_stmts: Vec<GeneralPbsStatement<F>> = statements
+        .iter()
+        .map(|s| normalize_general_statement::<F, H, P>(pp.coefficients, s))
+        .collect();
+    let mut plans = Vec::with_capacity(num_gates);
+    let mut initials = Vec::with_capacity(num_gates);
+    for ns in &normalized_stmts {
+        let (plan, initial) = public_inputs_general(cfg, ns)?;
+        plans.push(plan);
+        initials.push(initial);
+    }
+
+    let mut trans = transcript.unwrap_or_else(Transcript::new);
+    trans.append_message(
+        b"HasteBoots v17 prefix-acc fused multi-pbs v1",
+        &(
+            PROTOCOL_VERSION_GKR_PREFIX,
+            num_gates as u32,
+            EF::D as u64,
+            setup,
+            contexts::<F, H, P>(pp)?,
+            &normalized_stmts,
+            &proof.coefficients_per_gate,
+            &proof.fused_decomposition.borrow_commitments_per_gate,
+            &proof.final_accumulators_per_gate,
+        ),
+    );
+    let key = bk::canonical::public_oracles::<F, H, P>(pp.key, &setup.br).map_err(convert)?;
+
+    // 1. Verify Shared-Key Folded Hadamard!
+    let tau_powers = build_role0_fold_tau_powers(&mut trans, num_gates, EF::D);
+    let num_folds = tau_powers.len();
+    let fh = &proof.fused_hadamard;
+    if fh.checks.len() != num_folds
+        || fh.key_values.len() != 2 * d
+        || fh
+            .key_values
+            .iter()
+            .any(|kv| kv.len() != num_folds || kv.iter().any(|v| v.len() != width))
+        || fh.gate_coeff_ntt_values.len() != num_gates
+        || fh.gate_coeff_ntt_values.iter().any(|gt| {
+            gt.len() != 2 * d + 1
+                || gt
+                    .iter()
+                    .any(|it| it.len() != num_folds || it.iter().any(|v| v.len() != width))
+        })
+    {
+        return Err(error("v17 fused hadamard shape mismatch"));
+    }
+    for kv in &fh.key_values {
+        for v in kv {
+            pp.key.validate_values(v).map_err(convert)?;
+        }
+    }
+    for gt in &fh.gate_coeff_ntt_values {
+        for it in gt {
+            for v in it {
+                pp.coefficients.validate_values(v).map_err(convert)?;
+            }
+        }
+    }
+    let had_shape = shape(pp.evaluations.num_vars(), width, 2 * d);
+    let mut had_queries = Vec::with_capacity(num_folds);
+    for c in 0..num_folds {
+        let subclaim = packed_zero::verify(&mut trans, &had_shape, &fh.checks[c]).map_err(convert)?;
+        let tp = &tau_powers[c];
+        let mut folded_ev_vals = vec![vec![F::zero(); width]; 2 * d + 1];
+        for g in 0..num_gates {
+            let scale = tp[g];
+            for i in 0..2 * d + 1 {
+                for lane in 0..width {
+                    folded_ev_vals[i][lane] += scale * fh.gate_coeff_ntt_values[g][i][c][lane];
+                }
+            }
+        }
+        let mut full_terminals = Vec::with_capacity(4 * d + 1);
+        for i in 0..2 * d {
+            full_terminals.push(pp.coefficients.normalize_values(folded_ev_vals[i].clone()));
+            full_terminals.push(fh.key_values[i][c].clone());
+        }
+        full_terminals.push(pp.coefficients.normalize_values(folded_ev_vals[2 * d].clone()));
+        subclaim
+            .check(&had_shape, &full_terminals)
+            .map_err(convert)?;
+        had_queries.push(subclaim.query);
+    }
+    trans.append_message(
+        b"HasteBoots v17 fused Role-0 shared-key hadamard evals",
+        &(&fh.key_values, &fh.gate_coeff_ntt_values),
+    );
+
+    // 2. Verify Cross-Gate Fused Role-0 Round-Outer Multiplicative-GKR!
+    let shared_gkr_query =
+        decomp::canonical::gkr::verify_batch_pair_virtual_fused_round_outer_deferred::<F, EF, H, P>(
+            &mut trans,
+            &decomp_cfg,
+            pp.coefficients,
+            cfg.n,
+            num_gates,
+            &proof.fused_decomposition,
+        )
+        .map_err(convert)?;
+
+    // 3. Verify Cross-Gate Fused Prefix-Sum Virtual-Accumulator Monomial Proof!
+    let init_refs: Vec<&[F]> = initials.iter().map(Vec::as_slice).collect();
+    let (gt_queries, q_h0, q_h1) = mono::canonical::verify_prefix_monomial_batch::<F, H, P>(
+        &mut trans,
+        &plans,
+        &init_refs,
+        pp.monomial,
+        d,
+        radix,
+        &proof.fused_monomial,
+    )
+    .map_err(convert)?;
+
+    // 4. Shared Final-Accumulator Sum Check (verifier computes expected target directly)!
+    let q_fin_poly: Vec<MatrixPair<F>> = (0..c_vars)
+        .map(|_| {
+            challenge_pair(&trans.get_vec_challenge(b"HasteBoots v17 final_acc poly q", width))
+                .map_err(convert)
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    let q_fin_half =
+        challenge_pair(&trans.get_vec_challenge(b"HasteBoots v17 final_acc half q", width))
+            .map_err(convert)?;
+    let q_fin_sum =
+        mono::canonical::sum_all_rounds_query(cfg.n, padded_rounds, width, &q_fin_poly, &q_fin_half)
+            .map_err(convert)?;
+    let mut fin_small_q = q_fin_poly;
+    fin_small_q.push(q_fin_half);
+    let fin_expected_per_gate: Vec<Vec<Vec<F>>> = (0..num_gates)
+        .map(|g| -> Result<Vec<Vec<F>>, Error> {
+            let diff: Vec<F> = proof.final_accumulators_per_gate[g]
+                .iter()
+                .zip(&initials[g])
+                .map(|(&f, &i)| f - i)
+                .collect();
+            let v = PackedTable::new(c_vars + 1, width, diff)
+                .map_err(convert)?
+                .evaluate(&fin_small_q)
+                .map_err(convert)?;
+            Ok(vec![pp.coefficients.normalize_values(v)])
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+
+    // 5. Verify single `role0_opening` across CONSTANT 7 `BatchFold` stages!
+    let gate_witness_len = 2 * d + 1 + borrow_len;
+    let key_base = num_gates * gate_witness_len;
+    let has_lift = pp.coefficients.lift_logical_rows().is_some();
+    let mut all_stage_claims: Vec<DeferredStageClaim<F>> = Vec::with_capacity(8);
+
+    let mut had_co_indices = Vec::with_capacity(num_gates * (2 * d + 1));
+    let mut had_co_vals = Vec::with_capacity(num_gates * (2 * d + 1));
+    for g in 0..num_gates {
+        for i in 0..2 * d + 1 {
+            had_co_indices.push(remap_role0_prefix_batch_witness(g, d, borrow_len, i));
+            had_co_vals.push(fh.gate_coeff_ntt_values[g][i].clone());
+        }
+    }
+    all_stage_claims.push(DeferredStageClaim {
+        table_indices: had_co_indices,
+        queries: had_queries.clone(),
+        values_per_table: had_co_vals,
+        ntt_poly_size: Some(cfg.n),
+    });
+    all_stage_claims.push(DeferredStageClaim {
+        table_indices: (key_base..key_base + 2 * d).collect(),
+        queries: had_queries,
+        values_per_table: fh.key_values.clone(),
+        ntt_poly_size: None,
+    });
+
+    let mut gkr_indices = Vec::with_capacity(num_gates * (2 * d + borrow_len));
+    let mut gkr_vals = Vec::with_capacity(num_gates * (2 * d + borrow_len));
+    for g in 0..num_gates {
+        for j in 0..2 * d {
+            gkr_indices.push(remap_role0_prefix_batch_witness(g, d, borrow_len, j));
+            gkr_vals.push(vec![proof.fused_decomposition.per_gate_evals[g][j].clone()]);
+        }
+        for b in 0..borrow_len {
+            gkr_indices.push(remap_role0_prefix_batch_witness(
+                g,
+                d,
+                borrow_len,
+                2 * d + 1 + b,
+            ));
+            gkr_vals.push(vec![
+                proof.fused_decomposition.per_gate_evals[g][2 * d + b].clone(),
+            ]);
+        }
+    }
+    all_stage_claims.push(DeferredStageClaim {
+        table_indices: gkr_indices,
+        queries: vec![shared_gkr_query],
+        values_per_table: gkr_vals,
+        ntt_poly_size: None,
+    });
+
+    let co2d_indices: Vec<usize> = (0..num_gates)
+        .map(|g| remap_role0_prefix_batch_witness(g, d, borrow_len, 2 * d))
+        .collect();
+    all_stage_claims.push(DeferredStageClaim {
+        table_indices: co2d_indices.clone(),
+        queries: gt_queries,
+        values_per_table: proof.fused_monomial.co2d_gt_ntt_values.clone(),
+        ntt_poly_size: Some(cfg.n),
+    });
+
+    let mut da_indices = Vec::with_capacity(num_gates * d);
+    let mut da_vals = Vec::with_capacity(num_gates * d);
+    for g in 0..num_gates {
+        for j in 0..d {
+            da_indices.push(remap_role0_prefix_batch_witness(g, d, borrow_len, j));
+            da_vals.push(vec![proof.fused_monomial.digit_a_ntt_values[g][j].clone()]);
+        }
+    }
+    all_stage_claims.push(DeferredStageClaim {
+        table_indices: da_indices,
+        queries: vec![q_h0],
+        values_per_table: da_vals,
+        ntt_poly_size: Some(cfg.n),
+    });
+
+    let mut db_indices = Vec::with_capacity(num_gates * d);
+    let mut db_vals = Vec::with_capacity(num_gates * d);
+    for g in 0..num_gates {
+        for j in 0..d {
+            db_indices.push(remap_role0_prefix_batch_witness(g, d, borrow_len, d + j));
+            db_vals.push(vec![proof.fused_monomial.digit_b_ntt_values[g][j].clone()]);
+        }
+    }
+    all_stage_claims.push(DeferredStageClaim {
+        table_indices: db_indices,
+        queries: vec![q_h1],
+        values_per_table: db_vals,
+        ntt_poly_size: Some(cfg.n),
+    });
+
+    all_stage_claims.push(DeferredStageClaim {
+        table_indices: co2d_indices,
+        queries: vec![q_fin_sum],
+        values_per_table: fin_expected_per_gate,
+        ntt_poly_size: None,
+    });
+
+    if !has_lift {
+        let id = Matrix::identity(width).map_err(convert)?;
+        let neg_id =
+            Matrix::new(width, id.values().iter().map(|v: &F| -*v).collect()).map_err(convert)?;
+        let mut q_diff: Vec<MatrixPair<F>> = (0..pp.coefficients.num_vars() - 1)
+            .map(|_| {
+                challenge_pair(&trans.get_vec_challenge(b"HasteBoots v17 half_dup q", width))
+                    .map_err(convert)
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        q_diff.push(MatrixPair {
+            zero: id,
+            one: neg_id,
+        });
+        let all_digit_indices: Vec<usize> = (0..num_gates)
+            .flat_map(|g| (0..2 * d).map(move |j| remap_role0_prefix_batch_witness(g, d, borrow_len, j)))
+            .collect();
+        let zero_vals = vec![vec![vec![F::zero(); width]]; all_digit_indices.len()];
+        all_stage_claims.push(DeferredStageClaim {
+            table_indices: all_digit_indices,
+            queries: vec![q_diff],
+            values_per_table: zero_vals,
+            ntt_poly_size: None,
+        });
+    }
+
+    let mut all_roots: Vec<&Commitment<H::Output>> = Vec::with_capacity(key_base + 2 * d);
+    for g in 0..num_gates {
+        all_roots.extend(proof.coefficients_per_gate[g].iter());
+        all_roots.extend(
+            proof.fused_decomposition.borrow_commitments_per_gate[g].iter(),
+        );
+    }
+    all_roots.extend(key.iter().map(|k| k.commitment));
+
+    if let Some(num_rows) = pp.coefficients.lift_logical_rows() {
+        let (full_padded, half_dup) = LiftRowLayout::pbs_padded_pair(cfg.lwe, num_rows);
+        let mut all_layouts = Vec::with_capacity(key_base + 2 * d);
+        for _ in 0..num_gates {
+            all_layouts.extend((0..2 * d).map(|_| half_dup.clone()));
+            all_layouts.push(full_padded.clone());
+            all_layouts.extend((0..borrow_len).map(|_| half_dup.clone()));
+        }
+        all_layouts.extend((0..2 * d).map(|_| full_padded.clone()));
+        pp.coefficients
+            .verify_deferred_multi_root_with_layouts(
+                &mut trans,
+                &all_roots,
+                &all_stage_claims,
+                &all_layouts,
+                &proof.role0_opening,
+            )
+            .map_err(convert)?;
+    } else {
+        pp.coefficients
+            .verify_deferred_multi_root(
+                &mut trans,
+                &all_roots,
+                &all_stage_claims,
+                &proof.role0_opening,
+            )
+            .map_err(convert)?;
+    }
+
+    // 6. Verify Fused `K`-Gate Virtual-Input Role-2 Key-Switch!
+    let acc_refs: Vec<&[F]> = proof
+        .final_accumulators_per_gate
+        .iter()
+        .map(Vec::as_slice)
+        .collect();
+    let out_as: Vec<&[F]> = normalized_stmts
+        .iter()
+        .map(|ns| ns.output_a.as_slice())
+        .collect();
+    let out_bs: Vec<F> = normalized_stmts.iter().map(|ns| ns.output_b).collect();
+    final_stage::gkr::verify_batch_virtual_fused::<F, EF, H, P>(
+        &mut trans,
+        &pp.final_stage,
+        &setup.ks,
+        &acc_refs,
+        &out_as,
+        &out_bs,
+        &proof.key_switches,
+    )
+    .map_err(convert)
+}
+
+/// Protocol 18: **Hypercube Gate-Stacking** (`[half | round | gate | poly]`):
+/// packs ALL `K >= 1` gates into **CONSTANT `19` committed Role-0 witness tables (`60` physical rows)**,
+/// skipping `28.9%` zero-padded rounds automatically in `mult_gkr`, supporting arbitrary public LUTs
+/// (`GeneralPbsStatement`), and optionally enabling VEIL + HyperPlonk `--zk`!
+pub const PROTOCOL_VERSION_GKR_HYPERCUBE: u32 = 18;
+
+/// General public TFHE PBS statement for ANY public LUT (`NAND`, `AND`, `OR`, `NOR`, `XOR`,
+/// `XNOR`, `MAJORITY`, or custom multi-bit LUT).
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct GeneralPbsStatement<F> {
+    pub input_a: Vec<F>,
+    pub input_b: F,
+    pub lut: Vec<F>,
+    pub output_a: Vec<F>,
+    pub output_b: F,
+}
+
+impl<F: NTTField> GeneralPbsStatement<F> {
+    /// Convert a standard binary NAND `Statement` into a `GeneralPbsStatement`.
+    pub fn from_nand(cfg: &Config, s: &Statement<'_, F>) -> Result<Self, Error> {
+        if [s.left_a.len(), s.right_a.len(), s.output_a.len()]
+            .iter()
+            .any(|&n| n != cfg.lwe)
+        {
+            return Err(error("public ciphertext dimensions"));
+        }
+        let input_a = s
+            .left_a
+            .iter()
+            .zip(s.right_a)
+            .map(|(&a, &b)| a + b)
+            .collect();
+        let lut = mono::nand_lut::<F>(cfg.n, cfg.lut_step).map_err(convert)?;
+        Ok(Self {
+            input_a,
+            input_b: s.left_b + s.right_b,
+            lut,
+            output_a: s.output_a.to_vec(),
+            output_b: s.output_b,
+        })
+    }
+}
+
+fn normalize_general_statement<F, H, P>(
+    pp: &P,
+    s: &GeneralPbsStatement<F>,
+) -> GeneralPbsStatement<F>
+where
+    F: NTTField,
+    H: Hash + Send + Sync,
+    P: CanonicalPcs<F, H>,
+{
+    let scalars = pp.normalize_values(vec![s.input_b, s.output_b]);
+    GeneralPbsStatement {
+        input_a: pp.normalize_values(s.input_a.clone()),
+        input_b: scalars[0],
+        lut: pp.normalize_values(s.lut.clone()),
+        output_a: pp.normalize_values(s.output_a.clone()),
+        output_b: scalars[1],
+    }
+}
+
+fn public_inputs_general<F: NTTField>(
+    cfg: &Config,
+    s: &GeneralPbsStatement<F>,
+) -> Result<(mono::Plan, Vec<F>), Error> {
+    if s.input_a.len() != cfg.lwe || s.output_a.len() != cfg.lwe || s.lut.len() != cfg.n {
+        return Err(error("general PBS statement dimensions"));
+    }
+    let plan = mono::Plan::from_field_mask(cfg.n, &s.input_a).map_err(convert)?;
+    let initial = mono::initial_accumulator(&s.lut, s.input_b).map_err(convert)?;
+    Ok((plan, initial))
+}
+
+/// Protocol-18 Role-0 decomposition proof on the `18` stacked witness tables (Plain or HyperPlonk ZK).
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub enum HypercubeDecompProof<F: Field, EF: Field, O> {
+    Plain(crate::packed_extension_lookup::canonical::mult_gkr::Proof<F, EF, ()>),
+    ZkMasked(crate::packed_extension_lookup::canonical::mult_gkr::ZkMaskedProof<F, EF, O, ()>),
+}
+
+/// Protocol-18 Shared-Key Folded Hadamard proof with CONSTANT witness evaluation count (`17 * num_folds`).
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct HypercubeFoldedHadamardProof<F> {
+    pub checks: Vec<sumcheck::packed_zero::ZeroProof<F>>,
+    pub key_values: Vec<Vec<Vec<F>>>,
+    pub stacked_coeff_ntt_values: Vec<Vec<Vec<F>>>,
+}
+
+/// Complete `Protocol-18` Hypercube-Stacked `K`-gate TFHE PBS payload:
+/// CONSTANT `19` Role-0 witness commitments (`60` physical rows), CONSTANT `6` witness `BatchFold`
+/// stages, ONE tiny preprocessed `br_key` opening (independent of `K`), and ONE fused Role-2 KS!
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct HypercubeVirtualGkrPayload<F: Field, EF: Field, O, M> {
+    pub protocol_version: u32,
+    pub num_gates: u32,
+    pub stacked_coefficients: Vec<Commitment<O>>,
+    pub stacked_borrows: Vec<Commitment<O>>,
+    pub final_accumulators_per_gate: Vec<Vec<F>>,
+    pub hadamard: HypercubeFoldedHadamardProof<F>,
+    pub decomposition: HypercubeDecompProof<F, EF, O>,
+    pub monomial: mono::canonical::HypercubePrefixMonomialProof<F>,
+    pub role0_witness_opening: M,
+    pub role0_key_opening: M,
+    pub key_switches: final_stage::BatchedVirtualFusedBackendProof<F, EF, O, M>,
+}
+
+/// Insert `g_bits` rank-1 scalar-identity pairs `[(I, tau^(2^b) * I)]` at `c_vars .. c_vars + g_bits`
+/// so evaluating a `[half | round | gate | poly]` stacked table equals `sum_g tau^g * gate_g(q)`.
+fn expand_hadamard_query_with_tau<F: algebra::PrimeField>(
+    base_q: &[algebra::matrix_weighted::MatrixPair<F>],
+    c_vars: usize,
+    g_bits: usize,
+    width: usize,
+    tau: F,
+) -> Result<Vec<algebra::matrix_weighted::MatrixPair<F>>, Error> {
+    use algebra::matrix_weighted::{Matrix, MatrixPair};
+    if g_bits == 0 {
+        return Ok(base_q.to_vec());
+    }
+    let id = Matrix::identity(width).map_err(convert)?;
+    let mut out = Vec::with_capacity(base_q.len() + g_bits);
+    out.extend_from_slice(&base_q[..c_vars]);
+    let mut cur = tau;
+    for _ in 0..g_bits {
+        let scaled = Matrix::new(
+            width,
+            id.values().iter().map(|&v| cur * v).collect(),
+        )
+        .map_err(convert)?;
+        out.push(MatrixPair {
+            zero: id.clone(),
+            one: scaled,
+        });
+        cur *= cur;
+    }
+    out.extend_from_slice(&base_q[c_vars..]);
+    Ok(out)
+}
+
+/// Stack `K` gates' per-gate Role-0 tables into `19` `[half | round | gate | poly]` tables
+/// (`num_vars = base_vars + g_bits`), preserving BOTH `half_dup` AND `728..1024` contiguous zero tail!
+/// Streams slot-by-slot, freeing each gate's source slot immediately to halve peak RAM (~-10 GiB at K=32).
+fn stack_role0_witness_round_outer<F: algebra::PrimeField>(
+    mut all_co_tables: Vec<Vec<PackedTable<F>>>,
+    mut borrows_per_gate: Vec<Vec<PackedTable<F>>>,
+    d: usize,
+    borrow_len: usize,
+    poly_len: usize,
+    padded_rounds: usize,
+    active_rounds: usize,
+    base_vars: usize,
+    width: usize,
+) -> Result<Vec<PackedTable<F>>, Error> {
+    let num_gates = all_co_tables.len();
+    let k_pad = num_gates.next_power_of_two();
+    let g_bits = k_pad.ilog2() as usize;
+    let stacked_vars = base_vars + g_bits;
+    let gate_witness_len = 2 * d + 1 + borrow_len;
+    if g_bits == 0 {
+        let mut out = Vec::with_capacity(gate_witness_len);
+        out.extend(all_co_tables.into_iter().next().unwrap());
+        out.extend(borrows_per_gate.into_iter().next().unwrap());
+        return Ok(out);
+    }
+    let round_stride = k_pad * poly_len;
+    let stacked_half = padded_rounds * round_stride;
+    let gate_half = padded_rounds * poly_len;
+    let active_total = active_rounds * round_stride;
+
+    // Build slots in reverse order so `.pop()` frees each gate's per-slot buffer immediately!
+    let mut stacked_rev: Vec<PackedTable<F>> = Vec::with_capacity(gate_witness_len);
+    for slot in (0..gate_witness_len).rev() {
+        let is_half_dup = slot != 2 * d;
+        let slot_srcs: Vec<PackedTable<F>> = if slot <= 2 * d {
+            all_co_tables
+                .iter_mut()
+                .map(|co_g| co_g.pop().expect("co slot"))
+                .collect()
+        } else {
+            borrows_per_gate
+                .iter_mut()
+                .map(|b_g| b_g.pop().expect("borrow slot"))
+                .collect()
+        };
+        let mut vals = vec![F::zero(); 2 * stacked_half];
+        let (lo_half, hi_half) = vals.split_at_mut(stacked_half);
+        lo_half[..active_total]
+            .par_chunks_exact_mut(round_stride)
+            .enumerate()
+            .for_each(|(r, dst_round)| {
+                let s0 = r * poly_len;
+                for g in 0..num_gates {
+                    let src = slot_srcs[g].values();
+                    dst_round[g * poly_len..(g + 1) * poly_len]
+                        .copy_from_slice(&src[s0..s0 + poly_len]);
+                }
+            });
+        if is_half_dup {
+            hi_half[..active_total].copy_from_slice(&lo_half[..active_total]);
+        } else {
+            hi_half[..active_total]
+                .par_chunks_exact_mut(round_stride)
+                .enumerate()
+                .for_each(|(r, dst_round)| {
+                    let s0 = gate_half + r * poly_len;
+                    for g in 0..num_gates {
+                        let src = slot_srcs[g].values();
+                        dst_round[g * poly_len..(g + 1) * poly_len]
+                            .copy_from_slice(&src[s0..s0 + poly_len]);
+                    }
+                });
+        }
+        drop(slot_srcs);
+        stacked_rev.push(PackedTable::new(stacked_vars, width, vals).map_err(convert)?);
+    }
+    drop(all_co_tables);
+    drop(borrows_per_gate);
+    stacked_rev.reverse();
+    Ok(stacked_rev)
+}
+
+/// Prove `K >= 1` general-LUT TFHE PBS gates in ONE **Protocol-18 Hypercube-Stacked** proof
+/// (`CONSTANT` 19 Role-0 witness tables / 60 physical rows, automatic `28.9%` `mult_gkr` zero-tail
+/// skip, and optional VEIL + HyperPlonk `--zk`)!
+#[allow(clippy::too_many_arguments)]
+pub(super) fn prove_hypercube_v18_prepared<F, EF, H, P, R>(
+    pp: &Parameters<'_, P>,
+    setup: &canonical_setup::ProverSetup<F, H, P>,
+    statements: &[GeneralPbsStatement<F>],
+    prepared_gates: Vec<PreparedPrefixWitness<F>>,
+    rng: &mut R,
+    stats: &mut ProverStatistics,
+    transcript: Option<Transcript<F>>,
+) -> Result<HypercubeVirtualGkrPayload<F, EF, H::Output, P::MultiRootProof>, Error>
+where
+    F: NTTField + Serialize,
+    EF: AbstractExtensionField<F> + Serialize,
+    H: Hash + Send + Sync,
+    P: CanonicalPcs<F, H> + Sized,
+    R: Rng + CryptoRng,
+{
+    use algebra::matrix_weighted::{Matrix, MatrixPair};
+    use sumcheck::packed::challenge_pair;
+    use sumcheck::packed_zero;
+
+    let timer = Instant::now();
+    let num_gates = statements.len();
+    if num_gates == 0 || prepared_gates.len() != num_gates {
+        return Err(error("v18 PBS empty or statement/trace count mismatch"));
+    }
+    let expected = setup.verifier();
+    validate::<F, EF, H, P>(pp, &expected)?;
+    check_uniform_role0_context::<F, H, P>(pp)?;
+    for oracle in setup
+        .br_oracles(pp.key)
+        .map_err(convert)?
+        .into_iter()
+        .chain(setup.ks_oracles(pp.final_stage.key).map_err(convert)?)
+    {
+        if oracle
+            .parameters
+            .remaining_openings(oracle.state)
+            .map_err(convert)?
+            .is_some_and(|n| n < 1)
+        {
+            return Err(error("exhausted retained native key allowance"));
+        }
+    }
+
+    let cfg = &expected.config;
+    let width = pp.coefficients.width();
+    let decomp_cfg = cfg.decomposition::<F>()?;
+    let d = decomp_cfg.num_digits::<F>().map_err(convert)?;
+    let radix = usize_to_field_pbs::<F>(decomp_cfg.radix().map_err(convert)?);
+    let acc_shape = acc::Shape::new(cfg.n, cfg.lwe).map_err(convert)?;
+    let padded_rounds = acc_shape.padded_rounds();
+    let c_vars = (cfg.n / width).ilog2() as usize;
+    let k_pad = num_gates.next_power_of_two();
+    let g_bits = k_pad.ilog2() as usize;
+    let zk_mode = pp.coefficients.is_zk_blinding();
+
+    let stacked_pp = pp
+        .coefficients
+        .clone_with_extra_logical_vars(g_bits)
+        .ok_or_else(|| error("backend does not support Protocol-18 hypercube stacking"))?
+        .map_err(convert)?;
+    let stacked_helper = pp
+        .helper
+        .clone_with_extra_logical_vars(g_bits)
+        .ok_or_else(|| error("helper backend does not support Protocol-18 hypercube stacking"))?
+        .map_err(convert)?;
+    let stacked_layout_pair = stacked_pp
+        .lift_logical_rows()
+        .map(|num_rows| LiftRowLayout::pbs_padded_pair(cfg.lwe, num_rows));
+    let key_layout_pair = pp
+        .key
+        .lift_logical_rows()
+        .map(|num_rows| LiftRowLayout::pbs_padded_pair(cfg.lwe, num_rows));
+
+    let normalized_stmts: Vec<GeneralPbsStatement<F>> = statements
+        .iter()
+        .map(|s| normalize_general_statement::<F, H, P>(pp.coefficients, s))
+        .collect();
+    let mut plans = Vec::with_capacity(num_gates);
+    let mut initials = Vec::with_capacity(num_gates);
+    for ns in &normalized_stmts {
+        let (plan, initial) = public_inputs_general(cfg, ns)?;
+        plans.push(plan);
+        initials.push(initial);
+    }
+
+    let t_prep = Instant::now();
+    let mut all_co_tables: Vec<Vec<PackedTable<F>>> = Vec::with_capacity(num_gates);
+    let mut final_accs: Vec<Vec<F>> = Vec::with_capacity(num_gates);
+    let mut all_ks_co: Vec<Vec<PackedTable<F>>> = Vec::with_capacity(num_gates);
+    for gate in prepared_gates {
+        if gate.co_tables.len() != 2 * d + 1 {
+            return Err(error("v18 gate Role-0 coefficient table count mismatch"));
+        }
+        all_co_tables.push(gate.co_tables);
+        final_accs.push(pp.coefficients.normalize_values(gate.final_acc));
+        all_ks_co.push(gate.ks_coefficients);
+    }
+
+    let borrow_num_vars = pp.borrows.num_vars();
+    let borrows_per_gate: Vec<Vec<PackedTable<F>>> = all_co_tables
+        .par_iter()
+        .map(|co| {
+            decomp::canonical::gkr::precompute_pair_borrow_tables_from_digits::<F>(
+                &decomp_cfg,
+                borrow_num_vars,
+                width,
+                [&co[..d], &co[d..2 * d]],
+            )
+            .map_err(convert)
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    let borrow_len = borrows_per_gate[0].len();
+    let gate_witness_len = 2 * d + 1 + borrow_len;
+
+    // Pack ALL `K` gates into CONSTANT `19` stacked `[half | round | gate | poly]` tables (`60` rows)!
+    let stacked_tables = stack_role0_witness_round_outer(
+        all_co_tables,
+        borrows_per_gate,
+        d,
+        borrow_len,
+        cfg.n,
+        padded_rounds,
+        cfg.lwe,
+        pp.coefficients.num_vars(),
+        width,
+    )?;
+
+    let (stacked_commits, stacked_states) =
+        if let Some((full_padded, half_dup)) = &stacked_layout_pair {
+            let mut layouts = Vec::with_capacity(gate_witness_len);
+            layouts.extend((0..2 * d).map(|_| half_dup.clone()));
+            layouts.push(full_padded.clone());
+            layouts.extend((0..borrow_len).map(|_| half_dup.clone()));
+            stacked_pp
+                .commit_group_with_layouts_owned(stacked_tables, &layouts, rng)
+                .map_err(convert)?
+        } else {
+            stacked_pp
+                .commit_group(&stacked_tables, rng)
+                .map_err(convert)?
+        };
+    stats.preparation += t_prep.elapsed();
+
+    let stacked_coefficients = stacked_commits[..2 * d + 1].to_vec();
+    let stacked_borrows = stacked_commits[2 * d + 1..].to_vec();
+
+    let mut trans = transcript.unwrap_or_else(Transcript::new);
+    trans.append_message(
+        b"HasteBoots v18 hypercube-stacked multi-pbs v1",
+        &(
+            PROTOCOL_VERSION_GKR_HYPERCUBE,
+            num_gates as u32,
+            EF::D as u64,
+            zk_mode,
+            &expected,
+            contexts::<F, H, P>(pp)?,
+            stacked_pp.context().map_err(convert)?,
+            &normalized_stmts,
+            &stacked_coefficients,
+            &stacked_borrows,
+            &final_accs,
+        ),
+    );
+
+    let key = setup.br_oracles(pp.key).map_err(convert)?;
+
+    // 1. Shared-Key Folded Hadamard (`1` fold for `K=1`, `3` for `E4`, `6` for `E6`):
+    //    Evaluates directly against the `17` stacked `co_stacked[0..2d+1]` tables (`CONSTANT` in `K`)!
+    let t_had = Instant::now();
+    let tau_powers = build_role0_fold_tau_powers(&mut trans, num_gates, EF::D);
+    let num_folds = tau_powers.len();
+    let eval_num_vars = pp.evaluations.num_vars();
+    let had_shape = shape(eval_num_vars, width, 2 * d);
+    let poly_len = cfg.n;
+    let log_n = poly_len.ilog2();
+    F::init_ntt_table(log_n).map_err(convert)?;
+    let table_len = (1usize << eval_num_vars) * width;
+    let half_len = table_len / 2;
+    let active_len = cfg.lwe * poly_len;
+    let round_stride = k_pad * poly_len;
+    let stacked_half = padded_rounds * round_stride;
+    let ntt_batch = (16 * poly_len).min(active_len).max(poly_len);
+
+    let co_stacked_refs: Vec<&PackedTable<F>> = (0..2 * d + 1)
+        .map(|i| P::table(&stacked_states[i]))
+        .collect();
+
+    let mut had_checks = Vec::with_capacity(num_folds);
+    let mut had_queries = Vec::with_capacity(num_folds);
+    let mut had_queries_stacked = Vec::with_capacity(num_folds);
+    let mut had_key_values: Vec<Vec<Vec<F>>> = vec![Vec::with_capacity(num_folds); 2 * d];
+
+    for c in 0..num_folds {
+        let tp = &tau_powers[c];
+        let tau = if num_gates > 1 { tp[1] } else { F::one() };
+        let folded_ev: Vec<PackedTable<F>> = (0..2 * d + 1)
+            .map(|idx| -> Result<PackedTable<F>, Error> {
+                let src = co_stacked_refs[idx].values();
+                let mut v = vec![F::zero(); table_len];
+                if idx < 2 * d {
+                    v[..active_len]
+                        .par_chunks_exact_mut(poly_len)
+                        .enumerate()
+                        .for_each(|(r, dst)| {
+                            let r_off = r * round_stride;
+                            for g in 0..num_gates {
+                                let sc = tp[g];
+                                let s = &src[r_off + g * poly_len..r_off + (g + 1) * poly_len];
+                                F::add_scaled_slice(dst, s, sc);
+                            }
+                        });
+                    v[..active_len]
+                        .par_chunks_mut(ntt_batch)
+                        .try_for_each(|batch| {
+                            let native = F::get_ntt_table(log_n).map_err(convert)?;
+                            for poly in batch.chunks_exact_mut(poly_len) {
+                                native.transform_slice(poly);
+                            }
+                            Ok::<(), Error>(())
+                        })?;
+                    let (lo, hi) = v.split_at_mut(half_len);
+                    hi[..active_len].copy_from_slice(&lo[..active_len]);
+                } else {
+                    let (lo_half, hi_half) = v.split_at_mut(half_len);
+                    let (r0, r1) = rayon::join(
+                        || {
+                            lo_half[..active_len]
+                                .par_chunks_exact_mut(poly_len)
+                                .enumerate()
+                                .for_each(|(r, dst)| {
+                                    let r_off = r * round_stride;
+                                    for g in 0..num_gates {
+                                        let sc = tp[g];
+                                        let s = &src[r_off + g * poly_len..r_off + (g + 1) * poly_len];
+                                        for (o, &x) in dst.iter_mut().zip(s.iter()) {
+                                            *o += sc * x;
+                                        }
+                                    }
+                                });
+                            lo_half[..active_len]
+                                .par_chunks_mut(ntt_batch)
+                                .try_for_each(|batch| {
+                                    let native = F::get_ntt_table(log_n).map_err(convert)?;
+                                    for poly in batch.chunks_exact_mut(poly_len) {
+                                        native.transform_slice(poly);
+                                    }
+                                    Ok::<(), Error>(())
+                                })
+                        },
+                        || {
+                            hi_half[..active_len]
+                                .par_chunks_exact_mut(poly_len)
+                                .enumerate()
+                                .for_each(|(r, dst)| {
+                                    let r_off = stacked_half + r * round_stride;
+                                    for g in 0..num_gates {
+                                        let sc = tp[g];
+                                        let s = &src[r_off + g * poly_len..r_off + (g + 1) * poly_len];
+                                        for (o, &x) in dst.iter_mut().zip(s.iter()) {
+                                            *o += sc * x;
+                                        }
+                                    }
+                                });
+                            hi_half[..active_len]
+                                .par_chunks_mut(ntt_batch)
+                                .try_for_each(|batch| {
+                                    let native = F::get_ntt_table(log_n).map_err(convert)?;
+                                    for poly in batch.chunks_exact_mut(poly_len) {
+                                        native.transform_slice(poly);
+                                    }
+                                    Ok::<(), Error>(())
+                                })
+                        },
+                    );
+                    r0?;
+                    r1?;
+                }
+                PackedTable::new(eval_num_vars, width, v).map_err(convert)
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+
+        let eval_factors: Vec<&PackedTable<F>> = (0..2 * d)
+            .flat_map(|i| [&folded_ev[i], key[i].table()])
+            .chain(std::iter::once(&folded_ev[2 * d]))
+            .collect();
+        let (zero, subclaim, terminals) = packed_zero::prove_with_borrowed_terminal_values(
+            &mut trans,
+            &had_shape,
+            &eval_factors,
+        )
+        .map_err(convert)?;
+        for i in 0..2 * d {
+            had_key_values[i].push(pp.key.normalize_values(terminals[2 * i + 1].clone()));
+        }
+        let q_stacked =
+            expand_hadamard_query_with_tau(&subclaim.query, c_vars, g_bits, width, tau)?;
+        had_checks.push(zero);
+        had_queries.push(subclaim.query);
+        had_queries_stacked.push(q_stacked);
+    }
+
+    use crate::packed_monomial::canonical::VirtualNttQueryPlan;
+    let had_stacked_plans: Vec<VirtualNttQueryPlan<F>> = had_queries_stacked
+        .iter()
+        .map(|q| VirtualNttQueryPlan::new(poly_len, width, q).map_err(convert))
+        .collect::<Result<Vec<_>, _>>()?;
+    let stacked_coeff_ntt_values: Vec<Vec<Vec<F>>> = co_stacked_refs
+        .par_iter()
+        .map(|&t| {
+            had_stacked_plans
+                .iter()
+                .map(|pl| pl.evaluate(t).map_err(convert))
+                .collect::<Result<Vec<_>, _>>()
+        })
+        .collect::<Result<Vec<_>, _>>()?
+        .into_iter()
+        .map(|per_fold| {
+            per_fold
+                .into_iter()
+                .map(|v| stacked_pp.normalize_values(v))
+                .collect()
+        })
+        .collect();
+    trans.append_message(
+        b"HasteBoots v18 hypercube hadamard evals",
+        &(&had_key_values, &stacked_coeff_ntt_values),
+    );
+    let hadamard = HypercubeFoldedHadamardProof {
+        checks: had_checks,
+        key_values: had_key_values.clone(),
+        stacked_coeff_ntt_values: stacked_coeff_ntt_values.clone(),
+    };
+    stats.hadamard += t_had.elapsed();
+
+    // 2. ONE Hypercube-Stacked Role-0 Multiplicative-GKR directly on the 18 stacked oracles!
+    //    (ZERO restacking, AUTOMATIC 28.9% zero-round tail skip, Plain or HyperPlonk ZK!)
+    let t_dec = Instant::now();
+    let gkr_oracles_owned: Vec<CanonicalProverOracle<'_, F, H, P>> = (0..2 * d)
+        .chain(2 * d + 1..gate_witness_len)
+        .map(|slot| CanonicalProverOracle {
+            parameters: &stacked_pp,
+            commitment: &stacked_commits[slot],
+            state: &stacked_states[slot],
+        })
+        .collect();
+    let gkr_oracle_refs: Vec<&CanonicalProverOracle<'_, F, H, P>> =
+        gkr_oracles_owned.iter().collect();
+    let (decomposition, gkr_claims) = if zk_mode {
+        let (p, c) = decomp::canonical::gkr::prove_hypercube_stacked_virtual_zk_masked_deferred::<
+            F,
+            EF,
+            H,
+            P,
+            R,
+        >(
+            &mut trans,
+            &decomp_cfg,
+            &stacked_helper,
+            &gkr_oracle_refs,
+            k_pad,
+            &mut stats.canonical_lookup,
+            rng,
+        )
+        .map_err(convert)?;
+        (HypercubeDecompProof::ZkMasked(p), c)
+    } else {
+        let (p, c) = decomp::canonical::gkr::prove_hypercube_stacked_virtual_deferred::<
+            F,
+            EF,
+            H,
+            P,
+            R,
+        >(
+            &mut trans,
+            &decomp_cfg,
+            &stacked_helper,
+            &gkr_oracle_refs,
+            k_pad,
+            &mut stats.canonical_lookup,
+            rng,
+        )
+        .map_err(convert)?;
+        (HypercubeDecompProof::Plain(p), c)
+    };
+    stats.decomposition += t_dec.elapsed();
+    drop(gkr_oracle_refs);
+    drop(gkr_oracles_owned);
+
+    // 3. ONE Hypercube-Stacked Prefix-Sum Monomial Proof (`CONSTANT` 26 eval vectors in `K`!)
+    let t_mono = Instant::now();
+    let init_refs: Vec<&[F]> = initials.iter().map(Vec::as_slice).collect();
+    let (monomial, gt_queries, q_h0, q_h1) =
+        mono::canonical::prove_hypercube_prefix_monomial::<F, H, P>(
+            &mut trans,
+            &plans,
+            &init_refs,
+            &stacked_pp,
+            &co_stacked_refs,
+            d,
+            radix,
+        )
+        .map_err(convert)?;
+    stats.monomial += t_mono.elapsed();
+    drop(co_stacked_refs);
+
+    // 4. Shared Zero-Proof-Byte Final-Acc Sum Check on the SINGLE stacked `co_stacked[2d]`!
+    let q_fin_poly: Vec<MatrixPair<F>> = (0..c_vars)
+        .map(|_| {
+            challenge_pair(&trans.get_vec_challenge(b"HasteBoots v18 final_acc poly q", width))
+                .map_err(convert)
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    let q_fin_gate: Vec<MatrixPair<F>> = (0..g_bits)
+        .map(|_| {
+            challenge_pair(&trans.get_vec_challenge(b"HasteBoots v18 final_acc gate q", width))
+                .map_err(convert)
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    let q_fin_half =
+        challenge_pair(&trans.get_vec_challenge(b"HasteBoots v18 final_acc half q", width))
+            .map_err(convert)?;
+    let q_fin_sum = mono::canonical::hypercube_sum_all_rounds_query(
+        cfg.n,
+        padded_rounds,
+        g_bits,
+        width,
+        &q_fin_poly,
+        &q_fin_gate,
+        &q_fin_half,
+    )
+    .map_err(convert)?;
+    let fin_expected = {
+        let mut diff_stacked = vec![F::zero(); 2 * k_pad * cfg.n];
+        for g in 0..num_gates {
+            for k in 0..cfg.n {
+                diff_stacked[g * cfg.n + k] = final_accs[g][k] - initials[g][k];
+                diff_stacked[k_pad * cfg.n + g * cfg.n + k] =
+                    final_accs[g][cfg.n + k] - initials[g][cfg.n + k];
+            }
+        }
+        let mut fin_q = Vec::with_capacity(c_vars + g_bits + 1);
+        fin_q.extend_from_slice(&q_fin_poly);
+        fin_q.extend_from_slice(&q_fin_gate);
+        fin_q.push(q_fin_half);
+        let v = PackedTable::new(c_vars + g_bits + 1, width, diff_stacked)
+            .map_err(convert)?
+            .evaluate(&fin_q)
+            .map_err(convert)?;
+        stacked_pp.normalize_values(v)
+    };
+
+    // 5. Open CONSTANT `19` stacked witness tables (`60` physical rows!) in ONE Role-0 opening,
+    //    plus ONE tiny opening of the `16` preprocessed `br_key` tables (`num_vars = 19`)!
+    let t_open = Instant::now();
+    let has_lift = stacked_layout_pair.is_some();
+    let mut witness_stages: Vec<DeferredStageClaim<F>> = Vec::with_capacity(7);
+
+    // Stage 1: Hadamard Virtual-NTT on `co_stacked[0..2d+1]`
+    witness_stages.push(DeferredStageClaim {
+        table_indices: (0..2 * d + 1).collect(),
+        queries: had_queries_stacked,
+        values_per_table: stacked_coeff_ntt_values,
+        ntt_poly_size: Some(cfg.n),
+    });
+    // Stage 2: Stacked Multiplicative-GKR on `co_stacked[0..2d]` + `borrows_stacked`
+    let gkr_slot_map: Vec<usize> = (0..2 * d).chain(2 * d + 1..gate_witness_len).collect();
+    let gkr_indices: Vec<usize> = gkr_claims
+        .0
+        .iter()
+        .map(|&idx| gkr_slot_map[idx])
+        .collect();
+    witness_stages.push(DeferredStageClaim {
+        table_indices: gkr_indices,
+        queries: gkr_claims.1,
+        values_per_table: gkr_claims.2,
+        ntt_poly_size: None,
+    });
+    // Stage 3: Prefix-Sum Monomial `co_stacked[2d]` at `gt_queries` (Virtual-NTT)
+    witness_stages.push(DeferredStageClaim {
+        table_indices: vec![2 * d],
+        queries: gt_queries,
+        values_per_table: vec![monomial.co2d_gt_ntt_values.clone()],
+        ntt_poly_size: Some(cfg.n),
+    });
+    // Stage 4: Prefix-Sum Monomial `co_stacked[0..d]` at `q_h0` (Virtual-NTT)
+    witness_stages.push(DeferredStageClaim {
+        table_indices: (0..d).collect(),
+        queries: vec![q_h0],
+        values_per_table: monomial
+            .digit_a_ntt_values
+            .iter()
+            .map(|v| vec![v.clone()])
+            .collect(),
+        ntt_poly_size: Some(cfg.n),
+    });
+    // Stage 5: Prefix-Sum Monomial `co_stacked[d..2d]` at `q_h1` (Virtual-NTT)
+    witness_stages.push(DeferredStageClaim {
+        table_indices: (d..2 * d).collect(),
+        queries: vec![q_h1],
+        values_per_table: monomial
+            .digit_b_ntt_values
+            .iter()
+            .map(|v| vec![v.clone()])
+            .collect(),
+        ntt_poly_size: Some(cfg.n),
+    });
+    // Stage 6: Zero-proof-byte Final-Acc sum check on `co_stacked[2d]`
+    witness_stages.push(DeferredStageClaim {
+        table_indices: vec![2 * d],
+        queries: vec![q_fin_sum],
+        values_per_table: vec![vec![fin_expected]],
+        ntt_poly_size: None,
+    });
+    if !has_lift {
+        let id = Matrix::identity(width).map_err(convert)?;
+        let neg_id =
+            Matrix::new(width, id.values().iter().map(|v: &F| -*v).collect()).map_err(convert)?;
+        let mut q_diff: Vec<MatrixPair<F>> = (0..stacked_pp.num_vars() - 1)
+            .map(|_| {
+                challenge_pair(&trans.get_vec_challenge(b"HasteBoots v18 half_dup q", width))
+                    .map_err(convert)
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        q_diff.push(MatrixPair {
+            zero: id,
+            one: neg_id,
+        });
+        witness_stages.push(DeferredStageClaim {
+            table_indices: (0..2 * d).collect(),
+            queries: vec![q_diff],
+            values_per_table: vec![vec![vec![F::zero(); width]]; 2 * d],
+            ntt_poly_size: None,
+        });
+    }
+
+    let witness_roots: Vec<&Commitment<H::Output>> = stacked_commits.iter().collect();
+    let witness_state_refs: Vec<&P::State> = stacked_states.iter().collect();
+    let role0_witness_opening = if let Some((full_padded, half_dup)) = &stacked_layout_pair {
+        let mut layouts = Vec::with_capacity(gate_witness_len);
+        layouts.extend((0..2 * d).map(|_| half_dup.clone()));
+        layouts.push(full_padded.clone());
+        layouts.extend((0..borrow_len).map(|_| half_dup.clone()));
+        stacked_pp
+            .open_deferred_multi_root_with_layouts(
+                &mut trans,
+                &witness_roots,
+                &witness_state_refs,
+                &witness_stages,
+                &layouts,
+            )
+            .map_err(convert)?
+    } else {
+        stacked_pp
+            .open_deferred_multi_root(
+                &mut trans,
+                &witness_roots,
+                &witness_state_refs,
+                &witness_stages,
+            )
+            .map_err(convert)?
+    };
+    P::drop_states(stacked_states);
+
+    // Open preprocessed shared `br_key` (`16` tables at `num_vars = 19`, 1 stage, independent of `K`!)
+    let key_roots: Vec<&Commitment<H::Output>> = key.iter().map(|k| k.commitment).collect();
+    let key_states: Vec<&P::State> = key.iter().map(|k| k.state).collect();
+    let key_stages = vec![DeferredStageClaim {
+        table_indices: (0..2 * d).collect(),
+        queries: had_queries,
+        values_per_table: had_key_values,
+        ntt_poly_size: None,
+    }];
+    let role0_key_opening = if let Some((full_padded, _)) = &key_layout_pair {
+        let key_layouts = vec![full_padded.clone(); 2 * d];
+        pp.key
+            .open_deferred_multi_root_with_layouts(
+                &mut trans,
+                &key_roots,
+                &key_states,
+                &key_stages,
+                &key_layouts,
+            )
+            .map_err(convert)?
+    } else {
+        pp.key
+            .open_deferred_multi_root(&mut trans, &key_roots, &key_states, &key_stages)
+            .map_err(convert)?
+    };
+    stats.role0_opening += t_open.elapsed();
+
+    // 6. Fused `K`-Gate Virtual-Input Role-2 Key-Switch!
+    let t_ks = Instant::now();
+    let acc_refs: Vec<&[F]> = final_accs.iter().map(Vec::as_slice).collect();
+    let out_as: Vec<&[F]> = normalized_stmts
+        .iter()
+        .map(|ns| ns.output_a.as_slice())
+        .collect();
+    let out_bs: Vec<F> = normalized_stmts.iter().map(|ns| ns.output_b).collect();
+    let key_switches = final_stage::gkr::prove_batch_virtual_fused::<F, EF, H, P, R>(
+        &mut trans,
+        &pp.final_stage,
+        setup.switching_key(),
+        &acc_refs,
+        &out_as,
+        &out_bs,
+        &all_ks_co,
+        rng,
+    )
+    .map_err(convert)?;
+    stats.key_switch += t_ks.elapsed();
+    let _ = timer;
+
+    Ok(HypercubeVirtualGkrPayload {
+        protocol_version: PROTOCOL_VERSION_GKR_HYPERCUBE,
+        num_gates: num_gates as u32,
+        stacked_coefficients,
+        stacked_borrows,
+        final_accumulators_per_gate: final_accs,
+        hadamard,
+        decomposition,
+        monomial,
+        role0_witness_opening,
+        role0_key_opening,
+        key_switches,
+    })
+}
+
+/// Verify a `K >= 1` gate **Protocol-18 Hypercube-Stacked** general-LUT TFHE PBS proof!
+pub(super) fn verify_hypercube_v18_inner<F, EF, H, P>(
+    pp: &Parameters<'_, P>,
+    setup: &VerifierSetup<H::Output>,
+    statements: &[GeneralPbsStatement<F>],
+    proof: &HypercubeVirtualGkrPayload<F, EF, H::Output, P::MultiRootProof>,
+    transcript: Option<Transcript<F>>,
+) -> Result<(), Error>
+where
+    F: NTTField + Serialize,
+    EF: AbstractExtensionField<F> + Serialize,
+    H: Hash + Send + Sync,
+    P: CanonicalPcs<F, H> + Sized,
+{
+    use algebra::matrix_weighted::{Matrix, MatrixPair};
+    use sumcheck::packed::challenge_pair;
+    use sumcheck::packed_zero;
+
+    let num_gates = statements.len();
+    if proof.protocol_version != PROTOCOL_VERSION_GKR_HYPERCUBE
+        || num_gates == 0
+        || proof.num_gates as usize != num_gates
+    {
+        return Err(error("v18 PBS version or gate count mismatch"));
+    }
+    validate::<F, EF, H, P>(pp, setup)?;
+    check_uniform_role0_context::<F, H, P>(pp)?;
+    let cfg = &setup.config;
+    let width = pp.coefficients.width();
+    let decomp_cfg = cfg.decomposition::<F>()?;
+    let d = decomp_cfg.num_digits::<F>().map_err(convert)?;
+    let radix = usize_to_field_pbs::<F>(decomp_cfg.radix().map_err(convert)?);
+    let goldilocks_1bit = decomp::canonical::gkr::is_goldilocks_radix8::<F>(&decomp_cfg);
+    let borrow_len = if goldilocks_1bit { 2 } else { 2 * d.saturating_sub(1) };
+    let gate_witness_len = 2 * d + 1 + borrow_len;
+    let acc_shape = acc::Shape::new(cfg.n, cfg.lwe).map_err(convert)?;
+    let padded_rounds = acc_shape.padded_rounds();
+    let c_vars = (cfg.n / width).ilog2() as usize;
+    let k_pad = num_gates.next_power_of_two();
+    let g_bits = k_pad.ilog2() as usize;
+    let zk_mode = pp.coefficients.is_zk_blinding();
+
+    if proof.stacked_coefficients.len() != 2 * d + 1
+        || proof.stacked_borrows.len() != borrow_len
+        || proof.final_accumulators_per_gate.len() != num_gates
+    {
+        return Err(error("v18 proof commitment or accumulator count mismatch"));
+    }
+
+    let stacked_pp = pp
+        .coefficients
+        .clone_with_extra_logical_vars(g_bits)
+        .ok_or_else(|| error("backend does not support Protocol-18 hypercube stacking"))?
+        .map_err(convert)?;
+    let stacked_helper = pp
+        .helper
+        .clone_with_extra_logical_vars(g_bits)
+        .ok_or_else(|| error("helper backend does not support Protocol-18 hypercube stacking"))?
+        .map_err(convert)?;
+
+    let normalized_stmts: Vec<GeneralPbsStatement<F>> = statements
+        .iter()
+        .map(|s| normalize_general_statement::<F, H, P>(pp.coefficients, s))
+        .collect();
+    let mut plans = Vec::with_capacity(num_gates);
+    let mut initials = Vec::with_capacity(num_gates);
+    for (g, ns) in normalized_stmts.iter().enumerate() {
+        let (plan, initial) = public_inputs_general(cfg, ns)?;
+        plans.push(plan);
+        initials.push(initial);
+        if proof.final_accumulators_per_gate[g].len() != 2 * cfg.n {
+            return Err(error("v18 final_accumulator length mismatch"));
+        }
+        pp.coefficients
+            .validate_values(&proof.final_accumulators_per_gate[g])
+            .map_err(convert)?;
+    }
+
+    let mut trans = transcript.unwrap_or_else(Transcript::new);
+    trans.append_message(
+        b"HasteBoots v18 hypercube-stacked multi-pbs v1",
+        &(
+            PROTOCOL_VERSION_GKR_HYPERCUBE,
+            num_gates as u32,
+            EF::D as u64,
+            zk_mode,
+            setup,
+            contexts::<F, H, P>(pp)?,
+            stacked_pp.context().map_err(convert)?,
+            &normalized_stmts,
+            &proof.stacked_coefficients,
+            &proof.stacked_borrows,
+            &proof.final_accumulators_per_gate,
+        ),
+    );
+
+    // 1. Verify Shared-Key Folded Hadamard
+    let tau_powers = build_role0_fold_tau_powers(&mut trans, num_gates, EF::D);
+    let num_folds = tau_powers.len();
+    let eval_num_vars = pp.evaluations.num_vars();
+    let had_shape = shape(eval_num_vars, width, 2 * d);
+    if proof.hadamard.checks.len() != num_folds
+        || proof.hadamard.key_values.len() != 2 * d
+        || proof.hadamard.key_values.iter().any(|kv| kv.len() != num_folds)
+        || proof.hadamard.stacked_coeff_ntt_values.len() != 2 * d + 1
+        || proof
+            .hadamard
+            .stacked_coeff_ntt_values
+            .iter()
+            .any(|cv| cv.len() != num_folds)
+    {
+        return Err(error("v18 hadamard proof shape mismatch"));
+    }
+    for kv in &proof.hadamard.key_values {
+        for v in kv {
+            pp.key.validate_values(v).map_err(convert)?;
+        }
+    }
+    for cv in &proof.hadamard.stacked_coeff_ntt_values {
+        for v in cv {
+            stacked_pp.validate_values(v).map_err(convert)?;
+        }
+    }
+
+    let mut had_queries = Vec::with_capacity(num_folds);
+    let mut had_queries_stacked = Vec::with_capacity(num_folds);
+    for c in 0..num_folds {
+        let tau = if num_gates > 1 { tau_powers[c][1] } else { F::one() };
+        let subclaim = packed_zero::verify(&mut trans, &had_shape, &proof.hadamard.checks[c])
+            .map_err(convert)?;
+        let mut terminals = Vec::with_capacity(4 * d + 1);
+        for i in 0..2 * d {
+            terminals.push(proof.hadamard.stacked_coeff_ntt_values[i][c].clone());
+            terminals.push(proof.hadamard.key_values[i][c].clone());
+        }
+        terminals.push(proof.hadamard.stacked_coeff_ntt_values[2 * d][c].clone());
+        subclaim.check(&had_shape, &terminals).map_err(convert)?;
+        let q_stacked =
+            expand_hadamard_query_with_tau(&subclaim.query, c_vars, g_bits, width, tau)?;
+        had_queries.push(subclaim.query);
+        had_queries_stacked.push(q_stacked);
+    }
+    trans.append_message(
+        b"HasteBoots v18 hypercube hadamard evals",
+        &(
+            &proof.hadamard.key_values,
+            &proof.hadamard.stacked_coeff_ntt_values,
+        ),
+    );
+
+    // 2. Verify ONE Hypercube-Stacked Role-0 Multiplicative-GKR!
+    let mut stacked_commits: Vec<&Commitment<H::Output>> = Vec::with_capacity(gate_witness_len);
+    stacked_commits.extend(proof.stacked_coefficients.iter());
+    stacked_commits.extend(proof.stacked_borrows.iter());
+    let gkr_slot_map: Vec<usize> = (0..2 * d).chain(2 * d + 1..gate_witness_len).collect();
+    let gkr_verifiers: Vec<CanonicalVerifierOracle<'_, H::Output, P>> = gkr_slot_map
+        .iter()
+        .map(|&slot| CanonicalVerifierOracle {
+            parameters: &stacked_pp,
+            commitment: stacked_commits[slot],
+        })
+        .collect();
+    let gkr_claims = match (&proof.decomposition, zk_mode) {
+        (HypercubeDecompProof::Plain(p), false) => {
+            decomp::canonical::gkr::verify_hypercube_stacked_virtual_deferred::<F, EF, H, P>(
+                &mut trans,
+                &decomp_cfg,
+                &stacked_helper,
+                &gkr_verifiers,
+                k_pad,
+                p,
+            )
+            .map_err(convert)?
+        }
+        (HypercubeDecompProof::ZkMasked(p), true) => {
+            decomp::canonical::gkr::verify_hypercube_stacked_virtual_zk_masked_deferred::<
+                F,
+                EF,
+                H,
+                P,
+            >(
+                &mut trans,
+                &decomp_cfg,
+                &stacked_helper,
+                &gkr_verifiers,
+                k_pad,
+                p,
+            )
+            .map_err(convert)?
+        }
+        _ => return Err(error("v18 decomposition ZK mode mismatch")),
+    };
+
+    // 3. Verify Hypercube-Stacked Prefix-Sum Monomial Proof
+    let init_refs: Vec<&[F]> = initials.iter().map(Vec::as_slice).collect();
+    let (gt_queries, q_h0, q_h1) = mono::canonical::verify_hypercube_prefix_monomial::<F, H, P>(
+        &mut trans,
+        &plans,
+        &init_refs,
+        &stacked_pp,
+        d,
+        radix,
+        &proof.monomial,
+    )
+    .map_err(convert)?;
+
+    // 4. Shared Zero-Proof-Byte Final-Acc Sum Check target
+    let q_fin_poly: Vec<MatrixPair<F>> = (0..c_vars)
+        .map(|_| {
+            challenge_pair(&trans.get_vec_challenge(b"HasteBoots v18 final_acc poly q", width))
+                .map_err(convert)
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    let q_fin_gate: Vec<MatrixPair<F>> = (0..g_bits)
+        .map(|_| {
+            challenge_pair(&trans.get_vec_challenge(b"HasteBoots v18 final_acc gate q", width))
+                .map_err(convert)
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    let q_fin_half =
+        challenge_pair(&trans.get_vec_challenge(b"HasteBoots v18 final_acc half q", width))
+            .map_err(convert)?;
+    let q_fin_sum = mono::canonical::hypercube_sum_all_rounds_query(
+        cfg.n,
+        padded_rounds,
+        g_bits,
+        width,
+        &q_fin_poly,
+        &q_fin_gate,
+        &q_fin_half,
+    )
+    .map_err(convert)?;
+    let fin_expected = {
+        let mut diff_stacked = vec![F::zero(); 2 * k_pad * cfg.n];
+        for g in 0..num_gates {
+            for k in 0..cfg.n {
+                diff_stacked[g * cfg.n + k] =
+                    proof.final_accumulators_per_gate[g][k] - initials[g][k];
+                diff_stacked[k_pad * cfg.n + g * cfg.n + k] =
+                    proof.final_accumulators_per_gate[g][cfg.n + k] - initials[g][cfg.n + k];
+            }
+        }
+        let mut fin_q = Vec::with_capacity(c_vars + g_bits + 1);
+        fin_q.extend_from_slice(&q_fin_poly);
+        fin_q.extend_from_slice(&q_fin_gate);
+        fin_q.push(q_fin_half);
+        let v = PackedTable::new(c_vars + g_bits + 1, width, diff_stacked)
+            .map_err(convert)?
+            .evaluate(&fin_q)
+            .map_err(convert)?;
+        stacked_pp.normalize_values(v)
+    };
+
+    // 5. Verify Role-0 Witness Opening (`19` tables, `60` physical rows!) + Preprocessed `br_key` Opening
+    let has_lift = stacked_pp.lift_logical_rows().is_some();
+    let mut witness_stages: Vec<DeferredStageClaim<F>> = Vec::with_capacity(7);
+    witness_stages.push(DeferredStageClaim {
+        table_indices: (0..2 * d + 1).collect(),
+        queries: had_queries_stacked,
+        values_per_table: proof.hadamard.stacked_coeff_ntt_values.clone(),
+        ntt_poly_size: Some(cfg.n),
+    });
+    let gkr_indices: Vec<usize> = gkr_claims
+        .0
+        .iter()
+        .map(|&idx| gkr_slot_map[idx])
+        .collect();
+    witness_stages.push(DeferredStageClaim {
+        table_indices: gkr_indices,
+        queries: gkr_claims.1,
+        values_per_table: gkr_claims.2,
+        ntt_poly_size: None,
+    });
+    witness_stages.push(DeferredStageClaim {
+        table_indices: vec![2 * d],
+        queries: gt_queries,
+        values_per_table: vec![proof.monomial.co2d_gt_ntt_values.clone()],
+        ntt_poly_size: Some(cfg.n),
+    });
+    witness_stages.push(DeferredStageClaim {
+        table_indices: (0..d).collect(),
+        queries: vec![q_h0],
+        values_per_table: proof
+            .monomial
+            .digit_a_ntt_values
+            .iter()
+            .map(|v| vec![v.clone()])
+            .collect(),
+        ntt_poly_size: Some(cfg.n),
+    });
+    witness_stages.push(DeferredStageClaim {
+        table_indices: (d..2 * d).collect(),
+        queries: vec![q_h1],
+        values_per_table: proof
+            .monomial
+            .digit_b_ntt_values
+            .iter()
+            .map(|v| vec![v.clone()])
+            .collect(),
+        ntt_poly_size: Some(cfg.n),
+    });
+    witness_stages.push(DeferredStageClaim {
+        table_indices: vec![2 * d],
+        queries: vec![q_fin_sum],
+        values_per_table: vec![vec![fin_expected]],
+        ntt_poly_size: None,
+    });
+    if !has_lift {
+        let id = Matrix::identity(width).map_err(convert)?;
+        let neg_id =
+            Matrix::new(width, id.values().iter().map(|v: &F| -*v).collect()).map_err(convert)?;
+        let mut q_diff: Vec<MatrixPair<F>> = (0..stacked_pp.num_vars() - 1)
+            .map(|_| {
+                challenge_pair(&trans.get_vec_challenge(b"HasteBoots v18 half_dup q", width))
+                    .map_err(convert)
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        q_diff.push(MatrixPair {
+            zero: id,
+            one: neg_id,
+        });
+        witness_stages.push(DeferredStageClaim {
+            table_indices: (0..2 * d).collect(),
+            queries: vec![q_diff],
+            values_per_table: vec![vec![vec![F::zero(); width]]; 2 * d],
+            ntt_poly_size: None,
+        });
+    }
+
+    if let Some(num_rows) = stacked_pp.lift_logical_rows() {
+        let (full_padded, half_dup) = LiftRowLayout::pbs_padded_pair(cfg.lwe, num_rows);
+        let mut layouts = Vec::with_capacity(gate_witness_len);
+        layouts.extend((0..2 * d).map(|_| half_dup.clone()));
+        layouts.push(full_padded.clone());
+        layouts.extend((0..borrow_len).map(|_| half_dup.clone()));
+        stacked_pp
+            .verify_deferred_multi_root_with_layouts(
+                &mut trans,
+                &stacked_commits,
+                &witness_stages,
+                &layouts,
+                &proof.role0_witness_opening,
+            )
+            .map_err(convert)?;
+    } else {
+        stacked_pp
+            .verify_deferred_multi_root(
+                &mut trans,
+                &stacked_commits,
+                &witness_stages,
+                &proof.role0_witness_opening,
+            )
+            .map_err(convert)?;
+    }
+
+    let key = bk::canonical::public_oracles::<F, H, P>(pp.key, &setup.br).map_err(convert)?;
+    let key_roots: Vec<&Commitment<H::Output>> = key.iter().map(|k| k.commitment).collect();
+    let key_stages = vec![DeferredStageClaim {
+        table_indices: (0..2 * d).collect(),
+        queries: had_queries,
+        values_per_table: proof.hadamard.key_values.clone(),
+        ntt_poly_size: None,
+    }];
+    if let Some(num_rows) = pp.key.lift_logical_rows() {
+        let (full_padded, _) = LiftRowLayout::pbs_padded_pair(cfg.lwe, num_rows);
+        let key_layouts = vec![full_padded; 2 * d];
+        pp.key
+            .verify_deferred_multi_root_with_layouts(
+                &mut trans,
+                &key_roots,
+                &key_stages,
+                &key_layouts,
+                &proof.role0_key_opening,
+            )
+            .map_err(convert)?;
+    } else {
+        pp.key
+            .verify_deferred_multi_root(&mut trans, &key_roots, &key_stages, &proof.role0_key_opening)
+            .map_err(convert)?;
+    }
+
+    // 6. Verify Fused `K`-Gate Virtual-Input Role-2 Key-Switch!
+    let acc_refs: Vec<&[F]> = proof
+        .final_accumulators_per_gate
+        .iter()
+        .map(Vec::as_slice)
+        .collect();
+    let out_as: Vec<&[F]> = normalized_stmts
+        .iter()
+        .map(|ns| ns.output_a.as_slice())
+        .collect();
+    let out_bs: Vec<F> = normalized_stmts.iter().map(|ns| ns.output_b).collect();
+    final_stage::gkr::verify_batch_virtual_fused::<F, EF, H, P>(
+        &mut trans,
+        &pp.final_stage,
+        &setup.ks,
+        &acc_refs,
+        &out_as,
+        &out_bs,
+        &proof.key_switches,
+    )
+    .map_err(convert)
 }
 
 #[cfg(test)]

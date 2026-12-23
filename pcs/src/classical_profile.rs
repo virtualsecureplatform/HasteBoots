@@ -7,10 +7,14 @@ use sha2::{Digest, Sha512};
 /// Merkle / commitment hash suite bound into a trusted profile (`refs/2026-128.pdf`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 pub enum HashSuite {
-    /// Post-quantum indifferentiable sponge FIPS 202 SHAKE256-512 (default for v13/v14).
+    /// Post-quantum indifferentiable sponge FIPS 202 SHAKE256-512 (default 512-bit QROM suite).
     Shake256,
-    /// Post-quantum domain-separated tree-hash BLAKE3-512 XOF (opt-in high-speed backend).
+    /// Post-quantum domain-separated tree-hash BLAKE3-512 XOF (opt-in 512-bit high-speed suite).
     Blake3,
+    /// Classical-ROM 32-byte FIPS 202 SHAKE256-256 (`c = 512`, `256`-bit output: 50% smaller paths, 2x faster internal nodes).
+    Shake256_256,
+    /// Classical-ROM 32-byte BLAKE3-256 (`256`-bit output: 50% smaller paths).
+    Blake3_256,
     /// Legacy Merkle–Damgård SHA-512 (retained for v10/v11/v12 backwards compatibility).
     Sha512,
 }
@@ -21,6 +25,8 @@ impl HashSuite {
         match self {
             Self::Shake256 => "shake256-512-v1",
             Self::Blake3 => "blake3-512-v1",
+            Self::Shake256_256 => "shake256-256-v1",
+            Self::Blake3_256 => "blake3-256-v1",
             Self::Sha512 => "sha512-v1",
         }
     }
@@ -104,14 +110,100 @@ impl<P> ProfileParameters<P> {
 }
 
 const BATCHFOLD_SUITE: &str = "framed-shake256-atomic-columns-v5-experimental-batchfold-1";
+const UNIT_COLUMNS_SUITE: &str = "framed-shake256-atomic-columns-v5-unit-columns-1";
+const BATCHFOLD_UNIT_COLUMNS_SUITE: &str =
+    "framed-shake256-atomic-columns-v5-batchfold-unit-columns-1";
+const BEEP_SUITE: &str = "framed-shake256-atomic-columns-v5-beep5-1";
+const BEEP_BATCHFOLD_SUITE: &str = "framed-shake256-atomic-columns-v5-beep5-batchfold-1";
+const BEEP_UNIT_COLUMNS_SUITE: &str = "framed-shake256-atomic-columns-v5-beep5-unit-columns-1";
+const BEEP_BATCHFOLD_UNIT_COLUMNS_SUITE: &str =
+    "framed-shake256-atomic-columns-v5-beep5-batchfold-unit-columns-1";
+
+fn combine_v5_suite(has_batchfold: bool, has_unit_cols: bool, has_beep: bool) -> &'static str {
+    match (has_beep, has_batchfold, has_unit_cols) {
+        (false, false, false) => "framed-shake256-atomic-columns-v5",
+        (false, true, false) => BATCHFOLD_SUITE,
+        (false, false, true) => UNIT_COLUMNS_SUITE,
+        (false, true, true) => BATCHFOLD_UNIT_COLUMNS_SUITE,
+        (true, false, false) => BEEP_SUITE,
+        (true, true, false) => BEEP_BATCHFOLD_SUITE,
+        (true, false, true) => BEEP_UNIT_COLUMNS_SUITE,
+        (true, true, true) => BEEP_BATCHFOLD_UNIT_COLUMNS_SUITE,
+    }
+}
+
+fn parse_v5_suite(suite: &str) -> (bool, bool, bool) {
+    match suite {
+        BATCHFOLD_SUITE => (true, false, false),
+        UNIT_COLUMNS_SUITE => (false, true, false),
+        BATCHFOLD_UNIT_COLUMNS_SUITE => (true, true, false),
+        BEEP_SUITE => (false, false, true),
+        BEEP_BATCHFOLD_SUITE => (true, false, true),
+        BEEP_UNIT_COLUMNS_SUITE => (false, true, true),
+        BEEP_BATCHFOLD_UNIT_COLUMNS_SUITE => (true, true, true),
+        _ => (false, false, false),
+    }
+}
 
 impl<F, E> ProfileParameters<crate::matrix_weighted::whir::Parameters<F, E>>
 where
     F: NTTField + Serialize,
     E: AbstractExtensionField<F> + Serialize,
 {
-    /// Opt into an experimental, non-ZK main-role opening. Changes both
-    /// the profile digest and the main commitment context. No security rating.
+    /// Enable sparse degree-2 sumcheck Single-Point Claim Aggregation (`BatchFold`) on BOTH
+    /// Role-0 (`LiftWHIR`) and Role-2 (`Plain` WHIR), eliminating all missing `(table, stage)`
+    /// cross-evaluations across single-PBS and `K`-gate multi-PBS proofs.
+    pub fn with_batchfold(mut self) -> Result<Self, &'static str> {
+        if self.profile.version != 5 || self.profile.zk_blinding {
+            return Err("BatchFold requires the non-hiding atomic column profile");
+        }
+        self.roles[0]
+            .enable_batchfold()
+            .map_err(|_| "BatchFold requires LiftWHIR")?;
+        self.roles[2]
+            .enable_any_batchfold()
+            .map_err(|_| "Role-2 PlainBatchFold requires non-hiding WHIR")?;
+        let (_, has_unit_cols, has_beep) = parse_v5_suite(self.profile.transcript_suite);
+        self.profile.transcript_suite = combine_v5_suite(true, has_unit_cols, has_beep);
+        Ok(self)
+    }
+
+    /// Enable width-1 (`k_0 = 0`, `block_size = 1`) Round-0 base-field openings on BOTH
+    /// Role-0 (`LiftWHIR`: `[0, 4, 4, 4]`, halving `column_values`) and Role-2 (`Plain` WHIR:
+    /// `[0, 3, 2]`, cutting `base_blocks` by 4x). Commutes with `.with_batchfold()` and `.with_beep()`.
+    pub fn with_unit_columns(mut self) -> Result<Self, &'static str> {
+        if self.profile.version != 5 || self.profile.zk_blinding {
+            return Err("unit-column WHIR requires the non-hiding atomic column profile");
+        }
+        self.roles[0]
+            .enable_unit_columns()
+            .map_err(|_| "Role-0 unit-column LiftWHIR setup failed")?;
+        self.roles[2]
+            .enable_unit_columns()
+            .map_err(|_| "Role-2 unit-column WHIR setup failed")?;
+        let (has_batchfold, _, has_beep) = parse_v5_suite(self.profile.transcript_suite);
+        self.profile.transcript_suite = combine_v5_suite(has_batchfold, true, has_beep);
+        Ok(self)
+    }
+
+    /// Enable BEEP (`refs/2026-2930.pdf`) `m`-sample unbatched DEEP folding across all WHIR /
+    /// LiftWHIR roles (`m = 5` enables zero-MCA `GoldilocksExtension3` Classical-128 and
+    /// `GoldilocksExtension5` PQ-128 QROM!). Commutes with `.with_batchfold()` and `.with_unit_columns()`.
+    pub fn with_beep(mut self, beep_samples: usize) -> Result<Self, &'static str> {
+        if self.profile.version != 5 || self.profile.zk_blinding {
+            return Err("BEEP WHIR requires the non-hiding atomic column profile");
+        }
+        for role in &mut self.roles {
+            role.enable_beep_samples(beep_samples)
+                .map_err(|_| "BEEP WHIR role setup failed")?;
+        }
+        let (has_batchfold, has_unit_cols, _) = parse_v5_suite(self.profile.transcript_suite);
+        self.profile.transcript_suite =
+            combine_v5_suite(has_batchfold, has_unit_cols, beep_samples >= 2);
+        Ok(self)
+    }
+
+    /// Backwards-compatible Role-0-only `experimental_batchfold`.
     pub fn experimental_batchfold(mut self) -> Result<Self, &'static str> {
         if self.profile.version != 5 || self.profile.zk_blinding {
             return Err("BatchFold requires the non-hiding atomic column profile");
@@ -356,7 +448,16 @@ impl ClassicalProfile {
         if self.specification.backend != Backend::Whir {
             return Err("profile backend mismatch");
         }
-        if self.transcript_suite == BATCHFOLD_SUITE {
+        if matches!(
+            self.transcript_suite,
+            BATCHFOLD_SUITE
+                | UNIT_COLUMNS_SUITE
+                | BATCHFOLD_UNIT_COLUMNS_SUITE
+                | BEEP_SUITE
+                | BEEP_BATCHFOLD_SUITE
+                | BEEP_UNIT_COLUMNS_SUITE
+                | BEEP_BATCHFOLD_UNIT_COLUMNS_SUITE
+        ) {
             return self.whir_parameters_with_pow_bits(self.pow_bits);
         }
         let roles = self
@@ -409,15 +510,25 @@ impl ClassicalProfile {
             .collect::<Result<Vec<_>, _>>()?;
         let mut profile = self.clone();
         profile.pow_bits = pow_bits;
-        let bundle = ProfileParameters {
+        let mut bundle = ProfileParameters {
             profile,
             roles: roles.try_into().map_err(|_| "role count")?,
         };
-        if self.transcript_suite == BATCHFOLD_SUITE {
-            bundle.experimental_batchfold()
-        } else {
-            Ok(bundle)
+        let (has_batchfold, has_unit_cols, has_beep) = parse_v5_suite(self.transcript_suite);
+        if has_batchfold {
+            bundle = if !has_unit_cols && !has_beep {
+                bundle.experimental_batchfold()?
+            } else {
+                bundle.with_batchfold()?
+            };
         }
+        if has_unit_cols {
+            bundle = bundle.with_unit_columns()?;
+        }
+        if has_beep {
+            bundle = bundle.with_beep(5)?;
+        }
+        Ok(bundle)
     }
     /// Construct all four WHIR canonical PCS parameter sets with BOTH per-round SHA-512 PoW grinding
     /// and per-row Shamir-degree half-space zero-knowledge blinding (`row || rand_row`).
@@ -433,8 +544,17 @@ impl ClassicalProfile {
         if self.specification.backend != Backend::Whir {
             return Err("profile backend mismatch");
         }
-        if self.transcript_suite == BATCHFOLD_SUITE {
-            return Err("BatchFold has no hiding profile");
+        if matches!(
+            self.transcript_suite,
+            BATCHFOLD_SUITE
+                | UNIT_COLUMNS_SUITE
+                | BATCHFOLD_UNIT_COLUMNS_SUITE
+                | BEEP_SUITE
+                | BEEP_BATCHFOLD_SUITE
+                | BEEP_UNIT_COLUMNS_SUITE
+                | BEEP_BATCHFOLD_UNIT_COLUMNS_SUITE
+        ) {
+            return Err("BatchFold / unit-column / BEEP WHIR has no hiding profile");
         }
         let roles = self
             .specification
@@ -630,6 +750,8 @@ impl ClassicalProfile {
         match self.merkle_suite {
             "shake256-512-v1" => HashSuite::Shake256,
             "blake3-512-v1" => HashSuite::Blake3,
+            "shake256-256-v1" => HashSuite::Shake256_256,
+            "blake3-256-v1" => HashSuite::Blake3_256,
             _ => HashSuite::Sha512,
         }
     }
@@ -642,12 +764,12 @@ impl ClassicalProfile {
         )
         .expect("serializable profile");
         match self.hash_suite() {
-            HashSuite::Shake256 => {
+            HashSuite::Shake256 | HashSuite::Shake256_256 => {
                 let mut h = <Shake256Hash as Hash>::new();
                 h.update_hash_value(&bytes);
                 h.output_reset()
             }
-            HashSuite::Blake3 => {
+            HashSuite::Blake3 | HashSuite::Blake3_256 => {
                 let mut h = <Blake3Hash as Hash>::new();
                 h.update_hash_value(&bytes);
                 h.output_reset()

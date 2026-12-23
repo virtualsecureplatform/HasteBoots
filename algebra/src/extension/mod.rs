@@ -124,6 +124,95 @@ pub trait AbstractExtensionField<Base: Field>:
             }
         }
     }
+
+    /// Extension-field inner product `sum_i a[i] * b[i]`.
+    #[inline]
+    fn dot_ext(a: &[Self], b: &[Self]) -> Self {
+        let mut acc = Self::zero();
+        for (&x, &y) in a.iter().zip(b.iter()) {
+            acc += x * y;
+        }
+        acc
+    }
+
+    /// Stride-2 extension-field inner product `sum_i a[i] * b[2 * i]`.
+    #[inline]
+    fn dot_ext_stride2(a: &[Self], b: &[Self]) -> Self {
+        let n = a.len().min(b.len().div_ceil(2));
+        let mut acc = Self::zero();
+        for i in 0..n {
+            acc += a[i] * b[2 * i];
+        }
+        acc
+    }
+
+    /// Weighted product of 4-strided pairwise differences:
+    /// `sum_i w[i] * ((cv[4*i + 2] - cv[4*i]) * (cv[4*i + 3] - cv[4*i + 1]))`.
+    #[inline]
+    fn dot_ext_quad_diff(w: &[Self], cv: &[Self]) -> Self {
+        let n = w.len().min(cv.len() / 4);
+        let mut acc = Self::zero();
+        for i in 0..n {
+            let dv0 = cv[4 * i + 2] - cv[4 * i];
+            let dv1 = cv[4 * i + 3] - cv[4 * i + 1];
+            acc += w[i] * (dv0 * dv1);
+        }
+        acc
+    }
+
+    /// Fused sum over `ci in 0..min(row0.len(), row1.len())` of
+    /// `(row0[ci][0] * row0[ci][1], row1[ci][0] * row1[ci][1] if need_g1, (row1[ci][0]-row0[ci][0])*(row1[ci][1]-row0[ci][1]))`.
+    #[inline]
+    fn sum_prod_and_diff_pairs(
+        row0: &[[Self; 2]],
+        row1: &[[Self; 2]],
+        need_g1: bool,
+    ) -> (Self, Self, Self) {
+        let n = row0.len().min(row1.len());
+        let mut p0 = Self::zero();
+        let mut p1 = Self::zero();
+        let mut pinf = Self::zero();
+        for i in 0..n {
+            let [v0_0, v1_0] = row0[i];
+            let [v0_1, v1_1] = row1[i];
+            p0 += v0_0 * v1_0;
+            pinf += (v0_1 - v0_0) * (v1_1 - v1_0);
+            if need_g1 {
+                p1 += v0_1 * v1_1;
+            }
+        }
+        (p0, p1, pinf)
+    }
+
+    /// Fused Multiplicative-GKR sumcheck tile evaluation over `b in 0..weights.len()`
+    /// where row `2*b` and row `2*b + 1` each hold `count` `[v0, v1]` pairs in `pairs`.
+    #[inline]
+    fn sumcheck_tile_pairs(
+        weights: &[Self],
+        pairs: &[[Self; 2]],
+        count: usize,
+        need_g1: bool,
+    ) -> (Self, Self, Self) {
+        if count == 0 {
+            return (Self::zero(), Self::zero(), Self::zero());
+        }
+        let num_b = weights.len().min(pairs.len() / (2 * count));
+        let mut s0 = Self::zero();
+        let mut s1 = Self::zero();
+        let mut sinf = Self::zero();
+        for (b, &w) in weights[..num_b].iter().enumerate() {
+            let base = 2 * b * count;
+            let row0 = &pairs[base..base + count];
+            let row1 = &pairs[base + count..base + 2 * count];
+            let (p0, p1, pinf) = Self::sum_prod_and_diff_pairs(row0, row1, need_g1);
+            s0 += w * p0;
+            sinf += w * pinf;
+            if need_g1 {
+                s1 += w * p1;
+            }
+        }
+        (s0, s1, sinf)
+    }
 }
 
 /// Extension field trait
@@ -216,6 +305,48 @@ pub trait BinomialExtensionParameters<const D: usize>: Field {
         _rows: &[&[Self]],
     ) -> bool {
         false
+    }
+    /// Optional specialized extension inner product `sum_i a[i] * b[i]`.
+    #[inline]
+    fn specialized_dot_ext(_a: &[[Self; D]], _b: &[[Self; D]]) -> Option<[Self; D]> {
+        None
+    }
+    /// Optional specialized stride-2 extension inner product `sum_i a[i] * b[2 * i]`.
+    #[inline]
+    fn specialized_dot_ext_stride2(_a: &[[Self; D]], _b: &[[Self; D]]) -> Option<[Self; D]> {
+        None
+    }
+    /// Optional specialized 4-strided difference product `sum_i w[i] * (cv[4i+2]-cv[4i])*(cv[4i+3]-cv[4i+1])`.
+    #[inline]
+    fn specialized_dot_ext_quad_diff(_w: &[[Self; D]], _cv: &[[Self; D]]) -> Option<[Self; D]> {
+        None
+    }
+    /// Optional specialized pair product & difference sum over flattened `[v0, v1]` rows (`len = 2 * count`).
+    #[inline]
+    fn specialized_sum_prod_and_diff_pairs(
+        _row0_flat: &[[Self; D]],
+        _row1_flat: &[[Self; D]],
+        _need_g1: bool,
+    ) -> Option<([Self; D], [Self; D], [Self; D])> {
+        None
+    }
+    /// Optional specialized Multiplicative-GKR sumcheck tile evaluation over flattened `[v0, v1]` pairs.
+    #[inline]
+    fn specialized_sumcheck_tile_pairs(
+        _weights: &[[Self; D]],
+        _pairs_flat: &[[Self; D]],
+        _count: usize,
+        _need_g1: bool,
+    ) -> Option<([Self; D], [Self; D], [Self; D])> {
+        None
+    }
+    /// Optional specialized quadratic sumcheck pair evaluation `(sum a[2i]*b[2i], sum da*db)`.
+    #[inline]
+    fn specialized_sumcheck_quad_pairs(
+        _a: &[[Self; D]],
+        _b: &[[Self; D]],
+    ) -> Option<([Self; D], [Self; D])> {
+        None
     }
 }
 impl<F: BinomiallyExtendable<D>, const D: usize> BinomialExtensionParameters<D> for F {

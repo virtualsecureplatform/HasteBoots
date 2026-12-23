@@ -153,33 +153,31 @@ where
         .collect()
 }
 
-/// Build only the `d - 1` interior borrow tables `borrows[1..d]` (omitting the fixed-zero
-/// endpoint borrows `borrows[0] == 0` and `borrows[d] == 0`).
-pub(super) fn borrow_tables_interior<F, H, P>(
+/// Build only the `d - 1` interior borrow tables `borrows[1..d]` from raw `PackedTable`s.
+pub(super) fn borrow_tables_interior_raw<F>(
     config: &Config,
-    source: &CanonicalProverOracle<'_, F, H, P>,
-    digits: &[&CanonicalProverOracle<'_, F, H, P>],
+    num_vars: usize,
+    width: usize,
+    source: &PackedTable<F>,
+    digits: &[&PackedTable<F>],
 ) -> Result<Vec<PackedTable<F>>, Error>
 where
     F: PrimeField,
-    H: Hash + Send + Sync,
-    P: CanonicalPcs<F, H>,
 {
-    let pp = source.parameters;
     let d = config.num_digits::<F>()?;
     for s in std::iter::once(source).chain(digits.iter().copied()) {
-        s.table().validate().map_err(convert)?;
-        if s.table().num_vars() != pp.num_vars() || s.table().width() != pp.width() {
+        s.validate().map_err(convert)?;
+        if s.num_vars() != num_vars || s.width() != width {
             return Err(error("source table shape"));
         }
     }
-    let total_len = source.table().values().len();
+    let total_len = source.values().len();
     let logical_len = config.logical_len();
     let radix = config.radix()?;
     let bounds = (0..d)
         .map(|i| config.modulus_digit::<F>(i))
         .collect::<Result<Vec<_>, _>>()?;
-    let digit_slices: Vec<&[F]> = digits.iter().map(|dig| dig.table().values()).collect();
+    let digit_slices: Vec<&[F]> = digits.iter().map(|dig| dig.values()).collect();
     let interior = d.saturating_sub(1);
     let zero_f = F::zero();
     let one_f = F::one();
@@ -229,8 +227,25 @@ where
         });
     borrows
         .into_iter()
-        .map(|v| PackedTable::new(pp.num_vars(), pp.width(), v).map_err(convert))
+        .map(|v| PackedTable::new(num_vars, width, v).map_err(convert))
         .collect()
+}
+
+/// Build only the `d - 1` interior borrow tables `borrows[1..d]` (omitting the fixed-zero
+/// endpoint borrows `borrows[0] == 0` and `borrows[d] == 0`).
+pub(super) fn borrow_tables_interior<F, H, P>(
+    config: &Config,
+    source: &CanonicalProverOracle<'_, F, H, P>,
+    digits: &[&CanonicalProverOracle<'_, F, H, P>],
+) -> Result<Vec<PackedTable<F>>, Error>
+where
+    F: PrimeField,
+    H: Hash + Send + Sync,
+    P: CanonicalPcs<F, H>,
+{
+    let pp = source.parameters;
+    let digit_tables: Vec<&PackedTable<F>> = digits.iter().map(|d| d.table()).collect();
+    borrow_tables_interior_raw(config, pp.num_vars(), pp.width(), source.table(), &digit_tables)
 }
 
 /// Prove exact integer digits from original retained source states.

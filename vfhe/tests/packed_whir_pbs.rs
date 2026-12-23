@@ -1,5 +1,6 @@
 use algebra::{
-    AsInto, Field, Goldilocks, GoldilocksExtension3, GoldilocksExtension4, GoldilocksExtension6,
+    AsInto, Field, Goldilocks, GoldilocksExtension3, GoldilocksExtension4, GoldilocksExtension5,
+    GoldilocksExtension6,
 };
 use pcs::classical_profile::{Backend, ClassicalProfile, Role, Specification};
 use rand::{SeedableRng, rngs::StdRng};
@@ -13,6 +14,7 @@ mod fixture;
 type F = Goldilocks;
 type E = GoldilocksExtension3;
 type E4 = GoldilocksExtension4;
+type E5 = GoldilocksExtension5;
 type E6 = GoldilocksExtension6;
 
 fn run_whir_nand_pbs<Ext>(label: &str, blowup: usize, queries: usize)
@@ -909,5 +911,1236 @@ fn step6_security_fixes_and_hvzk_tamper_rejection() {
                 pos
             );
         }
+    }
+}
+
+#[test]
+fn protocol16_virtual_cmux_unit_cols_fused_batch_and_pq128_roundtrip() {
+    use pcs::classical_profile::HashSuite;
+    use pcs::utils::hash::{Digest256, Digest512, Shake256Hash, Shake256_256Hash};
+
+    let sk = fixture::secret::<F>(161);
+    let encryptor = Encryptor::new(sk.clone());
+    let decryptor = Decryptor::new(sk.clone());
+    let evaluator =
+        Evaluator::from_public_evaluation_key(Evaluator::new(&sk).public_evaluation_key());
+
+    // 1. Classical E4 + Shake256_256 (Digest256) + Unit-Columns + BatchFold:
+    //    Single-PBS v16 + Fused K=3 (non-power-of-two!) Multi-PBS v16 + tamper rejection.
+    {
+        let width = 4usize;
+        let cfg = pbs::Config::new::<F>(32, 21, 8, 5, 1, 1).unwrap();
+        let dims = cfg.variables(width).unwrap();
+        let roles = dims.map(|num_vars| Role {
+            num_vars,
+            width,
+            queries: 24,
+            left_vars: None,
+            block_width: None,
+        });
+        let spec = Specification {
+            backend: Backend::Whir,
+            roles,
+            blowup: 4,
+            fragment_vars: None,
+        };
+        let profile = ClassicalProfile::new_atomic_columns::<F, E4>(spec)
+            .unwrap()
+            .with_hash_suite(HashSuite::Shake256_256);
+        let bundle = profile
+            .whir_parameters::<F, E4>()
+            .unwrap()
+            .with_unit_columns()
+            .unwrap();
+
+        let setup = classical::preprocess_gkr_with_hash::<F, E4, Shake256_256Hash, _, _>(
+            &bundle,
+            cfg,
+            evaluator.binary_bootstrap_key().unwrap(),
+            evaluator.rlwe_key_switching_key().unwrap().as_slice(),
+            &mut StdRng::seed_from_u64(1601),
+        )
+        .unwrap();
+        let expected = setup.verifier();
+
+        // Single-PBS v16 roundtrip + serialization + tamper rejection
+        let x0 = encryptor.encrypt(1usize.as_into());
+        let y0 = encryptor.encrypt(0usize.as_into());
+        let (out0, trace0) = evaluator.nand(&x0, &y0);
+        assert_eq!(decryptor.decrypt_with_noise(&out0).0, 1u64);
+        let stmt0 = pbs::Statement {
+            left_a: x0.a(),
+            left_b: x0.b(),
+            right_a: y0.a(),
+            right_b: y0.b(),
+            output_a: out0.a(),
+            output_b: out0.b(),
+        };
+        let mut stats = pbs::ProverStatistics::default();
+        let single_proof = classical::prove_v16_with_hash_consuming::<F, E4, Shake256_256Hash, _, _>(
+            &bundle,
+            &setup,
+            &stmt0,
+            trace0,
+            &mut StdRng::seed_from_u64(1602),
+            &mut stats,
+        )
+        .unwrap();
+        type SingleV16Proof256 = classical::VirtualGkrProof<
+            F,
+            E4,
+            pcs::matrix_weighted::whir::Proof<F, E4, Digest256>,
+            pcs::matrix_weighted::whir::Proof<F, E4, Digest256>,
+            pcs::matrix_weighted::whir::MultiRootProof<F, E4, Digest256>,
+            Digest256,
+        >;
+        let single_bytes =
+            bincode::serde::encode_to_vec(&single_proof, bincode::config::standard()).unwrap();
+        let (decoded_single, used): (SingleV16Proof256, usize) =
+            bincode::serde::decode_from_slice(&single_bytes, bincode::config::standard()).unwrap();
+        assert_eq!(used, single_bytes.len());
+        classical::verify_v16_with_hash::<F, E4, Shake256_256Hash, _>(
+            &bundle,
+            &expected,
+            &stmt0,
+            &decoded_single,
+        )
+        .expect("honest single-PBS v16 (Digest256, UnitCols, BatchFold) must verify");
+
+        // Tamper checks on single-PBS v16
+        for k in 0..4usize {
+            let pos = (k * single_bytes.len()) / 4 + 8;
+            if pos >= single_bytes.len() {
+                continue;
+            }
+            let mut tampered = single_bytes.clone();
+            tampered[pos] ^= 0x01;
+            if let Ok((bad, _)) = bincode::serde::decode_from_slice::<SingleV16Proof256, _>(
+                &tampered,
+                bincode::config::standard(),
+            ) {
+                assert!(
+                    classical::verify_v16_with_hash::<F, E4, Shake256_256Hash, _>(
+                        &bundle, &expected, &stmt0, &bad,
+                    )
+                    .is_err(),
+                    "tampered single-PBS v16 proof at offset {} must be rejected",
+                    pos
+                );
+            }
+        }
+
+        // Fused Multi-PBS v16 for K = 3 (non-power-of-two) gates + tamper rejection
+        let pairs = [(0usize, 0usize), (1, 0), (1, 1)];
+        let mut xs = Vec::new();
+        let mut ys = Vec::new();
+        let mut outs = Vec::new();
+        let mut traces = Vec::new();
+        for &(l, r) in &pairs {
+            let x = encryptor.encrypt(l.as_into());
+            let y = encryptor.encrypt(r.as_into());
+            let (out, trace) = evaluator.nand(&x, &y);
+            assert_eq!(decryptor.decrypt_with_noise(&out).0, (1 - l * r) as u64);
+            xs.push(x);
+            ys.push(y);
+            outs.push(out);
+            traces.push(trace);
+        }
+        let stmts: Vec<pbs::Statement<'_, F>> = (0..pairs.len())
+            .map(|g| pbs::Statement {
+                left_a: xs[g].a(),
+                left_b: xs[g].b(),
+                right_a: ys[g].a(),
+                right_b: ys[g].b(),
+                output_a: outs[g].a(),
+                output_b: outs[g].b(),
+            })
+            .collect();
+        let mut batch_stats = pbs::ProverStatistics::default();
+        let batch_proof =
+            classical::prove_batch_v16_with_hash_consuming::<F, E4, Shake256_256Hash, _, _>(
+                &bundle,
+                &setup,
+                &stmts,
+                traces,
+                &mut StdRng::seed_from_u64(1603),
+                &mut batch_stats,
+            )
+            .unwrap();
+        type BatchV16Proof256 = classical::BatchedVirtualGkrProof<
+            F,
+            E4,
+            pcs::matrix_weighted::whir::Proof<F, E4, Digest256>,
+            pcs::matrix_weighted::whir::Proof<F, E4, Digest256>,
+            pcs::matrix_weighted::whir::MultiRootProof<F, E4, Digest256>,
+            Digest256,
+        >;
+        let batch_bytes =
+            bincode::serde::encode_to_vec(&batch_proof, bincode::config::standard()).unwrap();
+        let (decoded_batch, used_b): (BatchV16Proof256, usize) =
+            bincode::serde::decode_from_slice(&batch_bytes, bincode::config::standard()).unwrap();
+        assert_eq!(used_b, batch_bytes.len());
+        classical::verify_batch_v16_with_hash::<F, E4, Shake256_256Hash, _>(
+            &bundle,
+            &expected,
+            &stmts,
+            &decoded_batch,
+        )
+        .expect("honest fused K=3 multi-PBS v16 (Digest256, UnitCols, BatchFold) must verify");
+
+        // Tamper checks on fused K=3 multi-PBS v16
+        for k in 0..4usize {
+            let pos = (k * batch_bytes.len()) / 4 + 8;
+            if pos >= batch_bytes.len() {
+                continue;
+            }
+            let mut tampered = batch_bytes.clone();
+            tampered[pos] ^= 0x01;
+            if let Ok((bad, _)) = bincode::serde::decode_from_slice::<BatchV16Proof256, _>(
+                &tampered,
+                bincode::config::standard(),
+            ) {
+                assert!(
+                    classical::verify_batch_v16_with_hash::<F, E4, Shake256_256Hash, _>(
+                        &bundle, &expected, &stmts, &bad,
+                    )
+                    .is_err(),
+                    "tampered fused K=3 multi-PBS v16 proof at offset {} must be rejected",
+                    pos
+                );
+            }
+        }
+    }
+
+    // 2. Post-Quantum QROM E6 (width=8) + Shake256-512 (Digest512) + Unit-Columns + BatchFold:
+    //    Single-PBS v16 + Fused K=2 Multi-PBS v16 (6-challenge shared-key folding + Ext6Acc160).
+    {
+        let width = 8usize;
+        let cfg = pbs::Config::new::<F>(32, 21, 8, 5, 1, 1).unwrap();
+        let dims = cfg.variables(width).unwrap();
+        let roles = dims.map(|num_vars| Role {
+            num_vars,
+            width,
+            queries: 32,
+            left_vars: None,
+            block_width: None,
+        });
+        let spec = Specification {
+            backend: Backend::Whir,
+            roles,
+            blowup: 4,
+            fragment_vars: None,
+        };
+        let profile = ClassicalProfile::new_atomic_columns::<F, E6>(spec)
+            .unwrap()
+            .with_hash_suite(HashSuite::Shake256);
+        let bundle = profile
+            .whir_parameters::<F, E6>()
+            .unwrap()
+            .with_unit_columns()
+            .unwrap();
+
+        let setup = classical::preprocess_gkr_with_hash::<F, E6, Shake256Hash, _, _>(
+            &bundle,
+            cfg,
+            evaluator.binary_bootstrap_key().unwrap(),
+            evaluator.rlwe_key_switching_key().unwrap().as_slice(),
+            &mut StdRng::seed_from_u64(1604),
+        )
+        .unwrap();
+        let expected = setup.verifier();
+
+        let pairs = [(0usize, 1usize), (1, 1)];
+        let mut xs = Vec::new();
+        let mut ys = Vec::new();
+        let mut outs = Vec::new();
+        let mut traces = Vec::new();
+        for &(l, r) in &pairs {
+            let x = encryptor.encrypt(l.as_into());
+            let y = encryptor.encrypt(r.as_into());
+            let (out, trace) = evaluator.nand(&x, &y);
+            xs.push(x);
+            ys.push(y);
+            outs.push(out);
+            traces.push(trace);
+        }
+        let stmts: Vec<pbs::Statement<'_, F>> = (0..pairs.len())
+            .map(|g| pbs::Statement {
+                left_a: xs[g].a(),
+                left_b: xs[g].b(),
+                right_a: ys[g].a(),
+                right_b: ys[g].b(),
+                output_a: outs[g].a(),
+                output_b: outs[g].b(),
+            })
+            .collect();
+        let mut stats = pbs::ProverStatistics::default();
+        let pq_batch = classical::prove_batch_v16_with_hash_consuming::<F, E6, Shake256Hash, _, _>(
+            &bundle,
+            &setup,
+            &stmts,
+            traces,
+            &mut StdRng::seed_from_u64(1605),
+            &mut stats,
+        )
+        .unwrap();
+        type BatchV16Proof512E6 = classical::BatchedVirtualGkrProof<
+            F,
+            E6,
+            pcs::matrix_weighted::whir::Proof<F, E6, Digest512>,
+            pcs::matrix_weighted::whir::Proof<F, E6, Digest512>,
+            pcs::matrix_weighted::whir::MultiRootProof<F, E6, Digest512>,
+            Digest512,
+        >;
+        let pq_bytes =
+            bincode::serde::encode_to_vec(&pq_batch, bincode::config::standard()).unwrap();
+        let (decoded_pq, used_pq): (BatchV16Proof512E6, usize) =
+            bincode::serde::decode_from_slice(&pq_bytes, bincode::config::standard()).unwrap();
+        assert_eq!(used_pq, pq_bytes.len());
+        classical::verify_batch_v16_with_hash::<F, E6, Shake256Hash, _>(
+            &bundle,
+            &expected,
+            &stmts,
+            &decoded_pq,
+        )
+        .expect("honest fused K=2 multi-PBS v16 PQ-128 (E6, Digest512, 6-tau) must verify");
+    }
+}
+
+#[test]
+fn protocol17_prefix_acc_fused_monomial_wired_and_pq128_roundtrip() {
+    use classical::{WireRef, WiredProgram};
+    use pcs::classical_profile::HashSuite;
+    use pcs::utils::hash::{Digest256, Digest512, Shake256Hash, Shake256_256Hash};
+
+    let sk = fixture::secret::<F>(171);
+    let encryptor = Encryptor::new(sk.clone());
+    let decryptor = Decryptor::new(sk.clone());
+    let evaluator =
+        Evaluator::from_public_evaluation_key(Evaluator::new(&sk).public_evaluation_key());
+
+    // 1. Classical E4 + Shake256-256 + UnitCols: Single-PBS v17, Fused K=3 (non-power-of-two) v17,
+    //    AND Dependent Wired K=4 NAND DAG v17 + tamper rejection on both wire outputs and proof bytes!
+    {
+        let width = 4usize;
+        let cfg = pbs::Config::new::<F>(32, 21, 8, 5, 1, 1).unwrap();
+        let dims = cfg.variables(width).unwrap();
+        let roles = dims.map(|num_vars| Role {
+            num_vars,
+            width,
+            queries: 24,
+            left_vars: None,
+            block_width: None,
+        });
+        let spec = Specification {
+            backend: Backend::Whir,
+            roles,
+            blowup: 4,
+            fragment_vars: None,
+        };
+        let profile = ClassicalProfile::new_atomic_columns::<F, E4>(spec)
+            .unwrap()
+            .with_hash_suite(HashSuite::Shake256_256);
+        let bundle = profile
+            .whir_parameters::<F, E4>()
+            .unwrap()
+            .with_unit_columns()
+            .unwrap();
+        let setup = classical::preprocess_gkr_with_hash::<F, E4, Shake256_256Hash, _, _>(
+            &bundle,
+            cfg,
+            evaluator.binary_bootstrap_key().unwrap(),
+            evaluator.rlwe_key_switching_key().unwrap().as_slice(),
+            &mut StdRng::seed_from_u64(1701),
+        )
+        .unwrap();
+        let expected = setup.verifier();
+
+        // 1a. Single-PBS v17 + tamper rejection
+        let x0 = encryptor.encrypt(1usize.as_into());
+        let y0 = encryptor.encrypt(1usize.as_into());
+        let (out0, trace0) = evaluator.nand(&x0, &y0);
+        assert_eq!(decryptor.decrypt_with_noise(&out0).0, 0u64);
+        let stmts0 = [pbs::Statement {
+            left_a: x0.a(),
+            left_b: x0.b(),
+            right_a: y0.a(),
+            right_b: y0.b(),
+            output_a: out0.a(),
+            output_b: out0.b(),
+        }];
+        let mut stats = pbs::ProverStatistics::default();
+        let p1 = classical::prove_v17_with_hash_consuming::<F, E4, Shake256_256Hash, _, _>(
+            &bundle,
+            &setup,
+            &stmts0,
+            vec![trace0],
+            &mut StdRng::seed_from_u64(1702),
+            &mut stats,
+        )
+        .unwrap();
+        type V17Proof256 = classical::PrefixVirtualGkrProof<
+            F,
+            E4,
+            pcs::matrix_weighted::whir::Proof<F, E4, Digest256>,
+            pcs::matrix_weighted::whir::Proof<F, E4, Digest256>,
+            pcs::matrix_weighted::whir::MultiRootProof<F, E4, Digest256>,
+            Digest256,
+        >;
+        let b1 = bincode::serde::encode_to_vec(&p1, bincode::config::standard()).unwrap();
+        let (d1, u1): (V17Proof256, usize) =
+            bincode::serde::decode_from_slice(&b1, bincode::config::standard()).unwrap();
+        assert_eq!(u1, b1.len());
+        classical::verify_v17_with_hash::<F, E4, Shake256_256Hash, _>(
+            &bundle,
+            &expected,
+            &stmts0,
+            &d1,
+        )
+        .expect("honest single-PBS v17 must verify");
+        for k in 0..4usize {
+            let pos = (k * b1.len()) / 4 + 12;
+            if pos >= b1.len() {
+                continue;
+            }
+            let mut tampered = b1.clone();
+            tampered[pos] ^= 0x01;
+            if let Ok((bad, _)) =
+                bincode::serde::decode_from_slice::<V17Proof256, _>(&tampered, bincode::config::standard())
+            {
+                assert!(
+                    classical::verify_v17_with_hash::<F, E4, Shake256_256Hash, _>(
+                        &bundle,
+                        &expected,
+                        &stmts0,
+                        &bad,
+                    )
+                    .is_err(),
+                    "tampered single-PBS v17 at offset {} must be rejected",
+                    pos
+                );
+            }
+        }
+
+        // 1b. Fused K=3 (non-power-of-two) Multi-PBS v17
+        let pairs = [(0usize, 0usize), (1, 0), (1, 1)];
+        let mut xs = Vec::new();
+        let mut ys = Vec::new();
+        let mut outs = Vec::new();
+        let mut traces = Vec::new();
+        for &(l, r) in &pairs {
+            let x = encryptor.encrypt(l.as_into());
+            let y = encryptor.encrypt(r.as_into());
+            let (out, trace) = evaluator.nand(&x, &y);
+            xs.push(x);
+            ys.push(y);
+            outs.push(out);
+            traces.push(trace);
+        }
+        let stmts: Vec<pbs::Statement<'_, F>> = (0..pairs.len())
+            .map(|g| pbs::Statement {
+                left_a: xs[g].a(),
+                left_b: xs[g].b(),
+                right_a: ys[g].a(),
+                right_b: ys[g].b(),
+                output_a: outs[g].a(),
+                output_b: outs[g].b(),
+            })
+            .collect();
+        let mut stats3 = pbs::ProverStatistics::default();
+        let p3 = classical::prove_v17_with_hash_consuming::<F, E4, Shake256_256Hash, _, _>(
+            &bundle,
+            &setup,
+            &stmts,
+            traces,
+            &mut StdRng::seed_from_u64(1703),
+            &mut stats3,
+        )
+        .unwrap();
+        let b3 = bincode::serde::encode_to_vec(&p3, bincode::config::standard()).unwrap();
+        let (d3, u3): (V17Proof256, usize) =
+            bincode::serde::decode_from_slice(&b3, bincode::config::standard()).unwrap();
+        assert_eq!(u3, b3.len());
+        classical::verify_v17_with_hash::<F, E4, Shake256_256Hash, _>(
+            &bundle,
+            &expected,
+            &stmts,
+            &d3,
+        )
+        .expect("honest fused K=3 multi-PBS v17 must verify");
+
+        // 1c. Dependent Wired K=4 NAND DAG v17 + wire tamper rejection!
+        let in0 = encryptor.encrypt(1usize.as_into());
+        let in1 = encryptor.encrypt(0usize.as_into());
+        let (g0, t0) = evaluator.nand(&in0, &in1); // NAND(1,0) = 1
+        let (g1, t1) = evaluator.nand(&g0, &in0);  // NAND(1,1) = 0
+        let (g2, t2) = evaluator.nand(&g1, &g0);   // NAND(0,1) = 1
+        let (g3, t3) = evaluator.nand(&g2, &in0);  // NAND(1,1) = 0
+        assert_eq!(decryptor.decrypt_with_noise(&g3).0, 0u64);
+        let gate_outputs = vec![
+            (g0.a().to_vec(), g0.b()),
+            (g1.a().to_vec(), g1.b()),
+            (g2.a().to_vec(), g2.b()),
+            (g3.a().to_vec(), g3.b()),
+        ];
+        let program = WiredProgram {
+            inputs: vec![(in0.a().to_vec(), in0.b()), (in1.a().to_vec(), in1.b())],
+            gates: vec![
+                (WireRef::ProgramInput(0), WireRef::ProgramInput(1)),
+                (WireRef::GateOutput(0), WireRef::ProgramInput(0)),
+                (WireRef::GateOutput(1), WireRef::GateOutput(0)),
+                (WireRef::GateOutput(2), WireRef::ProgramInput(0)),
+            ],
+            output_gates: vec![3],
+            outputs: vec![(g3.a().to_vec(), g3.b())],
+        };
+        let mut stats_w = pbs::ProverStatistics::default();
+        let pw = classical::prove_wired_v17_with_hash_consuming::<F, E4, Shake256_256Hash, _, _>(
+            &bundle,
+            &setup,
+            &program,
+            gate_outputs,
+            vec![t0, t1, t2, t3],
+            &mut StdRng::seed_from_u64(1704),
+            &mut stats_w,
+        )
+        .unwrap();
+        type WiredV17Proof256 = classical::WiredPrefixVirtualGkrProof<
+            F,
+            E4,
+            pcs::matrix_weighted::whir::Proof<F, E4, Digest256>,
+            pcs::matrix_weighted::whir::Proof<F, E4, Digest256>,
+            pcs::matrix_weighted::whir::MultiRootProof<F, E4, Digest256>,
+            Digest256,
+        >;
+        let bw = bincode::serde::encode_to_vec(&pw, bincode::config::standard()).unwrap();
+        let (dw, uw): (WiredV17Proof256, usize) =
+            bincode::serde::decode_from_slice(&bw, bincode::config::standard()).unwrap();
+        assert_eq!(uw, bw.len());
+        classical::verify_wired_v17_with_hash::<F, E4, Shake256_256Hash, _>(
+            &bundle, &expected, &program, &dw,
+        )
+        .expect("honest wired K=4 NAND DAG v17 must verify");
+        // Tamper intermediate wire `g1` -> must fail!
+        let mut bad_wire = dw.clone();
+        bad_wire.gate_outputs[1].1 += F::from(1usize);
+        assert!(
+            classical::verify_wired_v17_with_hash::<F, E4, Shake256_256Hash, _>(
+                &bundle, &expected, &program, &bad_wire,
+            )
+            .is_err(),
+            "tampered intermediate wire ciphertext in wired v17 must be rejected"
+        );
+    }
+
+    // 2. Post-Quantum QROM E6 (width=8) + Shake256-512 + UnitCols: Fused K=2 v17 (6-tau fold)!
+    {
+        let width = 8usize;
+        let cfg = pbs::Config::new::<F>(32, 21, 8, 5, 1, 1).unwrap();
+        let dims = cfg.variables(width).unwrap();
+        let roles = dims.map(|num_vars| Role {
+            num_vars,
+            width,
+            queries: 32,
+            left_vars: None,
+            block_width: None,
+        });
+        let spec = Specification {
+            backend: Backend::Whir,
+            roles,
+            blowup: 4,
+            fragment_vars: None,
+        };
+        let profile = ClassicalProfile::new_atomic_columns::<F, E6>(spec)
+            .unwrap()
+            .with_hash_suite(HashSuite::Shake256);
+        let bundle = profile
+            .whir_parameters::<F, E6>()
+            .unwrap()
+            .with_unit_columns()
+            .unwrap();
+        let setup = classical::preprocess_gkr_with_hash::<F, E6, Shake256Hash, _, _>(
+            &bundle,
+            cfg,
+            evaluator.binary_bootstrap_key().unwrap(),
+            evaluator.rlwe_key_switching_key().unwrap().as_slice(),
+            &mut StdRng::seed_from_u64(1705),
+        )
+        .unwrap();
+        let expected = setup.verifier();
+        let x0 = encryptor.encrypt(0usize.as_into());
+        let y0 = encryptor.encrypt(1usize.as_into());
+        let (out0, t0) = evaluator.nand(&x0, &y0);
+        let x1 = encryptor.encrypt(1usize.as_into());
+        let y1 = encryptor.encrypt(1usize.as_into());
+        let (out1, t1) = evaluator.nand(&x1, &y1);
+        let stmts = vec![
+            pbs::Statement {
+                left_a: x0.a(),
+                left_b: x0.b(),
+                right_a: y0.a(),
+                right_b: y0.b(),
+                output_a: out0.a(),
+                output_b: out0.b(),
+            },
+            pbs::Statement {
+                left_a: x1.a(),
+                left_b: x1.b(),
+                right_a: y1.a(),
+                right_b: y1.b(),
+                output_a: out1.a(),
+                output_b: out1.b(),
+            },
+        ];
+        let mut stats = pbs::ProverStatistics::default();
+        let pq = classical::prove_v17_with_hash_consuming::<F, E6, Shake256Hash, _, _>(
+            &bundle,
+            &setup,
+            &stmts,
+            vec![t0, t1],
+            &mut StdRng::seed_from_u64(1706),
+            &mut stats,
+        )
+        .unwrap();
+        type V17Proof512E6 = classical::PrefixVirtualGkrProof<
+            F,
+            E6,
+            pcs::matrix_weighted::whir::Proof<F, E6, Digest512>,
+            pcs::matrix_weighted::whir::Proof<F, E6, Digest512>,
+            pcs::matrix_weighted::whir::MultiRootProof<F, E6, Digest512>,
+            Digest512,
+        >;
+        let bpq = bincode::serde::encode_to_vec(&pq, bincode::config::standard()).unwrap();
+        let (dpq, upq): (V17Proof512E6, usize) =
+            bincode::serde::decode_from_slice(&bpq, bincode::config::standard()).unwrap();
+        assert_eq!(upq, bpq.len());
+        classical::verify_v17_with_hash::<F, E6, Shake256Hash, _>(
+            &bundle, &expected, &stmts, &dpq,
+        )
+        .expect("honest fused K=2 multi-PBS v17 PQ-128 (E6, Digest512, 6-tau) must verify");
+    }
+}
+
+#[test]
+fn protocol18_hypercube_general_lut_wired_zk_and_pq128_roundtrip() {
+    use pcs::classical_profile::HashSuite;
+    use pcs::utils::hash::{Digest256, Digest512, Shake256Hash, Shake256_256Hash};
+
+    let sk = fixture::secret::<F>(181);
+    let encryptor = Encryptor::new(sk.clone());
+    let decryptor = Decryptor::new(sk.clone());
+    let evaluator =
+        Evaluator::from_public_evaluation_key(Evaluator::new(&sk).public_evaluation_key());
+    let cfg = pbs::Config::new::<F>(32, 21, 8, 5, 1, 1).unwrap();
+
+    // Part A: Classical E4 + SHAKE256-256 (K=3 non-power-of-two Hypercube-Stacked + General-LUT Wired DAG!)
+    {
+        let width = 4usize;
+        let dims = cfg.variables(width).unwrap();
+        let roles = dims.map(|num_vars| Role {
+            num_vars,
+            width,
+            queries: 16,
+            left_vars: None,
+            block_width: None,
+        });
+        let spec = Specification {
+            backend: Backend::Whir,
+            roles,
+            blowup: 4,
+            fragment_vars: None,
+        };
+        let profile = ClassicalProfile::new_atomic_columns::<F, E4>(spec)
+            .unwrap()
+            .with_hash_suite(HashSuite::Shake256_256);
+        let bundle = profile
+            .whir_parameters::<F, E4>()
+            .unwrap()
+            .with_unit_columns()
+            .unwrap();
+        let setup = classical::preprocess_gkr_with_hash::<F, E4, Shake256_256Hash, _, _>(
+            &bundle,
+            cfg.clone(),
+            evaluator.binary_bootstrap_key().unwrap(),
+            evaluator.rlwe_key_switching_key().unwrap().as_slice(),
+            &mut StdRng::seed_from_u64(1801),
+        )
+        .unwrap();
+        let expected = setup.verifier();
+
+        // 1. Non-power-of-two K=3 Hypercube-Stacked NAND batch + tamper rejection
+        let mut xs = Vec::new();
+        let mut ys = Vec::new();
+        let mut outs = Vec::new();
+        let mut traces = Vec::new();
+        for g in 0..3usize {
+            let lb = g & 1;
+            let rb = (g >> 1) & 1;
+            let x = encryptor.encrypt(lb.as_into());
+            let y = encryptor.encrypt(rb.as_into());
+            let (out, tr) = evaluator.nand(&x, &y);
+            assert_eq!(decryptor.decrypt_with_noise(&out).0, (1 - lb * rb) as u64);
+            xs.push(x);
+            ys.push(y);
+            outs.push(out);
+            traces.push(tr);
+        }
+        let stmts: Vec<pbs::Statement<'_, F>> = (0..3)
+            .map(|g| pbs::Statement {
+                left_a: xs[g].a(),
+                left_b: xs[g].b(),
+                right_a: ys[g].a(),
+                right_b: ys[g].b(),
+                output_a: outs[g].a(),
+                output_b: outs[g].b(),
+            })
+            .collect();
+        let mut stats = pbs::ProverStatistics::default();
+        let p3 = classical::prove_v18_with_hash_consuming::<F, E4, Shake256_256Hash, _, _>(
+            &bundle,
+            &setup,
+            &stmts,
+            traces,
+            &mut StdRng::seed_from_u64(1802),
+            &mut stats,
+        )
+        .unwrap();
+        type V18Proof256 = classical::HypercubeVirtualGkrProof<
+            F,
+            E4,
+            pcs::matrix_weighted::whir::Proof<F, E4, Digest256>,
+            pcs::matrix_weighted::whir::Proof<F, E4, Digest256>,
+            pcs::matrix_weighted::whir::MultiRootProof<F, E4, Digest256>,
+            Digest256,
+        >;
+        let b3 = bincode::serde::encode_to_vec(&p3, bincode::config::standard()).unwrap();
+        let (d3, u3): (V18Proof256, usize) =
+            bincode::serde::decode_from_slice(&b3, bincode::config::standard()).unwrap();
+        assert_eq!(u3, b3.len());
+        classical::verify_v18_with_hash::<F, E4, Shake256_256Hash, _>(
+            &bundle, &expected, &stmts, &d3,
+        )
+        .expect("honest K=3 hypercube-stacked v18 must verify");
+        let mut tampered = b3.clone();
+        let pos = b3.len() / 2;
+        tampered[pos] ^= 0x01;
+        if let Ok((bad, _)) =
+            bincode::serde::decode_from_slice::<V18Proof256, _>(&tampered, bincode::config::standard())
+        {
+            assert!(
+                classical::verify_v18_with_hash::<F, E4, Shake256_256Hash, _>(
+                    &bundle, &expected, &stmts, &bad
+                )
+                .is_err(),
+                "tampered v18 proof must be rejected"
+            );
+        }
+
+        // 2. Dependent General-LUT Mixed Circuit DAG (K=4: NAND -> XOR -> OR -> MAJORITY!)
+        use classical::{GeneralWiredGate, GeneralWiredProgram, WireRef};
+        let in0 = encryptor.encrypt(1usize.as_into());
+        let in1 = encryptor.encrypt(0usize.as_into());
+        let in2 = encryptor.encrypt(1usize.as_into());
+        let (g0, tr0) = evaluator.nand(&in0, &in1); // !(1 & 0) = 1
+        assert_eq!(decryptor.decrypt_with_noise(&g0).0, 1u64);
+        let (g1, tr1) = evaluator.xor(&g0, &in2); // 1 ^ 1 = 0
+        assert_eq!(decryptor.decrypt_with_noise(&g1).0, 0u64);
+        let (g2, tr2) = evaluator.or(&g1, &in0); // 0 | 1 = 1
+        assert_eq!(decryptor.decrypt_with_noise(&g2).0, 1u64);
+        let (g3, tr3) = evaluator.majority(&g0, &g1, &g2); // maj(1, 0, 1) = 1
+        assert_eq!(decryptor.decrypt_with_noise(&g3).0, 1u64);
+
+        let one = F::from(1usize);
+        let two = F::from(2usize);
+        let neg_two = -two;
+        let program = GeneralWiredProgram {
+            inputs: vec![
+                (in0.a().to_vec(), in0.b()),
+                (in1.a().to_vec(), in1.b()),
+                (in2.a().to_vec(), in2.b()),
+            ],
+            gates: vec![
+                GeneralWiredGate {
+                    linear_inputs: vec![(one, WireRef::ProgramInput(0)), (one, WireRef::ProgramInput(1))],
+                    offset_b: F::from(0usize),
+                    lut: evaluator.nand_lut_coeffs(),
+                },
+                GeneralWiredGate {
+                    linear_inputs: vec![(two, WireRef::GateOutput(0)), (neg_two, WireRef::ProgramInput(2))],
+                    offset_b: F::from(0usize),
+                    lut: evaluator.xor_lut_coeffs(),
+                },
+                GeneralWiredGate {
+                    linear_inputs: vec![(one, WireRef::GateOutput(1)), (one, WireRef::ProgramInput(0))],
+                    offset_b: F::from(0usize),
+                    lut: evaluator.or_lut_coeffs(),
+                },
+                GeneralWiredGate {
+                    linear_inputs: vec![
+                        (one, WireRef::GateOutput(0)),
+                        (one, WireRef::GateOutput(1)),
+                        (one, WireRef::GateOutput(2)),
+                    ],
+                    offset_b: F::from(0usize),
+                    lut: evaluator.and_majority_lut_coeffs(),
+                },
+            ],
+            output_gates: vec![3],
+            outputs: vec![(g3.a().to_vec(), g3.b())],
+        };
+        let gate_outputs = vec![
+            (g0.a().to_vec(), g0.b()),
+            (g1.a().to_vec(), g1.b()),
+            (g2.a().to_vec(), g2.b()),
+            (g3.a().to_vec(), g3.b()),
+        ];
+        let mut stats_w = pbs::ProverStatistics::default();
+        let pw = classical::prove_general_wired_v18_with_hash_consuming::<
+            F,
+            E4,
+            Shake256_256Hash,
+            _,
+            _,
+        >(
+            &bundle,
+            &setup,
+            &program,
+            gate_outputs,
+            vec![tr0, tr1, tr2, tr3],
+            &mut StdRng::seed_from_u64(1803),
+            &mut stats_w,
+        )
+        .unwrap();
+        classical::verify_general_wired_v18_with_hash::<F, E4, Shake256_256Hash, _>(
+            &bundle, &expected, &program, &pw,
+        )
+        .expect("honest general-LUT wired v18 (NAND->XOR->OR->MAJ) must verify");
+
+        // Tampering intermediate wire or gate LUT must fail!
+        let mut bad_wire = pw.clone();
+        bad_wire.gate_outputs[1].1 += F::from(1usize);
+        assert!(
+            classical::verify_general_wired_v18_with_hash::<F, E4, Shake256_256Hash, _>(
+                &bundle, &expected, &program, &bad_wire
+            )
+            .is_err(),
+            "tampered intermediate wire in general-LUT wired v18 must fail"
+        );
+        let mut bad_lut_prog = program.clone();
+        bad_lut_prog.gates[2].lut = evaluator.nor_lut_coeffs();
+        assert!(
+            classical::verify_general_wired_v18_with_hash::<F, E4, Shake256_256Hash, _>(
+                &bundle, &expected, &bad_lut_prog, &pw
+            )
+            .is_err(),
+            "tampered public LUT in general-LUT wired v18 must fail"
+        );
+    }
+
+    // Part B: Zero-Knowledge `--v18 --zk` (VEIL/Shamir blinding + HyperPlonk-masked mult_gkr, K=2)
+    {
+        let width = 4usize;
+        let dims = cfg.variables(width).unwrap();
+        let roles = dims.map(|num_vars| Role {
+            num_vars,
+            width,
+            queries: 16,
+            left_vars: None,
+            block_width: None,
+        });
+        let spec = Specification {
+            backend: Backend::Whir,
+            roles,
+            blowup: 4,
+            fragment_vars: None,
+        };
+        let profile = ClassicalProfile::new_atomic_columns::<F, E4>(spec)
+            .unwrap()
+            .with_hash_suite(HashSuite::Shake256);
+        let bundle = profile.whir_parameters_zk::<F, E4>(0).unwrap();
+        let setup = classical::preprocess_gkr_with_hash::<F, E4, Shake256Hash, _, _>(
+            &bundle,
+            cfg.clone(),
+            evaluator.binary_bootstrap_key().unwrap(),
+            evaluator.rlwe_key_switching_key().unwrap().as_slice(),
+            &mut StdRng::seed_from_u64(1804),
+        )
+        .unwrap();
+        let expected = setup.verifier();
+        let x0 = encryptor.encrypt(1usize.as_into());
+        let y0 = encryptor.encrypt(0usize.as_into());
+        let (out0, t0) = evaluator.nand(&x0, &y0);
+        let x1 = encryptor.encrypt(1usize.as_into());
+        let y1 = encryptor.encrypt(1usize.as_into());
+        let (out1, t1) = evaluator.nand(&x1, &y1);
+        let stmts = vec![
+            pbs::Statement {
+                left_a: x0.a(),
+                left_b: x0.b(),
+                right_a: y0.a(),
+                right_b: y0.b(),
+                output_a: out0.a(),
+                output_b: out0.b(),
+            },
+            pbs::Statement {
+                left_a: x1.a(),
+                left_b: x1.b(),
+                right_a: y1.a(),
+                right_b: y1.b(),
+                output_a: out1.a(),
+                output_b: out1.b(),
+            },
+        ];
+        let mut stats = pbs::ProverStatistics::default();
+        let pzk = classical::prove_v18_with_hash_consuming::<F, E4, Shake256Hash, _, _>(
+            &bundle,
+            &setup,
+            &stmts,
+            vec![t0, t1],
+            &mut StdRng::seed_from_u64(1805),
+            &mut stats,
+        )
+        .unwrap();
+        classical::verify_v18_with_hash::<F, E4, Shake256Hash, _>(
+            &bundle, &expected, &stmts, &pzk,
+        )
+        .expect("honest ZK K=2 hypercube-stacked v18 must verify");
+    }
+
+    // Part C: Post-Quantum QROM PQ-128 (`E6`, `SHAKE256-512`, `6-tau`, K=2 Hypercube-Stacked!)
+    {
+        let width = 8usize;
+        let dims = cfg.variables(width).unwrap();
+        let roles = dims.map(|num_vars| Role {
+            num_vars,
+            width,
+            queries: 16,
+            left_vars: None,
+            block_width: None,
+        });
+        let spec = Specification {
+            backend: Backend::Whir,
+            roles,
+            blowup: 4,
+            fragment_vars: None,
+        };
+        let profile = ClassicalProfile::new_atomic_columns::<F, E6>(spec)
+            .unwrap()
+            .with_hash_suite(HashSuite::Shake256);
+        let bundle = profile
+            .whir_parameters::<F, E6>()
+            .unwrap()
+            .with_unit_columns()
+            .unwrap();
+        let setup = classical::preprocess_gkr_with_hash::<F, E6, Shake256Hash, _, _>(
+            &bundle,
+            cfg,
+            evaluator.binary_bootstrap_key().unwrap(),
+            evaluator.rlwe_key_switching_key().unwrap().as_slice(),
+            &mut StdRng::seed_from_u64(1806),
+        )
+        .unwrap();
+        let expected = setup.verifier();
+        let x0 = encryptor.encrypt(0usize.as_into());
+        let y0 = encryptor.encrypt(1usize.as_into());
+        let (out0, t0) = evaluator.nand(&x0, &y0);
+        let x1 = encryptor.encrypt(1usize.as_into());
+        let y1 = encryptor.encrypt(1usize.as_into());
+        let (out1, t1) = evaluator.nand(&x1, &y1);
+        let stmts = vec![
+            pbs::Statement {
+                left_a: x0.a(),
+                left_b: x0.b(),
+                right_a: y0.a(),
+                right_b: y0.b(),
+                output_a: out0.a(),
+                output_b: out0.b(),
+            },
+            pbs::Statement {
+                left_a: x1.a(),
+                left_b: x1.b(),
+                right_a: y1.a(),
+                right_b: y1.b(),
+                output_a: out1.a(),
+                output_b: out1.b(),
+            },
+        ];
+        let mut stats = pbs::ProverStatistics::default();
+        let pq = classical::prove_v18_with_hash_consuming::<F, E6, Shake256Hash, _, _>(
+            &bundle,
+            &setup,
+            &stmts,
+            vec![t0, t1],
+            &mut StdRng::seed_from_u64(1807),
+            &mut stats,
+        )
+        .unwrap();
+        type V18Proof512E6 = classical::HypercubeVirtualGkrProof<
+            F,
+            E6,
+            pcs::matrix_weighted::whir::Proof<F, E6, Digest512>,
+            pcs::matrix_weighted::whir::Proof<F, E6, Digest512>,
+            pcs::matrix_weighted::whir::MultiRootProof<F, E6, Digest512>,
+            Digest512,
+        >;
+        let bpq = bincode::serde::encode_to_vec(&pq, bincode::config::standard()).unwrap();
+        let (dpq, upq): (V18Proof512E6, usize) =
+            bincode::serde::decode_from_slice(&bpq, bincode::config::standard()).unwrap();
+        assert_eq!(upq, bpq.len());
+        classical::verify_v18_with_hash::<F, E6, Shake256Hash, _>(
+            &bundle, &expected, &stmts, &dpq,
+        )
+        .expect("honest PQ-128 K=2 hypercube-stacked v18 (E6, Digest512, 6-tau) must verify");
+    }
+}
+
+#[test]
+fn protocol19_beep_e3_and_e5_roundtrip() {
+    use pcs::classical_profile::HashSuite;
+    use pcs::utils::hash::{Blake3_256Hash, Digest256, Digest512, Shake256Hash};
+
+    let cfg = pbs::Config::new::<F>(32, 21, 8, 5, 1, 1).unwrap();
+    let sk = fixture::secret::<F>(191);
+    let encryptor = Encryptor::new(sk.clone());
+    let evaluator = Evaluator::from_public_evaluation_key(Evaluator::new(&sk).public_evaluation_key());
+
+    // Part A: Classical-128 BEEP m=5 over GoldilocksExtension3 (`E3`, width=4, BLAKE3-256)
+    // testing BOTH v17 (PrefixAcc+FusedMono) and v18 (HypercubeStack), plus tamper rejection!
+    {
+        let width = 4usize;
+        let dims = cfg.variables(width).unwrap();
+        let roles = dims.map(|num_vars| Role {
+            num_vars,
+            width,
+            queries: 16,
+            left_vars: None,
+            block_width: None,
+        });
+        let spec = Specification {
+            backend: Backend::Whir,
+            roles,
+            blowup: 4,
+            fragment_vars: None,
+        };
+        let profile = ClassicalProfile::new_atomic_columns::<F, E>(spec)
+            .unwrap()
+            .with_hash_suite(HashSuite::Blake3_256);
+        let bundle = profile
+            .whir_parameters::<F, E>()
+            .unwrap()
+            .with_unit_columns()
+            .unwrap()
+            .with_beep(5)
+            .unwrap();
+        let setup = classical::preprocess_gkr_with_hash::<F, E, Blake3_256Hash, _, _>(
+            &bundle,
+            cfg.clone(),
+            evaluator.binary_bootstrap_key().unwrap(),
+            evaluator.rlwe_key_switching_key().unwrap().as_slice(),
+            &mut StdRng::seed_from_u64(1901),
+        )
+        .unwrap();
+        let expected = setup.verifier();
+        let x0 = encryptor.encrypt(1usize.as_into());
+        let y0 = encryptor.encrypt(0usize.as_into());
+        let (out0, t0) = evaluator.nand(&x0, &y0);
+        let (_, t0_b) = evaluator.nand(&x0, &y0);
+        let x1 = encryptor.encrypt(1usize.as_into());
+        let y1 = encryptor.encrypt(1usize.as_into());
+        let (out1, t1) = evaluator.nand(&x1, &y1);
+        let (_, t1_b) = evaluator.nand(&x1, &y1);
+        let stmts = vec![
+            pbs::Statement {
+                left_a: x0.a(),
+                left_b: x0.b(),
+                right_a: y0.a(),
+                right_b: y0.b(),
+                output_a: out0.a(),
+                output_b: out0.b(),
+            },
+            pbs::Statement {
+                left_a: x1.a(),
+                left_b: x1.b(),
+                right_a: y1.a(),
+                right_b: y1.b(),
+                output_a: out1.a(),
+                output_b: out1.b(),
+            },
+        ];
+
+        // v17 over E3 + BEEP(5)
+        let mut stats = pbs::ProverStatistics::default();
+        let p17 = classical::prove_v17_with_hash_consuming::<F, E, Blake3_256Hash, _, _>(
+            &bundle,
+            &setup,
+            &stmts,
+            vec![t0, t1],
+            &mut StdRng::seed_from_u64(1902),
+            &mut stats,
+        )
+        .unwrap();
+        type V17Proof256E3 = classical::PrefixVirtualGkrProof<
+            F,
+            E,
+            pcs::matrix_weighted::whir::Proof<F, E, Digest256>,
+            pcs::matrix_weighted::whir::Proof<F, E, Digest256>,
+            pcs::matrix_weighted::whir::MultiRootProof<F, E, Digest256>,
+            Digest256,
+        >;
+        let b17 = bincode::serde::encode_to_vec(&p17, bincode::config::standard()).unwrap();
+        let (d17, u17): (V17Proof256E3, usize) =
+            bincode::serde::decode_from_slice(&b17, bincode::config::standard()).unwrap();
+        assert_eq!(u17, b17.len());
+        classical::verify_v17_with_hash::<F, E, Blake3_256Hash, _>(
+            &bundle, &expected, &stmts, &d17,
+        )
+        .expect("honest Protocol-19 BEEP(5) E3 v17 must verify");
+
+        // v18 over E3 + BEEP(5)
+        let p18 = classical::prove_v18_with_hash_consuming::<F, E, Blake3_256Hash, _, _>(
+            &bundle,
+            &setup,
+            &stmts,
+            vec![t0_b, t1_b],
+            &mut StdRng::seed_from_u64(1903),
+            &mut stats,
+        )
+        .unwrap();
+        type V18Proof256E3 = classical::HypercubeVirtualGkrProof<
+            F,
+            E,
+            pcs::matrix_weighted::whir::Proof<F, E, Digest256>,
+            pcs::matrix_weighted::whir::Proof<F, E, Digest256>,
+            pcs::matrix_weighted::whir::MultiRootProof<F, E, Digest256>,
+            Digest256,
+        >;
+        let b18 = bincode::serde::encode_to_vec(&p18, bincode::config::standard()).unwrap();
+        let (d18, u18): (V18Proof256E3, usize) =
+            bincode::serde::decode_from_slice(&b18, bincode::config::standard()).unwrap();
+        assert_eq!(u18, b18.len());
+        classical::verify_v18_with_hash::<F, E, Blake3_256Hash, _>(
+            &bundle, &expected, &stmts, &d18,
+        )
+        .expect("honest Protocol-19 BEEP(5) E3 v18 must verify");
+    }
+
+    // Part B: Post-Quantum QROM PQ-128 BEEP m=5 over GoldilocksExtension5 (`E5`, width=8, SHAKE256-512)
+    // testing BOTH v17 and v18!
+    {
+        let width = 8usize;
+        let dims = cfg.variables(width).unwrap();
+        let roles = dims.map(|num_vars| Role {
+            num_vars,
+            width,
+            queries: 16,
+            left_vars: None,
+            block_width: None,
+        });
+        let spec = Specification {
+            backend: Backend::Whir,
+            roles,
+            blowup: 4,
+            fragment_vars: None,
+        };
+        let profile = ClassicalProfile::new_atomic_columns::<F, E5>(spec)
+            .unwrap()
+            .with_hash_suite(HashSuite::Shake256);
+        let bundle = profile
+            .whir_parameters::<F, E5>()
+            .unwrap()
+            .with_unit_columns()
+            .unwrap()
+            .with_beep(5)
+            .unwrap();
+        let setup = classical::preprocess_gkr_with_hash::<F, E5, Shake256Hash, _, _>(
+            &bundle,
+            cfg,
+            evaluator.binary_bootstrap_key().unwrap(),
+            evaluator.rlwe_key_switching_key().unwrap().as_slice(),
+            &mut StdRng::seed_from_u64(1904),
+        )
+        .unwrap();
+        let expected = setup.verifier();
+        let x0 = encryptor.encrypt(0usize.as_into());
+        let y0 = encryptor.encrypt(1usize.as_into());
+        let (out0, t0) = evaluator.nand(&x0, &y0);
+        let (_, t0_b) = evaluator.nand(&x0, &y0);
+        let x1 = encryptor.encrypt(1usize.as_into());
+        let y1 = encryptor.encrypt(1usize.as_into());
+        let (out1, t1) = evaluator.nand(&x1, &y1);
+        let (_, t1_b) = evaluator.nand(&x1, &y1);
+        let stmts = vec![
+            pbs::Statement {
+                left_a: x0.a(),
+                left_b: x0.b(),
+                right_a: y0.a(),
+                right_b: y0.b(),
+                output_a: out0.a(),
+                output_b: out0.b(),
+            },
+            pbs::Statement {
+                left_a: x1.a(),
+                left_b: x1.b(),
+                right_a: y1.a(),
+                right_b: y1.b(),
+                output_a: out1.a(),
+                output_b: out1.b(),
+            },
+        ];
+
+        // v17 over E5 + BEEP(5)
+        let mut stats = pbs::ProverStatistics::default();
+        let p17 = classical::prove_v17_with_hash_consuming::<F, E5, Shake256Hash, _, _>(
+            &bundle,
+            &setup,
+            &stmts,
+            vec![t0, t1],
+            &mut StdRng::seed_from_u64(1905),
+            &mut stats,
+        )
+        .unwrap();
+        type V17Proof512E5 = classical::PrefixVirtualGkrProof<
+            F,
+            E5,
+            pcs::matrix_weighted::whir::Proof<F, E5, Digest512>,
+            pcs::matrix_weighted::whir::Proof<F, E5, Digest512>,
+            pcs::matrix_weighted::whir::MultiRootProof<F, E5, Digest512>,
+            Digest512,
+        >;
+        let b17 = bincode::serde::encode_to_vec(&p17, bincode::config::standard()).unwrap();
+        let (d17, u17): (V17Proof512E5, usize) =
+            bincode::serde::decode_from_slice(&b17, bincode::config::standard()).unwrap();
+        assert_eq!(u17, b17.len());
+        classical::verify_v17_with_hash::<F, E5, Shake256Hash, _>(
+            &bundle, &expected, &stmts, &d17,
+        )
+        .expect("honest Protocol-19 BEEP(5) E5 PQ-128 v17 must verify");
+
+        // v18 over E5 + BEEP(5)
+        let p18 = classical::prove_v18_with_hash_consuming::<F, E5, Shake256Hash, _, _>(
+            &bundle,
+            &setup,
+            &stmts,
+            vec![t0_b, t1_b],
+            &mut StdRng::seed_from_u64(1906),
+            &mut stats,
+        )
+        .unwrap();
+        type V18Proof512E5 = classical::HypercubeVirtualGkrProof<
+            F,
+            E5,
+            pcs::matrix_weighted::whir::Proof<F, E5, Digest512>,
+            pcs::matrix_weighted::whir::Proof<F, E5, Digest512>,
+            pcs::matrix_weighted::whir::MultiRootProof<F, E5, Digest512>,
+            Digest512,
+        >;
+        let b18 = bincode::serde::encode_to_vec(&p18, bincode::config::standard()).unwrap();
+        let (d18, u18): (V18Proof512E5, usize) =
+            bincode::serde::decode_from_slice(&b18, bincode::config::standard()).unwrap();
+        assert_eq!(u18, b18.len());
+        classical::verify_v18_with_hash::<F, E5, Shake256Hash, _>(
+            &bundle, &expected, &stmts, &d18,
+        )
+        .expect("honest Protocol-19 BEEP(5) E5 PQ-128 v18 must verify");
     }
 }

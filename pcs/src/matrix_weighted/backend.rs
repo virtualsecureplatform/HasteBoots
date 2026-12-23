@@ -148,6 +148,10 @@ pub trait CanonicalPcs<F: PrimeField, H: Hash + Send + Sync> {
     }
     /// Borrow the retained logical table for prover-side algebra.
     fn table(state: &Self::State) -> &PackedTable<F>;
+    /// Release a batch of retained prover states (parallelized by backends holding large codewords).
+    fn drop_states(states: Vec<Self::State>) {
+        drop(states);
+    }
     /// Authenticate all expected ordered claims against this exact source root.
     fn open_many(
         &self,
@@ -208,6 +212,19 @@ pub trait CanonicalPcs<F: PrimeField, H: Hash + Send + Sync> {
     /// Number of LiftWHIR logical rows (`2^{lift_vars}`), or `None` for non-lifted backends.
     fn lift_logical_rows(&self) -> Option<usize> {
         None
+    }
+    /// Clone this PCS parameter set with `extra_vars` additional logical Boolean variables
+    /// (preserving blowup, query count, PoW bits, unit-columns, BatchFold, and ZK blinding)
+    /// for Protocol-18 hypercube gate-stacking. Returns `None` if unsupported by this backend.
+    fn clone_with_extra_logical_vars(&self, _extra_vars: usize) -> Option<Result<Self, Self::Error>>
+    where
+        Self: Sized,
+    {
+        None
+    }
+    /// Whether this PCS parameter set has zero-knowledge RS tail / half-space blinding enabled.
+    fn is_zk_blinding(&self) -> bool {
+        false
     }
     /// Authenticate multiple deferred query stages across a deduplicated list of commitments
     /// sharing `self` in ONE single opening proof (folding stage weights via Schwartz-Zippel `beta`).

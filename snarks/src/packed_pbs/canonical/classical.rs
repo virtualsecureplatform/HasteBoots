@@ -19,12 +19,12 @@ pub struct Proof<F: Field, EF: Field, S, B> {
 }
 
 /// Retained public-key preprocessing, bound to its original trusted profile.
-/// Defaults to `Sha512` for legacy Protocol-12; Protocol-13/14 default to `Shake256Hash`
-/// and also support `Blake3Hash` via `preprocess_gkr_with_hash`.
+/// Defaults to `Sha512` for legacy Protocol-12; Protocol-13..16 default to `Shake256Hash`
+/// and also support `Blake3Hash`, `Shake256_256Hash`, or `Blake3_256Hash` via `preprocess_gkr_with_hash`.
 pub struct ProverSetup<F, P, H = Sha512>
 where
     F: NTTField,
-    H: Hash<Output = Digest512> + Send + Sync,
+    H: Hash + Send + Sync,
     P: CanonicalPcs<F, H>,
 {
     profile_id: Digest512,
@@ -33,21 +33,23 @@ where
 }
 
 /// Public setup only: no retained source state or private trace.
+/// `O` defaults to `Digest512` for 512-bit post-quantum digests and also supports `Digest256` (`[u8; 32]`)
+/// for classical-ROM shorter-digest deployments.
 #[derive(Clone, Debug, Serialize)]
-pub struct VerifierSetup {
+pub struct VerifierSetup<O = Digest512> {
     profile_id: Digest512,
     hash_suite: &'static str,
-    inner: super::super::VerifierSetup<Digest512>,
+    inner: super::super::VerifierSetup<O>,
 }
 
 impl<F, P, H> ProverSetup<F, P, H>
 where
     F: NTTField + Serialize,
-    H: Hash<Output = Digest512> + Send + Sync,
+    H: Hash + Send + Sync,
     P: CanonicalPcs<F, H>,
 {
     /// Obtain standalone verification material for this exact profile/key pair.
-    pub fn verifier(&self) -> VerifierSetup {
+    pub fn verifier(&self) -> VerifierSetup<H::Output> {
         VerifierSetup {
             profile_id: self.profile_id,
             hash_suite: self.hash_suite,
@@ -121,7 +123,7 @@ where
 }
 
 /// Preprocess evaluation keys with joint-tree LiftWHIR grouping using an explicit
-/// 512-bit hash backend `H` (`Shake256Hash`, `Blake3Hash`, or `Sha512`).
+/// hash backend `H` (`Shake256Hash`, `Blake3Hash`, `Shake256_256Hash`, `Blake3_256Hash`, or `Sha512`).
 pub fn preprocess_gkr_with_hash<F, EF, H, P, R>(
     bundle: &ProfileParameters<P>,
     config: Config,
@@ -132,7 +134,7 @@ pub fn preprocess_gkr_with_hash<F, EF, H, P, R>(
 where
     F: NTTField + Serialize,
     EF: AbstractExtensionField<F> + Serialize,
-    H: Hash<Output = Digest512> + Send + Sync,
+    H: Hash + Send + Sync,
     P: CanonicalPcs<F, H>,
     R: Rng + CryptoRng,
 {
@@ -503,6 +505,105 @@ where
     verify_gkr_with_hash::<F, EF, Blake3Hash, P>(bundle, setup, s, proof)
 }
 
+/// Complete `K`-gate Shared-Key Batched TFHE PBS proof (`PROTOCOL_VERSION_GKR_BATCH = 15`):
+/// authenticates `K` TFHE PBS evaluations in ONE Role-0 LiftWHIR opening and ONE Role-2 WHIR opening,
+/// opening `br_key` and `ks_key` ONCE across the entire `K`-gate batch.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct BatchedGkrProof<F: Field, EF: Field, S, B, M> {
+    pub(super) profile_id: Digest512,
+    pub(super) payload: super::BatchedDeferredGkrPayload<F, EF, Digest512, M>,
+    #[serde(skip)]
+    _marker: std::marker::PhantomData<(S, B)>,
+}
+
+/// Low-memory consuming prover for `K` batched TFHE PBS gates sharing ONE preprocessed key setup.
+pub fn prove_batch_gkr_with_hash_consuming<F, EF, H, P, R>(
+    bundle: &ProfileParameters<P>,
+    setup: &ProverSetup<F, P, H>,
+    statements: &[Statement<'_, F>],
+    traces: Vec<PBSTrace<F>>,
+    rng: &mut R,
+    stats: &mut ProverStatistics,
+) -> Result<BatchedGkrProof<F, EF, P::SingleProof, P::BatchProof, P::MultiRootProof>, Error>
+where
+    F: NTTField + Serialize,
+    EF: AbstractExtensionField<F> + Serialize,
+    H: Hash<Output = Digest512> + Send + Sync,
+    P: CanonicalPcs<F, H>,
+    R: Rng + CryptoRng,
+{
+    use rayon::prelude::*;
+    bundle
+        .profile()
+        .validate_field::<F, EF>()
+        .map_err(convert)?;
+    let id = bundle.profile().id();
+    if id != setup.profile_id || setup.hash_suite != H::SUITE_ID {
+        return Err(error("classical prover profile or hash suite mismatch"));
+    }
+    if statements.is_empty() || statements.len() != traces.len() {
+        return Err(error("batched PBS statement/trace count mismatch"));
+    }
+    let pp = parameters(bundle);
+    let expected = setup.inner.verifier();
+    let width = pp.coefficients.width();
+    let t_ext = std::time::Instant::now();
+    let prepared_gates: Vec<_> = traces
+        .into_par_iter()
+        .map(|trace| super::prepare_witness(&expected.config, width, &trace))
+        .collect::<Result<Vec<_>, _>>()?;
+    stats.preparation += t_ext.elapsed();
+
+    let mut transcript = bundle.profile().parent_transcript::<F>().map_err(convert)?;
+    transcript.append_message(b"HasteBoots merkle hash suite v1", &H::SUITE_ID);
+    let payload = super::prove_batch_deferred_gkr_prepared::<F, EF, H, P, R>(
+        &pp,
+        &setup.inner,
+        statements,
+        prepared_gates,
+        rng,
+        stats,
+        Some(transcript),
+    )?;
+    Ok(BatchedGkrProof {
+        profile_id: id,
+        payload,
+        _marker: std::marker::PhantomData,
+    })
+}
+
+/// Verify a `K`-gate Shared-Key Batched TFHE PBS proof (`PROTOCOL_VERSION_GKR_BATCH = 15`).
+pub fn verify_batch_gkr_with_hash<F, EF, H, P>(
+    bundle: &ProfileParameters<P>,
+    setup: &VerifierSetup,
+    statements: &[Statement<'_, F>],
+    proof: &BatchedGkrProof<F, EF, P::SingleProof, P::BatchProof, P::MultiRootProof>,
+) -> Result<(), Error>
+where
+    F: NTTField + Serialize,
+    EF: AbstractExtensionField<F> + Serialize,
+    H: Hash<Output = Digest512> + Send + Sync,
+    P: CanonicalPcs<F, H>,
+{
+    bundle
+        .profile()
+        .validate_field::<F, EF>()
+        .map_err(convert)?;
+    let id = bundle.profile().id();
+    if id != setup.profile_id || id != proof.profile_id || setup.hash_suite != H::SUITE_ID {
+        return Err(error("classical verifier profile or hash suite mismatch"));
+    }
+    let mut transcript = bundle.profile().parent_transcript::<F>().map_err(convert)?;
+    transcript.append_message(b"HasteBoots merkle hash suite v1", &H::SUITE_ID);
+    super::verify_batch_deferred_gkr_inner::<F, EF, H, P>(
+        &parameters(bundle),
+        &setup.inner,
+        statements,
+        &proof.payload,
+        Some(transcript),
+    )
+}
+
 /// Dedicated complete wire/transcript version for Witness-Hiding Protocol-14
 /// (`VEIL LiftWHIR + inline HyperPlonk A.3 masked LogUp-GKR + single deferred Role-0 opening`).
 pub const PROTOCOL_VERSION_GKR_ZK: u32 = 14;
@@ -750,6 +851,1001 @@ where
     P: CanonicalPcs<F, Blake3Hash>,
 {
     verify_gkr_zk_with_hash::<F, EF, Blake3Hash, P>(bundle, setup, s, proof)
+}
+
+/// Complete Virtual-CMux + Virtual-Input PBS wire version (`Protocol-16`).
+pub use super::PROTOCOL_VERSION_GKR_VIRTUAL;
+
+/// Complete `Protocol-16` Virtual-CMux + Virtual-Input TFHE PBS proof:
+/// - Eliminates 5 algebraically redundant Role-0 witness tables (`180 -> 132` committed physical rows)
+/// - Eliminates Role-2's `input` commitment (`27 -> 26` Role-2 witness tables)
+/// - Eliminates BOTH `packed_linear` subproofs and reuses Hadamard digit NTTs inside Monomial
+/// - Generic over `O` (`Digest512` by default for PQ QROM, or `Digest256` for classical-ROM).
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct VirtualGkrProof<F: Field, EF: Field, S, B, M, O = Digest512> {
+    pub(super) profile_id: Digest512,
+    pub(super) payload: super::VirtualGkrPayload<F, EF, O, M>,
+    #[serde(skip)]
+    _marker: std::marker::PhantomData<(S, B)>,
+}
+
+/// Prove a single TFHE PBS gate using `Protocol-16` (`Virtual-CMux`) with any hash backend `H`.
+pub fn prove_v16_with_hash_statistics<F, EF, H, P, R>(
+    bundle: &ProfileParameters<P>,
+    setup: &ProverSetup<F, P, H>,
+    s: &Statement<'_, F>,
+    trace: &PBSTrace<F>,
+    rng: &mut R,
+    stats: &mut ProverStatistics,
+) -> Result<VirtualGkrProof<F, EF, P::SingleProof, P::BatchProof, P::MultiRootProof, H::Output>, Error>
+where
+    F: NTTField + Serialize,
+    EF: AbstractExtensionField<F> + Serialize,
+    H: Hash + Send + Sync,
+    P: CanonicalPcs<F, H>,
+    R: Rng + CryptoRng,
+{
+    bundle
+        .profile()
+        .validate_field::<F, EF>()
+        .map_err(convert)?;
+    let id = bundle.profile().id();
+    if id != setup.profile_id || setup.hash_suite != H::SUITE_ID {
+        return Err(error("classical prover profile or hash suite mismatch"));
+    }
+    let pp = parameters(bundle);
+    let expected = setup.inner.verifier();
+    let t_ext = std::time::Instant::now();
+    let prepared =
+        super::prepare_virtual_witness(&expected.config, pp.coefficients.width(), trace)?;
+    stats.preparation += t_ext.elapsed();
+    let mut transcript = bundle.profile().parent_transcript::<F>().map_err(convert)?;
+    transcript.append_message(b"HasteBoots merkle hash suite v1", &H::SUITE_ID);
+    let payload = super::prove_virtual_gkr_prepared::<F, EF, H, P, R>(
+        &pp,
+        &setup.inner,
+        s,
+        prepared,
+        rng,
+        stats,
+        Some(transcript),
+    )?;
+    Ok(VirtualGkrProof {
+        profile_id: id,
+        payload,
+        _marker: std::marker::PhantomData,
+    })
+}
+
+/// Low-memory consuming `Protocol-16` (`Virtual-CMux`) prover: extracts ONLY the independent
+/// witness tables (`-80 MiB` extraction overhead) and immediately drops `PBSTrace` (~1.02 GiB)
+/// before committing Role-0 codewords.
+pub fn prove_v16_with_hash_consuming<F, EF, H, P, R>(
+    bundle: &ProfileParameters<P>,
+    setup: &ProverSetup<F, P, H>,
+    s: &Statement<'_, F>,
+    trace: PBSTrace<F>,
+    rng: &mut R,
+    stats: &mut ProverStatistics,
+) -> Result<VirtualGkrProof<F, EF, P::SingleProof, P::BatchProof, P::MultiRootProof, H::Output>, Error>
+where
+    F: NTTField + Serialize,
+    EF: AbstractExtensionField<F> + Serialize,
+    H: Hash + Send + Sync,
+    P: CanonicalPcs<F, H>,
+    R: Rng + CryptoRng,
+{
+    bundle
+        .profile()
+        .validate_field::<F, EF>()
+        .map_err(convert)?;
+    let id = bundle.profile().id();
+    if id != setup.profile_id || setup.hash_suite != H::SUITE_ID {
+        return Err(error("classical prover profile or hash suite mismatch"));
+    }
+    let pp = parameters(bundle);
+    let expected = setup.inner.verifier();
+    let t_ext = std::time::Instant::now();
+    let prepared =
+        super::prepare_virtual_witness(&expected.config, pp.coefficients.width(), &trace)?;
+    drop(trace);
+    stats.preparation += t_ext.elapsed();
+    let mut transcript = bundle.profile().parent_transcript::<F>().map_err(convert)?;
+    transcript.append_message(b"HasteBoots merkle hash suite v1", &H::SUITE_ID);
+    let payload = super::prove_virtual_gkr_prepared::<F, EF, H, P, R>(
+        &pp,
+        &setup.inner,
+        s,
+        prepared,
+        rng,
+        stats,
+        Some(transcript),
+    )?;
+    Ok(VirtualGkrProof {
+        profile_id: id,
+        payload,
+        _marker: std::marker::PhantomData,
+    })
+}
+
+/// Verify a `Protocol-16` (`Virtual-CMux`) complete TFHE PBS proof with explicit hash `H`.
+pub fn verify_v16_with_hash<F, EF, H, P>(
+    bundle: &ProfileParameters<P>,
+    setup: &VerifierSetup<H::Output>,
+    s: &Statement<'_, F>,
+    proof: &VirtualGkrProof<
+        F,
+        EF,
+        P::SingleProof,
+        P::BatchProof,
+        P::MultiRootProof,
+        H::Output,
+    >,
+) -> Result<(), Error>
+where
+    F: NTTField + Serialize,
+    EF: AbstractExtensionField<F> + Serialize,
+    H: Hash + Send + Sync,
+    P: CanonicalPcs<F, H>,
+{
+    bundle
+        .profile()
+        .validate_field::<F, EF>()
+        .map_err(convert)?;
+    let id = bundle.profile().id();
+    if id != setup.profile_id || id != proof.profile_id || setup.hash_suite != H::SUITE_ID {
+        return Err(error("classical verifier profile or hash suite mismatch"));
+    }
+    let mut transcript = bundle.profile().parent_transcript::<F>().map_err(convert)?;
+    transcript.append_message(b"HasteBoots merkle hash suite v1", &H::SUITE_ID);
+    super::verify_virtual_gkr_inner::<F, EF, H, P>(
+        &parameters(bundle),
+        &setup.inner,
+        s,
+        &proof.payload,
+        Some(transcript),
+    )
+}
+
+/// Complete Fused `K`-Gate Shared-Key `Protocol-16` TFHE PBS proof:
+/// - Virtual-CMux + Virtual-Input (`20 * K` Role-0 witness tables = `132 * K` physical rows; `26 * K` Role-2 tables)
+/// - Cross-Gate Fused Role-0 `(21 + ceil(log2(K)))`-layer & Role-2 `(11 + ceil(log2(K)))`-layer Multiplicative-GKR
+/// - 3-Challenge Shared-Key Folded Hadamard & Role-2 Product (`<= 3` ZeroChecks instead of `K`)
+/// - Generic over `O` (`Digest512` by default for PQ QROM, or `Digest256` for classical-ROM).
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct BatchedVirtualGkrProof<F: Field, EF: Field, S, B, M, O = Digest512> {
+    pub(super) profile_id: Digest512,
+    pub(super) payload: super::BatchedVirtualGkrPayload<F, EF, O, M>,
+    #[serde(skip)]
+    _marker: std::marker::PhantomData<(S, B)>,
+}
+
+/// Low-memory consuming prover for `K` fused `Protocol-16` TFHE PBS gates sharing ONE preprocessed key setup.
+pub fn prove_batch_v16_with_hash_consuming<F, EF, H, P, R>(
+    bundle: &ProfileParameters<P>,
+    setup: &ProverSetup<F, P, H>,
+    statements: &[Statement<'_, F>],
+    traces: Vec<PBSTrace<F>>,
+    rng: &mut R,
+    stats: &mut ProverStatistics,
+) -> Result<
+    BatchedVirtualGkrProof<
+        F,
+        EF,
+        P::SingleProof,
+        P::BatchProof,
+        P::MultiRootProof,
+        H::Output,
+    >,
+    Error,
+>
+where
+    F: NTTField + Serialize,
+    EF: AbstractExtensionField<F> + Serialize,
+    H: Hash + Send + Sync,
+    P: CanonicalPcs<F, H>,
+    R: Rng + CryptoRng,
+{
+    use rayon::prelude::*;
+    bundle
+        .profile()
+        .validate_field::<F, EF>()
+        .map_err(convert)?;
+    let id = bundle.profile().id();
+    if id != setup.profile_id || setup.hash_suite != H::SUITE_ID {
+        return Err(error("classical prover profile or hash suite mismatch"));
+    }
+    if statements.is_empty() || statements.len() != traces.len() {
+        return Err(error("batched v16 PBS statement/trace count mismatch"));
+    }
+    let pp = parameters(bundle);
+    let expected = setup.inner.verifier();
+    let width = pp.coefficients.width();
+    let t_ext = std::time::Instant::now();
+    let prepared_gates: Vec<_> = traces
+        .into_par_iter()
+        .map(|trace| super::prepare_virtual_witness(&expected.config, width, &trace))
+        .collect::<Result<Vec<_>, _>>()?;
+    stats.preparation += t_ext.elapsed();
+
+    let mut transcript = bundle.profile().parent_transcript::<F>().map_err(convert)?;
+    transcript.append_message(b"HasteBoots merkle hash suite v1", &H::SUITE_ID);
+    let payload = super::prove_batch_virtual_gkr_prepared::<F, EF, H, P, R>(
+        &pp,
+        &setup.inner,
+        statements,
+        prepared_gates,
+        rng,
+        stats,
+        Some(transcript),
+    )?;
+    Ok(BatchedVirtualGkrProof {
+        profile_id: id,
+        payload,
+        _marker: std::marker::PhantomData,
+    })
+}
+
+/// Verify a `K`-gate Fused Shared-Key `Protocol-16` TFHE PBS proof with explicit hash `H`.
+pub fn verify_batch_v16_with_hash<F, EF, H, P>(
+    bundle: &ProfileParameters<P>,
+    setup: &VerifierSetup<H::Output>,
+    statements: &[Statement<'_, F>],
+    proof: &BatchedVirtualGkrProof<
+        F,
+        EF,
+        P::SingleProof,
+        P::BatchProof,
+        P::MultiRootProof,
+        H::Output,
+    >,
+) -> Result<(), Error>
+where
+    F: NTTField + Serialize,
+    EF: AbstractExtensionField<F> + Serialize,
+    H: Hash + Send + Sync,
+    P: CanonicalPcs<F, H>,
+{
+    bundle
+        .profile()
+        .validate_field::<F, EF>()
+        .map_err(convert)?;
+    let id = bundle.profile().id();
+    if id != setup.profile_id || id != proof.profile_id || setup.hash_suite != H::SUITE_ID {
+        return Err(error("classical verifier profile or hash suite mismatch"));
+    }
+    let mut transcript = bundle.profile().parent_transcript::<F>().map_err(convert)?;
+    transcript.append_message(b"HasteBoots merkle hash suite v1", &H::SUITE_ID);
+    super::verify_batch_virtual_gkr_inner::<F, EF, H, P>(
+        &parameters(bundle),
+        &setup.inner,
+        statements,
+        &proof.payload,
+        Some(transcript),
+    )
+}
+
+/// Complete unified `K >= 1` gate `Protocol-17` TFHE PBS proof:
+/// - Prefix-Sum Virtual Accumulator `gt(ι_s, i')` (Auditorus §5.3.2): ZERO `ac[0]` commitment
+///   (`19 * K` Role-0 witness tables = `60 * K` physical rows at `lift_vars = 3`), ZERO `VirtualCmuxProof`
+/// - Cross-Gate Fused Monomial ZeroCheck + Shared Final-Acc Sum Check: CONSTANT 7 Role-0 `BatchFold`
+///   stages for ANY `K >= 1` (collapsing `82 -> 7` stages at `K = 16`!)
+/// - Cross-Gate Fused Role-0/Role-2 Multiplicative-GKR + 3/6-Challenge Shared-Key Folding.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct PrefixVirtualGkrProof<F: Field, EF: Field, S, B, M, O = Digest512> {
+    pub(super) profile_id: Digest512,
+    pub(super) payload: super::PrefixVirtualGkrPayload<F, EF, O, M>,
+    #[serde(skip)]
+    _marker: std::marker::PhantomData<(S, B)>,
+}
+
+/// Low-memory consuming prover for `K >= 1` fused `Protocol-17` TFHE PBS gates (handles both
+/// Single-PBS `K = 1` and Fused Multi-PBS `K >= 2`).
+pub fn prove_v17_with_hash_consuming<F, EF, H, P, R>(
+    bundle: &ProfileParameters<P>,
+    setup: &ProverSetup<F, P, H>,
+    statements: &[Statement<'_, F>],
+    traces: Vec<PBSTrace<F>>,
+    rng: &mut R,
+    stats: &mut ProverStatistics,
+) -> Result<
+    PrefixVirtualGkrProof<
+        F,
+        EF,
+        P::SingleProof,
+        P::BatchProof,
+        P::MultiRootProof,
+        H::Output,
+    >,
+    Error,
+>
+where
+    F: NTTField + Serialize,
+    EF: AbstractExtensionField<F> + Serialize,
+    H: Hash + Send + Sync,
+    P: CanonicalPcs<F, H>,
+    R: Rng + CryptoRng,
+{
+    let cfg = &setup.inner.verifier().config;
+    let gen_stmts: Vec<_> = statements
+        .iter()
+        .map(|s| super::GeneralPbsStatement::from_nand(cfg, s))
+        .collect::<Result<Vec<_>, _>>()?;
+    prove_v17_general_with_hash_consuming::<F, EF, H, P, R>(
+        bundle, setup, &gen_stmts, traces, rng, stats,
+    )
+}
+
+/// Prove `K >= 1` general-LUT TFHE PBS gates with **Protocol-17** and explicit hash `H`.
+pub fn prove_v17_general_with_hash_consuming<F, EF, H, P, R>(
+    bundle: &ProfileParameters<P>,
+    setup: &ProverSetup<F, P, H>,
+    statements: &[super::GeneralPbsStatement<F>],
+    traces: Vec<PBSTrace<F>>,
+    rng: &mut R,
+    stats: &mut ProverStatistics,
+) -> Result<
+    PrefixVirtualGkrProof<
+        F,
+        EF,
+        P::SingleProof,
+        P::BatchProof,
+        P::MultiRootProof,
+        H::Output,
+    >,
+    Error,
+>
+where
+    F: NTTField + Serialize,
+    EF: AbstractExtensionField<F> + Serialize,
+    H: Hash + Send + Sync,
+    P: CanonicalPcs<F, H>,
+    R: Rng + CryptoRng,
+{
+    use rayon::prelude::*;
+    bundle
+        .profile()
+        .validate_field::<F, EF>()
+        .map_err(convert)?;
+    let id = bundle.profile().id();
+    if id != setup.profile_id || setup.hash_suite != H::SUITE_ID {
+        return Err(error("classical prover profile or hash suite mismatch"));
+    }
+    if statements.is_empty() || statements.len() != traces.len() {
+        return Err(error("v17 PBS statement/trace count mismatch"));
+    }
+    let pp = parameters(bundle);
+    let expected = setup.inner.verifier();
+    let width = pp.coefficients.width();
+    let t_ext = std::time::Instant::now();
+    let prepared_gates: Vec<_> = traces
+        .into_par_iter()
+        .map(|trace| super::prepare_prefix_witness(&expected.config, width, &trace))
+        .collect::<Result<Vec<_>, _>>()?;
+    stats.preparation += t_ext.elapsed();
+
+    let mut transcript = bundle.profile().parent_transcript::<F>().map_err(convert)?;
+    transcript.append_message(b"HasteBoots merkle hash suite v1", &H::SUITE_ID);
+    let payload = super::prove_prefix_virtual_gkr_prepared::<F, EF, H, P, R>(
+        &pp,
+        &setup.inner,
+        statements,
+        prepared_gates,
+        rng,
+        stats,
+        Some(transcript),
+    )?;
+    Ok(PrefixVirtualGkrProof {
+        profile_id: id,
+        payload,
+        _marker: std::marker::PhantomData,
+    })
+}
+
+/// Verify a `K >= 1` gate general-LUT `Protocol-17` TFHE PBS proof with explicit hash `H`.
+pub fn verify_v17_general_with_hash<F, EF, H, P>(
+    bundle: &ProfileParameters<P>,
+    setup: &VerifierSetup<H::Output>,
+    statements: &[super::GeneralPbsStatement<F>],
+    proof: &PrefixVirtualGkrProof<
+        F,
+        EF,
+        P::SingleProof,
+        P::BatchProof,
+        P::MultiRootProof,
+        H::Output,
+    >,
+) -> Result<(), Error>
+where
+    F: NTTField + Serialize,
+    EF: AbstractExtensionField<F> + Serialize,
+    H: Hash + Send + Sync,
+    P: CanonicalPcs<F, H>,
+{
+    bundle
+        .profile()
+        .validate_field::<F, EF>()
+        .map_err(convert)?;
+    let id = bundle.profile().id();
+    if id != setup.profile_id || id != proof.profile_id || setup.hash_suite != H::SUITE_ID {
+        return Err(error("classical verifier profile or hash suite mismatch"));
+    }
+    let mut transcript = bundle.profile().parent_transcript::<F>().map_err(convert)?;
+    transcript.append_message(b"HasteBoots merkle hash suite v1", &H::SUITE_ID);
+    super::verify_prefix_virtual_gkr_inner::<F, EF, H, P>(
+        &parameters(bundle),
+        &setup.inner,
+        statements,
+        &proof.payload,
+        Some(transcript),
+    )
+}
+
+/// Verify a `K >= 1` gate `Protocol-17` TFHE PBS proof with explicit hash `H`.
+pub fn verify_v17_with_hash<F, EF, H, P>(
+    bundle: &ProfileParameters<P>,
+    setup: &VerifierSetup<H::Output>,
+    statements: &[Statement<'_, F>],
+    proof: &PrefixVirtualGkrProof<
+        F,
+        EF,
+        P::SingleProof,
+        P::BatchProof,
+        P::MultiRootProof,
+        H::Output,
+    >,
+) -> Result<(), Error>
+where
+    F: NTTField + Serialize,
+    EF: AbstractExtensionField<F> + Serialize,
+    H: Hash + Send + Sync,
+    P: CanonicalPcs<F, H>,
+{
+    let cfg = &setup.inner.config;
+    let gen_stmts: Vec<_> = statements
+        .iter()
+        .map(|s| super::GeneralPbsStatement::from_nand(cfg, s))
+        .collect::<Result<Vec<_>, _>>()?;
+    verify_v17_general_with_hash::<F, EF, H, P>(bundle, setup, &gen_stmts, proof)
+}
+
+/// Wire reference inside a dependent multi-gate TFHE NAND DAG (`WiredProgram`, inspired by
+/// Auditorus §1.2/§5.2): either a public program input ciphertext or an earlier gate's output.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum WireRef {
+    ProgramInput(usize),
+    GateOutput(usize),
+}
+
+/// Public dependent TFHE NAND program specification: maps public program input ciphertexts
+/// through `K` causally wired NAND gates (`prev < g`) to public program output ciphertexts.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct WiredProgram<F> {
+    pub inputs: Vec<(Vec<F>, F)>,
+    pub gates: Vec<(WireRef, WireRef)>,
+    pub output_gates: Vec<usize>,
+    pub outputs: Vec<(Vec<F>, F)>,
+}
+
+/// Complete proof for a dependent `K`-gate `WiredProgram` under `Protocol-17`:
+/// binds every intermediate gate's output ciphertext to all downstream gate inputs and authenticates
+/// the entire DAG in ONE fused `Protocol-17` proof opening the evaluation key ONCE!
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct WiredPrefixVirtualGkrProof<F: Field, EF: Field, S, B, M, O = Digest512> {
+    /// Output ciphertexts `(a, b)` for all `K` gates in topological order (checked against
+    /// `program.outputs` at `program.output_gates` and wired into downstream gate inputs).
+    pub gate_outputs: Vec<(Vec<F>, F)>,
+    /// Single fused `Protocol-17` proof over all `K` causally wired gates.
+    pub v17_proof: PrefixVirtualGkrProof<F, EF, S, B, M, O>,
+}
+
+fn validate_and_resolve_wired_statements<'a, F: Field>(
+    program: &'a WiredProgram<F>,
+    gate_outputs: &'a [(Vec<F>, F)],
+    lwe: usize,
+) -> Result<Vec<Statement<'a, F>>, Error> {
+    let k = program.gates.len();
+    if k == 0
+        || gate_outputs.len() != k
+        || program.output_gates.len() != program.outputs.len()
+        || program.inputs.iter().any(|(a, _)| a.len() != lwe)
+        || gate_outputs.iter().any(|(a, _)| a.len() != lwe)
+        || program.outputs.iter().any(|(a, _)| a.len() != lwe)
+    {
+        return Err(error("wired program or gate_outputs dimension mismatch"));
+    }
+    for (&og, expected_out) in program.output_gates.iter().zip(&program.outputs) {
+        if og >= k || gate_outputs[og] != *expected_out {
+            return Err(error("wired program public output mismatch"));
+        }
+    }
+    let resolve = |w: WireRef, cur_g: usize| -> Result<&'a (Vec<F>, F), Error> {
+        match w {
+            WireRef::ProgramInput(i) => program
+                .inputs
+                .get(i)
+                .ok_or_else(|| error("wired input index out of bounds")),
+            WireRef::GateOutput(prev) => {
+                if prev >= cur_g {
+                    return Err(error("wired gate DAG cycle or forward reference"));
+                }
+                Ok(&gate_outputs[prev])
+            }
+        }
+    };
+    let mut stmts = Vec::with_capacity(k);
+    for (g, &(wl, wr)) in program.gates.iter().enumerate() {
+        let left = resolve(wl, g)?;
+        let right = resolve(wr, g)?;
+        let out = &gate_outputs[g];
+        stmts.push(Statement {
+            left_a: &left.0,
+            left_b: left.1,
+            right_a: &right.0,
+            right_b: right.1,
+            output_a: &out.0,
+            output_b: out.1,
+        });
+    }
+    Ok(stmts)
+}
+
+/// Prove a dependent `K`-gate TFHE NAND DAG (`WiredProgram`) with ONE fused `Protocol-17` proof.
+pub fn prove_wired_v17_with_hash_consuming<F, EF, H, P, R>(
+    bundle: &ProfileParameters<P>,
+    setup: &ProverSetup<F, P, H>,
+    program: &WiredProgram<F>,
+    gate_outputs: Vec<(Vec<F>, F)>,
+    traces: Vec<PBSTrace<F>>,
+    rng: &mut R,
+    stats: &mut ProverStatistics,
+) -> Result<
+    WiredPrefixVirtualGkrProof<
+        F,
+        EF,
+        P::SingleProof,
+        P::BatchProof,
+        P::MultiRootProof,
+        H::Output,
+    >,
+    Error,
+>
+where
+    F: NTTField + Serialize,
+    EF: AbstractExtensionField<F> + Serialize,
+    H: Hash + Send + Sync,
+    P: CanonicalPcs<F, H>,
+    R: Rng + CryptoRng,
+{
+    let lwe = setup.inner.verifier().config.lwe;
+    let stmts = validate_and_resolve_wired_statements(program, &gate_outputs, lwe)?;
+    let v17_proof = prove_v17_with_hash_consuming::<F, EF, H, P, R>(
+        bundle, setup, &stmts, traces, rng, stats,
+    )?;
+    Ok(WiredPrefixVirtualGkrProof {
+        gate_outputs,
+        v17_proof,
+    })
+}
+
+/// Verify a dependent `K`-gate TFHE NAND DAG (`WiredProgram`) proof under `Protocol-17`.
+pub fn verify_wired_v17_with_hash<F, EF, H, P>(
+    bundle: &ProfileParameters<P>,
+    setup: &VerifierSetup<H::Output>,
+    program: &WiredProgram<F>,
+    proof: &WiredPrefixVirtualGkrProof<
+        F,
+        EF,
+        P::SingleProof,
+        P::BatchProof,
+        P::MultiRootProof,
+        H::Output,
+    >,
+) -> Result<(), Error>
+where
+    F: NTTField + Serialize,
+    EF: AbstractExtensionField<F> + Serialize,
+    H: Hash + Send + Sync,
+    P: CanonicalPcs<F, H>,
+{
+    let lwe = setup.inner.config.lwe;
+    let stmts = validate_and_resolve_wired_statements(program, &proof.gate_outputs, lwe)?;
+    verify_v17_with_hash::<F, EF, H, P>(bundle, setup, &stmts, &proof.v17_proof)
+}
+
+/// Complete **Protocol-18 Hypercube-Stacked** proof (`CONSTANT` 19 Role-0 witness tables / 60 rows,
+/// general-LUT support, optional `--zk` VEIL + HyperPlonk masking).
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct HypercubeVirtualGkrProof<F: Field, EF: Field, S, B, M, O = Digest512> {
+    pub profile_id: Digest512,
+    pub payload: super::HypercubeVirtualGkrPayload<F, EF, O, M>,
+    #[serde(skip)]
+    _marker: std::marker::PhantomData<(S, B)>,
+}
+
+/// Prove `K >= 1` general-LUT TFHE PBS gates with **Protocol-18** and explicit hash `H`.
+pub fn prove_v18_general_with_hash_consuming<F, EF, H, P, R>(
+    bundle: &ProfileParameters<P>,
+    setup: &ProverSetup<F, P, H>,
+    statements: &[super::GeneralPbsStatement<F>],
+    traces: Vec<PBSTrace<F>>,
+    rng: &mut R,
+    stats: &mut ProverStatistics,
+) -> Result<
+    HypercubeVirtualGkrProof<
+        F,
+        EF,
+        P::SingleProof,
+        P::BatchProof,
+        P::MultiRootProof,
+        H::Output,
+    >,
+    Error,
+>
+where
+    F: NTTField + Serialize,
+    EF: AbstractExtensionField<F> + Serialize,
+    H: Hash + Send + Sync,
+    P: CanonicalPcs<F, H> + Sized,
+    R: Rng + CryptoRng,
+{
+    bundle
+        .profile()
+        .validate_field::<F, EF>()
+        .map_err(convert)?;
+    let id = bundle.profile().id();
+    if id != setup.profile_id || setup.hash_suite != H::SUITE_ID {
+        return Err(error("classical prover profile or hash suite mismatch"));
+    }
+    let pp = parameters(bundle);
+    let cfg = &setup.inner.verifier().config;
+    let width = pp.coefficients.width();
+    let prepared: Vec<_> = traces
+        .into_iter()
+        .map(|tr| super::prepare_prefix_witness::<F>(cfg, width, &tr))
+        .collect::<Result<Vec<_>, _>>()?;
+    let mut transcript = bundle.profile().parent_transcript::<F>().map_err(convert)?;
+    transcript.append_message(b"HasteBoots merkle hash suite v1", &H::SUITE_ID);
+    let payload = super::prove_hypercube_v18_prepared::<F, EF, H, P, R>(
+        &pp,
+        &setup.inner,
+        statements,
+        prepared,
+        rng,
+        stats,
+        Some(transcript),
+    )?;
+    Ok(HypercubeVirtualGkrProof {
+        profile_id: id,
+        payload,
+        _marker: std::marker::PhantomData,
+    })
+}
+
+/// Verify `K >= 1` general-LUT TFHE PBS gates under **Protocol-18** with explicit hash `H`.
+pub fn verify_v18_general_with_hash<F, EF, H, P>(
+    bundle: &ProfileParameters<P>,
+    setup: &VerifierSetup<H::Output>,
+    statements: &[super::GeneralPbsStatement<F>],
+    proof: &HypercubeVirtualGkrProof<
+        F,
+        EF,
+        P::SingleProof,
+        P::BatchProof,
+        P::MultiRootProof,
+        H::Output,
+    >,
+) -> Result<(), Error>
+where
+    F: NTTField + Serialize,
+    EF: AbstractExtensionField<F> + Serialize,
+    H: Hash + Send + Sync,
+    P: CanonicalPcs<F, H> + Sized,
+{
+    bundle
+        .profile()
+        .validate_field::<F, EF>()
+        .map_err(convert)?;
+    let id = bundle.profile().id();
+    if id != setup.profile_id || id != proof.profile_id || setup.hash_suite != H::SUITE_ID {
+        return Err(error("classical verifier profile or hash suite mismatch"));
+    }
+    let mut transcript = bundle.profile().parent_transcript::<F>().map_err(convert)?;
+    transcript.append_message(b"HasteBoots merkle hash suite v1", &H::SUITE_ID);
+    super::verify_hypercube_v18_inner::<F, EF, H, P>(
+        &parameters(bundle),
+        &setup.inner,
+        statements,
+        &proof.payload,
+        Some(transcript),
+    )
+}
+
+/// Prove `K >= 1` standard NAND TFHE PBS gates with **Protocol-18** (`--v18`).
+pub fn prove_v18_with_hash_consuming<F, EF, H, P, R>(
+    bundle: &ProfileParameters<P>,
+    setup: &ProverSetup<F, P, H>,
+    statements: &[Statement<'_, F>],
+    traces: Vec<PBSTrace<F>>,
+    rng: &mut R,
+    stats: &mut ProverStatistics,
+) -> Result<
+    HypercubeVirtualGkrProof<
+        F,
+        EF,
+        P::SingleProof,
+        P::BatchProof,
+        P::MultiRootProof,
+        H::Output,
+    >,
+    Error,
+>
+where
+    F: NTTField + Serialize,
+    EF: AbstractExtensionField<F> + Serialize,
+    H: Hash + Send + Sync,
+    P: CanonicalPcs<F, H> + Sized,
+    R: Rng + CryptoRng,
+{
+    let cfg = &setup.inner.verifier().config;
+    let gen_stmts: Vec<_> = statements
+        .iter()
+        .map(|s| super::GeneralPbsStatement::from_nand(cfg, s))
+        .collect::<Result<Vec<_>, _>>()?;
+    prove_v18_general_with_hash_consuming::<F, EF, H, P, R>(
+        bundle, setup, &gen_stmts, traces, rng, stats,
+    )
+}
+
+/// Verify `K >= 1` standard NAND TFHE PBS gates under **Protocol-18** (`--v18`).
+pub fn verify_v18_with_hash<F, EF, H, P>(
+    bundle: &ProfileParameters<P>,
+    setup: &VerifierSetup<H::Output>,
+    statements: &[Statement<'_, F>],
+    proof: &HypercubeVirtualGkrProof<
+        F,
+        EF,
+        P::SingleProof,
+        P::BatchProof,
+        P::MultiRootProof,
+        H::Output,
+    >,
+) -> Result<(), Error>
+where
+    F: NTTField + Serialize,
+    EF: AbstractExtensionField<F> + Serialize,
+    H: Hash + Send + Sync,
+    P: CanonicalPcs<F, H> + Sized,
+{
+    let cfg = &setup.inner.config;
+    let gen_stmts: Vec<_> = statements
+        .iter()
+        .map(|s| super::GeneralPbsStatement::from_nand(cfg, s))
+        .collect::<Result<Vec<_>, _>>()?;
+    verify_v18_general_with_hash::<F, EF, H, P>(bundle, setup, &gen_stmts, proof)
+}
+
+/// One affine-combined general-LUT gate inside a `GeneralWiredProgram` DAG:
+/// `ct_in = (0, offset_b) + sum_{(coeff, wire)} coeff * wire`, followed by PBS with public `lut`.
+/// Supports NAND, AND, OR, NOR, XOR, XNOR, NOT, MAJORITY, and arbitrary custom TFHE LUTs!
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct GeneralWiredGate<F> {
+    pub linear_inputs: Vec<(F, WireRef)>,
+    pub offset_b: F,
+    pub lut: Vec<F>,
+}
+
+/// General dependent multi-gate TFHE PBS circuit DAG with arbitrary public LUTs & affine wiring.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct GeneralWiredProgram<F> {
+    pub inputs: Vec<(Vec<F>, F)>,
+    pub gates: Vec<GeneralWiredGate<F>>,
+    pub output_gates: Vec<usize>,
+    pub outputs: Vec<(Vec<F>, F)>,
+}
+
+/// Complete **Protocol-17** proof for a `GeneralWiredProgram` (arbitrary public LUTs + affine DAG).
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct GeneralWiredPrefixProof<F: Field, EF: Field, S, B, M, O = Digest512> {
+    pub gate_outputs: Vec<(Vec<F>, F)>,
+    pub v17_proof: PrefixVirtualGkrProof<F, EF, S, B, M, O>,
+}
+
+/// Prove a dependent `GeneralWiredProgram` (arbitrary public LUTs + affine DAG) under **Protocol-17**.
+pub fn prove_general_wired_v17_with_hash_consuming<F, EF, H, P, R>(
+    bundle: &ProfileParameters<P>,
+    setup: &ProverSetup<F, P, H>,
+    program: &GeneralWiredProgram<F>,
+    gate_outputs: Vec<(Vec<F>, F)>,
+    traces: Vec<PBSTrace<F>>,
+    rng: &mut R,
+    stats: &mut ProverStatistics,
+) -> Result<
+    GeneralWiredPrefixProof<
+        F,
+        EF,
+        P::SingleProof,
+        P::BatchProof,
+        P::MultiRootProof,
+        H::Output,
+    >,
+    Error,
+>
+where
+    F: NTTField + Serialize,
+    EF: AbstractExtensionField<F> + Serialize,
+    H: Hash + Send + Sync,
+    P: CanonicalPcs<F, H>,
+    R: Rng + CryptoRng,
+{
+    let cfg = &setup.inner.verifier().config;
+    let stmts =
+        validate_and_resolve_general_wired_statements(program, &gate_outputs, cfg.lwe, cfg.n)?;
+    let v17_proof = prove_v17_general_with_hash_consuming::<F, EF, H, P, R>(
+        bundle, setup, &stmts, traces, rng, stats,
+    )?;
+    Ok(GeneralWiredPrefixProof {
+        gate_outputs,
+        v17_proof,
+    })
+}
+
+/// Verify a dependent `GeneralWiredProgram` proof under **Protocol-17**.
+pub fn verify_general_wired_v17_with_hash<F, EF, H, P>(
+    bundle: &ProfileParameters<P>,
+    setup: &VerifierSetup<H::Output>,
+    program: &GeneralWiredProgram<F>,
+    proof: &GeneralWiredPrefixProof<
+        F,
+        EF,
+        P::SingleProof,
+        P::BatchProof,
+        P::MultiRootProof,
+        H::Output,
+    >,
+) -> Result<(), Error>
+where
+    F: NTTField + Serialize,
+    EF: AbstractExtensionField<F> + Serialize,
+    H: Hash + Send + Sync,
+    P: CanonicalPcs<F, H>,
+{
+    let cfg = &setup.inner.config;
+    let stmts =
+        validate_and_resolve_general_wired_statements(program, &proof.gate_outputs, cfg.lwe, cfg.n)?;
+    verify_v17_general_with_hash::<F, EF, H, P>(bundle, setup, &stmts, &proof.v17_proof)
+}
+
+/// Complete **Protocol-18** proof for a `GeneralWiredProgram` (arbitrary public LUTs + affine DAG).
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct GeneralWiredHypercubeProof<F: Field, EF: Field, S, B, M, O = Digest512> {
+    pub gate_outputs: Vec<(Vec<F>, F)>,
+    pub v18_proof: HypercubeVirtualGkrProof<F, EF, S, B, M, O>,
+}
+
+fn validate_and_resolve_general_wired_statements<F: Field>(
+    program: &GeneralWiredProgram<F>,
+    gate_outputs: &[(Vec<F>, F)],
+    lwe: usize,
+    n: usize,
+) -> Result<Vec<super::GeneralPbsStatement<F>>, Error> {
+    let k = program.gates.len();
+    if k == 0
+        || gate_outputs.len() != k
+        || program.output_gates.len() != program.outputs.len()
+        || program.inputs.iter().any(|(a, _)| a.len() != lwe)
+        || gate_outputs.iter().any(|(a, _)| a.len() != lwe)
+        || program.outputs.iter().any(|(a, _)| a.len() != lwe)
+    {
+        return Err(error("general wired program dimension mismatch"));
+    }
+    for (&og, expected_out) in program.output_gates.iter().zip(&program.outputs) {
+        if og >= k || gate_outputs[og] != *expected_out {
+            return Err(error("general wired program public output mismatch"));
+        }
+    }
+    let resolve = |w: WireRef, cur_g: usize| -> Result<&(Vec<F>, F), Error> {
+        match w {
+            WireRef::ProgramInput(i) => program
+                .inputs
+                .get(i)
+                .ok_or_else(|| error("general wired input index out of bounds")),
+            WireRef::GateOutput(prev) => {
+                if prev >= cur_g {
+                    return Err(error("general wired gate DAG cycle or forward reference"));
+                }
+                Ok(&gate_outputs[prev])
+            }
+        }
+    };
+    let mut stmts = Vec::with_capacity(k);
+    for (g, gate) in program.gates.iter().enumerate() {
+        if gate.lut.len() != n {
+            return Err(error("general wired gate LUT length mismatch"));
+        }
+        let mut input_a = vec![F::zero(); lwe];
+        let mut input_b = gate.offset_b;
+        for &(coeff, wref) in &gate.linear_inputs {
+            let wire = resolve(wref, g)?;
+            for (dst, &src) in input_a.iter_mut().zip(&wire.0) {
+                *dst += coeff * src;
+            }
+            input_b += coeff * wire.1;
+        }
+        stmts.push(super::GeneralPbsStatement {
+            input_a,
+            input_b,
+            lut: gate.lut.clone(),
+            output_a: gate_outputs[g].0.clone(),
+            output_b: gate_outputs[g].1,
+        });
+    }
+    Ok(stmts)
+}
+
+/// Prove a dependent `GeneralWiredProgram` (arbitrary public LUTs + affine DAG) under **Protocol-18**.
+pub fn prove_general_wired_v18_with_hash_consuming<F, EF, H, P, R>(
+    bundle: &ProfileParameters<P>,
+    setup: &ProverSetup<F, P, H>,
+    program: &GeneralWiredProgram<F>,
+    gate_outputs: Vec<(Vec<F>, F)>,
+    traces: Vec<PBSTrace<F>>,
+    rng: &mut R,
+    stats: &mut ProverStatistics,
+) -> Result<
+    GeneralWiredHypercubeProof<
+        F,
+        EF,
+        P::SingleProof,
+        P::BatchProof,
+        P::MultiRootProof,
+        H::Output,
+    >,
+    Error,
+>
+where
+    F: NTTField + Serialize,
+    EF: AbstractExtensionField<F> + Serialize,
+    H: Hash + Send + Sync,
+    P: CanonicalPcs<F, H> + Sized,
+    R: Rng + CryptoRng,
+{
+    let cfg = &setup.inner.verifier().config;
+    let stmts =
+        validate_and_resolve_general_wired_statements(program, &gate_outputs, cfg.lwe, cfg.n)?;
+    let v18_proof = prove_v18_general_with_hash_consuming::<F, EF, H, P, R>(
+        bundle, setup, &stmts, traces, rng, stats,
+    )?;
+    Ok(GeneralWiredHypercubeProof {
+        gate_outputs,
+        v18_proof,
+    })
+}
+
+/// Verify a dependent `GeneralWiredProgram` proof under **Protocol-18**.
+pub fn verify_general_wired_v18_with_hash<F, EF, H, P>(
+    bundle: &ProfileParameters<P>,
+    setup: &VerifierSetup<H::Output>,
+    program: &GeneralWiredProgram<F>,
+    proof: &GeneralWiredHypercubeProof<
+        F,
+        EF,
+        P::SingleProof,
+        P::BatchProof,
+        P::MultiRootProof,
+        H::Output,
+    >,
+) -> Result<(), Error>
+where
+    F: NTTField + Serialize,
+    EF: AbstractExtensionField<F> + Serialize,
+    H: Hash + Send + Sync,
+    P: CanonicalPcs<F, H> + Sized,
+{
+    let cfg = &setup.inner.config;
+    let stmts =
+        validate_and_resolve_general_wired_statements(program, &proof.gate_outputs, cfg.lwe, cfg.n)?;
+    verify_v18_general_with_hash::<F, EF, H, P>(bundle, setup, &stmts, &proof.v18_proof)
 }
 
 /// Optional measured verifier oracle interfaces; excluded from default builds.

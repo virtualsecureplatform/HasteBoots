@@ -182,6 +182,60 @@ pub trait Field:
         }
     }
 
+    /// In-place DIF butterfly `(left[i], right[i]) = (left[i] + right[i], left[i] - right[i])`.
+    #[inline]
+    fn butterfly_add_sub_slice(left: &mut [Self], right: &mut [Self]) {
+        let len = left.len().min(right.len());
+        for i in 0..len {
+            let a = left[i];
+            let b = right[i];
+            left[i] = a + b;
+            right[i] = a - b;
+        }
+    }
+
+    /// In-place scaled slice accumulation `dst[i] += scale * src[i]`.
+    #[inline]
+    fn add_scaled_slice(dst: &mut [Self], src: &[Self], scale: Self) {
+        for (d, &s) in dst.iter_mut().zip(src.iter()) {
+            *d += scale * s;
+        }
+    }
+
+    /// In-place geometric scaling `buf[i] *= start * step^i`.
+    #[inline]
+    fn mul_geom_slice(buf: &mut [Self], start: Self, step: Self) {
+        let mut p = start;
+        for x in buf.iter_mut() {
+            *x *= p;
+            p *= step;
+        }
+    }
+
+    /// Strided twiddle multiply `dst[i] = src[i] * twiddles[i * stride]`.
+    #[inline]
+    fn mul_slice_twiddle(dst: &mut [Self], src: &[Self], twiddles: &[Self], stride: usize) {
+        let len = dst.len().min(src.len());
+        for i in 0..len {
+            dst[i] = src[i] * twiddles[i * stride];
+        }
+    }
+
+    /// Strided DIF butterfly multiply `dst[i] = (a[i] - b[i]) * twiddles[i * stride]`.
+    #[inline]
+    fn sub_mul_slice_twiddle(
+        dst: &mut [Self],
+        a: &[Self],
+        b: &[Self],
+        twiddles: &[Self],
+        stride: usize,
+    ) {
+        let len = dst.len().min(a.len()).min(b.len());
+        for i in 0..len {
+            dst[i] = (a[i] - b[i]) * twiddles[i * stride];
+        }
+    }
+
     /// Base-field inner product `<a, b>` using lazy wide accumulation when available.
     #[inline]
     fn wide_dot_slice(a: &[Self], b: &[Self]) -> Self {
@@ -190,6 +244,24 @@ pub trait Field:
             acc += x * y;
         }
         acc
+    }
+
+    /// Quadratic sumcheck pair accumulation over `(a[2*i], a[2*i+1])` and `(b[2*i], b[2*i+1])`:
+    /// returns `(sum_i a[2*i] * b[2*i], sum_i (a[2*i+1] - a[2*i]) * (b[2*i+1] - b[2*i]))`.
+    #[inline]
+    fn sumcheck_quad_pairs(a: &[Self], b: &[Self]) -> (Self, Self) {
+        let pairs = a.len().min(b.len()) / 2;
+        let mut s0 = Self::zero();
+        let mut s2 = Self::zero();
+        for i in 0..pairs {
+            let a0 = a[2 * i];
+            let da = a[2 * i + 1] - a0;
+            let b0 = b[2 * i];
+            let db = b[2 * i + 1] - b0;
+            s0 += a0 * b0;
+            s2 += da * db;
+        }
+        (s0, s2)
     }
 }
 

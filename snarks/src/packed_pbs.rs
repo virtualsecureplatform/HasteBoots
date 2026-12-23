@@ -898,20 +898,21 @@ fn witness<F: NTTField>(
         .map(|(x, y)| pair(x, y))
         .collect::<Result<Vec<_>, _>>()?;
     let e = &acc[2];
-    let input = vec![
-        {
+    let (in0, in1) = rayon::join(
+        || {
             let mut v = vec![F::zero(); 2 * half];
             v[..active].copy_from_slice(&e.values()[..active]);
             v[half..half + active].copy_from_slice(&e.values()[..active]);
-            PackedTable::new(vars, width, v).map_err(convert)?
+            PackedTable::new(vars, width, v).map_err(convert)
         },
-        {
+        || {
             let mut v = vec![F::zero(); 2 * half];
             v[..active].copy_from_slice(&e.values()[half..half + active]);
             v[half..half + active].copy_from_slice(&e.values()[half..half + active]);
-            PackedTable::new(vars, width, v).map_err(convert)?
+            PackedTable::new(vars, width, v).map_err(convert)
         },
-    ];
+    );
+    let input = vec![in0?, in1?];
     if a.final_acc.poly.0.len() != cfg.n || a.final_acc.poly.1.len() != cfg.n {
         return Err(error("native final accumulator length"));
     }

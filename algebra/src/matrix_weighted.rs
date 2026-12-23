@@ -177,13 +177,14 @@ impl<F: Field> PackedTable<F> {
         if num_vars == 0 {
             return Ok(values.to_vec());
         }
-        query[0].validate(width)?;
+        for pair in query {
+            pair.validate(width)?;
+        }
         let first = &values[..width];
-        if values.chunks_exact(width).all(|v| v == first) {
+        if values[values.len() - width..] == *first && values.chunks_exact(width).all(|v| v == first) {
             let mut cur = first.to_vec();
             let mut next = vec![F::zero(); width];
             for pair in query {
-                pair.validate(width)?;
                 next.fill(F::zero());
                 pair.zero.add_mul(&cur, &mut next);
                 pair.one.add_mul(&cur, &mut next);
@@ -195,9 +196,11 @@ impl<F: Field> PackedTable<F> {
         // then apply `(pair_top.zero + pair_top.one)` once (cuts work & buffer by 2x).
         if num_vars >= 2 && values.len() >= 4096 {
             let half = values.len() / 2;
-            if values[..half] == values[half..] {
+            if values[0] == values[half]
+                && values[half - 1] == values[values.len() - 1]
+                && values[..half] == values[half..]
+            {
                 let top = &query[num_vars - 1];
-                top.validate(width)?;
                 let sub = Self::evaluate_slice(num_vars - 1, width, &values[..half], &query[..num_vars - 1])?;
                 let mut out = vec![F::zero(); width];
                 top.zero.add_mul(&sub, &mut out);
@@ -215,10 +218,12 @@ impl<F: Field> PackedTable<F> {
             values.len()
         };
         if active_elems == 0 {
-            for pair in &query[1..] {
-                pair.validate(width)?;
-            }
             return Ok(vec![F::zero(); width]);
+        }
+        // Zero-intermediate-buffer L1 split-tensor evaluation `sum_{x_hi} R[x_hi] * (sum_{x_lo} L[x_lo] * v[x])`
+        // using `F::wide_dot_slice` (eliminates multi-megabyte fold buffer allocations & passes).
+        if num_vars >= 10 && width <= 8 {
+            return Ok(evaluate_slice_split_tensor(width, &values[..active_elems], query));
         }
         let pair_stride = 2 * width;
         let active_pairs = active_elems.div_ceil(pair_stride);
@@ -233,7 +238,6 @@ impl<F: Field> PackedTable<F> {
         let mut remaining = buf.len();
         let mut active_cells = active_pairs;
         for pair in &query[1..] {
-            pair.validate(width)?;
             remaining /= 2;
             let active_next_pairs = active_cells.div_ceil(2);
             let active_next_len = (active_next_pairs * width).min(remaining);
@@ -371,6 +375,108 @@ impl<F: Field> PackedTable<F> {
             .map(|q| Self::evaluate_slice(rem_vars, width, &buf, &q[common..]))
             .collect()
     }
+}
+
+fn build_tensor_matrices<F: Field>(width: usize, pairs: &[MatrixPair<F>]) -> Vec<F> {
+    let kk = width * width;
+    let total = 1usize << pairs.len();
+    let mut mats = vec![F::zero(); total * kk];
+    let mut prev = vec![F::zero(); (total / 2).max(1) * kk];
+    for i in 0..width {
+        mats[i * width + i] = F::one();
+    }
+    for (bit, pair) in pairs.iter().enumerate() {
+        let half = 1usize << bit;
+        prev[..half * kk].copy_from_slice(&mats[..half * kk]);
+        let m0 = pair.zero.values();
+        let m1 = pair.one.values();
+        for idx in 0..half {
+            let old = &prev[idx * kk..(idx + 1) * kk];
+            let (lo_part, hi_part) = mats.split_at_mut(half * kk);
+            let out0 = &mut lo_part[idx * kk..(idx + 1) * kk];
+            let out1 = &mut hi_part[idx * kk..(idx + 1) * kk];
+            for r in 0..width {
+                for c in 0..width {
+                    let mut acc0 = F::zero();
+                    let mut acc1 = F::zero();
+                    for s in 0..width {
+                        let b_sc = old[s * width + c];
+                        acc0 += m0[r * width + s] * b_sc;
+                        acc1 += m1[r * width + s] * b_sc;
+                    }
+                    out0[r * width + c] = acc0;
+                    out1[r * width + c] = acc1;
+                }
+            }
+        }
+    }
+    mats
+}
+
+fn evaluate_slice_split_tensor<F: Field>(
+    width: usize,
+    active_values: &[F],
+    query: &[MatrixPair<F>],
+) -> Vec<F> {
+    let num_vars = query.len();
+    let m_lo = (num_vars / 2).min(10);
+    let b_lo = 1usize << m_lo;
+    let kk = width * width;
+    let block_elems = b_lo * width;
+    let left_mats = build_tensor_matrices(width, &query[..m_lo]);
+    let mut left_rows = vec![vec![F::zero(); block_elems]; width];
+    for x_lo in 0..b_lo {
+        let mat = &left_mats[x_lo * kk..(x_lo + 1) * kk];
+        for r in 0..width {
+            left_rows[r][x_lo * width..(x_lo + 1) * width]
+                .copy_from_slice(&mat[r * width..(r + 1) * width]);
+        }
+    }
+    let right_mats = build_tensor_matrices(width, &query[m_lo..]);
+    let eval_block = |(x_hi, chunk): (usize, &[F])| -> [F; 8] {
+        let mut u = [F::zero(); 8];
+        for r in 0..width {
+            u[r] = F::wide_dot_slice(&left_rows[r][..chunk.len()], chunk);
+        }
+        let rmat = &right_mats[x_hi * kk..(x_hi + 1) * kk];
+        let mut out = [F::zero(); 8];
+        for r in 0..width {
+            let mut acc = F::zero();
+            for c in 0..width {
+                acc += rmat[r * width + c] * u[c];
+            }
+            out[r] = acc;
+        }
+        out
+    };
+    let sum_arr = if active_values.len() >= block_elems * 64 {
+        use rayon::prelude::*;
+        active_values
+            .par_chunks(block_elems)
+            .enumerate()
+            .map(eval_block)
+            .reduce(
+                || [F::zero(); 8],
+                |mut a, b| {
+                    for r in 0..width {
+                        a[r] += b[r];
+                    }
+                    a
+                },
+            )
+    } else {
+        active_values
+            .chunks(block_elems)
+            .enumerate()
+            .fold([F::zero(); 8], |mut acc, item| {
+                let v = eval_block(item);
+                for r in 0..width {
+                    acc[r] += v[r];
+                }
+                acc
+            })
+    };
+    sum_arr[..width].to_vec()
 }
 
 fn fold_slice_into<F: Field>(width: usize, src: &[F], pair: &MatrixPair<F>, dst: &mut [F]) {
@@ -1146,5 +1252,48 @@ mod constant_fold_tests {
             one: Matrix::new(1, vec![Goldilocks::from(9)]).unwrap(),
         };
         assert_eq!(table.evaluate(&[pair.clone(), pair]).unwrap(), vec![zero]);
+    }
+
+    #[test]
+    fn split_tensor_matches_step_by_step_fold() {
+        use num_traits::Zero;
+        for (n, width) in [(10usize, 4usize), (11, 4), (10, 8)] {
+            let total = (1usize << n) * width;
+            let active = (total * 3) / 5 + 3;
+            let vals: Vec<Goldilocks> = (0..total)
+                .map(|i| {
+                    if i < active {
+                        Goldilocks::new((i as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15).wrapping_add(17))
+                    } else {
+                        Goldilocks::zero()
+                    }
+                })
+                .collect();
+            let table = PackedTable::new(n, width, vals).unwrap();
+            let query: Vec<_> = (0..n)
+                .map(|i| MatrixPair {
+                    zero: Matrix::new(
+                        width,
+                        (0..width * width)
+                            .map(|j| Goldilocks::from(i * 13 + j * 5 + 3))
+                            .collect(),
+                    )
+                    .unwrap(),
+                    one: Matrix::new(
+                        width,
+                        (0..width * width)
+                            .map(|j| Goldilocks::from(i * 17 + j * 11 + 7))
+                            .collect(),
+                    )
+                    .unwrap(),
+                })
+                .collect();
+            let got = table.evaluate(&query).unwrap();
+            let mut folded = table;
+            for pair in &query {
+                folded.fold_in_place(pair).unwrap();
+            }
+            assert_eq!(got, folded.values());
+        }
     }
 }

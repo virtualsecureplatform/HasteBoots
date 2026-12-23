@@ -4,6 +4,7 @@
 #[cfg(target_arch = "x86_64")]
 use std::arch::x86_64::*;
 
+use crate::Field;
 use crate::Goldilocks;
 use crate::modulus::GOLDILOCKS_P;
 
@@ -173,6 +174,1923 @@ pub unsafe fn sub_slice_inplace_avx512(dst: &mut [Goldilocks], src: &[Goldilocks
         }
         for i in (chunks * 8)..len {
             dst[i] -= src[i];
+        }
+    }
+}
+
+/// Exact 8-wide 64x64 -> 128-bit unsigned multiplication `(lo, hi)` using `_mm512_mul_epu32`.
+/// Valid for ALL arbitrary `u64` inputs in `[0, 2^64 - 1]`.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx512f,avx512dq,avx512vl")]
+#[inline]
+unsafe fn mul_64x64_8x(
+    a: __m512i,
+    b: __m512i,
+    v_eps: __m512i,
+    v_2p32: __m512i,
+) -> (__m512i, __m512i) {
+    let a_hi = _mm512_srli_epi64(a, 32);
+    let b_hi = _mm512_srli_epi64(b, 32);
+    let p00 = _mm512_mul_epu32(a, b);
+    let p01 = _mm512_mul_epu32(a, b_hi);
+    let p10 = _mm512_mul_epu32(a_hi, b);
+    let p11 = _mm512_mul_epu32(a_hi, b_hi);
+
+    let mid0 = _mm512_add_epi64(p01, _mm512_srli_epi64(p00, 32));
+    let mid = _mm512_add_epi64(mid0, p10);
+    let c_mid = _mm512_cmplt_epu64_mask(mid, p10);
+
+    let lo = _mm512_or_si512(_mm512_and_si512(p00, v_eps), _mm512_slli_epi64(mid, 32));
+    let hi0 = _mm512_add_epi64(p11, _mm512_srli_epi64(mid, 32));
+    let hi = _mm512_mask_add_epi64(hi0, c_mid, hi0, v_2p32);
+    (lo, hi)
+}
+
+/// Exact 8-wide Goldilocks 128-bit reduction `lo + 2^64 * hi mod P` (lazy `< 2^64` output).
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx512f,avx512dq,avx512vl")]
+#[inline]
+unsafe fn reduce128_8x(lo: __m512i, hi: __m512i, v_eps: __m512i) -> __m512i {
+    unsafe {
+        let hi_hi = _mm512_srli_epi64(hi, 32);
+        let hi_lo = _mm512_and_si512(hi, v_eps);
+        let t0_raw = _mm512_sub_epi64(lo, hi_hi);
+        let borrow = _mm512_cmpgt_epu64_mask(hi_hi, lo);
+        let t0 = _mm512_mask_sub_epi64(t0_raw, borrow, t0_raw, v_eps);
+        let t1 = _mm512_mul_epu32(hi_lo, v_eps);
+        add_8x(t0, t1, v_eps)
+    }
+}
+
+/// Exact 8-wide Goldilocks multiplication `(a * b) mod P` (lazy `< 2^64` output).
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx512f,avx512dq,avx512vl")]
+#[inline]
+unsafe fn mul_8x(a: __m512i, b: __m512i, v_eps: __m512i, v_2p32: __m512i) -> __m512i {
+    unsafe {
+        let (lo, hi) = mul_64x64_8x(a, b, v_eps, v_2p32);
+        reduce128_8x(lo, hi, v_eps)
+    }
+}
+
+/// 8-wide 192-bit multiply-accumulate `(s0, s1, s2) += a * b` (exact for up to `2^30` terms).
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx512f,avx512dq,avx512vl")]
+#[inline]
+unsafe fn mac_192_8x(
+    s0: &mut __m512i,
+    s1: &mut __m512i,
+    s2: &mut __m512i,
+    a: __m512i,
+    b: __m512i,
+    v_eps: __m512i,
+    v_2p32: __m512i,
+    v_one: __m512i,
+) {
+    unsafe {
+        let (lo, hi) = mul_64x64_8x(a, b, v_eps, v_2p32);
+        let n0 = _mm512_add_epi64(*s0, lo);
+        let c0 = _mm512_cmplt_epu64_mask(n0, *s0);
+        let t1 = _mm512_add_epi64(*s1, hi);
+        let c1a = _mm512_cmplt_epu64_mask(t1, *s1);
+        let n1 = _mm512_mask_add_epi64(t1, c0, t1, v_one);
+        let c1b = _mm512_cmplt_epu64_mask(n1, t1);
+        *s0 = n0;
+        *s1 = n1;
+        *s2 = _mm512_mask_add_epi64(*s2, c1a | c1b, *s2, v_one);
+    }
+}
+
+/// Exact 8-wide 192-bit Goldilocks reduction `s0 + 2^64 * s1 + 2^128 * s2 mod P`
+/// (requires `s2 < 2^31`, returns canonical `< P`).
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx512f,avx512dq,avx512vl")]
+#[inline]
+unsafe fn reduce192_8x(
+    s0: __m512i,
+    s1: __m512i,
+    s2: __m512i,
+    v_eps: __m512i,
+    v_p: __m512i,
+) -> __m512i {
+    unsafe {
+        let r = reduce128_8x(s0, s1, v_eps);
+        let sub_hi = _mm512_slli_epi64(s2, 32);
+        canon_8x(sub_8x(r, sub_hi, v_eps), v_p, v_eps)
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx512f,avx512dq,avx512vl")]
+#[inline]
+unsafe fn hsum_8x(v: __m512i) -> Goldilocks {
+    unsafe {
+        let mut lanes = [0u64; 8];
+        _mm512_storeu_si512(lanes.as_mut_ptr() as *mut __m512i, v);
+        let mut acc = Goldilocks::new(lanes[0]);
+        for &x in &lanes[1..] {
+            acc += Goldilocks::new(x);
+        }
+        acc
+    }
+}
+
+/// 8-wide AVX-512 in-place DIF butterfly `(left[i], right[i]) = (left[i] + right[i], left[i] - right[i])`.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx512f,avx512dq,avx512vl")]
+pub unsafe fn butterfly_add_sub_inplace_avx512(left: &mut [Goldilocks], right: &mut [Goldilocks]) {
+    unsafe {
+        let len = left.len().min(right.len());
+        let v_eps = _mm512_set1_epi64(EPSILON as i64);
+        let chunks = len / 8;
+        let lp = left.as_mut_ptr() as *mut __m512i;
+        let rp = right.as_mut_ptr() as *mut __m512i;
+        for c in 0..chunks {
+            let a = _mm512_loadu_si512(lp.add(c));
+            let b = _mm512_loadu_si512(rp.add(c));
+            _mm512_storeu_si512(lp.add(c), add_8x(a, b, v_eps));
+            _mm512_storeu_si512(rp.add(c), sub_8x(a, b, v_eps));
+        }
+        for i in (chunks * 8)..len {
+            let a = left[i];
+            let b = right[i];
+            left[i] = a + b;
+            right[i] = a - b;
+        }
+    }
+}
+
+/// 8-wide AVX-512 `dst[i] += scale * src[i]` over Goldilocks.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx512f,avx512dq,avx512vl")]
+pub unsafe fn add_scaled_slice_avx512(
+    dst: &mut [Goldilocks],
+    src: &[Goldilocks],
+    scale: Goldilocks,
+) {
+    unsafe {
+        let len = dst.len().min(src.len());
+        let v_eps = _mm512_set1_epi64(EPSILON as i64);
+        let v_2p32 = _mm512_set1_epi64(1i64 << 32);
+        let v_sc = _mm512_set1_epi64(scale.0 as i64);
+        let chunks = len / 8;
+        let dp = dst.as_mut_ptr() as *mut __m512i;
+        let sp = src.as_ptr() as *const __m512i;
+        for c in 0..chunks {
+            let d = _mm512_loadu_si512(dp.add(c));
+            let s = _mm512_loadu_si512(sp.add(c));
+            let p = mul_8x(s, v_sc, v_eps, v_2p32);
+            _mm512_storeu_si512(dp.add(c), add_8x(d, p, v_eps));
+        }
+        for i in (chunks * 8)..len {
+            dst[i] += scale * src[i];
+        }
+    }
+}
+
+/// 8-wide AVX-512 in-place geometric scaling `buf[i] *= start * step^i` (for RS coset shifts).
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx512f,avx512dq,avx512vl")]
+pub unsafe fn mul_geom_inplace_avx512(
+    buf: &mut [Goldilocks],
+    start: Goldilocks,
+    step: Goldilocks,
+) {
+    unsafe {
+        let len = buf.len();
+        let v_eps = _mm512_set1_epi64(EPSILON as i64);
+        let v_2p32 = _mm512_set1_epi64(1i64 << 32);
+        let mut pows = [0u64; 8];
+        let mut cur = start;
+        for slot in &mut pows {
+            *slot = cur.0;
+            cur *= step;
+        }
+        let step2 = step * step;
+        let step4 = step2 * step2;
+        let step8 = step4 * step4;
+        let mut v_pow = _mm512_loadu_si512(pows.as_ptr() as *const __m512i);
+        let v_step8 = _mm512_set1_epi64(step8.0 as i64);
+        let chunks = len / 8;
+        let bp = buf.as_mut_ptr() as *mut __m512i;
+        for c in 0..chunks {
+            let x = _mm512_loadu_si512(bp.add(c));
+            _mm512_storeu_si512(bp.add(c), mul_8x(x, v_pow, v_eps, v_2p32));
+            v_pow = mul_8x(v_pow, v_step8, v_eps, v_2p32);
+        }
+        let mut tail_pows = [0u64; 8];
+        _mm512_storeu_si512(tail_pows.as_mut_ptr() as *mut __m512i, v_pow);
+        for (k, i) in ((chunks * 8)..len).enumerate() {
+            buf[i] *= Goldilocks::new(tail_pows[k]);
+        }
+    }
+}
+
+/// 8-wide AVX-512 `dst[i] = src[i] * twiddles[i * stride]`.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx512f,avx512dq,avx512vl")]
+pub unsafe fn mul_slice_twiddle_avx512(
+    dst: &mut [Goldilocks],
+    src: &[Goldilocks],
+    twiddles: &[Goldilocks],
+    stride: usize,
+) {
+    unsafe {
+        let len = dst.len().min(src.len());
+        let v_eps = _mm512_set1_epi64(EPSILON as i64);
+        let v_2p32 = _mm512_set1_epi64(1i64 << 32);
+        let chunks = len / 8;
+        let dp = dst.as_mut_ptr() as *mut __m512i;
+        let sp = src.as_ptr() as *const __m512i;
+        if stride == 1 {
+            let tp = twiddles.as_ptr() as *const __m512i;
+            for c in 0..chunks {
+                let s = _mm512_loadu_si512(sp.add(c));
+                let t = _mm512_loadu_si512(tp.add(c));
+                _mm512_storeu_si512(dp.add(c), mul_8x(s, t, v_eps, v_2p32));
+            }
+        } else {
+            let tp = twiddles.as_ptr() as *const i64;
+            let idx = _mm512_set_epi64(
+                (7 * stride) as i64,
+                (6 * stride) as i64,
+                (5 * stride) as i64,
+                (4 * stride) as i64,
+                (3 * stride) as i64,
+                (2 * stride) as i64,
+                stride as i64,
+                0,
+            );
+            for c in 0..chunks {
+                let s = _mm512_loadu_si512(sp.add(c));
+                let t = _mm512_i64gather_epi64::<8>(idx, tp.add(c * 8 * stride));
+                _mm512_storeu_si512(dp.add(c), mul_8x(s, t, v_eps, v_2p32));
+            }
+        }
+        for i in (chunks * 8)..len {
+            dst[i] = src[i] * twiddles[i * stride];
+        }
+    }
+}
+
+/// 8-wide AVX-512 `dst[i] = (a[i] - b[i]) * twiddles[i * stride]`.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx512f,avx512dq,avx512vl")]
+pub unsafe fn sub_mul_slice_twiddle_avx512(
+    dst: &mut [Goldilocks],
+    a: &[Goldilocks],
+    b: &[Goldilocks],
+    twiddles: &[Goldilocks],
+    stride: usize,
+) {
+    unsafe {
+        let len = dst.len().min(a.len()).min(b.len());
+        let v_eps = _mm512_set1_epi64(EPSILON as i64);
+        let v_2p32 = _mm512_set1_epi64(1i64 << 32);
+        let chunks = len / 8;
+        let dp = dst.as_mut_ptr() as *mut __m512i;
+        let ap = a.as_ptr() as *const __m512i;
+        let bp = b.as_ptr() as *const __m512i;
+        if stride == 1 {
+            let tp = twiddles.as_ptr() as *const __m512i;
+            for c in 0..chunks {
+                let va = _mm512_loadu_si512(ap.add(c));
+                let vb = _mm512_loadu_si512(bp.add(c));
+                let t = _mm512_loadu_si512(tp.add(c));
+                _mm512_storeu_si512(dp.add(c), mul_8x(sub_8x(va, vb, v_eps), t, v_eps, v_2p32));
+            }
+        } else {
+            let tp = twiddles.as_ptr() as *const i64;
+            let idx = _mm512_set_epi64(
+                (7 * stride) as i64,
+                (6 * stride) as i64,
+                (5 * stride) as i64,
+                (4 * stride) as i64,
+                (3 * stride) as i64,
+                (2 * stride) as i64,
+                stride as i64,
+                0,
+            );
+            for c in 0..chunks {
+                let va = _mm512_loadu_si512(ap.add(c));
+                let vb = _mm512_loadu_si512(bp.add(c));
+                let t = _mm512_i64gather_epi64::<8>(idx, tp.add(c * 8 * stride));
+                _mm512_storeu_si512(dp.add(c), mul_8x(sub_8x(va, vb, v_eps), t, v_eps, v_2p32));
+            }
+        }
+        for i in (chunks * 8)..len {
+            dst[i] = (a[i] - b[i]) * twiddles[i * stride];
+        }
+    }
+}
+
+/// Transpose 4 `__m512i` holding 8 AoS `[Goldilocks; 4]` into 4 SoA `__m512i` (`c[d][lane]`).
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx512f,avx512dq,avx512vl")]
+#[inline]
+unsafe fn transpose_ext4_aos_to_soa(
+    v0: __m512i,
+    v1: __m512i,
+    v2: __m512i,
+    v3: __m512i,
+) -> [__m512i; 4] {
+    let idx_02 = _mm512_set_epi64(14, 10, 6, 2, 12, 8, 4, 0);
+    let idx_13 = _mm512_set_epi64(15, 11, 7, 3, 13, 9, 5, 1);
+    let p0 = _mm512_permutex2var_epi64(v0, idx_02, v1);
+    let q0 = _mm512_permutex2var_epi64(v2, idx_02, v3);
+    let p1 = _mm512_permutex2var_epi64(v0, idx_13, v1);
+    let q1 = _mm512_permutex2var_epi64(v2, idx_13, v3);
+    [
+        _mm512_shuffle_i64x2::<0x44>(p0, q0),
+        _mm512_shuffle_i64x2::<0x44>(p1, q1),
+        _mm512_shuffle_i64x2::<0xEE>(p0, q0),
+        _mm512_shuffle_i64x2::<0xEE>(p1, q1),
+    ]
+}
+
+/// Inverse transpose: 4 SoA `__m512i` (`c[d][lane]`) -> 4 AoS `__m512i` holding 8 `[Goldilocks; 4]`.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx512f,avx512dq,avx512vl")]
+#[inline]
+unsafe fn transpose_ext4_soa_to_aos(c: [__m512i; 4]) -> [__m512i; 4] {
+    let t0 = _mm512_shuffle_i64x2::<0x44>(c[0], c[2]);
+    let t1 = _mm512_shuffle_i64x2::<0x44>(c[1], c[3]);
+    let t2 = _mm512_shuffle_i64x2::<0xEE>(c[0], c[2]);
+    let t3 = _mm512_shuffle_i64x2::<0xEE>(c[1], c[3]);
+    let idx_lo = _mm512_set_epi64(13, 5, 9, 1, 12, 4, 8, 0);
+    let idx_hi = _mm512_set_epi64(15, 7, 11, 3, 14, 6, 10, 2);
+    [
+        _mm512_permutex2var_epi64(t0, idx_lo, t1),
+        _mm512_permutex2var_epi64(t0, idx_hi, t1),
+        _mm512_permutex2var_epi64(t2, idx_lo, t3),
+        _mm512_permutex2var_epi64(t2, idx_hi, t3),
+    ]
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx512f,avx512dq,avx512vl")]
+#[inline]
+unsafe fn load_ext4_8x_soa(ptr: *const [Goldilocks; 4]) -> [__m512i; 4] {
+    unsafe {
+        let p = ptr as *const __m512i;
+        transpose_ext4_aos_to_soa(
+            _mm512_loadu_si512(p),
+            _mm512_loadu_si512(p.add(1)),
+            _mm512_loadu_si512(p.add(2)),
+            _mm512_loadu_si512(p.add(3)),
+        )
+    }
+}
+
+/// Load 8 consecutive pairs `[(a[2*k], a[2*k+1]) for k in 0..8]` into `(even_soa, odd_soa)`.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx512f,avx512dq,avx512vl")]
+#[inline]
+unsafe fn load_ext4_8pairs_soa(ptr: *const [Goldilocks; 4]) -> ([__m512i; 4], [__m512i; 4]) {
+    unsafe {
+        let p = ptr as *const __m512i;
+        let v0 = _mm512_loadu_si512(p);
+        let v1 = _mm512_loadu_si512(p.add(1));
+        let v2 = _mm512_loadu_si512(p.add(2));
+        let v3 = _mm512_loadu_si512(p.add(3));
+        let v4 = _mm512_loadu_si512(p.add(4));
+        let v5 = _mm512_loadu_si512(p.add(5));
+        let v6 = _mm512_loadu_si512(p.add(6));
+        let v7 = _mm512_loadu_si512(p.add(7));
+        let even = transpose_ext4_aos_to_soa(
+            _mm512_shuffle_i64x2::<0x44>(v0, v1),
+            _mm512_shuffle_i64x2::<0x44>(v2, v3),
+            _mm512_shuffle_i64x2::<0x44>(v4, v5),
+            _mm512_shuffle_i64x2::<0x44>(v6, v7),
+        );
+        let odd = transpose_ext4_aos_to_soa(
+            _mm512_shuffle_i64x2::<0xEE>(v0, v1),
+            _mm512_shuffle_i64x2::<0xEE>(v2, v3),
+            _mm512_shuffle_i64x2::<0xEE>(v4, v5),
+            _mm512_shuffle_i64x2::<0xEE>(v6, v7),
+        );
+        (even, odd)
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx512f,avx512dq,avx512vl")]
+#[inline]
+unsafe fn load_ext6_8x_soa(ptr: *const [Goldilocks; 6]) -> [__m512i; 6] {
+    unsafe {
+        let base = ptr as *const i64;
+        let idx = _mm512_set_epi64(42, 36, 30, 24, 18, 12, 6, 0);
+        [
+            _mm512_i64gather_epi64::<8>(idx, base),
+            _mm512_i64gather_epi64::<8>(idx, base.add(1)),
+            _mm512_i64gather_epi64::<8>(idx, base.add(2)),
+            _mm512_i64gather_epi64::<8>(idx, base.add(3)),
+            _mm512_i64gather_epi64::<8>(idx, base.add(4)),
+            _mm512_i64gather_epi64::<8>(idx, base.add(5)),
+        ]
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx512f,avx512dq,avx512vl")]
+#[inline]
+unsafe fn load_ext6_8pairs_soa(ptr: *const [Goldilocks; 6]) -> ([__m512i; 6], [__m512i; 6]) {
+    unsafe {
+        let base = ptr as *const i64;
+        let idx = _mm512_set_epi64(84, 72, 60, 48, 36, 24, 12, 0);
+        let even = [
+            _mm512_i64gather_epi64::<8>(idx, base),
+            _mm512_i64gather_epi64::<8>(idx, base.add(1)),
+            _mm512_i64gather_epi64::<8>(idx, base.add(2)),
+            _mm512_i64gather_epi64::<8>(idx, base.add(3)),
+            _mm512_i64gather_epi64::<8>(idx, base.add(4)),
+            _mm512_i64gather_epi64::<8>(idx, base.add(5)),
+        ];
+        let odd = [
+            _mm512_i64gather_epi64::<8>(idx, base.add(6)),
+            _mm512_i64gather_epi64::<8>(idx, base.add(7)),
+            _mm512_i64gather_epi64::<8>(idx, base.add(8)),
+            _mm512_i64gather_epi64::<8>(idx, base.add(9)),
+            _mm512_i64gather_epi64::<8>(idx, base.add(10)),
+            _mm512_i64gather_epi64::<8>(idx, base.add(11)),
+        ];
+        (even, odd)
+    }
+}
+
+/// 8-column AVX-512 base-row combination `out[j] += sum_r coeffs[r] * rows[r][j]` for `D = 4` or `6`.
+/// Processes 8 contiguous columns per iteration using register-resident 192-bit accumulators.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx512f,avx512dq,avx512vl")]
+pub unsafe fn combine_base_rows_avx512<const D: usize>(
+    out: &mut [[Goldilocks; D]],
+    coeffs: &[[Goldilocks; D]],
+    rows: &[&[Goldilocks]],
+) {
+    unsafe {
+        let len = out.len();
+        let num_rows = rows.len();
+        let v_eps = _mm512_set1_epi64(EPSILON as i64);
+        let v_2p32 = _mm512_set1_epi64(1i64 << 32);
+        let v_one = _mm512_set1_epi64(1);
+        let v_p = _mm512_set1_epi64(GOLDILOCKS_P as i64);
+        let zero = _mm512_setzero_si512();
+
+        let chunks = len / 8;
+        for ch in 0..chunks {
+            let col = ch * 8;
+            let mut s0 = [zero; D];
+            let mut s1 = [zero; D];
+            let mut s2 = [zero; D];
+            for r in 0..num_rows {
+                let x = _mm512_loadu_si512(rows[r].as_ptr().add(col) as *const __m512i);
+                let c = &coeffs[r];
+                for d in 0..D {
+                    let cd = _mm512_set1_epi64(c[d].0 as i64);
+                    mac_192_8x(&mut s0[d], &mut s1[d], &mut s2[d], cd, x, v_eps, v_2p32, v_one);
+                }
+            }
+            if D == 4 {
+                let red = [
+                    reduce192_8x(s0[0], s1[0], s2[0], v_eps, v_p),
+                    reduce192_8x(s0[1], s1[1], s2[1], v_eps, v_p),
+                    reduce192_8x(s0[2], s1[2], s2[2], v_eps, v_p),
+                    reduce192_8x(s0[3], s1[3], s2[3], v_eps, v_p),
+                ];
+                let aos = transpose_ext4_soa_to_aos(red);
+                let op = out.as_mut_ptr().add(col) as *mut __m512i;
+                for k in 0..4 {
+                    let cur = _mm512_loadu_si512(op.add(k));
+                    let sum = canon_8x(add_8x(cur, aos[k], v_eps), v_p, v_eps);
+                    _mm512_storeu_si512(op.add(k), sum);
+                }
+            } else {
+                let mut lanes = [[0u64; 8]; D];
+                for d in 0..D {
+                    let r = reduce192_8x(s0[d], s1[d], s2[d], v_eps, v_p);
+                    _mm512_storeu_si512(lanes[d].as_mut_ptr() as *mut __m512i, r);
+                }
+                for lane in 0..8 {
+                    for d in 0..D {
+                        out[col + lane][d] += Goldilocks::new(lanes[d][lane]);
+                    }
+                }
+            }
+        }
+        for col in (chunks * 8)..len {
+            for r in 0..num_rows {
+                let x = rows[r][col];
+                for d in 0..D {
+                    out[col][d] += coeffs[r][d] * x;
+                }
+            }
+        }
+    }
+}
+
+/// 8-wide AVX-512 base inner product `sum_i ws[i] * xs[i]` for `GoldilocksExtension4`.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx512f,avx512dq,avx512vl")]
+pub unsafe fn dot_base_ext4_avx512(ws: &[[Goldilocks; 4]], xs: &[Goldilocks]) -> [Goldilocks; 4] {
+    unsafe {
+        let n = ws.len().min(xs.len());
+        let v_eps = _mm512_set1_epi64(EPSILON as i64);
+        let v_2p32 = _mm512_set1_epi64(1i64 << 32);
+        let v_one = _mm512_set1_epi64(1);
+        let v_p = _mm512_set1_epi64(GOLDILOCKS_P as i64);
+        let zero = _mm512_setzero_si512();
+        let mut s0 = [zero; 4];
+        let mut s1 = [zero; 4];
+        let mut s2 = [zero; 4];
+        let chunks = n / 8;
+        for ch in 0..chunks {
+            let i = ch * 8;
+            let x = _mm512_loadu_si512(xs.as_ptr().add(i) as *const __m512i);
+            let w = load_ext4_8x_soa(ws.as_ptr().add(i));
+            for d in 0..4 {
+                mac_192_8x(&mut s0[d], &mut s1[d], &mut s2[d], w[d], x, v_eps, v_2p32, v_one);
+            }
+        }
+        let mut out = [
+            hsum_8x(reduce192_8x(s0[0], s1[0], s2[0], v_eps, v_p)),
+            hsum_8x(reduce192_8x(s0[1], s1[1], s2[1], v_eps, v_p)),
+            hsum_8x(reduce192_8x(s0[2], s1[2], s2[2], v_eps, v_p)),
+            hsum_8x(reduce192_8x(s0[3], s1[3], s2[3], v_eps, v_p)),
+        ];
+        for i in (chunks * 8)..n {
+            let x = xs[i];
+            for d in 0..4 {
+                out[d] += ws[i][d] * x;
+            }
+        }
+        out
+    }
+}
+
+/// 8-wide AVX-512 base inner product `sum_i ws[i] * xs[i]` for `GoldilocksExtension6`.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx512f,avx512dq,avx512vl")]
+pub unsafe fn dot_base_ext6_avx512(ws: &[[Goldilocks; 6]], xs: &[Goldilocks]) -> [Goldilocks; 6] {
+    unsafe {
+        let n = ws.len().min(xs.len());
+        let v_eps = _mm512_set1_epi64(EPSILON as i64);
+        let v_2p32 = _mm512_set1_epi64(1i64 << 32);
+        let v_one = _mm512_set1_epi64(1);
+        let v_p = _mm512_set1_epi64(GOLDILOCKS_P as i64);
+        let zero = _mm512_setzero_si512();
+        let mut s0 = [zero; 6];
+        let mut s1 = [zero; 6];
+        let mut s2 = [zero; 6];
+        let chunks = n / 8;
+        for ch in 0..chunks {
+            let i = ch * 8;
+            let x = _mm512_loadu_si512(xs.as_ptr().add(i) as *const __m512i);
+            let w = load_ext6_8x_soa(ws.as_ptr().add(i));
+            for d in 0..6 {
+                mac_192_8x(&mut s0[d], &mut s1[d], &mut s2[d], w[d], x, v_eps, v_2p32, v_one);
+            }
+        }
+        let mut out = core::array::from_fn(|d| {
+            hsum_8x(reduce192_8x(s0[d], s1[d], s2[d], v_eps, v_p))
+        });
+        for i in (chunks * 8)..n {
+            let x = xs[i];
+            for d in 0..6 {
+                out[d] += ws[i][d] * x;
+            }
+        }
+        out
+    }
+}
+
+/// 8-wide AVX-512 lazy 192-bit accumulator for `GoldilocksExtension4` (`F[X]/(X^4 - 7)`).
+#[cfg(target_arch = "x86_64")]
+struct Ext4Acc192x8 {
+    u0: [__m512i; 4],
+    u1: [__m512i; 4],
+    u2: [__m512i; 4],
+    w0: [__m512i; 3],
+    w1: [__m512i; 3],
+    w2: [__m512i; 3],
+}
+
+#[cfg(target_arch = "x86_64")]
+impl Ext4Acc192x8 {
+    #[target_feature(enable = "avx512f,avx512dq,avx512vl")]
+    #[inline]
+    unsafe fn zero() -> Self {
+        let z = _mm512_setzero_si512();
+        Self {
+            u0: [z; 4],
+            u1: [z; 4],
+            u2: [z; 4],
+            w0: [z; 3],
+            w1: [z; 3],
+            w2: [z; 3],
+        }
+    }
+
+    #[target_feature(enable = "avx512f,avx512dq,avx512vl")]
+    #[inline]
+    unsafe fn mac(
+        &mut self,
+        a: [__m512i; 4],
+        b: [__m512i; 4],
+        v_eps: __m512i,
+        v_2p32: __m512i,
+        v_one: __m512i,
+    ) {
+        unsafe {
+            mac_192_8x(&mut self.u0[0], &mut self.u1[0], &mut self.u2[0], a[0], b[0], v_eps, v_2p32, v_one);
+            mac_192_8x(&mut self.w0[0], &mut self.w1[0], &mut self.w2[0], a[1], b[3], v_eps, v_2p32, v_one);
+            mac_192_8x(&mut self.w0[0], &mut self.w1[0], &mut self.w2[0], a[2], b[2], v_eps, v_2p32, v_one);
+            mac_192_8x(&mut self.w0[0], &mut self.w1[0], &mut self.w2[0], a[3], b[1], v_eps, v_2p32, v_one);
+
+            mac_192_8x(&mut self.u0[1], &mut self.u1[1], &mut self.u2[1], a[0], b[1], v_eps, v_2p32, v_one);
+            mac_192_8x(&mut self.u0[1], &mut self.u1[1], &mut self.u2[1], a[1], b[0], v_eps, v_2p32, v_one);
+            mac_192_8x(&mut self.w0[1], &mut self.w1[1], &mut self.w2[1], a[2], b[3], v_eps, v_2p32, v_one);
+            mac_192_8x(&mut self.w0[1], &mut self.w1[1], &mut self.w2[1], a[3], b[2], v_eps, v_2p32, v_one);
+
+            mac_192_8x(&mut self.u0[2], &mut self.u1[2], &mut self.u2[2], a[0], b[2], v_eps, v_2p32, v_one);
+            mac_192_8x(&mut self.u0[2], &mut self.u1[2], &mut self.u2[2], a[1], b[1], v_eps, v_2p32, v_one);
+            mac_192_8x(&mut self.u0[2], &mut self.u1[2], &mut self.u2[2], a[2], b[0], v_eps, v_2p32, v_one);
+            mac_192_8x(&mut self.w0[2], &mut self.w1[2], &mut self.w2[2], a[3], b[3], v_eps, v_2p32, v_one);
+
+            mac_192_8x(&mut self.u0[3], &mut self.u1[3], &mut self.u2[3], a[0], b[3], v_eps, v_2p32, v_one);
+            mac_192_8x(&mut self.u0[3], &mut self.u1[3], &mut self.u2[3], a[1], b[2], v_eps, v_2p32, v_one);
+            mac_192_8x(&mut self.u0[3], &mut self.u1[3], &mut self.u2[3], a[2], b[1], v_eps, v_2p32, v_one);
+            mac_192_8x(&mut self.u0[3], &mut self.u1[3], &mut self.u2[3], a[3], b[0], v_eps, v_2p32, v_one);
+        }
+    }
+
+    #[target_feature(enable = "avx512f,avx512dq,avx512vl")]
+    #[inline]
+    unsafe fn finish(self, v_eps: __m512i, v_2p32: __m512i, v_p: __m512i) -> [Goldilocks; 4] {
+        unsafe {
+            let v7 = _mm512_set1_epi64(7);
+            let c0 = add_8x(
+                reduce192_8x(self.u0[0], self.u1[0], self.u2[0], v_eps, v_p),
+                mul_8x(reduce192_8x(self.w0[0], self.w1[0], self.w2[0], v_eps, v_p), v7, v_eps, v_2p32),
+                v_eps,
+            );
+            let c1 = add_8x(
+                reduce192_8x(self.u0[1], self.u1[1], self.u2[1], v_eps, v_p),
+                mul_8x(reduce192_8x(self.w0[1], self.w1[1], self.w2[1], v_eps, v_p), v7, v_eps, v_2p32),
+                v_eps,
+            );
+            let c2 = add_8x(
+                reduce192_8x(self.u0[2], self.u1[2], self.u2[2], v_eps, v_p),
+                mul_8x(reduce192_8x(self.w0[2], self.w1[2], self.w2[2], v_eps, v_p), v7, v_eps, v_2p32),
+                v_eps,
+            );
+            let c3 = reduce192_8x(self.u0[3], self.u1[3], self.u2[3], v_eps, v_p);
+            [
+                hsum_8x(canon_8x(c0, v_p, v_eps)),
+                hsum_8x(canon_8x(c1, v_p, v_eps)),
+                hsum_8x(canon_8x(c2, v_p, v_eps)),
+                hsum_8x(c3),
+            ]
+        }
+    }
+}
+
+/// 8-wide AVX-512 lazy 192-bit accumulator for `GoldilocksExtension6` (`F[X]/(X^6 - 7)`).
+#[cfg(target_arch = "x86_64")]
+struct Ext6Acc192x8 {
+    u0: [__m512i; 6],
+    u1: [__m512i; 6],
+    u2: [__m512i; 6],
+    w0: [__m512i; 5],
+    w1: [__m512i; 5],
+    w2: [__m512i; 5],
+}
+
+#[cfg(target_arch = "x86_64")]
+impl Ext6Acc192x8 {
+    #[target_feature(enable = "avx512f,avx512dq,avx512vl")]
+    #[inline]
+    unsafe fn zero() -> Self {
+        let z = _mm512_setzero_si512();
+        Self {
+            u0: [z; 6],
+            u1: [z; 6],
+            u2: [z; 6],
+            w0: [z; 5],
+            w1: [z; 5],
+            w2: [z; 5],
+        }
+    }
+
+    #[target_feature(enable = "avx512f,avx512dq,avx512vl")]
+    #[inline]
+    unsafe fn mac(
+        &mut self,
+        a: [__m512i; 6],
+        b: [__m512i; 6],
+        v_eps: __m512i,
+        v_2p32: __m512i,
+        v_one: __m512i,
+    ) {
+        unsafe {
+            mac_192_8x(&mut self.u0[0], &mut self.u1[0], &mut self.u2[0], a[0], b[0], v_eps, v_2p32, v_one);
+            mac_192_8x(&mut self.w0[0], &mut self.w1[0], &mut self.w2[0], a[1], b[5], v_eps, v_2p32, v_one);
+            mac_192_8x(&mut self.w0[0], &mut self.w1[0], &mut self.w2[0], a[2], b[4], v_eps, v_2p32, v_one);
+            mac_192_8x(&mut self.w0[0], &mut self.w1[0], &mut self.w2[0], a[3], b[3], v_eps, v_2p32, v_one);
+            mac_192_8x(&mut self.w0[0], &mut self.w1[0], &mut self.w2[0], a[4], b[2], v_eps, v_2p32, v_one);
+            mac_192_8x(&mut self.w0[0], &mut self.w1[0], &mut self.w2[0], a[5], b[1], v_eps, v_2p32, v_one);
+
+            mac_192_8x(&mut self.u0[1], &mut self.u1[1], &mut self.u2[1], a[0], b[1], v_eps, v_2p32, v_one);
+            mac_192_8x(&mut self.u0[1], &mut self.u1[1], &mut self.u2[1], a[1], b[0], v_eps, v_2p32, v_one);
+            mac_192_8x(&mut self.w0[1], &mut self.w1[1], &mut self.w2[1], a[2], b[5], v_eps, v_2p32, v_one);
+            mac_192_8x(&mut self.w0[1], &mut self.w1[1], &mut self.w2[1], a[3], b[4], v_eps, v_2p32, v_one);
+            mac_192_8x(&mut self.w0[1], &mut self.w1[1], &mut self.w2[1], a[4], b[3], v_eps, v_2p32, v_one);
+            mac_192_8x(&mut self.w0[1], &mut self.w1[1], &mut self.w2[1], a[5], b[2], v_eps, v_2p32, v_one);
+
+            mac_192_8x(&mut self.u0[2], &mut self.u1[2], &mut self.u2[2], a[0], b[2], v_eps, v_2p32, v_one);
+            mac_192_8x(&mut self.u0[2], &mut self.u1[2], &mut self.u2[2], a[1], b[1], v_eps, v_2p32, v_one);
+            mac_192_8x(&mut self.u0[2], &mut self.u1[2], &mut self.u2[2], a[2], b[0], v_eps, v_2p32, v_one);
+            mac_192_8x(&mut self.w0[2], &mut self.w1[2], &mut self.w2[2], a[3], b[5], v_eps, v_2p32, v_one);
+            mac_192_8x(&mut self.w0[2], &mut self.w1[2], &mut self.w2[2], a[4], b[4], v_eps, v_2p32, v_one);
+            mac_192_8x(&mut self.w0[2], &mut self.w1[2], &mut self.w2[2], a[5], b[3], v_eps, v_2p32, v_one);
+
+            mac_192_8x(&mut self.u0[3], &mut self.u1[3], &mut self.u2[3], a[0], b[3], v_eps, v_2p32, v_one);
+            mac_192_8x(&mut self.u0[3], &mut self.u1[3], &mut self.u2[3], a[1], b[2], v_eps, v_2p32, v_one);
+            mac_192_8x(&mut self.u0[3], &mut self.u1[3], &mut self.u2[3], a[2], b[1], v_eps, v_2p32, v_one);
+            mac_192_8x(&mut self.u0[3], &mut self.u1[3], &mut self.u2[3], a[3], b[0], v_eps, v_2p32, v_one);
+            mac_192_8x(&mut self.w0[3], &mut self.w1[3], &mut self.w2[3], a[4], b[5], v_eps, v_2p32, v_one);
+            mac_192_8x(&mut self.w0[3], &mut self.w1[3], &mut self.w2[3], a[5], b[4], v_eps, v_2p32, v_one);
+
+            mac_192_8x(&mut self.u0[4], &mut self.u1[4], &mut self.u2[4], a[0], b[4], v_eps, v_2p32, v_one);
+            mac_192_8x(&mut self.u0[4], &mut self.u1[4], &mut self.u2[4], a[1], b[3], v_eps, v_2p32, v_one);
+            mac_192_8x(&mut self.u0[4], &mut self.u1[4], &mut self.u2[4], a[2], b[2], v_eps, v_2p32, v_one);
+            mac_192_8x(&mut self.u0[4], &mut self.u1[4], &mut self.u2[4], a[3], b[1], v_eps, v_2p32, v_one);
+            mac_192_8x(&mut self.u0[4], &mut self.u1[4], &mut self.u2[4], a[4], b[0], v_eps, v_2p32, v_one);
+            mac_192_8x(&mut self.w0[4], &mut self.w1[4], &mut self.w2[4], a[5], b[5], v_eps, v_2p32, v_one);
+
+            mac_192_8x(&mut self.u0[5], &mut self.u1[5], &mut self.u2[5], a[0], b[5], v_eps, v_2p32, v_one);
+            mac_192_8x(&mut self.u0[5], &mut self.u1[5], &mut self.u2[5], a[1], b[4], v_eps, v_2p32, v_one);
+            mac_192_8x(&mut self.u0[5], &mut self.u1[5], &mut self.u2[5], a[2], b[3], v_eps, v_2p32, v_one);
+            mac_192_8x(&mut self.u0[5], &mut self.u1[5], &mut self.u2[5], a[3], b[2], v_eps, v_2p32, v_one);
+            mac_192_8x(&mut self.u0[5], &mut self.u1[5], &mut self.u2[5], a[4], b[1], v_eps, v_2p32, v_one);
+            mac_192_8x(&mut self.u0[5], &mut self.u1[5], &mut self.u2[5], a[5], b[0], v_eps, v_2p32, v_one);
+        }
+    }
+
+    #[target_feature(enable = "avx512f,avx512dq,avx512vl")]
+    #[inline]
+    unsafe fn finish(self, v_eps: __m512i, v_2p32: __m512i, v_p: __m512i) -> [Goldilocks; 6] {
+        unsafe {
+            let v7 = _mm512_set1_epi64(7);
+            let mut out = [Goldilocks::new(0); 6];
+            for d in 0..5 {
+                let c = add_8x(
+                    reduce192_8x(self.u0[d], self.u1[d], self.u2[d], v_eps, v_p),
+                    mul_8x(reduce192_8x(self.w0[d], self.w1[d], self.w2[d], v_eps, v_p), v7, v_eps, v_2p32),
+                    v_eps,
+                );
+                out[d] = hsum_8x(canon_8x(c, v_p, v_eps));
+            }
+            out[5] = hsum_8x(reduce192_8x(self.u0[5], self.u1[5], self.u2[5], v_eps, v_p));
+            out
+        }
+    }
+}
+
+/// 8-wide AVX-512 `GoldilocksExtension4` dot product `sum_i a[i] * b[i]`.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx512f,avx512dq,avx512vl")]
+pub unsafe fn ext4_dot_avx512(a: &[[Goldilocks; 4]], b: &[[Goldilocks; 4]]) -> [Goldilocks; 4] {
+    unsafe {
+        let n = a.len().min(b.len());
+        let v_eps = _mm512_set1_epi64(EPSILON as i64);
+        let v_2p32 = _mm512_set1_epi64(1i64 << 32);
+        let v_one = _mm512_set1_epi64(1);
+        let v_p = _mm512_set1_epi64(GOLDILOCKS_P as i64);
+        let mut total = [Goldilocks::new(0); 4];
+        let mut start = 0usize;
+        const TILE: usize = 1 << 20;
+        let main_n = n & !7;
+        while start < main_n {
+            let end = (start + TILE).min(main_n);
+            let mut acc = Ext4Acc192x8::zero();
+            let mut i = start;
+            while i < end {
+                let va = load_ext4_8x_soa(a.as_ptr().add(i));
+                let vb = load_ext4_8x_soa(b.as_ptr().add(i));
+                acc.mac(va, vb, v_eps, v_2p32, v_one);
+                i += 8;
+            }
+            let part = acc.finish(v_eps, v_2p32, v_p);
+            for d in 0..4 {
+                total[d] += part[d];
+            }
+            start = end;
+        }
+        if main_n < n {
+            let tail = super::extension::goldilocks_ext4_dot_scalar(&a[main_n..n], &b[main_n..n]);
+            for d in 0..4 {
+                total[d] += tail[d];
+            }
+        }
+        total
+    }
+}
+
+/// 8-wide AVX-512 `GoldilocksExtension4` quadratic sumcheck pair accumulator.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx512f,avx512dq,avx512vl")]
+pub unsafe fn ext4_sumcheck_quad_pairs_avx512(
+    a: &[[Goldilocks; 4]],
+    b: &[[Goldilocks; 4]],
+) -> ([Goldilocks; 4], [Goldilocks; 4]) {
+    unsafe {
+        let pairs = a.len().min(b.len()) / 2;
+        let v_eps = _mm512_set1_epi64(EPSILON as i64);
+        let v_2p32 = _mm512_set1_epi64(1i64 << 32);
+        let v_one = _mm512_set1_epi64(1);
+        let v_p = _mm512_set1_epi64(GOLDILOCKS_P as i64);
+        let mut s0_tot = [Goldilocks::new(0); 4];
+        let mut s2_tot = [Goldilocks::new(0); 4];
+        const TILE: usize = 1 << 20;
+        let main_p = pairs & !7;
+        let mut start = 0usize;
+        while start < main_p {
+            let end = (start + TILE).min(main_p);
+            let mut acc0 = Ext4Acc192x8::zero();
+            let mut acc2 = Ext4Acc192x8::zero();
+            let mut i = start;
+            while i < end {
+                let (a0, a1) = load_ext4_8pairs_soa(a.as_ptr().add(2 * i));
+                let (b0, b1) = load_ext4_8pairs_soa(b.as_ptr().add(2 * i));
+                acc0.mac(a0, b0, v_eps, v_2p32, v_one);
+                let da = [
+                    sub_8x(a1[0], a0[0], v_eps),
+                    sub_8x(a1[1], a0[1], v_eps),
+                    sub_8x(a1[2], a0[2], v_eps),
+                    sub_8x(a1[3], a0[3], v_eps),
+                ];
+                let db = [
+                    sub_8x(b1[0], b0[0], v_eps),
+                    sub_8x(b1[1], b0[1], v_eps),
+                    sub_8x(b1[2], b0[2], v_eps),
+                    sub_8x(b1[3], b0[3], v_eps),
+                ];
+                acc2.mac(da, db, v_eps, v_2p32, v_one);
+                i += 8;
+            }
+            let f0 = acc0.finish(v_eps, v_2p32, v_p);
+            let f2 = acc2.finish(v_eps, v_2p32, v_p);
+            for d in 0..4 {
+                s0_tot[d] += f0[d];
+                s2_tot[d] += f2[d];
+            }
+            start = end;
+        }
+        if main_p < pairs {
+            let (t0, t2) = super::extension::goldilocks_ext4_sumcheck_quad_pairs_scalar(
+                &a[2 * main_p..2 * pairs],
+                &b[2 * main_p..2 * pairs],
+            );
+            for d in 0..4 {
+                s0_tot[d] += t0[d];
+                s2_tot[d] += t2[d];
+            }
+        }
+        (s0_tot, s2_tot)
+    }
+}
+
+/// 8-wide AVX-512 `GoldilocksExtension4` `sum_prod_and_diff_pairs` (`mult_gkr` hot loop).
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx512f,avx512dq,avx512vl")]
+pub unsafe fn ext4_sum_prod_and_diff_pairs_avx512(
+    row0_flat: &[[Goldilocks; 4]],
+    row1_flat: &[[Goldilocks; 4]],
+    need_g1: bool,
+) -> ([Goldilocks; 4], [Goldilocks; 4], [Goldilocks; 4]) {
+    unsafe {
+        let n = (row0_flat.len() / 2).min(row1_flat.len() / 2);
+        let v_eps = _mm512_set1_epi64(EPSILON as i64);
+        let v_2p32 = _mm512_set1_epi64(1i64 << 32);
+        let v_one = _mm512_set1_epi64(1);
+        let v_p = _mm512_set1_epi64(GOLDILOCKS_P as i64);
+        let mut p0_tot = [Goldilocks::new(0); 4];
+        let mut p1_tot = [Goldilocks::new(0); 4];
+        let mut pinf_tot = [Goldilocks::new(0); 4];
+        const TILE: usize = 1 << 20;
+        let main_n = n & !7;
+        let mut start = 0usize;
+        while start < main_n {
+            let end = (start + TILE).min(main_n);
+            let mut acc0 = Ext4Acc192x8::zero();
+            let mut acc1 = Ext4Acc192x8::zero();
+            let mut acc_inf = Ext4Acc192x8::zero();
+            let mut i = start;
+            while i < end {
+                let (v0_0, v1_0) = load_ext4_8pairs_soa(row0_flat.as_ptr().add(2 * i));
+                let (v0_1, v1_1) = load_ext4_8pairs_soa(row1_flat.as_ptr().add(2 * i));
+                acc0.mac(v0_0, v1_0, v_eps, v_2p32, v_one);
+                let dv0 = [
+                    sub_8x(v0_1[0], v0_0[0], v_eps),
+                    sub_8x(v0_1[1], v0_0[1], v_eps),
+                    sub_8x(v0_1[2], v0_0[2], v_eps),
+                    sub_8x(v0_1[3], v0_0[3], v_eps),
+                ];
+                let dv1 = [
+                    sub_8x(v1_1[0], v1_0[0], v_eps),
+                    sub_8x(v1_1[1], v1_0[1], v_eps),
+                    sub_8x(v1_1[2], v1_0[2], v_eps),
+                    sub_8x(v1_1[3], v1_0[3], v_eps),
+                ];
+                acc_inf.mac(dv0, dv1, v_eps, v_2p32, v_one);
+                if need_g1 {
+                    acc1.mac(v0_1, v1_1, v_eps, v_2p32, v_one);
+                }
+                i += 8;
+            }
+            let f0 = acc0.finish(v_eps, v_2p32, v_p);
+            let finf = acc_inf.finish(v_eps, v_2p32, v_p);
+            for d in 0..4 {
+                p0_tot[d] += f0[d];
+                pinf_tot[d] += finf[d];
+            }
+            if need_g1 {
+                let f1 = acc1.finish(v_eps, v_2p32, v_p);
+                for d in 0..4 {
+                    p1_tot[d] += f1[d];
+                }
+            }
+            start = end;
+        }
+        if main_n < n {
+            let (t0, t1, tinf) = super::extension::goldilocks_ext4_sum_prod_and_diff_pairs_scalar(
+                &row0_flat[2 * main_n..2 * n],
+                &row1_flat[2 * main_n..2 * n],
+                need_g1,
+            );
+            for d in 0..4 {
+                p0_tot[d] += t0[d];
+                pinf_tot[d] += tinf[d];
+                if need_g1 {
+                    p1_tot[d] += t1[d];
+                }
+            }
+        }
+        (p0_tot, p1_tot, pinf_tot)
+    }
+}
+
+/// 8-wide AVX-512 `GoldilocksExtension6` dot product `sum_i a[i] * b[i]`.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx512f,avx512dq,avx512vl")]
+pub unsafe fn ext6_dot_avx512(a: &[[Goldilocks; 6]], b: &[[Goldilocks; 6]]) -> [Goldilocks; 6] {
+    unsafe {
+        let n = a.len().min(b.len());
+        let v_eps = _mm512_set1_epi64(EPSILON as i64);
+        let v_2p32 = _mm512_set1_epi64(1i64 << 32);
+        let v_one = _mm512_set1_epi64(1);
+        let v_p = _mm512_set1_epi64(GOLDILOCKS_P as i64);
+        let mut total = [Goldilocks::new(0); 6];
+        const TILE: usize = 1 << 20;
+        let main_n = n & !7;
+        let mut start = 0usize;
+        while start < main_n {
+            let end = (start + TILE).min(main_n);
+            let mut acc = Ext6Acc192x8::zero();
+            let mut i = start;
+            while i < end {
+                let va = load_ext6_8x_soa(a.as_ptr().add(i));
+                let vb = load_ext6_8x_soa(b.as_ptr().add(i));
+                acc.mac(va, vb, v_eps, v_2p32, v_one);
+                i += 8;
+            }
+            let part = acc.finish(v_eps, v_2p32, v_p);
+            for d in 0..6 {
+                total[d] += part[d];
+            }
+            start = end;
+        }
+        if main_n < n {
+            let tail = super::extension::goldilocks_ext6_dot_scalar(&a[main_n..n], &b[main_n..n]);
+            for d in 0..6 {
+                total[d] += tail[d];
+            }
+        }
+        total
+    }
+}
+
+/// 8-wide AVX-512 `GoldilocksExtension6` quadratic sumcheck pair accumulator.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx512f,avx512dq,avx512vl")]
+pub unsafe fn ext6_sumcheck_quad_pairs_avx512(
+    a: &[[Goldilocks; 6]],
+    b: &[[Goldilocks; 6]],
+) -> ([Goldilocks; 6], [Goldilocks; 6]) {
+    unsafe {
+        let pairs = a.len().min(b.len()) / 2;
+        let v_eps = _mm512_set1_epi64(EPSILON as i64);
+        let v_2p32 = _mm512_set1_epi64(1i64 << 32);
+        let v_one = _mm512_set1_epi64(1);
+        let v_p = _mm512_set1_epi64(GOLDILOCKS_P as i64);
+        let mut s0_tot = [Goldilocks::new(0); 6];
+        let mut s2_tot = [Goldilocks::new(0); 6];
+        const TILE: usize = 1 << 20;
+        let main_p = pairs & !7;
+        let mut start = 0usize;
+        while start < main_p {
+            let end = (start + TILE).min(main_p);
+            let mut acc0 = Ext6Acc192x8::zero();
+            let mut acc2 = Ext6Acc192x8::zero();
+            let mut i = start;
+            while i < end {
+                let (a0, a1) = load_ext6_8pairs_soa(a.as_ptr().add(2 * i));
+                let (b0, b1) = load_ext6_8pairs_soa(b.as_ptr().add(2 * i));
+                acc0.mac(a0, b0, v_eps, v_2p32, v_one);
+                let da = [
+                    sub_8x(a1[0], a0[0], v_eps),
+                    sub_8x(a1[1], a0[1], v_eps),
+                    sub_8x(a1[2], a0[2], v_eps),
+                    sub_8x(a1[3], a0[3], v_eps),
+                    sub_8x(a1[4], a0[4], v_eps),
+                    sub_8x(a1[5], a0[5], v_eps),
+                ];
+                let db = [
+                    sub_8x(b1[0], b0[0], v_eps),
+                    sub_8x(b1[1], b0[1], v_eps),
+                    sub_8x(b1[2], b0[2], v_eps),
+                    sub_8x(b1[3], b0[3], v_eps),
+                    sub_8x(b1[4], b0[4], v_eps),
+                    sub_8x(b1[5], b0[5], v_eps),
+                ];
+                acc2.mac(da, db, v_eps, v_2p32, v_one);
+                i += 8;
+            }
+            let f0 = acc0.finish(v_eps, v_2p32, v_p);
+            let f2 = acc2.finish(v_eps, v_2p32, v_p);
+            for d in 0..6 {
+                s0_tot[d] += f0[d];
+                s2_tot[d] += f2[d];
+            }
+            start = end;
+        }
+        if main_p < pairs {
+            let (t0, t2) = super::extension::goldilocks_ext6_sumcheck_quad_pairs_scalar(
+                &a[2 * main_p..2 * pairs],
+                &b[2 * main_p..2 * pairs],
+            );
+            for d in 0..6 {
+                s0_tot[d] += t0[d];
+                s2_tot[d] += t2[d];
+            }
+        }
+        (s0_tot, s2_tot)
+    }
+}
+
+/// 8-wide AVX-512 `GoldilocksExtension6` `sum_prod_and_diff_pairs` (`mult_gkr` PQ-128 hot loop).
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx512f,avx512dq,avx512vl")]
+pub unsafe fn ext6_sum_prod_and_diff_pairs_avx512(
+    row0_flat: &[[Goldilocks; 6]],
+    row1_flat: &[[Goldilocks; 6]],
+    need_g1: bool,
+) -> ([Goldilocks; 6], [Goldilocks; 6], [Goldilocks; 6]) {
+    unsafe {
+        let n = (row0_flat.len() / 2).min(row1_flat.len() / 2);
+        let v_eps = _mm512_set1_epi64(EPSILON as i64);
+        let v_2p32 = _mm512_set1_epi64(1i64 << 32);
+        let v_one = _mm512_set1_epi64(1);
+        let v_p = _mm512_set1_epi64(GOLDILOCKS_P as i64);
+        let mut p0_tot = [Goldilocks::new(0); 6];
+        let mut p1_tot = [Goldilocks::new(0); 6];
+        let mut pinf_tot = [Goldilocks::new(0); 6];
+        const TILE: usize = 1 << 20;
+        let main_n = n & !7;
+        let mut start = 0usize;
+        while start < main_n {
+            let end = (start + TILE).min(main_n);
+            let mut acc0 = Ext6Acc192x8::zero();
+            let mut acc1 = Ext6Acc192x8::zero();
+            let mut acc_inf = Ext6Acc192x8::zero();
+            let mut i = start;
+            while i < end {
+                let (v0_0, v1_0) = load_ext6_8pairs_soa(row0_flat.as_ptr().add(2 * i));
+                let (v0_1, v1_1) = load_ext6_8pairs_soa(row1_flat.as_ptr().add(2 * i));
+                acc0.mac(v0_0, v1_0, v_eps, v_2p32, v_one);
+                let dv0 = [
+                    sub_8x(v0_1[0], v0_0[0], v_eps),
+                    sub_8x(v0_1[1], v0_0[1], v_eps),
+                    sub_8x(v0_1[2], v0_0[2], v_eps),
+                    sub_8x(v0_1[3], v0_0[3], v_eps),
+                    sub_8x(v0_1[4], v0_0[4], v_eps),
+                    sub_8x(v0_1[5], v0_0[5], v_eps),
+                ];
+                let dv1 = [
+                    sub_8x(v1_1[0], v1_0[0], v_eps),
+                    sub_8x(v1_1[1], v1_0[1], v_eps),
+                    sub_8x(v1_1[2], v1_0[2], v_eps),
+                    sub_8x(v1_1[3], v1_0[3], v_eps),
+                    sub_8x(v1_1[4], v1_0[4], v_eps),
+                    sub_8x(v1_1[5], v1_0[5], v_eps),
+                ];
+                acc_inf.mac(dv0, dv1, v_eps, v_2p32, v_one);
+                if need_g1 {
+                    acc1.mac(v0_1, v1_1, v_eps, v_2p32, v_one);
+                }
+                i += 8;
+            }
+            let f0 = acc0.finish(v_eps, v_2p32, v_p);
+            let finf = acc_inf.finish(v_eps, v_2p32, v_p);
+            for d in 0..6 {
+                p0_tot[d] += f0[d];
+                pinf_tot[d] += finf[d];
+            }
+            if need_g1 {
+                let f1 = acc1.finish(v_eps, v_2p32, v_p);
+                for d in 0..6 {
+                    p1_tot[d] += f1[d];
+                }
+            }
+            start = end;
+        }
+        if main_n < n {
+            let (t0, t1, tinf) = super::extension::goldilocks_ext6_sum_prod_and_diff_pairs_scalar(
+                &row0_flat[2 * main_n..2 * n],
+                &row1_flat[2 * main_n..2 * n],
+                need_g1,
+            );
+            for d in 0..6 {
+                p0_tot[d] += t0[d];
+                pinf_tot[d] += tinf[d];
+                if need_g1 {
+                    p1_tot[d] += t1[d];
+                }
+            }
+        }
+        (p0_tot, p1_tot, pinf_tot)
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx512f,avx512dq,avx512vl")]
+#[inline]
+unsafe fn load_ext3_8x_soa(ptr: *const [Goldilocks; 3]) -> [__m512i; 3] {
+    unsafe {
+        let base = ptr as *const i64;
+        let idx = _mm512_set_epi64(21, 18, 15, 12, 9, 6, 3, 0);
+        [
+            _mm512_i64gather_epi64::<8>(idx, base),
+            _mm512_i64gather_epi64::<8>(idx, base.add(1)),
+            _mm512_i64gather_epi64::<8>(idx, base.add(2)),
+        ]
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx512f,avx512dq,avx512vl")]
+#[inline]
+unsafe fn load_ext3_8pairs_soa(ptr: *const [Goldilocks; 3]) -> ([__m512i; 3], [__m512i; 3]) {
+    unsafe {
+        let base = ptr as *const i64;
+        let idx = _mm512_set_epi64(42, 36, 30, 24, 18, 12, 6, 0);
+        let even = [
+            _mm512_i64gather_epi64::<8>(idx, base),
+            _mm512_i64gather_epi64::<8>(idx, base.add(1)),
+            _mm512_i64gather_epi64::<8>(idx, base.add(2)),
+        ];
+        let odd = [
+            _mm512_i64gather_epi64::<8>(idx, base.add(3)),
+            _mm512_i64gather_epi64::<8>(idx, base.add(4)),
+            _mm512_i64gather_epi64::<8>(idx, base.add(5)),
+        ];
+        (even, odd)
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx512f,avx512dq,avx512vl")]
+#[inline]
+unsafe fn load_ext5_8x_soa(ptr: *const [Goldilocks; 5]) -> [__m512i; 5] {
+    unsafe {
+        let base = ptr as *const i64;
+        let idx = _mm512_set_epi64(35, 30, 25, 20, 15, 10, 5, 0);
+        [
+            _mm512_i64gather_epi64::<8>(idx, base),
+            _mm512_i64gather_epi64::<8>(idx, base.add(1)),
+            _mm512_i64gather_epi64::<8>(idx, base.add(2)),
+            _mm512_i64gather_epi64::<8>(idx, base.add(3)),
+            _mm512_i64gather_epi64::<8>(idx, base.add(4)),
+        ]
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx512f,avx512dq,avx512vl")]
+#[inline]
+unsafe fn load_ext5_8pairs_soa(ptr: *const [Goldilocks; 5]) -> ([__m512i; 5], [__m512i; 5]) {
+    unsafe {
+        let base = ptr as *const i64;
+        let idx = _mm512_set_epi64(70, 60, 50, 40, 30, 20, 10, 0);
+        let even = [
+            _mm512_i64gather_epi64::<8>(idx, base),
+            _mm512_i64gather_epi64::<8>(idx, base.add(1)),
+            _mm512_i64gather_epi64::<8>(idx, base.add(2)),
+            _mm512_i64gather_epi64::<8>(idx, base.add(3)),
+            _mm512_i64gather_epi64::<8>(idx, base.add(4)),
+        ];
+        let odd = [
+            _mm512_i64gather_epi64::<8>(idx, base.add(5)),
+            _mm512_i64gather_epi64::<8>(idx, base.add(6)),
+            _mm512_i64gather_epi64::<8>(idx, base.add(7)),
+            _mm512_i64gather_epi64::<8>(idx, base.add(8)),
+            _mm512_i64gather_epi64::<8>(idx, base.add(9)),
+        ];
+        (even, odd)
+    }
+}
+
+/// 8-wide AVX-512 base inner product `sum_i ws[i] * xs[i]` for `GoldilocksExtension3`.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx512f,avx512dq,avx512vl")]
+pub unsafe fn dot_base_ext3_avx512(ws: &[[Goldilocks; 3]], xs: &[Goldilocks]) -> [Goldilocks; 3] {
+    unsafe {
+        let n = ws.len().min(xs.len());
+        let v_eps = _mm512_set1_epi64(EPSILON as i64);
+        let v_2p32 = _mm512_set1_epi64(1i64 << 32);
+        let v_one = _mm512_set1_epi64(1);
+        let v_p = _mm512_set1_epi64(GOLDILOCKS_P as i64);
+        let zero = _mm512_setzero_si512();
+        let mut s0 = [zero; 3];
+        let mut s1 = [zero; 3];
+        let mut s2 = [zero; 3];
+        let chunks = n / 8;
+        for ch in 0..chunks {
+            let i = ch * 8;
+            let x = _mm512_loadu_si512(xs.as_ptr().add(i) as *const __m512i);
+            let w = load_ext3_8x_soa(ws.as_ptr().add(i));
+            for d in 0..3 {
+                mac_192_8x(&mut s0[d], &mut s1[d], &mut s2[d], w[d], x, v_eps, v_2p32, v_one);
+            }
+        }
+        let mut out = core::array::from_fn(|d| {
+            hsum_8x(reduce192_8x(s0[d], s1[d], s2[d], v_eps, v_p))
+        });
+        for i in (chunks * 8)..n {
+            let x = xs[i];
+            for d in 0..3 {
+                out[d] += ws[i][d] * x;
+            }
+        }
+        out
+    }
+}
+
+/// 8-wide AVX-512 base inner product `sum_i ws[i] * xs[i]` for `GoldilocksExtension5`.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx512f,avx512dq,avx512vl")]
+pub unsafe fn dot_base_ext5_avx512(ws: &[[Goldilocks; 5]], xs: &[Goldilocks]) -> [Goldilocks; 5] {
+    unsafe {
+        let n = ws.len().min(xs.len());
+        let v_eps = _mm512_set1_epi64(EPSILON as i64);
+        let v_2p32 = _mm512_set1_epi64(1i64 << 32);
+        let v_one = _mm512_set1_epi64(1);
+        let v_p = _mm512_set1_epi64(GOLDILOCKS_P as i64);
+        let zero = _mm512_setzero_si512();
+        let mut s0 = [zero; 5];
+        let mut s1 = [zero; 5];
+        let mut s2 = [zero; 5];
+        let chunks = n / 8;
+        for ch in 0..chunks {
+            let i = ch * 8;
+            let x = _mm512_loadu_si512(xs.as_ptr().add(i) as *const __m512i);
+            let w = load_ext5_8x_soa(ws.as_ptr().add(i));
+            for d in 0..5 {
+                mac_192_8x(&mut s0[d], &mut s1[d], &mut s2[d], w[d], x, v_eps, v_2p32, v_one);
+            }
+        }
+        let mut out = core::array::from_fn(|d| {
+            hsum_8x(reduce192_8x(s0[d], s1[d], s2[d], v_eps, v_p))
+        });
+        for i in (chunks * 8)..n {
+            let x = xs[i];
+            for d in 0..5 {
+                out[d] += ws[i][d] * x;
+            }
+        }
+        out
+    }
+}
+
+/// 8-wide AVX-512 lazy 192-bit accumulator for `GoldilocksExtension3` (`F[X]/(X^3 - 7)`).
+#[cfg(target_arch = "x86_64")]
+struct Ext3Acc192x8 {
+    u0: [__m512i; 3],
+    u1: [__m512i; 3],
+    u2: [__m512i; 3],
+    w0: [__m512i; 2],
+    w1: [__m512i; 2],
+    w2: [__m512i; 2],
+}
+
+#[cfg(target_arch = "x86_64")]
+impl Ext3Acc192x8 {
+    #[target_feature(enable = "avx512f,avx512dq,avx512vl")]
+    #[inline]
+    unsafe fn zero() -> Self {
+        let z = _mm512_setzero_si512();
+        Self {
+            u0: [z; 3],
+            u1: [z; 3],
+            u2: [z; 3],
+            w0: [z; 2],
+            w1: [z; 2],
+            w2: [z; 2],
+        }
+    }
+
+    #[target_feature(enable = "avx512f,avx512dq,avx512vl")]
+    #[inline]
+    unsafe fn mac(
+        &mut self,
+        a: [__m512i; 3],
+        b: [__m512i; 3],
+        v_eps: __m512i,
+        v_2p32: __m512i,
+        v_one: __m512i,
+    ) {
+        unsafe {
+            mac_192_8x(&mut self.u0[0], &mut self.u1[0], &mut self.u2[0], a[0], b[0], v_eps, v_2p32, v_one);
+            mac_192_8x(&mut self.w0[0], &mut self.w1[0], &mut self.w2[0], a[1], b[2], v_eps, v_2p32, v_one);
+            mac_192_8x(&mut self.w0[0], &mut self.w1[0], &mut self.w2[0], a[2], b[1], v_eps, v_2p32, v_one);
+
+            mac_192_8x(&mut self.u0[1], &mut self.u1[1], &mut self.u2[1], a[0], b[1], v_eps, v_2p32, v_one);
+            mac_192_8x(&mut self.u0[1], &mut self.u1[1], &mut self.u2[1], a[1], b[0], v_eps, v_2p32, v_one);
+            mac_192_8x(&mut self.w0[1], &mut self.w1[1], &mut self.w2[1], a[2], b[2], v_eps, v_2p32, v_one);
+
+            mac_192_8x(&mut self.u0[2], &mut self.u1[2], &mut self.u2[2], a[0], b[2], v_eps, v_2p32, v_one);
+            mac_192_8x(&mut self.u0[2], &mut self.u1[2], &mut self.u2[2], a[1], b[1], v_eps, v_2p32, v_one);
+            mac_192_8x(&mut self.u0[2], &mut self.u1[2], &mut self.u2[2], a[2], b[0], v_eps, v_2p32, v_one);
+        }
+    }
+
+    #[target_feature(enable = "avx512f,avx512dq,avx512vl")]
+    #[inline]
+    unsafe fn finish(self, v_eps: __m512i, v_2p32: __m512i, v_p: __m512i) -> [Goldilocks; 3] {
+        unsafe {
+            let v7 = _mm512_set1_epi64(7);
+            let c0 = add_8x(
+                reduce192_8x(self.u0[0], self.u1[0], self.u2[0], v_eps, v_p),
+                mul_8x(reduce192_8x(self.w0[0], self.w1[0], self.w2[0], v_eps, v_p), v7, v_eps, v_2p32),
+                v_eps,
+            );
+            let c1 = add_8x(
+                reduce192_8x(self.u0[1], self.u1[1], self.u2[1], v_eps, v_p),
+                mul_8x(reduce192_8x(self.w0[1], self.w1[1], self.w2[1], v_eps, v_p), v7, v_eps, v_2p32),
+                v_eps,
+            );
+            let c2 = reduce192_8x(self.u0[2], self.u1[2], self.u2[2], v_eps, v_p);
+            [
+                hsum_8x(canon_8x(c0, v_p, v_eps)),
+                hsum_8x(canon_8x(c1, v_p, v_eps)),
+                hsum_8x(c2),
+            ]
+        }
+    }
+}
+
+/// 8-wide AVX-512 lazy 192-bit accumulator for `GoldilocksExtension5` (`F[X]/(X^5 - 3)`).
+#[cfg(target_arch = "x86_64")]
+struct Ext5Acc192x8 {
+    u0: [__m512i; 5],
+    u1: [__m512i; 5],
+    u2: [__m512i; 5],
+    w0: [__m512i; 4],
+    w1: [__m512i; 4],
+    w2: [__m512i; 4],
+}
+
+#[cfg(target_arch = "x86_64")]
+impl Ext5Acc192x8 {
+    #[target_feature(enable = "avx512f,avx512dq,avx512vl")]
+    #[inline]
+    unsafe fn zero() -> Self {
+        let z = _mm512_setzero_si512();
+        Self {
+            u0: [z; 5],
+            u1: [z; 5],
+            u2: [z; 5],
+            w0: [z; 4],
+            w1: [z; 4],
+            w2: [z; 4],
+        }
+    }
+
+    #[target_feature(enable = "avx512f,avx512dq,avx512vl")]
+    #[inline]
+    unsafe fn mac(
+        &mut self,
+        a: [__m512i; 5],
+        b: [__m512i; 5],
+        v_eps: __m512i,
+        v_2p32: __m512i,
+        v_one: __m512i,
+    ) {
+        unsafe {
+            mac_192_8x(&mut self.u0[0], &mut self.u1[0], &mut self.u2[0], a[0], b[0], v_eps, v_2p32, v_one);
+            mac_192_8x(&mut self.w0[0], &mut self.w1[0], &mut self.w2[0], a[1], b[4], v_eps, v_2p32, v_one);
+            mac_192_8x(&mut self.w0[0], &mut self.w1[0], &mut self.w2[0], a[2], b[3], v_eps, v_2p32, v_one);
+            mac_192_8x(&mut self.w0[0], &mut self.w1[0], &mut self.w2[0], a[3], b[2], v_eps, v_2p32, v_one);
+            mac_192_8x(&mut self.w0[0], &mut self.w1[0], &mut self.w2[0], a[4], b[1], v_eps, v_2p32, v_one);
+
+            mac_192_8x(&mut self.u0[1], &mut self.u1[1], &mut self.u2[1], a[0], b[1], v_eps, v_2p32, v_one);
+            mac_192_8x(&mut self.u0[1], &mut self.u1[1], &mut self.u2[1], a[1], b[0], v_eps, v_2p32, v_one);
+            mac_192_8x(&mut self.w0[1], &mut self.w1[1], &mut self.w2[1], a[2], b[4], v_eps, v_2p32, v_one);
+            mac_192_8x(&mut self.w0[1], &mut self.w1[1], &mut self.w2[1], a[3], b[3], v_eps, v_2p32, v_one);
+            mac_192_8x(&mut self.w0[1], &mut self.w1[1], &mut self.w2[1], a[4], b[2], v_eps, v_2p32, v_one);
+
+            mac_192_8x(&mut self.u0[2], &mut self.u1[2], &mut self.u2[2], a[0], b[2], v_eps, v_2p32, v_one);
+            mac_192_8x(&mut self.u0[2], &mut self.u1[2], &mut self.u2[2], a[1], b[1], v_eps, v_2p32, v_one);
+            mac_192_8x(&mut self.u0[2], &mut self.u1[2], &mut self.u2[2], a[2], b[0], v_eps, v_2p32, v_one);
+            mac_192_8x(&mut self.w0[2], &mut self.w1[2], &mut self.w2[2], a[3], b[4], v_eps, v_2p32, v_one);
+            mac_192_8x(&mut self.w0[2], &mut self.w1[2], &mut self.w2[2], a[4], b[3], v_eps, v_2p32, v_one);
+
+            mac_192_8x(&mut self.u0[3], &mut self.u1[3], &mut self.u2[3], a[0], b[3], v_eps, v_2p32, v_one);
+            mac_192_8x(&mut self.u0[3], &mut self.u1[3], &mut self.u2[3], a[1], b[2], v_eps, v_2p32, v_one);
+            mac_192_8x(&mut self.u0[3], &mut self.u1[3], &mut self.u2[3], a[2], b[1], v_eps, v_2p32, v_one);
+            mac_192_8x(&mut self.u0[3], &mut self.u1[3], &mut self.u2[3], a[3], b[0], v_eps, v_2p32, v_one);
+            mac_192_8x(&mut self.w0[3], &mut self.w1[3], &mut self.w2[3], a[4], b[4], v_eps, v_2p32, v_one);
+
+            mac_192_8x(&mut self.u0[4], &mut self.u1[4], &mut self.u2[4], a[0], b[4], v_eps, v_2p32, v_one);
+            mac_192_8x(&mut self.u0[4], &mut self.u1[4], &mut self.u2[4], a[1], b[3], v_eps, v_2p32, v_one);
+            mac_192_8x(&mut self.u0[4], &mut self.u1[4], &mut self.u2[4], a[2], b[2], v_eps, v_2p32, v_one);
+            mac_192_8x(&mut self.u0[4], &mut self.u1[4], &mut self.u2[4], a[3], b[1], v_eps, v_2p32, v_one);
+            mac_192_8x(&mut self.u0[4], &mut self.u1[4], &mut self.u2[4], a[4], b[0], v_eps, v_2p32, v_one);
+        }
+    }
+
+    #[target_feature(enable = "avx512f,avx512dq,avx512vl")]
+    #[inline]
+    unsafe fn finish(self, v_eps: __m512i, v_2p32: __m512i, v_p: __m512i) -> [Goldilocks; 5] {
+        unsafe {
+            let v3 = _mm512_set1_epi64(3);
+            let mut out = [Goldilocks::new(0); 5];
+            for d in 0..4 {
+                let c = add_8x(
+                    reduce192_8x(self.u0[d], self.u1[d], self.u2[d], v_eps, v_p),
+                    mul_8x(reduce192_8x(self.w0[d], self.w1[d], self.w2[d], v_eps, v_p), v3, v_eps, v_2p32),
+                    v_eps,
+                );
+                out[d] = hsum_8x(canon_8x(c, v_p, v_eps));
+            }
+            out[4] = hsum_8x(reduce192_8x(self.u0[4], self.u1[4], self.u2[4], v_eps, v_p));
+            out
+        }
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx512f,avx512dq,avx512vl")]
+pub unsafe fn ext3_dot_avx512(a: &[[Goldilocks; 3]], b: &[[Goldilocks; 3]]) -> [Goldilocks; 3] {
+    unsafe {
+        let n = a.len().min(b.len());
+        let v_eps = _mm512_set1_epi64(EPSILON as i64);
+        let v_2p32 = _mm512_set1_epi64(1i64 << 32);
+        let v_one = _mm512_set1_epi64(1);
+        let v_p = _mm512_set1_epi64(GOLDILOCKS_P as i64);
+        let mut total = [Goldilocks::new(0); 3];
+        const TILE: usize = 1 << 20;
+        let main_n = n & !7;
+        let mut start = 0usize;
+        while start < main_n {
+            let end = (start + TILE).min(main_n);
+            let mut acc = Ext3Acc192x8::zero();
+            let mut i = start;
+            while i < end {
+                let va = load_ext3_8x_soa(a.as_ptr().add(i));
+                let vb = load_ext3_8x_soa(b.as_ptr().add(i));
+                acc.mac(va, vb, v_eps, v_2p32, v_one);
+                i += 8;
+            }
+            let part = acc.finish(v_eps, v_2p32, v_p);
+            for d in 0..3 {
+                total[d] += part[d];
+            }
+            start = end;
+        }
+        if main_n < n {
+            let tail = super::extension::goldilocks_ext3_dot_scalar(&a[main_n..n], &b[main_n..n]);
+            for d in 0..3 {
+                total[d] += tail[d];
+            }
+        }
+        total
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx512f,avx512dq,avx512vl")]
+pub unsafe fn ext3_sumcheck_quad_pairs_avx512(
+    a: &[[Goldilocks; 3]],
+    b: &[[Goldilocks; 3]],
+) -> ([Goldilocks; 3], [Goldilocks; 3]) {
+    unsafe {
+        let pairs = a.len().min(b.len()) / 2;
+        let v_eps = _mm512_set1_epi64(EPSILON as i64);
+        let v_2p32 = _mm512_set1_epi64(1i64 << 32);
+        let v_one = _mm512_set1_epi64(1);
+        let v_p = _mm512_set1_epi64(GOLDILOCKS_P as i64);
+        let mut s0_tot = [Goldilocks::new(0); 3];
+        let mut s2_tot = [Goldilocks::new(0); 3];
+        const TILE: usize = 1 << 20;
+        let main_p = pairs & !7;
+        let mut start = 0usize;
+        while start < main_p {
+            let end = (start + TILE).min(main_p);
+            let mut acc0 = Ext3Acc192x8::zero();
+            let mut acc2 = Ext3Acc192x8::zero();
+            let mut i = start;
+            while i < end {
+                let (a0, a1) = load_ext3_8pairs_soa(a.as_ptr().add(2 * i));
+                let (b0, b1) = load_ext3_8pairs_soa(b.as_ptr().add(2 * i));
+                acc0.mac(a0, b0, v_eps, v_2p32, v_one);
+                let da = [
+                    sub_8x(a1[0], a0[0], v_eps),
+                    sub_8x(a1[1], a0[1], v_eps),
+                    sub_8x(a1[2], a0[2], v_eps),
+                ];
+                let db = [
+                    sub_8x(b1[0], b0[0], v_eps),
+                    sub_8x(b1[1], b0[1], v_eps),
+                    sub_8x(b1[2], b0[2], v_eps),
+                ];
+                acc2.mac(da, db, v_eps, v_2p32, v_one);
+                i += 8;
+            }
+            let f0 = acc0.finish(v_eps, v_2p32, v_p);
+            let f2 = acc2.finish(v_eps, v_2p32, v_p);
+            for d in 0..3 {
+                s0_tot[d] += f0[d];
+                s2_tot[d] += f2[d];
+            }
+            start = end;
+        }
+        if main_p < pairs {
+            let (t0, t2) = super::extension::goldilocks_ext3_sumcheck_quad_pairs_scalar(
+                &a[2 * main_p..2 * pairs],
+                &b[2 * main_p..2 * pairs],
+            );
+            for d in 0..3 {
+                s0_tot[d] += t0[d];
+                s2_tot[d] += t2[d];
+            }
+        }
+        (s0_tot, s2_tot)
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx512f,avx512dq,avx512vl")]
+pub unsafe fn ext3_sum_prod_and_diff_pairs_avx512(
+    row0_flat: &[[Goldilocks; 3]],
+    row1_flat: &[[Goldilocks; 3]],
+    need_g1: bool,
+) -> ([Goldilocks; 3], [Goldilocks; 3], [Goldilocks; 3]) {
+    unsafe {
+        let n = (row0_flat.len() / 2).min(row1_flat.len() / 2);
+        let v_eps = _mm512_set1_epi64(EPSILON as i64);
+        let v_2p32 = _mm512_set1_epi64(1i64 << 32);
+        let v_one = _mm512_set1_epi64(1);
+        let v_p = _mm512_set1_epi64(GOLDILOCKS_P as i64);
+        let mut p0_tot = [Goldilocks::new(0); 3];
+        let mut p1_tot = [Goldilocks::new(0); 3];
+        let mut pinf_tot = [Goldilocks::new(0); 3];
+        const TILE: usize = 1 << 20;
+        let main_n = n & !7;
+        let mut start = 0usize;
+        while start < main_n {
+            let end = (start + TILE).min(main_n);
+            let mut acc0 = Ext3Acc192x8::zero();
+            let mut acc1 = Ext3Acc192x8::zero();
+            let mut acc_inf = Ext3Acc192x8::zero();
+            let mut i = start;
+            while i < end {
+                let (v0_0, v1_0) = load_ext3_8pairs_soa(row0_flat.as_ptr().add(2 * i));
+                let (v0_1, v1_1) = load_ext3_8pairs_soa(row1_flat.as_ptr().add(2 * i));
+                acc0.mac(v0_0, v1_0, v_eps, v_2p32, v_one);
+                let dv0 = [
+                    sub_8x(v0_1[0], v0_0[0], v_eps),
+                    sub_8x(v0_1[1], v0_0[1], v_eps),
+                    sub_8x(v0_1[2], v0_0[2], v_eps),
+                ];
+                let dv1 = [
+                    sub_8x(v1_1[0], v1_0[0], v_eps),
+                    sub_8x(v1_1[1], v1_0[1], v_eps),
+                    sub_8x(v1_1[2], v1_0[2], v_eps),
+                ];
+                acc_inf.mac(dv0, dv1, v_eps, v_2p32, v_one);
+                if need_g1 {
+                    acc1.mac(v0_1, v1_1, v_eps, v_2p32, v_one);
+                }
+                i += 8;
+            }
+            let f0 = acc0.finish(v_eps, v_2p32, v_p);
+            let finf = acc_inf.finish(v_eps, v_2p32, v_p);
+            for d in 0..3 {
+                p0_tot[d] += f0[d];
+                pinf_tot[d] += finf[d];
+            }
+            if need_g1 {
+                let f1 = acc1.finish(v_eps, v_2p32, v_p);
+                for d in 0..3 {
+                    p1_tot[d] += f1[d];
+                }
+            }
+            start = end;
+        }
+        if main_n < n {
+            let (t0, t1, tinf) = super::extension::goldilocks_ext3_sum_prod_and_diff_pairs_scalar(
+                &row0_flat[2 * main_n..2 * n],
+                &row1_flat[2 * main_n..2 * n],
+                need_g1,
+            );
+            for d in 0..3 {
+                p0_tot[d] += t0[d];
+                pinf_tot[d] += tinf[d];
+                if need_g1 {
+                    p1_tot[d] += t1[d];
+                }
+            }
+        }
+        (p0_tot, p1_tot, pinf_tot)
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx512f,avx512dq,avx512vl")]
+pub unsafe fn ext5_dot_avx512(a: &[[Goldilocks; 5]], b: &[[Goldilocks; 5]]) -> [Goldilocks; 5] {
+    unsafe {
+        let n = a.len().min(b.len());
+        let v_eps = _mm512_set1_epi64(EPSILON as i64);
+        let v_2p32 = _mm512_set1_epi64(1i64 << 32);
+        let v_one = _mm512_set1_epi64(1);
+        let v_p = _mm512_set1_epi64(GOLDILOCKS_P as i64);
+        let mut total = [Goldilocks::new(0); 5];
+        const TILE: usize = 1 << 20;
+        let main_n = n & !7;
+        let mut start = 0usize;
+        while start < main_n {
+            let end = (start + TILE).min(main_n);
+            let mut acc = Ext5Acc192x8::zero();
+            let mut i = start;
+            while i < end {
+                let va = load_ext5_8x_soa(a.as_ptr().add(i));
+                let vb = load_ext5_8x_soa(b.as_ptr().add(i));
+                acc.mac(va, vb, v_eps, v_2p32, v_one);
+                i += 8;
+            }
+            let part = acc.finish(v_eps, v_2p32, v_p);
+            for d in 0..5 {
+                total[d] += part[d];
+            }
+            start = end;
+        }
+        if main_n < n {
+            let tail = super::extension::goldilocks_ext5_dot_scalar(&a[main_n..n], &b[main_n..n]);
+            for d in 0..5 {
+                total[d] += tail[d];
+            }
+        }
+        total
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx512f,avx512dq,avx512vl")]
+pub unsafe fn ext5_sumcheck_quad_pairs_avx512(
+    a: &[[Goldilocks; 5]],
+    b: &[[Goldilocks; 5]],
+) -> ([Goldilocks; 5], [Goldilocks; 5]) {
+    unsafe {
+        let pairs = a.len().min(b.len()) / 2;
+        let v_eps = _mm512_set1_epi64(EPSILON as i64);
+        let v_2p32 = _mm512_set1_epi64(1i64 << 32);
+        let v_one = _mm512_set1_epi64(1);
+        let v_p = _mm512_set1_epi64(GOLDILOCKS_P as i64);
+        let mut s0_tot = [Goldilocks::new(0); 5];
+        let mut s2_tot = [Goldilocks::new(0); 5];
+        const TILE: usize = 1 << 20;
+        let main_p = pairs & !7;
+        let mut start = 0usize;
+        while start < main_p {
+            let end = (start + TILE).min(main_p);
+            let mut acc0 = Ext5Acc192x8::zero();
+            let mut acc2 = Ext5Acc192x8::zero();
+            let mut i = start;
+            while i < end {
+                let (a0, a1) = load_ext5_8pairs_soa(a.as_ptr().add(2 * i));
+                let (b0, b1) = load_ext5_8pairs_soa(b.as_ptr().add(2 * i));
+                acc0.mac(a0, b0, v_eps, v_2p32, v_one);
+                let da = [
+                    sub_8x(a1[0], a0[0], v_eps),
+                    sub_8x(a1[1], a0[1], v_eps),
+                    sub_8x(a1[2], a0[2], v_eps),
+                    sub_8x(a1[3], a0[3], v_eps),
+                    sub_8x(a1[4], a0[4], v_eps),
+                ];
+                let db = [
+                    sub_8x(b1[0], b0[0], v_eps),
+                    sub_8x(b1[1], b0[1], v_eps),
+                    sub_8x(b1[2], b0[2], v_eps),
+                    sub_8x(b1[3], b0[3], v_eps),
+                    sub_8x(b1[4], b0[4], v_eps),
+                ];
+                acc2.mac(da, db, v_eps, v_2p32, v_one);
+                i += 8;
+            }
+            let f0 = acc0.finish(v_eps, v_2p32, v_p);
+            let f2 = acc2.finish(v_eps, v_2p32, v_p);
+            for d in 0..5 {
+                s0_tot[d] += f0[d];
+                s2_tot[d] += f2[d];
+            }
+            start = end;
+        }
+        if main_p < pairs {
+            let (t0, t2) = super::extension::goldilocks_ext5_sumcheck_quad_pairs_scalar(
+                &a[2 * main_p..2 * pairs],
+                &b[2 * main_p..2 * pairs],
+            );
+            for d in 0..5 {
+                s0_tot[d] += t0[d];
+                s2_tot[d] += t2[d];
+            }
+        }
+        (s0_tot, s2_tot)
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx512f,avx512dq,avx512vl")]
+pub unsafe fn ext5_sum_prod_and_diff_pairs_avx512(
+    row0_flat: &[[Goldilocks; 5]],
+    row1_flat: &[[Goldilocks; 5]],
+    need_g1: bool,
+) -> ([Goldilocks; 5], [Goldilocks; 5], [Goldilocks; 5]) {
+    unsafe {
+        let n = (row0_flat.len() / 2).min(row1_flat.len() / 2);
+        let v_eps = _mm512_set1_epi64(EPSILON as i64);
+        let v_2p32 = _mm512_set1_epi64(1i64 << 32);
+        let v_one = _mm512_set1_epi64(1);
+        let v_p = _mm512_set1_epi64(GOLDILOCKS_P as i64);
+        let mut p0_tot = [Goldilocks::new(0); 5];
+        let mut p1_tot = [Goldilocks::new(0); 5];
+        let mut pinf_tot = [Goldilocks::new(0); 5];
+        const TILE: usize = 1 << 20;
+        let main_n = n & !7;
+        let mut start = 0usize;
+        while start < main_n {
+            let end = (start + TILE).min(main_n);
+            let mut acc0 = Ext5Acc192x8::zero();
+            let mut acc1 = Ext5Acc192x8::zero();
+            let mut acc_inf = Ext5Acc192x8::zero();
+            let mut i = start;
+            while i < end {
+                let (v0_0, v1_0) = load_ext5_8pairs_soa(row0_flat.as_ptr().add(2 * i));
+                let (v0_1, v1_1) = load_ext5_8pairs_soa(row1_flat.as_ptr().add(2 * i));
+                acc0.mac(v0_0, v1_0, v_eps, v_2p32, v_one);
+                let dv0 = [
+                    sub_8x(v0_1[0], v0_0[0], v_eps),
+                    sub_8x(v0_1[1], v0_0[1], v_eps),
+                    sub_8x(v0_1[2], v0_0[2], v_eps),
+                    sub_8x(v0_1[3], v0_0[3], v_eps),
+                    sub_8x(v0_1[4], v0_0[4], v_eps),
+                ];
+                let dv1 = [
+                    sub_8x(v1_1[0], v1_0[0], v_eps),
+                    sub_8x(v1_1[1], v1_0[1], v_eps),
+                    sub_8x(v1_1[2], v1_0[2], v_eps),
+                    sub_8x(v1_1[3], v1_0[3], v_eps),
+                    sub_8x(v1_1[4], v1_0[4], v_eps),
+                ];
+                acc_inf.mac(dv0, dv1, v_eps, v_2p32, v_one);
+                if need_g1 {
+                    acc1.mac(v0_1, v1_1, v_eps, v_2p32, v_one);
+                }
+                i += 8;
+            }
+            let f0 = acc0.finish(v_eps, v_2p32, v_p);
+            let finf = acc_inf.finish(v_eps, v_2p32, v_p);
+            for d in 0..5 {
+                p0_tot[d] += f0[d];
+                pinf_tot[d] += finf[d];
+            }
+            if need_g1 {
+                let f1 = acc1.finish(v_eps, v_2p32, v_p);
+                for d in 0..5 {
+                    p1_tot[d] += f1[d];
+                }
+            }
+            start = end;
+        }
+        if main_n < n {
+            let (t0, t1, tinf) = super::extension::goldilocks_ext5_sum_prod_and_diff_pairs_scalar(
+                &row0_flat[2 * main_n..2 * n],
+                &row1_flat[2 * main_n..2 * n],
+                need_g1,
+            );
+            for d in 0..5 {
+                p0_tot[d] += t0[d];
+                pinf_tot[d] += tinf[d];
+                if need_g1 {
+                    p1_tot[d] += t1[d];
+                }
+            }
+        }
+        (p0_tot, p1_tot, pinf_tot)
+    }
+}
+
+#[cfg(all(test, target_arch = "x86_64"))]
+mod tests {
+    use super::*;
+    use crate::Field;
+
+    #[test]
+    fn avx512_goldilocks_slice_kernels_exact() {
+        if !(std::arch::is_x86_feature_detected!("avx512f")
+            && std::arch::is_x86_feature_detected!("avx512dq")
+            && std::arch::is_x86_feature_detected!("avx512vl"))
+        {
+            return;
+        }
+        let edge_vals = [
+            0u64,
+            1,
+            2,
+            0xFFFF_FFFF,
+            1u64 << 32,
+            GOLDILOCKS_P - 2,
+            GOLDILOCKS_P - 1,
+            GOLDILOCKS_P,
+            GOLDILOCKS_P + 1,
+            u64::MAX - 1,
+            u64::MAX,
+        ];
+        let mut seed = 0xdead_beef_cafe_babeu64;
+        let mut next = |i: usize| -> Goldilocks {
+            if i < edge_vals.len() {
+                Goldilocks::new(edge_vals[i])
+            } else {
+                seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+                Goldilocks::new(seed)
+            }
+        };
+        for len in [0usize, 1, 7, 8, 9, 15, 16, 33, 129] {
+            let a: Vec<Goldilocks> = (0..len).map(|i| next(i)).collect();
+            let b: Vec<Goldilocks> = (0..len).map(|i| next(i + 3)).collect();
+            let scale = next(5);
+
+            // 1. butterfly_add_sub
+            let (mut l_simd, mut r_simd) = (a.clone(), b.clone());
+            unsafe { butterfly_add_sub_inplace_avx512(&mut l_simd, &mut r_simd) };
+            for i in 0..len {
+                assert_eq!(l_simd[i], a[i] + b[i]);
+                assert_eq!(r_simd[i], a[i] - b[i]);
+            }
+
+            // 2. add_scaled_slice
+            let mut dst_simd = a.clone();
+            unsafe { add_scaled_slice_avx512(&mut dst_simd, &b, scale) };
+            for i in 0..len {
+                assert_eq!(dst_simd[i], a[i] + scale * b[i]);
+            }
+
+            // 3. mul_geom_inplace
+            let start = next(2);
+            let step = next(6);
+            let mut g_simd = a.clone();
+            unsafe { mul_geom_inplace_avx512(&mut g_simd, start, step) };
+            let mut p = start;
+            for i in 0..len {
+                assert_eq!(g_simd[i], a[i] * p);
+                p *= step;
+            }
+
+            // 4. mul_slice_twiddle & sub_mul_slice_twiddle (stride 1 and stride 4)
+            for stride in [1usize, 4] {
+                let tw: Vec<Goldilocks> = (0..(len * stride + 1)).map(|i| next(i + 1)).collect();
+                let mut m_simd = vec![Goldilocks::new(0); len];
+                let mut sm_simd = vec![Goldilocks::new(0); len];
+                unsafe {
+                    mul_slice_twiddle_avx512(&mut m_simd, &a, &tw, stride);
+                    sub_mul_slice_twiddle_avx512(&mut sm_simd, &a, &b, &tw, stride);
+                }
+                for i in 0..len {
+                    assert_eq!(m_simd[i], a[i] * tw[i * stride]);
+                    assert_eq!(sm_simd[i], (a[i] - b[i]) * tw[i * stride]);
+                }
+            }
         }
     }
 }

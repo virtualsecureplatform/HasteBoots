@@ -425,6 +425,280 @@ where
 /// Deferred opening payload `(queries, values_per_root)` for all 7 accumulator sources.
 pub type DeferredClaims<F> = (Vec<Vec<MatrixPair<F>>>, Vec<Vec<Vec<F>>>);
 
+/// Virtual-CMux accumulator linkage proof (`Protocol-16`):
+/// Eliminates the 5 algebraically redundant committed Role-0 tables (`MONOMIAL_PRODUCT`,
+/// `EXTERNAL_INPUT`, `OUTPUT_ACC`, `DECOMPOSITION_A`, `DECOMPOSITION_B`), authenticating ONLY
+/// the 2 independent committed sources `[INPUT_ACC = ac[0], SUM_PRODUCT = co[2d]]` via
+/// `OUTPUT_ACC := INPUT_ACC + SUM_PRODUCT`.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct VirtualCmuxProof<F> {
+    /// `INPUT_ACC` (`ac[0]`) evaluated at `[q_base, q_init, q_final, q_shift_0, ..., q_shift_r]`.
+    pub input_acc_values: Vec<Vec<F>>,
+    /// `SUM_PRODUCT` (`co[2d]`) evaluated ONLY at `[q_base, q_final]`.
+    pub sum_product_values: [Vec<F>; 2],
+}
+
+/// Deferred claims emitted by `VirtualCmuxProof`:
+/// `(input_acc_claims, sum_product_claims, base_query)`.
+pub type VirtualCmuxDeferredClaims<F> = (
+    DeferredClaims<F>,
+    DeferredClaims<F>,
+    Vec<MatrixPair<F>>,
+);
+
+fn bind_virtual_cmux_backend<F, H, P>(
+    trans: &mut Transcript<F>,
+    shape: &Shape,
+    initial: &[F],
+    final_acc: &[F],
+    sources: &[CanonicalVerifierOracle<'_, H::Output, P>; 2],
+) -> Result<Vec<MatrixPair<F>>, Error>
+where
+    F: PrimeField + Serialize,
+    H: Hash + Send + Sync,
+    P: CanonicalPcs<F, H>,
+{
+    if initial.len() != 2 * shape.polynomial_size || final_acc.len() != initial.len() {
+        return Err(error("virtual-cmux public endpoint lengths"));
+    }
+    let pp = sources[0].parameters;
+    shape.validate_dimensions(pp.num_vars(), pp.width())?;
+    if sources[1].parameters.width() != pp.width()
+        || sources[1].parameters.num_vars() != pp.num_vars()
+    {
+        return Err(error("incompatible virtual-cmux source dimensions"));
+    }
+    let p: u128 = F::MODULUS_VALUE.to_string().parse().map_err(convert)?;
+    if 2 * pp.width() as u128 >= p {
+        return Err(error("field too small for lane interpolation"));
+    }
+    let contexts = [
+        (
+            sources[0].parameters.context().map_err(convert)?,
+            sources[0].commitment,
+        ),
+        (
+            sources[1].parameters.context().map_err(convert)?,
+            sources[1].commitment,
+        ),
+    ];
+    trans.append_message(
+        b"HasteBoots virtual-cmux accumulator v16",
+        &(P::ACCUMULATOR_DOMAIN, shape, initial, final_acc, contexts),
+    );
+    (0..pp.num_vars())
+        .map(|_| {
+            challenge_pair(
+                &trans.get_vec_challenge(b"accumulator independent lane challenges", pp.width()),
+            )
+            .map_err(convert)
+        })
+        .collect::<Result<Vec<_>, _>>()
+}
+
+fn virtual_cmux_queries<F: PrimeField>(
+    shape: &Shape,
+    width: usize,
+    base: &[MatrixPair<F>],
+) -> Result<(Vec<Vec<MatrixPair<F>>>, [Vec<MatrixPair<F>>; 2]), Error> {
+    let q_base = base.to_vec();
+    let q_init = select_row(shape, width, base, 0)?;
+    let q_final = select_row(shape, width, base, shape.rounds - 1)?;
+    let shifts = shift_queries(shape, width, base)?;
+    let mut ac0_qs = Vec::with_capacity(3 + shifts.len());
+    ac0_qs.push(q_base.clone());
+    ac0_qs.push(q_init);
+    ac0_qs.push(q_final.clone());
+    ac0_qs.extend(shifts);
+    Ok((ac0_qs, [q_base, q_final]))
+}
+
+fn check_virtual_cmux<F: PrimeField>(
+    shape: &Shape,
+    initial: &[F],
+    final_acc: &[F],
+    base: &[MatrixPair<F>],
+    ac0_vals: &[Vec<F>],
+    sp_vals: &[Vec<F>; 2],
+) -> Result<(), Error> {
+    let width = ac0_vals[0].len();
+    let init = coefficient_values(shape, width, base, initial)?;
+    let end = coefficient_values(shape, width, base, final_acc)?;
+    let identity = Matrix::identity(width).map_err(convert)?;
+    let expected_initial = mix_halves(base, &init, &identity)?;
+    let expected_final = mix_halves(base, &end, &identity)?;
+    let correction_initial = mix_halves(
+        base,
+        &init,
+        &row_weight(shape, width, base, shape.padded_rounds - 1)?,
+    )?;
+    let correction_final = mix_halves(
+        base,
+        &end,
+        &row_weight(shape, width, base, shape.rounds - 1)?,
+    )?;
+    for lane in 0..width {
+        let out_base = ac0_vals[0][lane] + sp_vals[0][lane];
+        let out_final = ac0_vals[2][lane] + sp_vals[1][lane];
+        if ac0_vals[1][lane] != expected_initial[lane] || out_final != expected_final[lane] {
+            return Err(error("false virtual-cmux accumulator endpoint identity"));
+        }
+        let shifted = ac0_vals[3..]
+            .iter()
+            .fold(F::zero(), |acc, v| acc + v[lane]);
+        if shifted - out_base != correction_initial[lane] - correction_final[lane] {
+            return Err(error("false virtual-cmux accumulator round continuity"));
+        }
+    }
+    Ok(())
+}
+
+/// Prove accumulator round continuity & endpoints using ONLY `[ac[0], co[2d]]` (`Protocol-16` Virtual-CMux).
+pub fn prove_virtual_cmux_deferred<F, H, P>(
+    trans: &mut Transcript<F>,
+    shape: &Shape,
+    initial: &[F],
+    final_acc: &[F],
+    sources: [&CanonicalProverOracle<'_, F, H, P>; 2],
+) -> Result<(VirtualCmuxProof<F>, VirtualCmuxDeferredClaims<F>), Error>
+where
+    F: PrimeField + Serialize,
+    H: Hash + Send + Sync,
+    P: CanonicalPcs<F, H>,
+{
+    let public = [sources[0].verifier(), sources[1].verifier()];
+    let tables = [sources[0].table(), sources[1].table()];
+    let pp0 = sources[0].parameters;
+    let initial = pp0.normalize_values(initial.to_vec());
+    let final_acc = pp0.normalize_values(final_acc.to_vec());
+    let base = bind_virtual_cmux_backend::<F, H, P>(trans, shape, &initial, &final_acc, &public)?;
+    for (source, table) in public.iter().zip(&tables) {
+        table.validate().map_err(convert)?;
+        if table.width() != source.parameters.width()
+            || table.num_vars() != source.parameters.num_vars()
+        {
+            return Err(error("private virtual-cmux source shape"));
+        }
+    }
+    let (ac0_qs, sp_qs) = virtual_cmux_queries(shape, pp0.width(), &base)?;
+    let (ac0_res, sp_res) = rayon::join(
+        || {
+            let q_refs: Vec<&[MatrixPair<F>]> = ac0_qs.iter().map(Vec::as_slice).collect();
+            PackedTable::evaluate_many_slices(
+                tables[0].num_vars(),
+                tables[0].width(),
+                tables[0].values(),
+                &q_refs,
+            )
+            .map_err(convert)
+        },
+        || {
+            let q_refs: [&[MatrixPair<F>]; 2] = [sp_qs[0].as_slice(), sp_qs[1].as_slice()];
+            PackedTable::evaluate_many_slices(
+                tables[1].num_vars(),
+                tables[1].width(),
+                tables[1].values(),
+                &q_refs,
+            )
+            .map_err(convert)
+        },
+    );
+    let input_acc_values: Vec<Vec<F>> = ac0_res?
+        .into_iter()
+        .map(|v| public[0].parameters.normalize_values(v))
+        .collect();
+    let mut sp_vec = sp_res?
+        .into_iter()
+        .map(|v| public[1].parameters.normalize_values(v));
+    let sum_product_values = [sp_vec.next().unwrap(), sp_vec.next().unwrap()];
+    check_virtual_cmux(
+        shape,
+        &initial,
+        &final_acc,
+        &base,
+        &input_acc_values,
+        &sum_product_values,
+    )?;
+    trans.append_message(
+        b"virtual-cmux accumulator terminal values v16",
+        &(&input_acc_values, &sum_product_values),
+    );
+    let ac0_claims = (ac0_qs, vec![input_acc_values.clone()]);
+    let sp_claims = (
+        vec![sp_qs[0].clone(), sp_qs[1].clone()],
+        vec![vec![
+            sum_product_values[0].clone(),
+            sum_product_values[1].clone(),
+        ]],
+    );
+    Ok((
+        VirtualCmuxProof {
+            input_acc_values,
+            sum_product_values,
+        },
+        (ac0_claims, sp_claims, base),
+    ))
+}
+
+/// Verify Virtual-CMux accumulator round continuity & endpoints (`Protocol-16`), returning deferred claims
+/// for `ac[0]` (`r + 4` queries) and `co[2d]` (`2` queries) plus `base`.
+pub fn verify_virtual_cmux_deferred<F, H, P>(
+    trans: &mut Transcript<F>,
+    shape: &Shape,
+    initial: &[F],
+    final_acc: &[F],
+    sources: [CanonicalVerifierOracle<'_, H::Output, P>; 2],
+    proof: &VirtualCmuxProof<F>,
+) -> Result<VirtualCmuxDeferredClaims<F>, Error>
+where
+    F: PrimeField + Serialize,
+    H: Hash + Send + Sync,
+    P: CanonicalPcs<F, H>,
+{
+    let pp0 = sources[0].parameters;
+    let initial = pp0.normalize_values(initial.to_vec());
+    let final_acc = pp0.normalize_values(final_acc.to_vec());
+    let base = bind_virtual_cmux_backend::<F, H, P>(trans, shape, &initial, &final_acc, &sources)?;
+    let (ac0_qs, sp_qs) = virtual_cmux_queries(shape, pp0.width(), &base)?;
+    if proof.input_acc_values.len() != ac0_qs.len()
+        || proof
+            .input_acc_values
+            .iter()
+            .any(|v| v.len() != pp0.width())
+        || proof.sum_product_values[0].len() != pp0.width()
+        || proof.sum_product_values[1].len() != pp0.width()
+    {
+        return Err(error("virtual-cmux accumulator proof counts or widths"));
+    }
+    for v in &proof.input_acc_values {
+        sources[0].parameters.validate_values(v).map_err(convert)?;
+    }
+    for v in &proof.sum_product_values {
+        sources[1].parameters.validate_values(v).map_err(convert)?;
+    }
+    check_virtual_cmux(
+        shape,
+        &initial,
+        &final_acc,
+        &base,
+        &proof.input_acc_values,
+        &proof.sum_product_values,
+    )?;
+    trans.append_message(
+        b"virtual-cmux accumulator terminal values v16",
+        &(&proof.input_acc_values, &proof.sum_product_values),
+    );
+    let ac0_claims = (ac0_qs, vec![proof.input_acc_values.clone()]);
+    let sp_claims = (
+        vec![sp_qs[0].clone(), sp_qs[1].clone()],
+        vec![vec![
+            proof.sum_product_values[0].clone(),
+            proof.sum_product_values[1].clone(),
+        ]],
+    );
+    Ok((ac0_claims, sp_claims, base))
+}
+
 /// Prove all 7 accumulator linkage sources WITHOUT executing the PCS opening yet.
 pub fn prove_deferred_canonical<F, H, P>(
     trans: &mut Transcript<F>,

@@ -226,6 +226,122 @@ impl<F: Field + BinomialExtensionParameters<D> + Packable, const D: usize> Abstr
             }
         }
     }
+
+    #[inline]
+    fn dot_ext(a: &[Self], b: &[Self]) -> Self {
+        if let Some(value) = F::specialized_dot_ext(Self::peel_slice(a), Self::peel_slice(b)) {
+            return Self { value };
+        }
+        let mut acc = Self::zero();
+        for (&x, &y) in a.iter().zip(b.iter()) {
+            acc += x * y;
+        }
+        acc
+    }
+
+    #[inline]
+    fn dot_ext_stride2(a: &[Self], b: &[Self]) -> Self {
+        if let Some(value) = F::specialized_dot_ext_stride2(Self::peel_slice(a), Self::peel_slice(b))
+        {
+            return Self { value };
+        }
+        let n = a.len().min(b.len().div_ceil(2));
+        let mut acc = Self::zero();
+        for i in 0..n {
+            acc += a[i] * b[2 * i];
+        }
+        acc
+    }
+
+    #[inline]
+    fn dot_ext_quad_diff(w: &[Self], cv: &[Self]) -> Self {
+        if let Some(value) =
+            F::specialized_dot_ext_quad_diff(Self::peel_slice(w), Self::peel_slice(cv))
+        {
+            return Self { value };
+        }
+        let n = w.len().min(cv.len() / 4);
+        let mut acc = Self::zero();
+        for i in 0..n {
+            let dv0 = cv[4 * i + 2] - cv[4 * i];
+            let dv1 = cv[4 * i + 3] - cv[4 * i + 1];
+            acc += w[i] * (dv0 * dv1);
+        }
+        acc
+    }
+
+    #[inline]
+    fn sum_prod_and_diff_pairs(
+        row0: &[[Self; 2]],
+        row1: &[[Self; 2]],
+        need_g1: bool,
+    ) -> (Self, Self, Self) {
+        if let Some((p0, p1, pinf)) = F::specialized_sum_prod_and_diff_pairs(
+            Self::peel_slice(row0.as_flattened()),
+            Self::peel_slice(row1.as_flattened()),
+            need_g1,
+        ) {
+            return (
+                Self { value: p0 },
+                Self { value: p1 },
+                Self { value: pinf },
+            );
+        }
+        let n = row0.len().min(row1.len());
+        let mut p0 = Self::zero();
+        let mut p1 = Self::zero();
+        let mut pinf = Self::zero();
+        for i in 0..n {
+            let [v0_0, v1_0] = row0[i];
+            let [v0_1, v1_1] = row1[i];
+            p0 += v0_0 * v1_0;
+            pinf += (v0_1 - v0_0) * (v1_1 - v1_0);
+            if need_g1 {
+                p1 += v0_1 * v1_1;
+            }
+        }
+        (p0, p1, pinf)
+    }
+
+    #[inline]
+    fn sumcheck_tile_pairs(
+        weights: &[Self],
+        pairs: &[[Self; 2]],
+        count: usize,
+        need_g1: bool,
+    ) -> (Self, Self, Self) {
+        if count == 0 {
+            return (Self::zero(), Self::zero(), Self::zero());
+        }
+        if let Some((s0, s1, sinf)) = F::specialized_sumcheck_tile_pairs(
+            Self::peel_slice(weights),
+            Self::peel_slice(pairs.as_flattened()),
+            count,
+            need_g1,
+        ) {
+            return (
+                Self { value: s0 },
+                Self { value: s1 },
+                Self { value: sinf },
+            );
+        }
+        let num_b = weights.len().min(pairs.len() / (2 * count));
+        let mut s0 = Self::zero();
+        let mut s1 = Self::zero();
+        let mut sinf = Self::zero();
+        for (b, &w) in weights[..num_b].iter().enumerate() {
+            let base = 2 * b * count;
+            let row0 = &pairs[base..base + count];
+            let row1 = &pairs[base + count..base + 2 * count];
+            let (p0, p1, pinf) = Self::sum_prod_and_diff_pairs(row0, row1, need_g1);
+            s0 += w * p0;
+            sinf += w * pinf;
+            if need_g1 {
+                s1 += w * p1;
+            }
+        }
+        (s0, s1, sinf)
+    }
 }
 
 impl<F: Field + BinomialExtensionParameters<D> + Packable, const D: usize> Field
@@ -270,6 +386,27 @@ impl<F: Field + BinomialExtensionParameters<D> + Packable, const D: usize> Field
     #[inline]
     fn is_canonical(self) -> bool {
         self.value.iter().all(|v| v.is_canonical())
+    }
+
+    #[inline]
+    fn sumcheck_quad_pairs(a: &[Self], b: &[Self]) -> (Self, Self) {
+        if let Some((s0, s2)) =
+            F::specialized_sumcheck_quad_pairs(Self::peel_slice(a), Self::peel_slice(b))
+        {
+            return (Self { value: s0 }, Self { value: s2 });
+        }
+        let pairs = a.len().min(b.len()) / 2;
+        let mut s0 = Self::zero();
+        let mut s2 = Self::zero();
+        for i in 0..pairs {
+            let a0 = a[2 * i];
+            let da = a[2 * i + 1] - a0;
+            let b0 = b[2 * i];
+            let db = b[2 * i + 1] - b0;
+            s0 += a0 * b0;
+            s2 += da * db;
+        }
+        (s0, s2)
     }
 }
 

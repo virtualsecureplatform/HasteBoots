@@ -73,6 +73,9 @@ pub struct Parameters<F, E> {
     pub domain_root: F,
     /// Optional Fiat-Shamir Proof-of-Work grinding bits (0 = disabled; e.g. 16 bits).
     pub pow_bits: usize,
+    /// Number of BEEP (`refs/2026-2930.pdf`) unbatched DEEP samples folded along sumcheck
+    /// (`0` = legacy 1-OOD WHIR / 2-round LiftWHIR; e.g. `5` = zero-MCA BEEP v2 for `E_3`/`E_5`).
+    pub beep_samples: usize,
     #[serde(skip)]
     _ext: PhantomData<E>,
 }
@@ -127,7 +130,6 @@ where
             || blowup < 2
             || !blowup.is_power_of_two()
             || initial_queries == 0
-            || first_folding == 0
             || next_folding == 0
             || E::D == 0
         {
@@ -154,8 +156,14 @@ where
         let mut cur_domain_bits = domain_bits as usize;
 
         while remaining > max_final_vars || folding_factors.is_empty() {
+            if folding_factors.is_empty() && first_folding == 0 && remaining > max_final_vars {
+                folding_factors.push(0);
+                domain_shifts.push(0);
+                queries.push(initial_queries);
+                continue;
+            }
             let round_fold = if folding_factors.is_empty() {
-                first_folding
+                first_folding.max(1)
             } else {
                 next_folding
             };
@@ -199,6 +207,7 @@ where
             final_vars: remaining,
             domain_root: root,
             pow_bits: 0,
+            beep_samples: 0,
             _ext: PhantomData,
         })
     }
@@ -250,6 +259,16 @@ where
             return Err(Error("pow_bits exceeds 64"));
         }
         self.pow_bits = pow_bits;
+        Ok(self)
+    }
+
+    /// Enable BEEP v2 (`refs/2026-2930.pdf`) `m`-sample unbatched DEEP folding along sumcheck
+    /// (`m = 0` disables BEEP; `m >= 2`, e.g. `m = 5`, enables zero-MCA BEEP for `E_3`/`E_5`).
+    pub fn with_beep_samples(mut self, beep_samples: usize) -> Result<Self, Error> {
+        if beep_samples == 1 || beep_samples > 32 {
+            return Err(Error("invalid BEEP DEEP sample count"));
+        }
+        self.beep_samples = beep_samples;
         Ok(self)
     }
 
@@ -1299,31 +1318,14 @@ fn prove_sumcheck_rounds_with_offset<E: Field + Serialize>(
                 .map(|ch| {
                     let start = ch * chunk;
                     let end = (start + chunk).min(half);
-                    let mut s0 = E::zero();
-                    let mut s2 = E::zero();
-                    for i in start..end {
-                        let f0 = f_evals[2 * i];
-                        let df = f_evals[2 * i + 1] - f0;
-                        let w0 = w_evals[2 * i];
-                        let dw = w_evals[2 * i + 1] - w0;
-                        s0 += f0 * w0;
-                        s2 += df * dw;
-                    }
-                    (s0, s2)
+                    E::sumcheck_quad_pairs(
+                        &f_evals[2 * start..2 * end],
+                        &w_evals[2 * start..2 * end],
+                    )
                 })
                 .reduce(|| (E::zero(), E::zero()), |a, b| (a.0 + b.0, a.1 + b.1))
         } else {
-            let mut s0 = E::zero();
-            let mut s2 = E::zero();
-            for i in 0..half {
-                let f0 = f_evals[2 * i];
-                let df = f_evals[2 * i + 1] - f0;
-                let w0 = w_evals[2 * i];
-                let dw = w_evals[2 * i + 1] - w0;
-                s0 += f0 * w0;
-                s2 += df * dw;
-            }
-            (s0, s2)
+            E::sumcheck_quad_pairs(&f_evals[..2 * half], &w_evals[..2 * half])
         };
 
         let poly = projective_sumcheck_poly(*sigma, h0, c2);
@@ -1368,6 +1370,229 @@ fn prove_sumcheck_rounds_with_offset<E: Field + Serialize>(
     }
 
     (polys, alphas)
+}
+
+fn eval_multilinear_even_at_pow<E: Field>(evals: &[E], z_sq: E, half_m: usize) -> E {
+    let half = evals.len() / 2;
+    debug_assert_eq!(half, 1usize << half_m);
+    if half_m == 0 {
+        return evals[0];
+    }
+    let mut cur: Vec<E> = if half >= 4096 {
+        let q = half / 2;
+        (0..q)
+            .into_par_iter()
+            .map(|i| {
+                let a = evals[4 * i];
+                a + z_sq * (evals[4 * i + 2] - a)
+            })
+            .collect()
+    } else {
+        let q = half / 2;
+        let mut v = Vec::with_capacity(q);
+        for i in 0..q {
+            let a = evals[4 * i];
+            v.push(a + z_sq * (evals[4 * i + 2] - a));
+        }
+        v
+    };
+    let mut z_pow = z_sq * z_sq;
+    for _ in 1..half_m {
+        let h = cur.len() / 2;
+        if h >= 4096 {
+            let zp = z_pow;
+            cur = (0..h)
+                .into_par_iter()
+                .map(|i| {
+                    let a = cur[2 * i];
+                    a + zp * (cur[2 * i + 1] - a)
+                })
+                .collect();
+        } else {
+            for i in 0..h {
+                cur[i] = cur[2 * i] + z_pow * (cur[2 * i + 1] - cur[2 * i]);
+            }
+            cur.truncate(h);
+        }
+        z_pow *= z_pow;
+    }
+    cur[0]
+}
+
+/// Fold `rounds` sumcheck steps while simultaneously propagating `m` unbatched BEEP DEEP claims
+/// (`refs/2026-2930.pdf` Construction 4.3/4.4). When `beep_zs` is empty, behaves identically to
+/// `prove_sumcheck_rounds`.
+#[allow(clippy::type_complexity)]
+fn prove_sumcheck_rounds_beep<E: Field + Serialize>(
+    transcript: &mut Transcript<E>,
+    f_evals: &mut Vec<E>,
+    w_evals: &mut Vec<E>,
+    sigma: &mut E,
+    rounds: usize,
+    whir_round: usize,
+    beep_zs: &[E],
+    beep_evals: &[E],
+) -> (Vec<SumcheckPoly<E>>, Vec<E>, Vec<Vec<E>>, Vec<E>, Vec<E>) {
+    if beep_zs.is_empty() {
+        let (polys, alphas) =
+            prove_sumcheck_rounds(transcript, f_evals, w_evals, sigma, rounds, whir_round);
+        return (polys, alphas, Vec::new(), Vec::new(), Vec::new());
+    }
+    let m = beep_zs.len();
+    debug_assert_eq!(beep_evals.len(), m);
+    let mut cur_zs = beep_zs.to_vec();
+    let mut cur_bs = beep_evals.to_vec();
+    let mut polys = Vec::with_capacity(rounds);
+    let mut alphas = Vec::with_capacity(rounds);
+    let mut beep_fold_halves = Vec::with_capacity(rounds);
+
+    for step in 0..rounds {
+        let half = f_evals.len() / 2;
+        let half_m = half.ilog2() as usize;
+        let b_even: Vec<E> = (0..m)
+            .map(|t| eval_multilinear_even_at_pow(f_evals, cur_zs[t] * cur_zs[t], half_m).canonicalized())
+            .collect();
+        transcript.append_message(
+            b"BEEP fold even evals v1",
+            &(whir_round as u64, step as u64, &b_even),
+        );
+
+        let (h0, c2) = if half >= 4096 {
+            let chunk = 4096usize;
+            let num_chunks = half.div_ceil(chunk);
+            (0..num_chunks)
+                .into_par_iter()
+                .map(|ch| {
+                    let start = ch * chunk;
+                    let end = (start + chunk).min(half);
+                    E::sumcheck_quad_pairs(
+                        &f_evals[2 * start..2 * end],
+                        &w_evals[2 * start..2 * end],
+                    )
+                })
+                .reduce(|| (E::zero(), E::zero()), |a, b| (a.0 + b.0, a.1 + b.1))
+        } else {
+            E::sumcheck_quad_pairs(&f_evals[..2 * half], &w_evals[..2 * half])
+        };
+
+        let poly = projective_sumcheck_poly(*sigma, h0, c2);
+        let poly = SumcheckPoly {
+            c0: poly.c0.canonicalized(),
+            c1: poly.c1.canonicalized(),
+            c2: poly.c2.canonicalized(),
+        };
+        debug_assert_eq!(poly.boolean_sum(), *sigma);
+
+        transcript.append_message(
+            b"WHIR sumcheck poly v1",
+            &(whir_round as u64, step as u64, &poly),
+        );
+        let alpha = transcript.get_challenge(b"WHIR sumcheck alpha v1");
+        *sigma = poly.eval(alpha);
+
+        for t in 0..m {
+            let z = cur_zs[t];
+            let be = b_even[t];
+            let bo = if !z.is_zero() {
+                (cur_bs[t] - (E::one() - z) * be) / z
+            } else {
+                // `z == 0` -> derive `b_odd` directly on prover side (occurs with prob `1/|E|`)
+                let mut odd = Vec::with_capacity(half);
+                for i in 0..half {
+                    odd.push(f_evals[2 * i + 1]);
+                }
+                eval_multilinear_at_pow(&odd, E::zero(), half_m)
+            };
+            cur_bs[t] = be + alpha * (bo - be);
+            cur_zs[t] = z * z;
+        }
+
+        if half >= 4096 {
+            let next_f: Vec<E> = (0..half)
+                .into_par_iter()
+                .map(|i| f_evals[2 * i] + alpha * (f_evals[2 * i + 1] - f_evals[2 * i]))
+                .collect();
+            let next_w: Vec<E> = (0..half)
+                .into_par_iter()
+                .map(|i| w_evals[2 * i] + alpha * (w_evals[2 * i + 1] - w_evals[2 * i]))
+                .collect();
+            *f_evals = next_f;
+            *w_evals = next_w;
+        } else {
+            for i in 0..half {
+                f_evals[i] = f_evals[2 * i] + alpha * (f_evals[2 * i + 1] - f_evals[2 * i]);
+                w_evals[i] = w_evals[2 * i] + alpha * (w_evals[2 * i + 1] - w_evals[2 * i]);
+            }
+            f_evals.truncate(half);
+            w_evals.truncate(half);
+        }
+
+        beep_fold_halves.push(b_even);
+        polys.push(poly);
+        alphas.push(alpha);
+    }
+
+    (polys, alphas, beep_fold_halves, cur_zs, cur_bs)
+}
+
+#[allow(clippy::type_complexity, clippy::too_many_arguments)]
+fn verify_sumcheck_rounds_beep<E: Field + Serialize>(
+    transcript: &mut Transcript<E>,
+    polys: &[SumcheckPoly<E>],
+    beep_fold_halves: &[Vec<E>],
+    sigma: &mut E,
+    rounds: usize,
+    whir_round: usize,
+    beep_zs: &[E],
+    beep_evals: &[E],
+) -> Result<(Vec<E>, Vec<E>, Vec<E>), Error> {
+    if beep_zs.is_empty() {
+        if !beep_fold_halves.is_empty() {
+            return Err(Error("unexpected BEEP fold halves when BEEP disabled"));
+        }
+        let alphas = verify_sumcheck_rounds(transcript, polys, sigma, rounds, whir_round)?;
+        return Ok((alphas, Vec::new(), Vec::new()));
+    }
+    let m = beep_zs.len();
+    if polys.len() != rounds || beep_fold_halves.len() != rounds || beep_evals.len() != m {
+        return Err(Error("unexpected BEEP sumcheck round or sample count"));
+    }
+    let mut cur_zs = beep_zs.to_vec();
+    let mut cur_bs = beep_evals.to_vec();
+    let mut alphas = Vec::with_capacity(rounds);
+
+    for step in 0..rounds {
+        let b_even = &beep_fold_halves[step];
+        if b_even.len() != m {
+            return Err(Error("unexpected BEEP even-half evaluation length"));
+        }
+        transcript.append_message(
+            b"BEEP fold even evals v1",
+            &(whir_round as u64, step as u64, b_even),
+        );
+        let poly = &polys[step];
+        if poly.boolean_sum() != *sigma {
+            return Err(Error("sumcheck round check failed"));
+        }
+        transcript.append_message(
+            b"WHIR sumcheck poly v1",
+            &(whir_round as u64, step as u64, poly),
+        );
+        let alpha = transcript.get_challenge(b"WHIR sumcheck alpha v1");
+        *sigma = poly.eval(alpha);
+        for t in 0..m {
+            let z = cur_zs[t];
+            let be = b_even[t];
+            if z.is_zero() {
+                return Err(Error("degenerate zero BEEP DEEP point"));
+            }
+            let bo = (cur_bs[t] - (E::one() - z) * be) / z;
+            cur_bs[t] = be + alpha * (bo - be);
+            cur_zs[t] = z * z;
+        }
+        alphas.push(alpha);
+    }
+    Ok((alphas, cur_zs, cur_bs))
 }
 
 fn verify_sumcheck_rounds<E: Field + Serialize>(
@@ -2060,9 +2285,7 @@ fn fft_bit_reversed_pruned_rec<F: Field>(
         }
         if !want_hi.is_empty() {
             let (hi_buf, rest) = scratch.split_at_mut(active);
-            for j in 0..active {
-                hi_buf[j] = src[j] * twiddles[j * stride];
-            }
+            F::mul_slice_twiddle(hi_buf, src, twiddles, stride);
             fft_bit_reversed_pruned_rec(
                 hi_buf,
                 half,
@@ -2097,11 +2320,20 @@ fn fft_bit_reversed_pruned_rec<F: Field>(
         }
         if !want_hi.is_empty() {
             let (hi_buf, rest) = scratch.split_at_mut(half);
-            for j in 0..overlap {
-                hi_buf[j] = (src[j] - src[j + half]) * twiddles[j * stride];
-            }
-            for j in overlap..half {
-                hi_buf[j] = src[j] * twiddles[j * stride];
+            F::sub_mul_slice_twiddle(
+                &mut hi_buf[..overlap],
+                &src[..overlap],
+                &src[half..half + overlap],
+                twiddles,
+                stride,
+            );
+            if overlap < half {
+                F::mul_slice_twiddle(
+                    &mut hi_buf[overlap..half],
+                    &src[overlap..half],
+                    &twiddles[overlap * stride..],
+                    stride,
+                );
             }
             fft_bit_reversed_pruned_rec(
                 hi_buf,
@@ -2225,6 +2457,46 @@ fn fft_bit_reversed_ntt_serial_from_coeffs_into<F: NTTField>(
     }
 }
 
+/// In-place cyclic DIF FFT over a freshly zero-allocated buffer `buf` whose prefix
+/// `buf[..active_len]` already holds the monomial coefficients (`buf[active_len..]` == 0).
+/// Avoids intermediate `coeffs` allocation, extra `coeffs -> buf` copy, and redundant zero-fills.
+fn fft_bit_reversed_ntt_zero_padded_inplace<F: NTTField>(
+    buf: &mut [F],
+    mut active: usize,
+    mut omega: F,
+) {
+    use algebra::transformation::AbstractNTT;
+    let domain_len = buf.len();
+    debug_assert!(domain_len.is_power_of_two() && active <= domain_len);
+    if domain_len < 64 {
+        let done = fft_bit_reversed_base(&buf[..active], domain_len, omega);
+        buf.copy_from_slice(&done);
+        return;
+    }
+    let mut cur: &mut [F] = buf;
+    while let Some(table) = fft_cached_plan(cur.len(), omega) {
+        let half = cur.len() >> 1;
+        let (left, right) = cur.split_at_mut(half);
+        if active <= half {
+            right[..active].copy_from_slice(&left[..active]);
+        } else {
+            let overlap = active - half;
+            F::butterfly_add_sub_slice(&mut left[..overlap], &mut right[..overlap]);
+            right[overlap..half].copy_from_slice(&left[overlap..half]);
+            active = half;
+        }
+        table.transform_slice(right);
+        cur = left;
+        omega *= omega;
+    }
+    if cur.len() > 1 {
+        let cur_len = cur.len();
+        let use_len = active.min(cur_len);
+        let done = fft_bit_reversed_base(&cur[..use_len], cur_len, omega);
+        cur.copy_from_slice(&done);
+    }
+}
+
 /// Zero-skipping serial cyclic DIF FFT from a possibly shorter coefficient slice (`coeffs.len() <= domain_len`),
 /// skipping butterfly additions/subtractions on zero-padded upper halves.
 pub(crate) fn fft_bit_reversed_ntt_serial_from_coeffs<F: NTTField>(
@@ -2244,12 +2516,7 @@ fn fft_bit_reversed_ntt_serial_inplace<F: NTTField>(buf: &mut [F], mut omega: F)
     while let Some(table) = fft_cached_plan(cur.len(), omega) {
         let half = cur.len() >> 1;
         let (left, right) = cur.split_at_mut(half);
-        for j in 0..half {
-            let c0 = left[j];
-            let c1 = right[j];
-            left[j] = c0 + c1;
-            right[j] = c0 - c1;
-        }
+        F::butterfly_add_sub_slice(left, right);
         table.transform_slice(right);
         cur = left;
         omega *= omega;
@@ -2257,6 +2524,101 @@ fn fft_bit_reversed_ntt_serial_inplace<F: NTTField>(buf: &mut [F], mut omega: F)
     if cur.len() > 1 {
         let done = fft_bit_reversed_base(cur, cur.len(), omega);
         cur.copy_from_slice(&done);
+    }
+}
+
+/// Evaluate ONLY the `coset_idx`-th contiguous bit-reversed coset slice
+/// `codeword[coset_idx * M .. (coset_idx + 1) * M]` (`M = domain_len / num_cosets`)
+/// of polynomial `coeffs` on `<omega>` of size `domain_len`, writing into `out` (`len == M`).
+///
+/// Bit-for-bit identical to `&fft_bit_reversed_ntt_serial_from_coeffs(coeffs, domain_len, omega)[coset_idx*M..(coset_idx+1)*M]`,
+/// using `num_cosets`x less working memory and zero folding passes whenever `coeffs.len() <= M`!
+fn eval_coset_bit_reversed_ntt_from_coeffs_into<F: NTTField>(
+    coeffs: &[F],
+    domain_len: usize,
+    omega: F,
+    coset_idx: usize,
+    num_cosets: usize,
+    out: &mut [F],
+) {
+    debug_assert!(domain_len.is_power_of_two() && num_cosets.is_power_of_two());
+    debug_assert!(coset_idx < num_cosets);
+    let m = domain_len / num_cosets;
+    debug_assert_eq!(out.len(), m);
+    if num_cosets == 1 {
+        fft_bit_reversed_ntt_serial_from_coeffs_into(coeffs, out, omega);
+        return;
+    }
+    let c_bits = num_cosets.ilog2() as usize;
+    let rev_k = bit_reverse_index(coset_idx, c_bits) as u64;
+    let alpha_k = pow_u64(omega, rev_k);
+    let omega_sub = pow_u64(omega, num_cosets as u64);
+
+    if coeffs.len() <= m {
+        let active = coeffs.len();
+        out[..active].copy_from_slice(coeffs);
+        out[active..m].fill(F::zero());
+        if rev_k != 0 {
+            F::mul_geom_slice(&mut out[..active], F::one(), alpha_k);
+        }
+        fft_bit_reversed_ntt_zero_padded_inplace(out, active, omega_sub);
+    } else {
+        out.copy_from_slice(&coeffs[..m]);
+        let s_k = pow_u64(alpha_k, m as u64);
+        let mut s_pow = s_k;
+        let mut offset = m;
+        while offset < coeffs.len() {
+            let chunk = &coeffs[offset..(offset + m).min(coeffs.len())];
+            F::add_scaled_slice(&mut out[..chunk.len()], chunk, s_pow);
+            s_pow *= s_k;
+            offset += m;
+        }
+        if rev_k != 0 {
+            F::mul_geom_slice(out, F::one(), alpha_k);
+        }
+        fft_bit_reversed_ntt_serial_inplace(out, omega_sub);
+    }
+}
+
+/// Choose a power-of-2 coset chunk count `C >= 2` for streaming low-RAM LiftWHIR commit
+/// when total LDE exceeds `512 MiB`, keeping peak coset buffer `<= 1 GiB` and preferring
+/// `C = blowup` (zero folding passes) whenever that already fits within `1 GiB`.
+fn choose_lift_coset_count(
+    total_rows: usize,
+    row_len: usize,
+    row_domain_len: usize,
+    block_size: usize,
+    elem_bytes: usize,
+) -> Option<usize> {
+    const STREAM_THRESHOLD_BYTES: usize = 512 * 1024 * 1024;
+    const TARGET_COSET_BYTES: usize = 1024 * 1024 * 1024;
+    let total_lde_bytes = total_rows.checked_mul(row_domain_len)?.checked_mul(elem_bytes)?;
+    if total_lde_bytes <= STREAM_THRESHOLD_BYTES {
+        return None;
+    }
+    let num_blocks = row_domain_len / block_size;
+    let min_coset_len = 4096usize.max(block_size.saturating_mul(32));
+    if row_domain_len < min_coset_len.saturating_mul(2) {
+        return None;
+    }
+    let max_cosets = (row_domain_len / min_coset_len).min(num_blocks / 32);
+    if max_cosets < 2 {
+        return None;
+    }
+    let mut c = (total_lde_bytes.div_ceil(TARGET_COSET_BYTES)).next_power_of_two().max(2);
+    let blowup = (row_domain_len / row_len).max(1);
+    if blowup.is_power_of_two() && blowup >= c && blowup <= max_cosets {
+        let blowup_bytes = total_lde_bytes / blowup;
+        if blowup_bytes <= TARGET_COSET_BYTES {
+            c = blowup;
+        }
+    }
+    let max_pow2 = 1usize << max_cosets.ilog2();
+    c = c.min(max_pow2);
+    if c >= 2 && num_blocks % c == 0 {
+        Some(c)
+    } else {
+        None
     }
 }
 
@@ -2855,7 +3217,6 @@ where
         let z_ood = sample_ext_challenge::<F, E>(transcript, b"WHIR ood point v1");
         let y_ood = eval_multilinear_at_pow(&f_evals, z_ood, m_i);
         transcript.append_message(b"WHIR ood eval v1", &(round as u64, y_ood));
-
         let round_pow_nonce = grind_pow::<H, E>(transcript, params.pow_bits);
 
         let prev_k = params.folding_factors[round - 1];
@@ -3327,6 +3688,7 @@ where
     let mut rounds = Vec::with_capacity(num_rounds.saturating_sub(1));
     let mut prev_ext_codeword: Option<Vec<E>> = None;
     let mut prev_ext_tree: Option<MerkleTree<H>> = None;
+    let mut prev_beep_post: Vec<(E, E)> = Vec::new();
 
     for round in 1..num_rounds {
         let m_i = params.round_vars(round);
@@ -3347,6 +3709,25 @@ where
         let z_ood = sample_ext_challenge::<F, E>(transcript, b"WHIR ood point v1");
         let y_ood = eval_multilinear_at_pow(&f_evals, z_ood, m_i);
         transcript.append_message(b"WHIR ood eval v1", &(round as u64, y_ood));
+
+        let mut beep_zs = Vec::new();
+        let mut beep_ys = Vec::new();
+        let mut beep_extra_ood_evals = Vec::new();
+        if params.beep_samples >= 2 {
+            beep_zs.reserve(params.beep_samples);
+            beep_ys.reserve(params.beep_samples);
+            beep_extra_ood_evals.reserve(params.beep_samples - 1);
+            beep_zs.push(z_ood);
+            beep_ys.push(y_ood);
+            for s in 1..params.beep_samples {
+                let zs = sample_ext_challenge::<F, E>(transcript, b"BEEP extra ood point v1");
+                let ys = eval_multilinear_at_pow(&f_evals, zs, m_i).canonicalized();
+                transcript.append_message(b"BEEP extra ood eval v1", &(round as u64, s as u64, ys));
+                beep_zs.push(zs);
+                beep_ys.push(ys);
+                beep_extra_ood_evals.push(ys);
+            }
+        }
 
         let round_pow_nonce = grind_pow::<H, E>(transcript, params.pow_bits);
 
@@ -3475,6 +3856,16 @@ where
         let mut gamma_pow = gamma_i;
         sigma += gamma_pow * y_ood;
         add_pow_eq_table(&mut weight_table, z_ood, m_i, gamma_pow);
+        for (&zs, &ys) in beep_zs.iter().skip(1).zip(beep_ys.iter().skip(1)) {
+            gamma_pow *= gamma_i;
+            sigma += gamma_pow * ys;
+            add_pow_eq_table(&mut weight_table, zs, m_i, gamma_pow);
+        }
+        for &(pz, pb) in &prev_beep_post {
+            gamma_pow *= gamma_i;
+            sigma += gamma_pow * pb;
+            add_pow_eq_table(&mut weight_table, pz, m_i, gamma_pow);
+        }
 
         let mut base_pts_and_scales = Vec::with_capacity(t_prev);
         let prev_folded_omega = pow_u64(prev_omega, 1u64 << prev_k);
@@ -3491,18 +3882,24 @@ where
         }
         add_many_pow_eq_tables_base::<F, E>(&mut weight_table, &base_pts_and_scales, m_i);
 
-        let (sumcheck_i, alphas_i) = prove_sumcheck_rounds(
-            transcript,
-            &mut f_evals,
-            &mut weight_table,
-            &mut sigma,
-            k_i,
-            round,
-        );
+        let (sumcheck_i, alphas_i, beep_fold_halves, post_zs, post_bs) =
+            prove_sumcheck_rounds_beep(
+                transcript,
+                &mut f_evals,
+                &mut weight_table,
+                &mut sigma,
+                k_i,
+                round,
+                &beep_zs,
+                &beep_ys,
+            );
+        prev_beep_post = post_zs.into_iter().zip(post_bs).collect();
 
         rounds.push(LiftRoundProof {
             root: root_i,
             ood_eval: y_ood,
+            beep_extra_ood_evals,
+            beep_fold_halves,
             ext_opening,
             sumcheck: sumcheck_i,
             pow_nonce: round_pow_nonce,
@@ -3871,6 +4268,7 @@ where
         Ok(())
     };
 
+    let mut prev_beep_post: Vec<(E, E)> = Vec::new();
     for (idx, rp) in proof.rounds.iter().enumerate() {
         let round = idx + 1;
         let m_i = params.round_vars(round);
@@ -3879,6 +4277,28 @@ where
         transcript.append_message(b"WHIR round root v1", &(round as u64, rp.root));
         let z_ood = sample_ext_challenge::<F, E>(transcript, b"WHIR ood point v1");
         transcript.append_message(b"WHIR ood eval v1", &(round as u64, rp.ood_eval));
+
+        let expected_extra = params.beep_samples.saturating_sub(1);
+        if rp.beep_extra_ood_evals.len() != expected_extra {
+            return Err(Error("unexpected BEEP extra OOD eval count"));
+        }
+        let mut beep_zs = Vec::new();
+        let mut beep_ys = Vec::new();
+        if params.beep_samples >= 2 {
+            beep_zs.reserve(params.beep_samples);
+            beep_ys.reserve(params.beep_samples);
+            beep_zs.push(z_ood);
+            beep_ys.push(rp.ood_eval);
+            for (idx_s, &ys) in rp.beep_extra_ood_evals.iter().enumerate() {
+                let zs = sample_ext_challenge::<F, E>(transcript, b"BEEP extra ood point v1");
+                transcript.append_message(
+                    b"BEEP extra ood eval v1",
+                    &(round as u64, (idx_s + 1) as u64, ys),
+                );
+                beep_zs.push(zs);
+                beep_ys.push(ys);
+            }
+        }
 
         verify_pow::<H, E>(transcript, params.pow_bits, rp.pow_nonce)?;
 
@@ -3972,10 +4392,20 @@ where
                 .collect();
         }
 
-        let mut points = Vec::with_capacity(1 + t_prev);
+        let mut points = Vec::with_capacity(1 + expected_extra + prev_beep_post.len() + t_prev);
         points.push(z_ood);
         let mut gamma_pow = gamma_i;
         sigma += gamma_pow * rp.ood_eval;
+        for (&zs, &ys) in beep_zs.iter().skip(1).zip(beep_ys.iter().skip(1)) {
+            gamma_pow *= gamma_i;
+            sigma += gamma_pow * ys;
+            points.push(zs);
+        }
+        for &(pz, pb) in &prev_beep_post {
+            gamma_pow *= gamma_i;
+            sigma += gamma_pow * pb;
+            points.push(pz);
+        }
 
         let prev_folded_omega = pow_u64(prev_omega, 1u64 << prev_k);
         for (&block_idx, rank) in query_indices.iter().zip(ranks) {
@@ -3996,7 +4426,24 @@ where
             gamma: gamma_i,
         });
 
-        let alphas_i = verify_sumcheck_rounds(transcript, &rp.sumcheck, &mut sigma, k_i, round)?;
+        let (alphas_i, post_zs, post_bs) = verify_sumcheck_rounds_beep(
+            transcript,
+            &rp.sumcheck,
+            &rp.beep_fold_halves,
+            &mut sigma,
+            k_i,
+            round,
+            &beep_zs,
+            &beep_ys,
+        )?;
+        prev_beep_post = post_zs.into_iter().zip(post_bs).collect();
+        if round + 1 == num_rounds && !prev_beep_post.is_empty() {
+            for &(fz, fb) in &prev_beep_post {
+                if eval_multilinear_at_pow(&proof.final_poly, fz, params.final_vars) != fb {
+                    return Err(Error("BEEP final DEEP fold consistency check failed"));
+                }
+            }
+        }
         all_alphas.extend_from_slice(&alphas_i);
         prev_alphas = alphas_i;
         prev_root = rp.root;
@@ -4750,7 +5197,6 @@ where
         let z_ood = sample_ext_challenge::<F, E>(transcript, b"WHIR ood point v1");
         let y_ood = eval_multilinear_at_pow(&f_evals, z_ood, m_i);
         transcript.append_message(b"WHIR ood eval v1", &(round as u64, y_ood));
-
         let round_pow_nonce = grind_pow::<H, E>(transcript, params.pow_bits);
 
         let prev_k = params.folding_factors[round - 1];
@@ -5772,6 +6218,40 @@ where
         Ok(self)
     }
 
+    /// Switch Round-0 leaf block size from `2^1 = 2` (`k_0 = 1`) to `2^0 = 1` (`k_0 = 0`),
+    /// halving `LiftMultiRootProof.column_values` while keeping identical intermediate rates
+    /// and query counts (`[0, 4, 4, 4]`, `domain_shifts = [0, 2, 2, 2]`).
+    pub fn with_unit_columns(mut self) -> Result<Self, Error> {
+        if self.zk_tail_len > 0 {
+            return Err(Error("unit-column LiftWHIR is for non-hiding profiles"));
+        }
+        let row_vars = self.total_vars - self.lift_vars;
+        let pow_bits = self.inner.pow_bits;
+        let beep_samples = self.inner.beep_samples;
+        let inner = Parameters::<F, E>::with_first_folding(
+            row_vars,
+            self.inner.blowup,
+            self.inner.queries[0],
+            0,
+            4,
+            6,
+        )?
+        .with_pow_bits(pow_bits)?
+        .with_beep_samples(beep_samples)?;
+        self.inner = inner;
+        Ok(self)
+    }
+
+    /// Enable BEEP (`refs/2026-2930.pdf`) `m`-sample unbatched DEEP folding (`0` disables,
+    /// `>= 2` enables `m` sequential DEEP samples per LiftWHIR round, e.g. `m = 5` for `E_3`/`E_5`).
+    pub fn with_beep_samples(mut self, beep_samples: usize) -> Result<Self, Error> {
+        if beep_samples > 0 && self.zk_tail_len > 0 {
+            return Err(Error("LiftWHIR BEEP mode is for non-hiding profiles"));
+        }
+        self.inner = self.inner.with_beep_samples(beep_samples)?;
+        Ok(self)
+    }
+
     /// Enable per-round Fiat-Shamir PoW grinding (`pow_bits` leading zero bits on SHA-512).
     pub fn with_pow_bits(mut self, pow_bits: usize) -> Result<Self, Error> {
         self.inner = self.inner.with_pow_bits(pow_bits)?;
@@ -6168,14 +6648,14 @@ fn set_lift_index(buf: &mut [u8], header_len: usize, index: usize) {
     write_lift_bytes(buf, header_len - 16, &(index as u64).to_le_bytes());
 }
 
-/// Hash all `num_blocks` column-major LiftWHIR coset leaves in parallel using 8-way
-/// AVX-512 SHA-512 and zero-copy direct byte serialization when `F`'s in-memory layout
-/// matches fixed-int bincode (eliminating intermediate `flat` copies and per-element serde).
-fn hash_lift_column_leaves_8x<F: NTTField + Serialize, H: Hash + Send + Sync>(
+/// Hash `num_blocks` contiguous column-major LiftWHIR coset leaves starting at global index
+/// `block_offset` using 8-way AVX-512 hashing and L2-blocked transpose tiles.
+fn hash_lift_column_leaves_offset_8x<F: NTTField + Serialize, H: Hash + Send + Sync>(
     context: &H::Output,
     codewords: &[Vec<F>],
     block_size: usize,
     num_blocks: usize,
+    block_offset: usize,
 ) -> Vec<H::Output> {
     let total_rows = codewords.len();
     let flat_elems = total_rows * block_size;
@@ -6192,9 +6672,6 @@ fn hash_lift_column_leaves_8x<F: NTTField + Serialize, H: Hash + Send + Sync>(
             let header_len = header_template.len();
             let total_bytes = header_len + flat_elems * elem_bytes;
             let mut out = vec![H::Output::default(); num_blocks];
-            // Cache-blocked 32-block L2-resident transpose tile (`row`-outer, `tile`-inner):
-            // reads 32 contiguous blocks (~1 KiB) sequentially per row instead of thrashing
-            // L1 dTLB with scattered 32B/64B gathers across 168-192 separate 4 MiB allocations!
             const TILE_BLOCKS: usize = 32;
             if num_blocks >= TILE_BLOCKS && num_blocks % TILE_BLOCKS == 0 {
                 out.par_chunks_exact_mut(TILE_BLOCKS)
@@ -6210,7 +6687,7 @@ fn hash_lift_column_leaves_8x<F: NTTField + Serialize, H: Hash + Send + Sync>(
                                 .collect::<Vec<Vec<u8>>>()
                         },
                         |bufs, (tile_idx, dst)| {
-                            let tile_block_base = tile_idx * TILE_BLOCKS;
+                            let tile_block_base = block_offset + tile_idx * TILE_BLOCKS;
                             for t in 0..TILE_BLOCKS {
                                 let block_idx = tile_block_base + t;
                                 set_lift_index(&mut bufs[t], header_len, block_idx);
@@ -6250,7 +6727,7 @@ fn hash_lift_column_leaves_8x<F: NTTField + Serialize, H: Hash + Send + Sync>(
                     },
                     |bufs, (group_idx, dst)| {
                         for lane in 0..8 {
-                            let block_idx = group_idx * 8 + lane;
+                            let block_idx = block_offset + group_idx * 8 + lane;
                             set_lift_index(&mut bufs[lane], header_len, block_idx);
                         }
                         let mut pos = header_len;
@@ -6283,8 +6760,9 @@ fn hash_lift_column_leaves_8x<F: NTTField + Serialize, H: Hash + Send + Sync>(
                 |(flat, bufs), (group_idx, dst)| {
                     let mut used_lens = [0usize; 8];
                     for lane in 0..8 {
-                        let block_idx = group_idx * 8 + lane;
-                        let start = block_idx * block_size;
+                        let local_idx = group_idx * 8 + lane;
+                        let block_idx = block_offset + local_idx;
+                        let start = local_idx * block_size;
                         flat.clear();
                         for cw in codewords {
                             flat.extend_from_slice(&cw[start..start + block_size]);
@@ -6320,17 +6798,28 @@ fn hash_lift_column_leaves_8x<F: NTTField + Serialize, H: Hash + Send + Sync>(
             .into_par_iter()
             .map_init(
                 || Vec::with_capacity(flat_elems),
-                |flat, block_idx| {
-                    let start = block_idx * block_size;
+                |flat, local_idx| {
+                    let start = local_idx * block_size;
                     flat.clear();
                     for cw in codewords {
                         flat.extend_from_slice(&cw[start..start + block_size]);
                     }
-                    hash_lift_column_leaf::<F, H>(context, block_idx, flat)
+                    hash_lift_column_leaf::<F, H>(context, block_offset + local_idx, flat)
                 },
             )
             .collect()
     }
+}
+
+/// Hash all `num_blocks` column-major LiftWHIR coset leaves in parallel using 8-way
+/// AVX-512 hashing and zero-copy direct byte serialization.
+fn hash_lift_column_leaves_8x<F: NTTField + Serialize, H: Hash + Send + Sync>(
+    context: &H::Output,
+    codewords: &[Vec<F>],
+    block_size: usize,
+    num_blocks: usize,
+) -> Vec<H::Output> {
+    hash_lift_column_leaves_offset_8x::<F, H>(context, codewords, block_size, num_blocks, 0)
 }
 
 fn hash_lift_column_leaf<F: Serialize, H: Hash>(
@@ -6852,23 +7341,34 @@ where
     let k0 = params.inner.folding_factors[0];
     let block_size = 1usize << k0;
     let num_blocks = row_domain_len / block_size;
+    if row_domain_len >= 64 {
+        let max_log = row_domain_len.ilog2().min(28);
+        for log in 5..max_log {
+            let _ = F::init_ntt_table(log);
+        }
+    }
 
     // Row-batched low-RAM streaming commit: encodes `LIFT_ROW_BATCH` (16) rows at a time (~128 MiB)
     // and streams them into compact 8-way AVX-512 hashers (~84 MiB), cutting peak RAM from
     // ~768 MiB -> ~212 MiB (-556 MiB!) while preserving bit-for-bit identical Merkle roots!
     let encode_row = |idx: usize| -> (Vec<F>, Vec<F>) {
         let (g, r) = row_map[idx];
-        let mut coeffs = Vec::with_capacity(row_len + q);
-        coeffs.extend_from_slice(&evals_list[g].1[r * row_len..(r + 1) * row_len]);
-        evals_to_monomial_coeffs_serial(&mut coeffs);
-        let tail = if let Some(seeds) = &row_seeds {
+        let src = &evals_list[g].1[r * row_len..(r + 1) * row_len];
+        if let Some(seeds) = &row_seeds {
+            let mut coeffs = Vec::with_capacity(row_len + q);
+            coeffs.extend_from_slice(src);
+            evals_to_monomial_coeffs_serial(&mut coeffs);
             let mut row_rng = rand::rngs::StdRng::from_seed(seeds[idx]);
-            draw_lift_tail(&mut coeffs, q, &mut || F::random(&mut row_rng))
+            let tail = draw_lift_tail(&mut coeffs, q, &mut || F::random(&mut row_rng));
+            let cw = fft_bit_reversed_ntt_serial_from_coeffs(&coeffs, row_domain_len, row_root);
+            (cw, tail)
         } else {
-            Vec::new()
-        };
-        let cw = fft_bit_reversed_ntt_serial_from_coeffs(&coeffs, row_domain_len, row_root);
-        (cw, tail)
+            let mut cw = vec![F::zero(); row_domain_len];
+            cw[..row_len].copy_from_slice(src);
+            evals_to_monomial_coeffs_serial(&mut cw[..row_len]);
+            fft_bit_reversed_ntt_zero_padded_inplace(&mut cw, row_len, row_root);
+            (cw, Vec::new())
+        }
     };
 
     let mut flat_tails: Vec<Vec<F>> = if q > 0 {
@@ -6880,92 +7380,168 @@ where
     // corresponding states in the same table-major order as row_map.
     let cache = cfg!(feature = "lift-codeword-cache");
     let mut cached = Vec::new();
-    let streamed_leaves: Option<Vec<H::Output>> =
-        if let Some(wire_bytes) = F::FIXED_LE_BYTES.filter(|_| {
-            !cache && total_rows > LIFT_ROW_BATCH && num_blocks >= 8 && num_blocks % 8 == 0
-        }) {
-            let cfg = bincode::config::standard().with_fixed_int_encoding();
-            let elem_bytes = std::mem::size_of::<F>();
-            let block_bytes = block_size * elem_bytes;
-            let flat_elems = total_rows * block_size;
-            let header_template = bincode::serde::encode_to_vec(
-                &(b"LWH1", &context, 0u64, flat_elems as u64),
-                cfg,
-            )
-            .expect("LiftWHIR leaf header serialization");
-            let header_len = header_template.len();
-            let num_groups = num_blocks / 8;
-            let num_batches = lift_batch_count(total_rows);
-            let tails_ref = &mut flat_tails;
-            H::stream_hash_8x_batched(
-                num_groups,
-                num_batches,
-                |batch_idx| {
-                    let (row_start, row_end) = lift_batch_range(total_rows, batch_idx);
-                    let enc: Vec<(Vec<F>, Vec<F>)> =
-                        (row_start..row_end).into_par_iter().map(&encode_row).collect();
-                    if q > 0 {
-                        place_lift_batch(enc, tails_ref, row_start)
-                    } else {
-                        enc.into_iter().map(|(cw, _)| cw).collect()
-                    }
-                },
-                |group_idx, update| {
-                    let mut hdrs = [[0u8; 128]; 8];
-                    debug_assert!(header_len <= 128);
-                    for lane in 0..8 {
-                        let block_idx = group_idx * 8 + lane;
-                        hdrs[lane][..header_len].copy_from_slice(&header_template);
-                        set_lift_index(&mut hdrs[lane], header_len, block_idx);
-                    }
-                    let refs: [&[u8]; 8] =
-                        std::array::from_fn(|lane| &hdrs[lane][..header_len]);
-                    update(refs);
-                },
-                |batch_cws, group_idx, update| {
-                    let batch_bytes = batch_cws.len() * block_bytes;
-                    let mut bufs = [[0u8; 1024]; 8];
-                    if batch_bytes <= 1024 {
-                        let mut pos = 0usize;
-                        for cw in batch_cws {
-                            for lane in 0..8 {
-                                let raw = lift_column_block(wire_bytes(cw), group_idx * 8 + lane, block_bytes);
-                                write_lift_bytes(&mut bufs[lane], pos, raw);
-                            }
-                            pos += block_bytes;
+    let coset_stream = if !cache {
+        choose_lift_coset_count(
+            total_rows,
+            row_len,
+            row_domain_len,
+            block_size,
+            std::mem::size_of::<F>(),
+        )
+    } else {
+        None
+    };
+
+    let leaves: Vec<H::Output> = if let Some(num_cosets) = coset_stream {
+        // Streaming coset-chunked RS LDE + Merkle leaf hashing:
+        // Works for EVERY hash suite (BLAKE3, SHAKE256, SHA-512) with ZERO streaming hasher
+        // state vector and <= 1 GiB peak coset buffer (15-30x lower peak LDE RAM at K=32/64)!
+        let coset_len = row_domain_len / num_cosets;
+        let coset_blocks = num_blocks / num_cosets;
+        let encoded_coeffs: Vec<(Vec<F>, Vec<F>)> = (0..total_rows)
+            .into_par_iter()
+            .map(|idx| {
+                let (g, r) = row_map[idx];
+                let src = &evals_list[g].1[r * row_len..(r + 1) * row_len];
+                let mut coeffs = Vec::with_capacity(row_len + q);
+                coeffs.extend_from_slice(src);
+                evals_to_monomial_coeffs_serial(&mut coeffs);
+                let tail = if let Some(seeds) = &row_seeds {
+                    let mut row_rng = rand::rngs::StdRng::from_seed(seeds[idx]);
+                    draw_lift_tail(&mut coeffs, q, &mut || F::random(&mut row_rng))
+                } else {
+                    Vec::new()
+                };
+                (coeffs, tail)
+            })
+            .collect();
+        let all_coeffs: Vec<Vec<F>> = if q > 0 {
+            place_lift_batch(encoded_coeffs, &mut flat_tails, 0)
+        } else {
+            encoded_coeffs.into_iter().map(|(c, _)| c).collect()
+        };
+        let mut coset_bufs: Vec<Vec<F>> = (0..total_rows)
+            .into_par_iter()
+            .map(|_| vec![F::zero(); coset_len])
+            .collect();
+        let mut all_leaves = vec![H::Output::default(); num_blocks];
+        for coset_idx in 0..num_cosets {
+            coset_bufs
+                .par_iter_mut()
+                .zip(all_coeffs.par_iter())
+                .for_each(|(buf, coeffs)| {
+                    eval_coset_bit_reversed_ntt_from_coeffs_into(
+                        coeffs,
+                        row_domain_len,
+                        row_root,
+                        coset_idx,
+                        num_cosets,
+                        buf,
+                    );
+                });
+            let block_off = coset_idx * coset_blocks;
+            let part = hash_lift_column_leaves_offset_8x::<F, H>(
+                &context,
+                &coset_bufs,
+                block_size,
+                coset_blocks,
+                block_off,
+            );
+            all_leaves[block_off..block_off + coset_blocks].copy_from_slice(&part);
+        }
+        drop(coset_bufs);
+        drop(all_coeffs);
+        all_leaves
+    } else {
+        let streamed_leaves: Option<Vec<H::Output>> =
+            if let Some(wire_bytes) = F::FIXED_LE_BYTES.filter(|_| {
+                !cache && total_rows > LIFT_ROW_BATCH && num_blocks >= 8 && num_blocks % 8 == 0
+            }) {
+                let cfg = bincode::config::standard().with_fixed_int_encoding();
+                let elem_bytes = std::mem::size_of::<F>();
+                let block_bytes = block_size * elem_bytes;
+                let flat_elems = total_rows * block_size;
+                let header_template = bincode::serde::encode_to_vec(
+                    &(b"LWH1", &context, 0u64, flat_elems as u64),
+                    cfg,
+                )
+                .expect("LiftWHIR leaf header serialization");
+                let header_len = header_template.len();
+                let num_groups = num_blocks / 8;
+                let num_batches = lift_batch_count(total_rows);
+                let tails_ref = &mut flat_tails;
+                H::stream_hash_8x_batched(
+                    num_groups,
+                    num_batches,
+                    |batch_idx| {
+                        let (row_start, row_end) = lift_batch_range(total_rows, batch_idx);
+                        let enc: Vec<(Vec<F>, Vec<F>)> =
+                            (row_start..row_end).into_par_iter().map(&encode_row).collect();
+                        if q > 0 {
+                            place_lift_batch(enc, tails_ref, row_start)
+                        } else {
+                            enc.into_iter().map(|(cw, _)| cw).collect()
+                        }
+                    },
+                    |group_idx, update| {
+                        let mut hdrs = [[0u8; 128]; 8];
+                        debug_assert!(header_len <= 128);
+                        for lane in 0..8 {
+                            let block_idx = group_idx * 8 + lane;
+                            hdrs[lane][..header_len].copy_from_slice(&header_template);
+                            set_lift_index(&mut hdrs[lane], header_len, block_idx);
                         }
                         let refs: [&[u8]; 8] =
-                            std::array::from_fn(|lane| &bufs[lane][..batch_bytes]);
+                            std::array::from_fn(|lane| &hdrs[lane][..header_len]);
                         update(refs);
-                    } else {
-                        for cw in batch_cws {
-                            let refs: [&[u8]; 8] = std::array::from_fn(|lane| {
-                                lift_column_block(wire_bytes(cw), group_idx * 8 + lane, block_bytes)
-                            });
+                    },
+                    |batch_cws, group_idx, update| {
+                        let batch_bytes = batch_cws.len() * block_bytes;
+                        let mut bufs = [[0u8; 1024]; 8];
+                        if batch_bytes <= 1024 {
+                            let mut pos = 0usize;
+                            for cw in batch_cws {
+                                for lane in 0..8 {
+                                    let raw = lift_column_block(wire_bytes(cw), group_idx * 8 + lane, block_bytes);
+                                    write_lift_bytes(&mut bufs[lane], pos, raw);
+                                }
+                                pos += block_bytes;
+                            }
+                            let refs: [&[u8]; 8] =
+                                std::array::from_fn(|lane| &bufs[lane][..batch_bytes]);
                             update(refs);
+                        } else {
+                            for cw in batch_cws {
+                                let refs: [&[u8]; 8] = std::array::from_fn(|lane| {
+                                    lift_column_block(wire_bytes(cw), group_idx * 8 + lane, block_bytes)
+                                });
+                                update(refs);
+                            }
                         }
-                    }
-                },
-            )
-        } else {
-            None
-        };
+                    },
+                )
+            } else {
+                None
+            };
 
-    let leaves = if let Some(l) = streamed_leaves {
-        l
-    } else {
-        // Fallback: encode all `sum_g phys_rows[g]` unique physical rows in parallel.
-        let encoded: Vec<(Vec<F>, Vec<F>)> = (0..total_rows).into_par_iter().map(encode_row).collect();
-        let flat_codewords: Vec<Vec<F>> = if q > 0 {
-            place_lift_batch(encoded, &mut flat_tails, 0)
+        if let Some(l) = streamed_leaves {
+            l
         } else {
-            encoded.into_iter().map(|(cw, _)| cw).collect()
-        };
-        let l = hash_lift_column_leaves_8x::<F, H>(&context, &flat_codewords, block_size, num_blocks);
-        if cache {
-            cached = flat_codewords;
+            // Fallback: encode all `sum_g phys_rows[g]` unique physical rows in parallel.
+            let encoded: Vec<(Vec<F>, Vec<F>)> =
+                (0..total_rows).into_par_iter().map(encode_row).collect();
+            let flat_codewords: Vec<Vec<F>> = if q > 0 {
+                place_lift_batch(encoded, &mut flat_tails, 0)
+            } else {
+                encoded.into_iter().map(|(cw, _)| cw).collect()
+            };
+            let l =
+                hash_lift_column_leaves_8x::<F, H>(&context, &flat_codewords, block_size, num_blocks);
+            if cache {
+                cached = flat_codewords;
+            }
+            l
         }
-        l
     };
 
     let mut tree = MerkleTree::<H>::new();
@@ -7093,6 +7669,29 @@ where
     }
     let need_recompute = states.iter().any(|st| st.row_codewords.is_empty());
     let use_pruned = need_recompute && unique_indices.len() <= 8;
+    let blowup = (row_domain_len / row_len).max(1);
+    let use_coset_extract = need_recompute
+        && !use_pruned
+        && blowup >= 2
+        && blowup.is_power_of_two()
+        && row_len >= block_size
+        && row_domain_len * std::mem::size_of::<F>() >= 64 * 1024 * 1024;
+    let coset_groups: Vec<(usize, Vec<(usize, usize)>)> = if use_coset_extract {
+        let coset_blocks = row_len / block_size;
+        let mut by_coset: Vec<Vec<(usize, usize)>> = vec![Vec::new(); blowup];
+        for (pos, &block_idx) in unique_indices.iter().enumerate() {
+            let c = block_idx / coset_blocks;
+            let local_b = block_idx % coset_blocks;
+            by_coset[c].push((pos, local_b));
+        }
+        by_coset
+            .into_iter()
+            .enumerate()
+            .filter(|(_, v)| !v.is_empty())
+            .collect()
+    } else {
+        Vec::new()
+    };
     let twiddles = if use_pruned {
         precompute_dif_twiddles(row_domain_len, row_root)
     } else {
@@ -7100,6 +7699,8 @@ where
     };
     let scratch_len = if use_pruned {
         row_domain_len + (row_len + q) + 64
+    } else if use_coset_extract {
+        row_len
     } else {
         row_domain_len
     };
@@ -7129,8 +7730,8 @@ where
                 if q > 0 {
                     coeffs_buf[row_len..row_len + q].copy_from_slice(&st.zk_tails[r]);
                 }
-                let mut out = Vec::with_capacity(unique_indices.len() * block_size);
                 if use_pruned {
+                    let mut out = Vec::with_capacity(unique_indices.len() * block_size);
                     fft_bit_reversed_pruned_rec(
                         &coeffs_buf[..row_len + q],
                         row_domain_len,
@@ -7142,7 +7743,30 @@ where
                         scratch,
                         &mut out,
                     );
+                    out
+                } else if use_coset_extract {
+                    // Low-RAM zero-fold coset extraction: `row_len` scratch per thread (4-8x smaller!),
+                    // evaluating ONLY the touched `blowup`-cosets with L3-friendly `row_len` NTTs!
+                    let mut out = vec![F::zero(); unique_indices.len() * block_size];
+                    for (coset_idx, items) in &coset_groups {
+                        eval_coset_bit_reversed_ntt_from_coeffs_into(
+                            &coeffs_buf[..row_len + q],
+                            row_domain_len,
+                            row_root,
+                            *coset_idx,
+                            blowup,
+                            scratch,
+                        );
+                        for &(pos, local_b) in items {
+                            let src_start = local_b * block_size;
+                            let dst_start = pos * block_size;
+                            out[dst_start..dst_start + block_size]
+                                .copy_from_slice(&scratch[src_start..src_start + block_size]);
+                        }
+                    }
+                    out
                 } else {
+                    let mut out = Vec::with_capacity(unique_indices.len() * block_size);
                     fft_bit_reversed_ntt_serial_from_coeffs_into(
                         &coeffs_buf[..row_len + q],
                         scratch,
@@ -7152,8 +7776,8 @@ where
                         let start = block_idx * block_size;
                         out.extend_from_slice(&scratch[start..start + block_size]);
                     }
+                    out
                 }
-                out
             },
         )
         .collect();
@@ -7745,6 +8369,10 @@ pub struct LiftRoundProof<E, O> {
     pub root: O,
     /// Out-of-domain evaluation `y_{i,0} = f_i(pow(z_{i,0}, m_i))`.
     pub ood_eval: E,
+    /// Extra BEEP OOD evaluations `y_{i,1..m-1}` (empty when `beep_samples == 0`).
+    pub beep_extra_ood_evals: Vec<E>,
+    /// Per-fold-step BEEP even-half evaluations (`k_i` vectors of length `m`; empty when disabled).
+    pub beep_fold_halves: Vec<Vec<E>>,
     /// Deduplicated extension-field coset openings from `f_{i-1}` (`None` at round 1).
     pub ext_opening: Option<LiftExtMultiOpening<E, O>>,
     /// `k_i`-round sumcheck polynomials for round `i`.
@@ -7791,6 +8419,8 @@ pub struct LiftMultiRootProof<F, E, O> {
     pub batch_deep_evals: Vec<Vec<E>>,
     /// Per-table evaluations of every physical row at the Round-2 batch DEEP point (`2026-3053`, drawn after Round-1 replies).
     pub batch_deep_evals_2: Vec<Vec<E>>,
+    /// Additional sequential BEEP Round-0 DEEP evaluations (`m - 2` rounds when `beep_samples > 2`; empty otherwise).
+    pub beep_extra_deep_evals: Vec<Vec<Vec<E>>>,
     /// Round-0 sumcheck polynomials (`k_0` quadratic polynomials).
     pub initial_sumcheck: Vec<SumcheckPoly<E>>,
     /// Per-table column values for each unique sorted round-0 query block index.
@@ -8040,6 +8670,36 @@ where
         .collect();
     transcript.append_message(b"LiftWHIR batch DEEP evals round 2", &batch_deep_evals_2);
 
+    let extra_deep_rounds = params.inner.beep_samples.saturating_sub(2);
+    if extra_deep_rounds > 0 && q > 0 {
+        return Err(Error("LiftWHIR BEEP mode does not support ZK tail blinding"));
+    }
+    let mut beep_extra_deep_alphas: Vec<E> = Vec::with_capacity(extra_deep_rounds);
+    let mut beep_extra_deep_eqs: Vec<Vec<E>> = Vec::with_capacity(extra_deep_rounds);
+    let mut beep_extra_deep_evals: Vec<Vec<Vec<E>>> = Vec::with_capacity(extra_deep_rounds);
+    for extra_idx in 0..extra_deep_rounds {
+        let alpha_k = sample_ext_challenge::<F, E>(transcript, b"LiftWHIR BEEP extra DEEP alpha v1");
+        let eq_k = build_pow_eq_table::<E>(alpha_k, params.inner.num_vars);
+        let flat_k: Vec<E> = (0..total_phys_rows)
+            .into_par_iter()
+            .map(|idx| {
+                let (t, i) = flat_row_map[idx];
+                let row = &states[t].evals[i * row_len..(i + 1) * row_len];
+                E::dot_base(&eq_k, row).canonicalized()
+            })
+            .collect();
+        let evals_k: Vec<Vec<E>> = (0..num_tables)
+            .map(|t| flat_k[row_offsets[t]..row_offsets[t] + table_phys_rows[t]].to_vec())
+            .collect();
+        transcript.append_message(
+            b"LiftWHIR BEEP extra DEEP evals v1",
+            &(extra_idx as u64, &evals_k),
+        );
+        beep_extra_deep_alphas.push(alpha_k);
+        beep_extra_deep_eqs.push(eq_k);
+        beep_extra_deep_evals.push(evals_k);
+    }
+
     // Optional VEIL/CFW26 full-extension random mask (`E::D` independent base-field rows
     // folded with `E::monomial(d)`) committed BEFORE `row_challenges` so EVERY coordinate
     // of the combined polynomial `f_evals` and `combined_tail` is 100% uniform in `E`.
@@ -8167,6 +8827,10 @@ where
 
     let deep_gamma: E = transcript.get_challenge(b"LiftWHIR DEEP batch gamma");
     let deep_gamma_2: E = transcript.get_challenge(b"LiftWHIR DEEP batch gamma round 2");
+    let beep_extra_deep_gammas: Vec<E> = (0..extra_deep_rounds)
+        .map(|_| transcript.get_challenge(b"LiftWHIR BEEP extra DEEP gamma v1"))
+        .collect();
+    let _ = &beep_extra_deep_alphas;
 
     // Cache-friendly lazy-160-bit tiled folding of all physical base-field rows (+ full-`E` VEIL mask rows).
     let mut f_evals = vec![E::zero(); row_len];
@@ -8211,6 +8875,14 @@ where
         .for_each(|((dst, &eq1), &eq2)| {
             *dst += deep_gamma * eq1 + deep_gamma_2 * eq2;
         });
+    for (eq_k, &gamma_k) in beep_extra_deep_eqs.iter().zip(&beep_extra_deep_gammas) {
+        row_weights
+            .par_iter_mut()
+            .zip(eq_k.par_iter())
+            .for_each(|(dst, &eqv)| {
+                *dst += gamma_k * eqv;
+            });
+    }
     let mut y_eval = zk_mask_state.as_ref().map_or(E::zero(), |s| s.4);
     let mut y_deep = zk_mask_state.as_ref().map_or(E::zero(), |s| s.5);
     let mut y_deep_2 = zk_mask_state.as_ref().map_or(E::zero(), |s| s.6);
@@ -8230,6 +8902,16 @@ where
             * eval_poly_ext_at_ext::<F, E>(&combined_tail, batch_deep_alpha_2);
     }
     let mut sigma = y_eval + deep_gamma * y_deep + deep_gamma_2 * y_deep_2;
+    for (evals_k, &gamma_k) in beep_extra_deep_evals.iter().zip(&beep_extra_deep_gammas) {
+        let mut y_k = E::zero();
+        for t in 0..num_tables {
+            let base_off = row_offsets[t];
+            for i in 0..table_phys_rows[t] {
+                y_k += row_challenges[base_off + i] * evals_k[t][i];
+            }
+        }
+        sigma += gamma_k * y_k;
+    }
 
     let inner = &params.inner;
     let inner_context = inner.context::<H>();
@@ -8247,6 +8929,7 @@ where
     let mut rounds = Vec::with_capacity(num_rounds.saturating_sub(1));
     let mut prev_ext_codeword: Option<Vec<E>> = None;
     let mut prev_ext_tree: Option<MerkleTree<H>> = None;
+    let mut prev_beep_post: Vec<(E, E)> = Vec::new();
 
     for round in 1..num_rounds {
         let m_i = inner.round_vars(round);
@@ -8267,6 +8950,26 @@ where
         let z_ood = sample_ext_challenge::<F, E>(transcript, b"WHIR ood point v1");
         let y_ood = eval_multilinear_at_pow(&f_evals, z_ood, m_i);
         transcript.append_message(b"WHIR ood eval v1", &(round as u64, y_ood));
+
+        let mut beep_zs = Vec::new();
+        let mut beep_ys = Vec::new();
+        let mut beep_extra_ood_evals = Vec::new();
+        if inner.beep_samples >= 2 {
+            beep_zs.reserve(inner.beep_samples);
+            beep_ys.reserve(inner.beep_samples);
+            beep_extra_ood_evals.reserve(inner.beep_samples - 1);
+            beep_zs.push(z_ood);
+            beep_ys.push(y_ood);
+            for s in 1..inner.beep_samples {
+                let zs = sample_ext_challenge::<F, E>(transcript, b"BEEP extra ood point v1");
+                let ys = eval_multilinear_at_pow(&f_evals, zs, m_i).canonicalized();
+                transcript.append_message(b"BEEP extra ood eval v1", &(round as u64, s as u64, ys));
+                beep_zs.push(zs);
+                beep_ys.push(ys);
+                beep_extra_ood_evals.push(ys);
+            }
+        }
+
         let round_pow_nonce = grind_pow::<H, E>(transcript, inner.pow_bits);
 
         let prev_k = inner.folding_factors[round - 1];
@@ -8395,6 +9098,16 @@ where
         let mut gamma_pow = gamma_i;
         sigma += gamma_pow * y_ood;
         add_pow_eq_table(&mut row_weights, z_ood, m_i, gamma_pow);
+        for (&zs, &ys) in beep_zs.iter().skip(1).zip(beep_ys.iter().skip(1)) {
+            gamma_pow *= gamma_i;
+            sigma += gamma_pow * ys;
+            add_pow_eq_table(&mut row_weights, zs, m_i, gamma_pow);
+        }
+        for &(pz, pb) in &prev_beep_post {
+            gamma_pow *= gamma_i;
+            sigma += gamma_pow * pb;
+            add_pow_eq_table(&mut row_weights, pz, m_i, gamma_pow);
+        }
 
         let mut base_pts_and_scales = Vec::with_capacity(t_prev);
         let prev_folded_omega = pow_u64(prev_omega, 1u64 << prev_k);
@@ -8411,18 +9124,24 @@ where
         }
         add_many_pow_eq_tables_base::<F, E>(&mut row_weights, &base_pts_and_scales, m_i);
 
-        let (sumcheck_i, alphas_i) = prove_sumcheck_rounds(
-            transcript,
-            &mut f_evals,
-            &mut row_weights,
-            &mut sigma,
-            k_i,
-            round,
-        );
+        let (sumcheck_i, alphas_i, beep_fold_halves, post_zs, post_bs) =
+            prove_sumcheck_rounds_beep(
+                transcript,
+                &mut f_evals,
+                &mut row_weights,
+                &mut sigma,
+                k_i,
+                round,
+                &beep_zs,
+                &beep_ys,
+            );
+        prev_beep_post = post_zs.into_iter().zip(post_bs).collect();
 
         rounds.push(LiftRoundProof {
             root: root_i,
             ood_eval: y_ood,
+            beep_extra_ood_evals,
+            beep_fold_halves,
             ext_opening,
             sumcheck: sumcheck_i,
             pow_nonce: round_pow_nonce,
@@ -8532,6 +9251,7 @@ where
             group_sizes,
             batch_deep_evals,
             batch_deep_evals_2,
+            beep_extra_deep_evals,
             initial_sumcheck,
             column_values,
             column_multiproofs,
@@ -8638,6 +9358,10 @@ where
     {
         return Err(Error("unexpected LiftWHIR multi-root proof shape"));
     }
+    let extra_deep_rounds = inner.beep_samples.saturating_sub(2);
+    if proof.beep_extra_deep_evals.len() != extra_deep_rounds {
+        return Err(Error("unexpected LiftWHIR BEEP extra DEEP round count"));
+    }
     let mut table_phys_rows = Vec::with_capacity(num_tables);
     let mut row_offsets = Vec::with_capacity(num_tables);
     let mut total_phys_rows = 0usize;
@@ -8653,6 +9377,16 @@ where
         row_offsets.push(total_phys_rows);
         table_phys_rows.push(pr);
         total_phys_rows += pr;
+    }
+    for evals_k in &proof.beep_extra_deep_evals {
+        if evals_k.len() != num_tables {
+            return Err(Error("unexpected LiftWHIR BEEP extra DEEP table count"));
+        }
+        for t in 0..num_tables {
+            if evals_k[t].len() != table_phys_rows[t] {
+                return Err(Error("unexpected LiftWHIR BEEP extra DEEP physical row count"));
+            }
+        }
     }
 
     let groups = resolve_lift_groups(&proof.tree_roots, &proof.group_indices, &proof.group_sizes)?;
@@ -8694,7 +9428,20 @@ where
         &proof.batch_deep_evals_2,
     );
 
+    let mut beep_extra_deep_alphas: Vec<E> = Vec::with_capacity(extra_deep_rounds);
+    for (extra_idx, evals_k) in proof.beep_extra_deep_evals.iter().enumerate() {
+        let alpha_k = sample_ext_challenge::<F, E>(transcript, b"LiftWHIR BEEP extra DEEP alpha v1");
+        transcript.append_message(
+            b"LiftWHIR BEEP extra DEEP evals v1",
+            &(extra_idx as u64, evals_k),
+        );
+        beep_extra_deep_alphas.push(alpha_k);
+    }
+
     let q = params.zk_tail_len;
+    if extra_deep_rounds > 0 && q > 0 {
+        return Err(Error("LiftWHIR BEEP mode does not support ZK tail blinding"));
+    }
     let row_len = 1usize << inner.num_vars;
     let zk_opt = if q > 0 {
         let zko = proof
@@ -8732,6 +9479,9 @@ where
     }
     let deep_gamma: E = transcript.get_challenge(b"LiftWHIR DEEP batch gamma");
     let deep_gamma_2: E = transcript.get_challenge(b"LiftWHIR DEEP batch gamma round 2");
+    let beep_extra_deep_gammas: Vec<E> = (0..extra_deep_rounds)
+        .map(|_| transcript.get_challenge(b"LiftWHIR BEEP extra DEEP gamma v1"))
+        .collect();
 
     let mut y_eval = zk_opt.map_or(E::zero(), |z| z.mask_eval_claim);
     if let Some(y_otp) = blinded_y_eval_otp {
@@ -8757,6 +9507,16 @@ where
             * eval_poly_ext_at_ext::<F, E>(&zko.combined_tail, batch_deep_alpha_2);
     }
     let mut sigma = y_eval + deep_gamma * y_deep + deep_gamma_2 * y_deep_2;
+    for (evals_k, &gamma_k) in proof.beep_extra_deep_evals.iter().zip(&beep_extra_deep_gammas) {
+        let mut y_k = E::zero();
+        for t in 0..num_tables {
+            let base_off = row_offsets[t];
+            for i in 0..table_phys_rows[t] {
+                y_k += row_challenges[base_off + i] * evals_k[t][i];
+            }
+        }
+        sigma += gamma_k * y_k;
+    }
 
     let inner_context = inner.context::<H>();
     let k0 = inner.folding_factors[0];
@@ -8766,6 +9526,7 @@ where
 
     let mut prev_root = H::Output::default();
     let mut constraints: Vec<ShiftConstraint<E>> = Vec::with_capacity(num_rounds.saturating_sub(1));
+    let mut prev_beep_post: Vec<(E, E)> = Vec::new();
 
     for round in 1..num_rounds {
         let rp = &proof.rounds[round - 1];
@@ -8775,6 +9536,29 @@ where
         transcript.append_message(b"WHIR round root v1", &(round as u64, rp.root));
         let z_ood = sample_ext_challenge::<F, E>(transcript, b"WHIR ood point v1");
         transcript.append_message(b"WHIR ood eval v1", &(round as u64, rp.ood_eval));
+
+        let expected_extra = inner.beep_samples.saturating_sub(1);
+        if rp.beep_extra_ood_evals.len() != expected_extra {
+            return Err(Error("unexpected LiftWHIR BEEP extra OOD eval count"));
+        }
+        let mut beep_zs = Vec::new();
+        let mut beep_ys = Vec::new();
+        if inner.beep_samples >= 2 {
+            beep_zs.reserve(inner.beep_samples);
+            beep_ys.reserve(inner.beep_samples);
+            beep_zs.push(z_ood);
+            beep_ys.push(rp.ood_eval);
+            for (idx_s, &ys) in rp.beep_extra_ood_evals.iter().enumerate() {
+                let zs = sample_ext_challenge::<F, E>(transcript, b"BEEP extra ood point v1");
+                transcript.append_message(
+                    b"BEEP extra ood eval v1",
+                    &(round as u64, (idx_s + 1) as u64, ys),
+                );
+                beep_zs.push(zs);
+                beep_ys.push(ys);
+            }
+        }
+
         verify_pow::<H, E>(transcript, inner.pow_bits, rp.pow_nonce)?;
 
         let prev_k = inner.folding_factors[round - 1];
@@ -8986,10 +9770,20 @@ where
                 .collect();
         }
 
-        let mut points = Vec::with_capacity(1 + t_prev);
+        let mut points = Vec::with_capacity(1 + expected_extra + prev_beep_post.len() + t_prev);
         points.push(z_ood);
         let mut gamma_pow = gamma_i;
         sigma += gamma_pow * rp.ood_eval;
+        for (&zs, &ys) in beep_zs.iter().skip(1).zip(beep_ys.iter().skip(1)) {
+            gamma_pow *= gamma_i;
+            sigma += gamma_pow * ys;
+            points.push(zs);
+        }
+        for &(pz, pb) in &prev_beep_post {
+            gamma_pow *= gamma_i;
+            sigma += gamma_pow * pb;
+            points.push(pz);
+        }
 
         let prev_folded_omega = pow_u64(prev_omega, 1u64 << prev_k);
         for (&block_idx, rank) in query_indices.iter().zip(ranks) {
@@ -9010,7 +9804,24 @@ where
             gamma: gamma_i,
         });
 
-        let alphas_i = verify_sumcheck_rounds(transcript, &rp.sumcheck, &mut sigma, k_i, round)?;
+        let (alphas_i, post_zs, post_bs) = verify_sumcheck_rounds_beep(
+            transcript,
+            &rp.sumcheck,
+            &rp.beep_fold_halves,
+            &mut sigma,
+            k_i,
+            round,
+            &beep_zs,
+            &beep_ys,
+        )?;
+        prev_beep_post = post_zs.into_iter().zip(post_bs).collect();
+        if round + 1 == num_rounds && !prev_beep_post.is_empty() {
+            for &(fz, fb) in &prev_beep_post {
+                if eval_multilinear_at_pow(&proof.final_poly, fz, inner.final_vars) != fb {
+                    return Err(Error("LiftWHIR BEEP final DEEP fold consistency check failed"));
+                }
+            }
+        }
         all_alphas.extend_from_slice(&alphas_i);
         prev_alphas = alphas_i;
         prev_root = rp.root;
@@ -9248,7 +10059,13 @@ where
         return Err(Error("final LiftWHIR multi-root weight cube length mismatch"));
     }
     let m_final = inner.final_vars;
-    for &(alpha_pt, gamma_pt) in &[(batch_deep_alpha, deep_gamma), (batch_deep_alpha_2, deep_gamma_2)] {
+    let mut deep_pts = Vec::with_capacity(2 + extra_deep_rounds);
+    deep_pts.push((batch_deep_alpha, deep_gamma));
+    deep_pts.push((batch_deep_alpha_2, deep_gamma_2));
+    for (&alpha_k, &gamma_k) in beep_extra_deep_alphas.iter().zip(&beep_extra_deep_gammas) {
+        deep_pts.push((alpha_k, gamma_k));
+    }
+    for &(alpha_pt, gamma_pt) in &deep_pts {
         let mut z_pow = alpha_pt;
         let mut prefix_factor = gamma_pt;
         for &a in &all_alphas {
@@ -11430,5 +12247,276 @@ mod tests {
             )
             .is_err()
         );
+    }
+
+    #[test]
+    fn coset_chunked_lift_commit_and_extract_bit_identical() {
+        use crate::utils::hash::{Blake3_256Hash, Shake256Hash};
+        use algebra::TwoAdicField;
+        type F = Goldilocks;
+        let mut seed = 0x1234_5678_9abc_def0u64;
+        let mut next_f = || {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            F::new(seed)
+        };
+        for &(row_bits, blowup, q) in &[
+            (8usize, 4usize, 0usize),
+            (8, 8, 0),
+            (8, 4, 37),
+            (8, 8, 53),
+            (9, 2, 0),
+        ] {
+            let row_len = 1usize << row_bits;
+            let domain_len = row_len * blowup;
+            let omega = F::two_adic_generator(domain_len.ilog2() as usize);
+            let num_rows = 5usize;
+            let coeffs_rows: Vec<Vec<F>> = (0..num_rows)
+                .map(|_| (0..row_len + q).map(|_| next_f()).collect())
+                .collect();
+            let full_cws: Vec<Vec<F>> = coeffs_rows
+                .iter()
+                .map(|c| fft_bit_reversed_ntt_serial_from_coeffs(c, domain_len, omega))
+                .collect();
+
+            for &num_cosets in &[2usize, 4, 8, 16] {
+                if domain_len / num_cosets < 64 {
+                    continue;
+                }
+                let coset_len = domain_len / num_cosets;
+                let mut reassembled = vec![vec![F::zero(); domain_len]; num_rows];
+                let mut ctx = [0u8; 32];
+                ctx[0] = (row_bits as u8) ^ (blowup as u8) ^ (num_cosets as u8);
+                let block_size = 2usize;
+                let num_blocks = domain_len / block_size;
+                let coset_blocks = num_blocks / num_cosets;
+                let mut streamed_leaves_b3 = vec![[0u8; 32]; num_blocks];
+                let mut coset_bufs = vec![vec![F::zero(); coset_len]; num_rows];
+                for coset_idx in 0..num_cosets {
+                    for r in 0..num_rows {
+                        eval_coset_bit_reversed_ntt_from_coeffs_into(
+                            &coeffs_rows[r],
+                            domain_len,
+                            omega,
+                            coset_idx,
+                            num_cosets,
+                            &mut coset_bufs[r],
+                        );
+                        reassembled[r][coset_idx * coset_len..(coset_idx + 1) * coset_len]
+                            .copy_from_slice(&coset_bufs[r]);
+                    }
+                    let off = coset_idx * coset_blocks;
+                    let part = hash_lift_column_leaves_offset_8x::<F, Blake3_256Hash>(
+                        &ctx,
+                        &coset_bufs,
+                        block_size,
+                        coset_blocks,
+                        off,
+                    );
+                    streamed_leaves_b3[off..off + coset_blocks].copy_from_slice(&part);
+                }
+                for r in 0..num_rows {
+                    assert_eq!(
+                        reassembled[r], full_cws[r],
+                        "coset mismatch for row_bits={row_bits} blowup={blowup} q={q} C={num_cosets}"
+                    );
+                }
+                let ref_leaves_b3 =
+                    hash_lift_column_leaves_8x::<F, Blake3_256Hash>(&ctx, &full_cws, block_size, num_blocks);
+                assert_eq!(streamed_leaves_b3, ref_leaves_b3);
+
+                let ctx64 = crate::utils::hash::Digest512([ctx[0]; 64]);
+                let mut streamed_leaves_s = vec![crate::utils::hash::Digest512::default(); num_blocks];
+                for coset_idx in 0..num_cosets {
+                    for r in 0..num_rows {
+                        eval_coset_bit_reversed_ntt_from_coeffs_into(
+                            &coeffs_rows[r],
+                            domain_len,
+                            omega,
+                            coset_idx,
+                            num_cosets,
+                            &mut coset_bufs[r],
+                        );
+                    }
+                    let off = coset_idx * coset_blocks;
+                    let part = hash_lift_column_leaves_offset_8x::<F, Shake256Hash>(
+                        &ctx64,
+                        &coset_bufs,
+                        block_size,
+                        coset_blocks,
+                        off,
+                    );
+                    streamed_leaves_s[off..off + coset_blocks].copy_from_slice(&part);
+                }
+                let ref_leaves_s =
+                    hash_lift_column_leaves_8x::<F, Shake256Hash>(&ctx64, &full_cws, block_size, num_blocks);
+                assert_eq!(streamed_leaves_s, ref_leaves_s);
+            }
+        }
+    }
+
+    #[test]
+    fn beep_lift_and_shared_multi_root_e3_e5_roundtrip() {
+        use algebra::{GoldilocksExtension3 as E3, GoldilocksExtension5 as E5};
+        use crate::utils::hash::Shake256Hash;
+        use rand::{SeedableRng, rngs::StdRng};
+
+        fn check_for_ext<E: AbstractExtensionField<F> + Serialize>() {
+            let mut rng = StdRng::seed_from_u64(0xB33F_19);
+            // 1. Plain WHIR shared_multi_root with BEEP m=5 and unit columns (k_0=0)
+            let p_plain = Parameters::<F, E>::with_first_folding(11, 4, 24, 0, 3, 6)
+                .unwrap()
+                .with_beep_samples(5)
+                .unwrap();
+            let n = 1usize << p_plain.num_vars;
+            let evals_a: Vec<F> = (0..n).map(|_| F::random(&mut rng)).collect();
+            let evals_b: Vec<F> = (0..n).map(|_| F::random(&mut rng)).collect();
+            let (commits, states) = commit_group::<F, E, Shake256Hash>(
+                &p_plain,
+                vec![evals_a.clone(), evals_b.clone()],
+            )
+            .expect("plain commit_group");
+            let weights: Vec<E> = (0..n).map(|_| E::random(&mut rng)).collect();
+            let claims = vec![E::dot_base(&weights, &evals_a), E::dot_base(&weights, &evals_b)];
+            let state_refs: Vec<&State<F, Shake256Hash>> = states.iter().collect();
+
+            let mut pt = Transcript::<E>::new();
+            let proof = prove_shared_multi_root::<F, E, Shake256Hash>(
+                &p_plain,
+                &mut pt,
+                &state_refs,
+                weights.clone(),
+                &claims,
+            )
+            .expect("plain BEEP prove");
+            assert!(!proof.rounds.is_empty());
+            assert_eq!(proof.rounds[0].beep_extra_ood_evals.len(), 4);
+            assert_eq!(proof.rounds[0].beep_fold_halves.len(), p_plain.folding_factors[1]);
+
+            let fold_w = |alphas: &[E]| -> Result<Vec<E>, Error> {
+                let mut cur = weights.clone();
+                for &a in alphas {
+                    let h = cur.len() / 2;
+                    let mut next = Vec::with_capacity(h);
+                    for i in 0..h {
+                        next.push(cur[2 * i] + a * (cur[2 * i + 1] - cur[2 * i]));
+                    }
+                    cur = next;
+                }
+                Ok(cur)
+            };
+            let mut vt = Transcript::<E>::new();
+            verify_shared_multi_root::<F, E, Shake256Hash, _>(
+                &p_plain,
+                &mut vt,
+                &commits,
+                &claims,
+                &proof,
+                fold_w,
+            )
+            .expect("plain BEEP verify");
+
+            // Tamper with beep_fold_halves -> must reject
+            let mut bad_plain = proof.clone();
+            bad_plain.rounds[0].beep_fold_halves[0][0] += E::one();
+            let mut bad_vt = Transcript::<E>::new();
+            assert!(
+                verify_shared_multi_root::<F, E, Shake256Hash, _>(
+                    &p_plain,
+                    &mut bad_vt,
+                    &commits,
+                    &claims,
+                    &bad_plain,
+                    fold_w,
+                )
+                .is_err()
+            );
+
+            // 2. LiftWHIR lift_prove_multi_root with BEEP m=5 and unit columns (k_0=0)
+            let p_lift = LiftParameters::<F, E>::new(17, 3, 4, 24)
+                .unwrap()
+                .with_unit_columns()
+                .unwrap()
+                .with_beep_samples(5)
+                .unwrap();
+            let row_len = 1usize << p_lift.inner.num_vars;
+            let phys_rows = p_lift.num_rows;
+            let table_evals: Vec<F> = (0..phys_rows * row_len).map(|_| F::random(&mut rng)).collect();
+            let (l_commits, l_states) =
+                lift_commit_group::<F, E, Shake256Hash>(&p_lift, vec![table_evals.clone()])
+                    .expect("lift commit_group");
+            let row_weights: Vec<E> = (0..row_len).map(|_| E::random(&mut rng)).collect();
+            let row_claims: Vec<Vec<E>> = vec![(0..phys_rows)
+                .map(|r| E::dot_base(&row_weights, &table_evals[r * row_len..(r + 1) * row_len]))
+                .collect()];
+            let l_refs: Vec<&LiftState<F, E, Shake256Hash>> = l_states.iter().collect();
+
+            let mut lpt = Transcript::<E>::new();
+            let lproof = lift_prove_multi_root::<F, E, Shake256Hash>(
+                &p_lift,
+                &mut lpt,
+                &l_refs,
+                row_weights.clone(),
+                &row_claims,
+            )
+            .expect("lift BEEP prove");
+            assert_eq!(lproof.beep_extra_deep_evals.len(), 3);
+            assert_eq!(lproof.rounds[0].beep_extra_ood_evals.len(), 4);
+
+            let fold_rw = |alphas: &[E]| -> Result<Vec<E>, Error> {
+                let mut cur = row_weights.clone();
+                for &a in alphas {
+                    let h = cur.len() / 2;
+                    let mut next = Vec::with_capacity(h);
+                    for i in 0..h {
+                        next.push(cur[2 * i] + a * (cur[2 * i + 1] - cur[2 * i]));
+                    }
+                    cur = next;
+                }
+                Ok(cur)
+            };
+            let mut lvt = Transcript::<E>::new();
+            lift_verify_multi_root::<F, E, Shake256Hash, _>(
+                &p_lift,
+                &mut lvt,
+                &l_commits,
+                &row_claims,
+                &lproof,
+                fold_rw,
+            )
+            .expect("lift BEEP verify");
+
+            // Tamper with beep_extra_deep_evals & beep_fold_halves -> must reject
+            let mut bad_l1 = lproof.clone();
+            bad_l1.beep_extra_deep_evals[0][0][0] += E::one();
+            let mut lvt1 = Transcript::<E>::new();
+            assert!(
+                lift_verify_multi_root::<F, E, Shake256Hash, _>(
+                    &p_lift,
+                    &mut lvt1,
+                    &l_commits,
+                    &row_claims,
+                    &bad_l1,
+                    fold_rw,
+                )
+                .is_err()
+            );
+            let mut bad_l2 = lproof.clone();
+            bad_l2.rounds[0].beep_fold_halves[0][0] += E::one();
+            let mut lvt2 = Transcript::<E>::new();
+            assert!(
+                lift_verify_multi_root::<F, E, Shake256Hash, _>(
+                    &p_lift,
+                    &mut lvt2,
+                    &l_commits,
+                    &row_claims,
+                    &bad_l2,
+                    fold_rw,
+                )
+                .is_err()
+            );
+        }
+
+        check_for_ext::<E3>();
+        check_for_ext::<E5>();
     }
 }

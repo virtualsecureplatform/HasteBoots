@@ -2,7 +2,7 @@
 //! (`refs/2024-1586.pdf`, Construction 5.1 + Construction 5.5 batching).
 
 mod batchfold;
-pub use batchfold::BatchFoldProof;
+pub use batchfold::{BatchFoldProof, PlainBatchFoldProof};
 
 use crate::{
     matrix_weighted::{
@@ -124,8 +124,10 @@ pub enum MultiRootProof<F, E, O> {
     DeferredPlainBlinded(DeferredPlainBlindedMultiMatrixProof<F, E, O>),
     /// Large-table OTP-blinded HVZK (`z_IP = 0`) deferred multi-stage LiftWHIR proof.
     DeferredLiftedBlinded(DeferredLiftBlindedMultiMatrixProof<F, E, O>),
-    /// Experimental non-hiding common-point reduction (ePrint 2026/2878 §7).
+    /// Sparse degree-2 sumcheck common-point reduction for `Lifted` WHIR (ePrint 2026/2878 §7).
     BatchFold(BatchFoldProof<F, E, O>),
+    /// Sparse degree-2 sumcheck common-point reduction for `Plain` WHIR (e.g., Role-2 key-switch).
+    PlainBatchFold(PlainBatchFoldProof<F, E, O>),
 }
 
 /// Serialized WHIR or LiftWHIR opening proof (used for both single and batched openings).
@@ -277,6 +279,61 @@ where
         Ok(())
     }
 
+    pub(crate) fn enable_any_batchfold(&mut self) -> Result<(), Error> {
+        if self.zk_blinding {
+            return Err(Error("BatchFold requires non-hiding WHIR"));
+        }
+        self.batchfold = Some(());
+        Ok(())
+    }
+
+    /// Enable width-1 (`k_0 = 0`, `block_size = 1`) direct base-field column/leaf openings in
+    /// Round 0, halving LiftWHIR `column_values` and shrinking Plain WHIR `base_blocks` by 4x.
+    pub fn enable_unit_columns(&mut self) -> Result<(), Error> {
+        if self.zk_blinding {
+            return Err(Error("unit-column WHIR requires non-hiding profile"));
+        }
+        match &mut self.inner {
+            InnerParams::Lifted(lp) => {
+                *lp = lp.clone().with_unit_columns()?;
+            }
+            InnerParams::Plain(p) => {
+                if p.num_vars > 6 {
+                    let pow_bits = p.pow_bits;
+                    let beep_samples = p.beep_samples;
+                    *p = whir::Parameters::<F, E>::with_first_folding(
+                        p.num_vars,
+                        p.blowup,
+                        p.queries[0],
+                        0,
+                        3,
+                        6,
+                    )?
+                    .with_pow_bits(pow_bits)?
+                    .with_beep_samples(beep_samples)?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Enable BEEP (`refs/2026-2930.pdf`) `m`-sample unbatched DEEP folding on this WHIR / LiftWHIR
+    /// role (`0` disables, `>= 2` enables `m` sequential DEEP samples per round, e.g. `m = 5`).
+    pub fn enable_beep_samples(&mut self, beep_samples: usize) -> Result<(), Error> {
+        if beep_samples > 0 && self.zk_blinding {
+            return Err(Error("BEEP WHIR requires non-hiding profile"));
+        }
+        match &mut self.inner {
+            InnerParams::Lifted(lp) => {
+                *lp = lp.clone().with_beep_samples(beep_samples)?;
+            }
+            InnerParams::Plain(p) => {
+                *p = p.clone().with_beep_samples(beep_samples)?;
+            }
+        }
+        Ok(())
+    }
+
     /// Enable zero-knowledge blinding:
     /// - For large `Lifted` tables (`logical_vars >= 12`): VEIL (`2026-683.pdf` Sec. 1.2) +
     ///   CFW26 (`2026-391.pdf` Lemma 3.29) `q`-query ZK-RS tail blinding (`q <= 4096`) + fresh
@@ -345,6 +402,43 @@ where
     /// Whether per-row half-space zero-knowledge blinding is active.
     pub fn zk_blinding(&self) -> bool {
         self.zk_blinding
+    }
+
+    /// Derive a new WHIR/LiftWHIR parameter set with `extra_vars` additional logical variables
+    /// (`logical_vars + extra_vars`), preserving width, blowup, initial queries, PoW bits,
+    /// unit-column mode (`k_0 = 0`), BatchFold mode, and ZK blinding for Protocol-18 hypercube
+    /// gate-stacking.
+    pub fn with_extra_logical_vars(&self, extra_vars: usize) -> Result<Self, Error> {
+        if extra_vars == 0 {
+            return Ok(self.clone());
+        }
+        let new_logical = self
+            .logical_vars
+            .checked_add(extra_vars)
+            .ok_or(Error("extra logical_vars overflow"))?;
+        let blowup = self.whir().blowup;
+        let initial_queries = self.whir().queries[0];
+        let pow_bits = self.whir().pow_bits;
+        let beep_samples = self.whir().beep_samples;
+        let unit_cols = self.whir().folding_factors.first() == Some(&0);
+        let mut out = Self::new(new_logical, self.width, blowup, initial_queries)?;
+        if pow_bits > 0 {
+            out = out.with_pow_bits(pow_bits)?;
+        }
+        if self.zk_blinding {
+            out = out.with_zk_blinding(true)?;
+        } else {
+            if self.batchfold.is_some() {
+                out.enable_any_batchfold()?;
+            }
+            if unit_cols {
+                out.enable_unit_columns()?;
+            }
+            if beep_samples > 0 {
+                out.enable_beep_samples(beep_samples)?;
+            }
+        }
+        Ok(out)
     }
 
     /// Enable per-round Fiat-Shamir PoW grinding (`pow_bits` leading zero bits on SHA-512).
@@ -1931,6 +2025,27 @@ where
                     })
                     .collect::<Result<Vec<_>, _>>()?;
 
+                if self.batchfold.is_some() {
+                    if self.zk_blinding {
+                        return Err(Error("PlainBatchFold does not support blinding"));
+                    }
+                    let proof = batchfold::prove_plain::<F, E, H>(
+                        p,
+                        &mut child,
+                        &plain_states,
+                        stages,
+                        &canon_stage_values,
+                        stage_weights,
+                        gamma,
+                    )?;
+                    if parent.is_classical() {
+                        parent
+                            .finish_classical_child(&mut child)
+                            .map_err(|_| Error("classical PlainBatchFold child finish"))?;
+                    }
+                    return Ok(MultiRootProof::PlainBatchFold(proof));
+                }
+
                 // Build `c[u][s]` and collect `cross_evals` for unqueried `(u, s)`.
                 let mut claimed_cs: Vec<Vec<Option<E>>> = vec![vec![None; num_stages]; num_tables];
                 for s in 0..num_stages {
@@ -2492,7 +2607,48 @@ where
 
         let w = self.width;
         match (&self.inner, proof) {
+            (InnerParams::Plain(p), MultiRootProof::PlainBatchFold(pb)) => {
+                if self.batchfold.is_none() || self.zk_blinding {
+                    return Err(Error("deferred plain BatchFold profile mismatch"));
+                }
+                let mut child = self.begin_deferred_transcript::<H>(
+                    parent,
+                    &root_digests,
+                    &stage_idx_refs,
+                    &canon_stage_queries,
+                    &canon_stage_values,
+                    context,
+                );
+                if stages.iter().any(|s| s.ntt_poly_size.is_some()) {
+                    let stage_ntt: Vec<Option<u64>> = stages
+                        .iter()
+                        .map(|s| s.ntt_poly_size.map(|n| n as u64))
+                        .collect();
+                    child.append_message(b"WHIR deferred stage virtual NTT v1", &stage_ntt);
+                }
+                let gamma: E = child.get_challenge(b"WHIR deferred batch gamma v1");
+                batchfold::verify_plain::<F, E, H>(
+                    self,
+                    p,
+                    &mut child,
+                    &whir_comms,
+                    stages,
+                    &canon_stage_values,
+                    &canon_stage_queries,
+                    gamma,
+                    pb,
+                )?;
+                if parent.is_classical() {
+                    parent
+                        .finish_classical_child(&mut child)
+                        .map_err(|_| Error("classical PlainBatchFold child finish"))?;
+                }
+                Ok(())
+            }
             (InnerParams::Plain(p), MultiRootProof::DeferredPlain(dp)) => {
+                if self.batchfold.is_some() {
+                    return Err(Error("deferred plain WHIR expected PlainBatchFold"));
+                }
                 let mut child = self.begin_deferred_transcript::<H>(
                     parent,
                     &root_digests,
@@ -5439,6 +5595,19 @@ where
             InnerParams::Plain(_) => None,
             InnerParams::Lifted(lp) => Some(lp.num_rows),
         }
+    }
+
+    fn clone_with_extra_logical_vars(&self, extra_vars: usize) -> Option<Result<Self, Self::Error>> {
+        Some(Parameters::with_extra_logical_vars(self, extra_vars))
+    }
+
+    fn is_zk_blinding(&self) -> bool {
+        self.zk_blinding
+    }
+
+    fn drop_states(states: Vec<Self::State>) {
+        use rayon::prelude::*;
+        states.into_par_iter().for_each(drop);
     }
 
     fn commit_group_with_layouts<R: Rng + CryptoRng>(
