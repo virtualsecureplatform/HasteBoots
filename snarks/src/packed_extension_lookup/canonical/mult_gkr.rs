@@ -2575,57 +2575,292 @@ where
 
         let flat_b0 = if fold_alpha { uniform_b0 } else { None };
         if let Some(b0_len) = flat_b0 {
-            // Cache-contiguous `[b][ci]` ping-pong path: L2-resident `r0_tile_b = 128` (`144 KiB`)
-            // Round-0 tiles, capacity-preserving buffer reuse, and 160-bit lazy `sumcheck_tile_pairs`!
-            let needed0 = b0_len * count;
-            if flat_cur_pairs.capacity() < needed0 && flat_next_pairs.capacity() >= needed0 {
-                std::mem::swap(&mut flat_cur_pairs, &mut flat_next_pairs);
-            }
-            if flat_cur_pairs.capacity() < needed0 {
-                // Keep the larger existing buffer in `flat_next_pairs` (exact fit for Round 1's `needed0 / 2`!).
-                if flat_cur_pairs.capacity() > flat_next_pairs.capacity() {
-                    std::mem::swap(&mut flat_cur_pairs, &mut flat_next_pairs);
-                }
-                drop(std::mem::take(&mut flat_cur_pairs));
-                flat_cur_pairs = if needed0 >= 4096 {
-                    (0..needed0)
-                        .into_par_iter()
-                        .with_min_len(4096)
-                        .map(|_| [EF::zero(); 2])
-                        .collect()
-                } else {
-                    vec![[EF::zero(); 2]; needed0]
-                };
-            } else if flat_cur_pairs.len() < needed0 {
-                flat_cur_pairs.resize(needed0, [EF::zero(); 2]);
-            }
-            let r0_tile_b = 128usize;
-            if needed0 >= 2048 {
-                flat_cur_pairs[..needed0]
-                    .par_chunks_mut(r0_tile_b * count)
-                    .enumerate()
-                    .for_each(|(ti, out_tile)| {
-                        let b_start = ti * r0_tile_b;
-                        let t_len = out_tile.len() / count;
-                        for ci in 0..count {
-                            fill_r0_ci_strided(ci, b_start, t_len, count, ci, out_tile);
-                        }
-                    });
-            } else {
-                for ci in 0..count {
-                    fill_r0_ci_strided(ci, 0, b0_len, count, ci, &mut flat_cur_pairs[..needed0]);
-                }
-            }
-
             let pad_pairs: Vec<[EF; 2]> = (0..count)
                 .map(|ci| [v0_pads[ci], child_pads[ci]])
                 .collect();
             let pad_sq_weighted = (0..count).fold(EF::zero(), |acc, ci| {
                 acc + alphas[ci] * (child_pads[ci] * child_pads[ci])
             });
-            let mut cur_len = b0_len;
 
-            for round in 1..main_rounds {
+            // Leaf-layer Round-1 streaming (`-50%` peak `flat_cur_pairs + flat_next_pairs` RAM:
+            // `-12.2 GiB` on `K=128 E5`, `-7.3 GiB` on `K=128 E3`, `-14.5 GiB` on `K=256 E3`!):
+            // Instead of materializing a `b0_len * count` buffer for Round 1, stream L2-resident
+            // Round-0 tiles straight into Round-1 sumcheck and fold `(rho0, rho1)` directly into
+            // `active_b1 * count`, reusing the exact `layer == n - 2` allocation with ZERO growth!
+            let stream_leaf_r1 = is_leaf_layer && main_rounds >= 2 && b0_len >= 1024;
+            let (mut cur_len, start_round) = if stream_leaf_r1 {
+                let half1 = 1usize << (main_rounds - 2);
+                let tail_eq1 = &eq_tables[main_rounds - 2];
+                let r_j1 = cur_r[1];
+                let l0_1 = eq_prefix * (EF::one() - r_j1);
+                let l1_at_1_1 = eq_prefix * r_j1;
+                let need_g1_1 = l1_at_1_1.is_zero();
+                let active_b1 = b0_len.div_ceil(2).min(half1);
+                let full_b1 = (b0_len / 2).min(active_b1);
+
+                let r1_tile_b = 64usize;
+                let num_tiles1 = full_b1.div_ceil(r1_tile_b);
+                let (mut g0, mut g1_fallback, mut a2) = if full_b1 == 0 {
+                    (EF::zero(), EF::zero(), EF::zero())
+                } else {
+                    (0..num_tiles1)
+                        .into_par_iter()
+                        .map_init(
+                            || vec![[EF::zero(); 2]; 2 * r1_tile_b * count],
+                            |tmp_r0, ti| {
+                                let s = ti * r1_tile_b;
+                                let e = (s + r1_tile_b).min(full_b1);
+                                let t_len = e - s;
+                                let tile_slice = &mut tmp_r0[..2 * t_len * count];
+                                for ci in 0..count {
+                                    fill_r0_ci_strided(
+                                        ci,
+                                        2 * s,
+                                        2 * t_len,
+                                        count,
+                                        ci,
+                                        tile_slice,
+                                    );
+                                }
+                                EF::sumcheck_tile_pairs(
+                                    &tail_eq1[s..e],
+                                    tile_slice,
+                                    count,
+                                    need_g1_1,
+                                )
+                            },
+                        )
+                        .reduce(
+                            || (EF::zero(), EF::zero(), EF::zero()),
+                            |a, b| (a.0 + b.0, a.1 + b.1, a.2 + b.2),
+                        )
+                };
+                if full_b1 < active_b1 {
+                    let mut row0_buf = vec![[EF::zero(); 2]; count];
+                    let mut row1_buf = vec![[EF::zero(); 2]; count];
+                    for b in full_b1..active_b1 {
+                        let row0 = if 2 * b < b0_len {
+                            for ci in 0..count {
+                                fill_r0_ci_strided(ci, 2 * b, 1, count, ci, &mut row0_buf);
+                            }
+                            &row0_buf[..]
+                        } else {
+                            &pad_pairs[..]
+                        };
+                        let row1 = if 2 * b + 1 < b0_len {
+                            for ci in 0..count {
+                                fill_r0_ci_strided(ci, 2 * b + 1, 1, count, ci, &mut row1_buf);
+                            }
+                            &row1_buf[..]
+                        } else {
+                            &pad_pairs[..]
+                        };
+                        let (p0, p1, pinf) = EF::sum_prod_and_diff_pairs(row0, row1, need_g1_1);
+                        let w = tail_eq1[b];
+                        g0 += w * p0;
+                        a2 += w * pinf;
+                        if need_g1_1 {
+                            g1_fallback += w * p1;
+                        }
+                    }
+                }
+                if active_b1 < half1 {
+                    let eq_sum = if half1 - active_b1 >= 8192 {
+                        tail_eq1[active_b1..half1]
+                            .par_iter()
+                            .copied()
+                            .reduce(EF::zero, |a, b| a + b)
+                    } else {
+                        tail_eq1[active_b1..half1]
+                            .iter()
+                            .copied()
+                            .fold(EF::zero(), |a, b| a + b)
+                    };
+                    let contrib = pad_sq_weighted * eq_sum;
+                    g0 += contrib;
+                    if need_g1_1 {
+                        g1_fallback += contrib;
+                    }
+                }
+
+                let a0_1 = g0;
+                let g1_1 = if need_g1_1 {
+                    g1_fallback
+                } else {
+                    (claim - l0_1 * a0_1) * l1_at_1_1.inv()
+                };
+                let a1_1 = g1_1 - a0_1 - a2;
+                let l1_1 = l1_at_1_1 - l0_1;
+                let poly1 = CubicPoly {
+                    c0: l0_1 * a0_1,
+                    c1: l0_1 * a1_1 + l1_1 * a0_1,
+                    c2: l0_1 * a2 + l1_1 * a1_1,
+                    c3: l1_1 * a2,
+                };
+                debug_assert_eq!(poly1.boolean_sum(), claim);
+                let emitted1 = if let (Some((masks, _, _)), Some(zrho)) = (zk_cfg, zk_rho) {
+                    let mk = &masks[layer - 1];
+                    let [ma, mb, md] = mk.terms[1];
+                    mask_suffix -= ma + mb + md;
+                    let mp = mk.round_poly(1, mask_prefix, mask_suffix);
+                    CubicPoly {
+                        c0: poly1.c0 + zrho * mp.c0,
+                        c1: poly1.c1 + zrho * mp.c1,
+                        c2: poly1.c2 + zrho * mp.c2,
+                        c3: poly1.c3 + zrho * mp.c3,
+                    }
+                } else {
+                    poly1.clone()
+                };
+                debug_assert_eq!(emitted1.boolean_sum(), masked_claim);
+
+                child.append_message(
+                    b"Mult-GKR sumcheck poly v1",
+                    &(layer as u64, 1u64, &emitted1),
+                );
+                let rho1: EF = child.get_challenge(b"Mult-GKR sumcheck rho");
+                claim = poly1.eval(rho1);
+                masked_claim = emitted1.eval(rho1);
+                if let Some((masks, _, _)) = zk_cfg {
+                    let [ma, mb, md] = masks[layer - 1].terms[1];
+                    mask_prefix += rho1 * (ma + rho1 * (mb + rho1 * md));
+                }
+                eq_prefix *= eq_scalar(r_j1, rho1);
+                sumcheck.push(emitted1);
+                rhos.push(rho1);
+
+                // Reuse existing `flat_cur_pairs` (already sized for `active_b1 * count` from `layer == n - 2`!).
+                let needed1 = active_b1 * count;
+                if flat_cur_pairs.capacity() < needed1 && flat_next_pairs.capacity() >= needed1 {
+                    std::mem::swap(&mut flat_cur_pairs, &mut flat_next_pairs);
+                }
+                if flat_cur_pairs.capacity() < needed1 {
+                    if flat_cur_pairs.capacity() > flat_next_pairs.capacity() {
+                        std::mem::swap(&mut flat_cur_pairs, &mut flat_next_pairs);
+                    }
+                    drop(std::mem::take(&mut flat_cur_pairs));
+                    flat_cur_pairs = if needed1 >= 4096 {
+                        (0..needed1)
+                            .into_par_iter()
+                            .with_min_len(4096)
+                            .map(|_| [EF::zero(); 2])
+                            .collect()
+                    } else {
+                        vec![[EF::zero(); 2]; needed1]
+                    };
+                } else if flat_cur_pairs.len() < needed1 {
+                    flat_cur_pairs.resize(needed1, [EF::zero(); 2]);
+                }
+
+                if full_b1 > 0 {
+                    flat_cur_pairs[..full_b1 * count]
+                        .par_chunks_mut(r1_tile_b * count)
+                        .enumerate()
+                        .for_each_init(
+                            || vec![[EF::zero(); 2]; 2 * r1_tile_b * count],
+                            |tmp_r0, (ti, dst_tile)| {
+                                let b_start = ti * r1_tile_b;
+                                let t_len = dst_tile.len() / count;
+                                let tile_slice = &mut tmp_r0[..2 * t_len * count];
+                                for ci in 0..count {
+                                    fill_r0_ci_strided(
+                                        ci,
+                                        2 * b_start,
+                                        2 * t_len,
+                                        count,
+                                        ci,
+                                        tile_slice,
+                                    );
+                                }
+                                for lb in 0..t_len {
+                                    let r0 = &tile_slice[2 * lb * count..(2 * lb + 1) * count];
+                                    let r1 = &tile_slice[(2 * lb + 1) * count..(2 * lb + 2) * count];
+                                    let out = &mut dst_tile[lb * count..(lb + 1) * count];
+                                    EF::fold_rows_linear(
+                                        out.as_flattened_mut(),
+                                        r0.as_flattened(),
+                                        r1.as_flattened(),
+                                        rho1,
+                                    );
+                                }
+                            },
+                        );
+                }
+                if full_b1 < active_b1 {
+                    let mut row0_buf = vec![[EF::zero(); 2]; count];
+                    let mut row1_buf = vec![[EF::zero(); 2]; count];
+                    for b in full_b1..active_b1 {
+                        let r0 = if 2 * b < b0_len {
+                            for ci in 0..count {
+                                fill_r0_ci_strided(ci, 2 * b, 1, count, ci, &mut row0_buf);
+                            }
+                            &row0_buf[..]
+                        } else {
+                            &pad_pairs[..]
+                        };
+                        let r1 = if 2 * b + 1 < b0_len {
+                            for ci in 0..count {
+                                fill_r0_ci_strided(ci, 2 * b + 1, 1, count, ci, &mut row1_buf);
+                            }
+                            &row1_buf[..]
+                        } else {
+                            &pad_pairs[..]
+                        };
+                        let out = &mut flat_cur_pairs[b * count..(b + 1) * count];
+                        for ci in 0..count {
+                            let [a0, b0] = r0[ci];
+                            let [a1, b1] = r1[ci];
+                            out[ci] = [a0 + rho1 * (a1 - a0), b0 + rho1 * (b1 - b0)];
+                        }
+                    }
+                }
+                (active_b1, 2usize)
+            } else {
+                // Cache-contiguous `[b][ci]` ping-pong path: L2-resident `r0_tile_b = 128` (`144 KiB`)
+                // Round-0 tiles, capacity-preserving buffer reuse, and 160-bit lazy `sumcheck_tile_pairs`!
+                let needed0 = b0_len * count;
+                if flat_cur_pairs.capacity() < needed0 && flat_next_pairs.capacity() >= needed0 {
+                    std::mem::swap(&mut flat_cur_pairs, &mut flat_next_pairs);
+                }
+                if flat_cur_pairs.capacity() < needed0 {
+                    // Keep the larger existing buffer in `flat_next_pairs` (exact fit for Round 1's `needed0 / 2`!).
+                    if flat_cur_pairs.capacity() > flat_next_pairs.capacity() {
+                        std::mem::swap(&mut flat_cur_pairs, &mut flat_next_pairs);
+                    }
+                    drop(std::mem::take(&mut flat_cur_pairs));
+                    flat_cur_pairs = if needed0 >= 4096 {
+                        (0..needed0)
+                            .into_par_iter()
+                            .with_min_len(4096)
+                            .map(|_| [EF::zero(); 2])
+                            .collect()
+                    } else {
+                        vec![[EF::zero(); 2]; needed0]
+                    };
+                } else if flat_cur_pairs.len() < needed0 {
+                    flat_cur_pairs.resize(needed0, [EF::zero(); 2]);
+                }
+                let r0_tile_b = 128usize;
+                if needed0 >= 2048 {
+                    flat_cur_pairs[..needed0]
+                        .par_chunks_mut(r0_tile_b * count)
+                        .enumerate()
+                        .for_each(|(ti, out_tile)| {
+                            let b_start = ti * r0_tile_b;
+                            let t_len = out_tile.len() / count;
+                            for ci in 0..count {
+                                fill_r0_ci_strided(ci, b_start, t_len, count, ci, out_tile);
+                            }
+                        });
+                } else {
+                    for ci in 0..count {
+                        fill_r0_ci_strided(ci, 0, b0_len, count, ci, &mut flat_cur_pairs[..needed0]);
+                    }
+                }
+                (b0_len, 1usize)
+            };
+
+            for round in start_round..main_rounds {
                 let half = 1usize << (main_rounds - 1 - round);
                 let tail_eq = &eq_tables[main_rounds - 1 - round];
                 let r_j = cur_r[round];

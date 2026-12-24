@@ -299,9 +299,6 @@ where
     }
 
     pub(crate) fn enable_any_batchfold(&mut self) -> Result<(), Error> {
-        if self.zk_blinding && !matches!(self.inner, InnerParams::Lifted(_)) {
-            return Err(Error("Plain BatchFold requires non-hiding WHIR"));
-        }
         self.batchfold = Some(());
         Ok(())
     }
@@ -357,9 +354,6 @@ where
     ///   1-row VEIL mask at opening time (**0% NTT/Merkle doubling!**).
     /// - For small `Plain` tables (`logical_vars < 12`): Shamir-degree half-space blinding.
     pub fn with_zk_blinding(mut self, enabled: bool) -> Result<Self, Error> {
-        if enabled && self.batchfold.is_some() && !matches!(self.inner, InnerParams::Lifted(_)) {
-            return Err(Error("Plain BatchFold has no hiding profile"));
-        }
         if self.zk_blinding == enabled {
             return Ok(self);
         }
@@ -2066,10 +2060,7 @@ where
                     })
                     .collect::<Result<Vec<_>, _>>()?;
 
-                if self.batchfold.is_some() {
-                    if self.zk_blinding {
-                        return Err(Error("PlainBatchFold does not support blinding"));
-                    }
+                if self.batchfold.is_some() && !self.zk_blinding {
                     let proof = batchfold::prove_plain::<F, E, H>(
                         p,
                         &mut child,
@@ -2696,7 +2687,7 @@ where
                 Ok(())
             }
             (InnerParams::Plain(p), MultiRootProof::DeferredPlain(dp)) => {
-                if self.batchfold.is_some() {
+                if self.batchfold.is_some() && !self.zk_blinding {
                     return Err(Error("deferred plain WHIR expected PlainBatchFold"));
                 }
                 let mut child = self.begin_deferred_transcript::<H>(
@@ -5667,7 +5658,7 @@ where
     }
 
     fn has_batchfold(&self) -> bool {
-        self.batchfold.is_some()
+        self.batchfold.is_some() && (!self.zk_blinding || matches!(self.inner, InnerParams::Lifted(_)))
     }
 
     fn commit_lift_evals_suspended<R: Rng + CryptoRng>(

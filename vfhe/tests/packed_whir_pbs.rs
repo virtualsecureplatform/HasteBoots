@@ -2393,6 +2393,47 @@ fn protocol19_rust_lean_descriptor_lockstep() {
         .with_beep(5)
         .unwrap();
     assert_eq!(bundle_e5_b16_v18.roles()[0].with_extra_logical_vars(6).unwrap().whir().queries, vec![124, 124, 91, 69, 55]);
+
+    // Wave-9 lockstep: K=256 stacked Role-2 PlainBatchFold (`num_vars = 19`, `[0, 3, 3, 3, 3, 1]`)
+    // & stacked Role-2 ZK-BatchFold (`K=64/128` -> upgrades to LiftWHIR + ZkBatchFold!)
+    let ks_k256_e3_b8 = bundle_e3_b8.roles()[2].with_extra_logical_vars(8).unwrap();
+    assert_eq!(ks_k256_e3_b8.whir().num_vars, 19);
+    assert_eq!(ks_k256_e3_b8.whir().folding_factors, vec![0, 3, 3, 3, 3, 1]);
+    assert_eq!(ks_k256_e3_b8.whir().queries, vec![81, 81, 54, 39, 30, 25]);
+    let ks_k256_e5_b8 = bundle_e5_b8_v18.roles()[2].with_extra_logical_vars(8).unwrap();
+    assert_eq!(ks_k256_e5_b8.whir().num_vars, 19);
+    assert_eq!(ks_k256_e5_b8.whir().queries, vec![165, 165, 109, 78, 61, 50]);
+
+    let bundle_zk_e3_b8 = ClassicalProfile::new_atomic_columns::<F, E3>(make_bundle(4, [19, 21, 9, 11], 8, 81))
+        .unwrap()
+        .whir_parameters_zk::<F, E3>(0)
+        .unwrap()
+        .with_batchfold()
+        .unwrap()
+        .with_beep(5)
+        .unwrap();
+    let ks_zk_k64 = bundle_zk_e3_b8.roles()[2].with_extra_logical_vars(6).unwrap();
+    assert_eq!(ks_zk_k64.whir().num_vars, 14);
+    assert_eq!(ks_zk_k64.whir().folding_factors, vec![1, 4, 3]);
+    assert_eq!(ks_zk_k64.whir().queries, vec![81, 81, 54]);
+    assert!(
+        <MwWhirParams<F, E3> as pcs::matrix_weighted::backend::CanonicalPcs<
+            F,
+            pcs::utils::hash::Blake3_256Hash,
+        >>::has_batchfold(&ks_zk_k64),
+        "K=64 stacked Role-2 ZK must activate LiftWHIR + ZkBatchFold"
+    );
+    let ks_zk_k128 = bundle_zk_e3_b8.roles()[2].with_extra_logical_vars(7).unwrap();
+    assert_eq!(ks_zk_k128.whir().num_vars, 15);
+    assert_eq!(ks_zk_k128.whir().folding_factors, vec![1, 4, 4]);
+    assert_eq!(ks_zk_k128.whir().queries, vec![81, 81, 54]);
+    assert!(
+        <MwWhirParams<F, E3> as pcs::matrix_weighted::backend::CanonicalPcs<
+            F,
+            pcs::utils::hash::Blake3_256Hash,
+        >>::has_batchfold(&ks_zk_k128),
+        "K=128 stacked Role-2 ZK must activate LiftWHIR + ZkBatchFold"
+    );
 }
 
 /// End-to-end **BEEP (`m=5`) + VEIL Full-Transcript HVZK (`--zk --beep`)** over BOTH `E3` and `E5`,
@@ -2678,6 +2719,143 @@ fn protocol19_beep_zk_and_wired_v18_roundtrip() {
             )
             .is_err(),
             "tampered ZkBatchFold mask_eval must be rejected"
+        );
+
+        // 4. Wave-9 v18 --wired --zk --batchfold --beep (General-LUT wired DAG under HVZK ZkBatchFold
+        //    with K=8 so Role-2 ks_wit ALSO upgrades to LiftWHIR + MultiRootProof::ZkBatchFold!)
+        use classical::{GeneralWiredGate, GeneralWiredProgram, WireRef};
+        let dec_l = Decryptor::new(sk_l.clone());
+        let w_in0 = enc_l.encrypt(1usize.as_into());
+        let w_in1 = enc_l.encrypt(0usize.as_into());
+        let one = F::from(1usize);
+        let two = F::from(2usize);
+        let neg_two = -two;
+        let mut cur_bit = 1usize;
+        let mut cur_ct = w_in0.clone();
+        let mut w_gates = Vec::with_capacity(8);
+        let mut w_traces = Vec::with_capacity(8);
+        let mut w_outs = Vec::with_capacity(8);
+        for g in 0..8usize {
+            let lhs_ref = if g == 0 {
+                WireRef::ProgramInput(0)
+            } else {
+                WireRef::GateOutput(g - 1)
+            };
+            let (rhs_ref, rhs_bit, rhs_ct) = if g % 2 == 0 {
+                (WireRef::ProgramInput(1), 0usize, &w_in1)
+            } else {
+                (WireRef::ProgramInput(0), 1usize, &w_in0)
+            };
+            let (o, tr, desc, nb) = match g % 4 {
+                0 => {
+                    let (o, tr) = eval_l.nand(&cur_ct, rhs_ct);
+                    (
+                        o,
+                        tr,
+                        GeneralWiredGate {
+                            linear_inputs: vec![(one, lhs_ref), (one, rhs_ref)],
+                            offset_b: F::from(0usize),
+                            lut: eval_l.nand_lut_coeffs(),
+                        },
+                        1 - cur_bit * rhs_bit,
+                    )
+                }
+                1 => {
+                    let (o, tr) = eval_l.xor(&cur_ct, rhs_ct);
+                    (
+                        o,
+                        tr,
+                        GeneralWiredGate {
+                            linear_inputs: vec![(two, lhs_ref), (neg_two, rhs_ref)],
+                            offset_b: F::from(0usize),
+                            lut: eval_l.xor_lut_coeffs(),
+                        },
+                        cur_bit ^ rhs_bit,
+                    )
+                }
+                2 => {
+                    let (o, tr) = eval_l.or(&cur_ct, rhs_ct);
+                    (
+                        o,
+                        tr,
+                        GeneralWiredGate {
+                            linear_inputs: vec![(one, lhs_ref), (one, rhs_ref)],
+                            offset_b: F::from(0usize),
+                            lut: eval_l.or_lut_coeffs(),
+                        },
+                        cur_bit | rhs_bit,
+                    )
+                }
+                _ => {
+                    let (o, tr) = eval_l.and(&cur_ct, rhs_ct);
+                    (
+                        o,
+                        tr,
+                        GeneralWiredGate {
+                            linear_inputs: vec![(one, lhs_ref), (one, rhs_ref)],
+                            offset_b: F::from(0usize),
+                            lut: eval_l.and_majority_lut_coeffs(),
+                        },
+                        cur_bit & rhs_bit,
+                    )
+                }
+            };
+            assert_eq!(dec_l.decrypt_with_noise(&o).0, nb as u64);
+            cur_bit = nb;
+            cur_ct = o.clone();
+            w_gates.push(desc);
+            w_traces.push(tr);
+            w_outs.push(o);
+        }
+        let w_gate_outputs: Vec<(Vec<F>, F)> = w_outs
+            .iter()
+            .map(|o| (o.a().to_vec(), o.b()))
+            .collect();
+        let w_prog = GeneralWiredProgram {
+            inputs: vec![
+                (w_in0.a().to_vec(), w_in0.b()),
+                (w_in1.a().to_vec(), w_in1.b()),
+            ],
+            gates: w_gates,
+            output_gates: vec![7],
+            outputs: vec![(w_outs[7].a().to_vec(), w_outs[7].b())],
+        };
+        let mut w_stats = pbs::ProverStatistics::default();
+        let w_proof = classical::prove_general_wired_v18_with_hash_consuming::<
+            F,
+            E3,
+            Blake3_256Hash,
+            _,
+            _,
+        >(
+            &bundle,
+            &setup,
+            &w_prog,
+            w_gate_outputs,
+            w_traces,
+            &mut StdRng::seed_from_u64(1977),
+            &mut w_stats,
+        )
+        .unwrap();
+        assert!(
+            matches!(
+                w_proof.v18_proof.payload.role0_witness_opening,
+                pcs::matrix_weighted::whir::MultiRootProof::ZkBatchFold(_)
+            ),
+            "v18 --wired --zk --batchfold must emit Role-0 ZkBatchFold"
+        );
+        classical::verify_general_wired_v18_with_hash::<F, E3, Blake3_256Hash, _>(
+            &bundle, &expected, &w_prog, &w_proof,
+        )
+        .expect("honest Wave-9 v18 --wired --zk --batchfold --beep E3 must verify");
+        let mut bad_w = w_proof.clone();
+        bad_w.gate_outputs[2].1 += F::from(1usize);
+        assert!(
+            classical::verify_general_wired_v18_with_hash::<F, E3, Blake3_256Hash, _>(
+                &bundle, &expected, &w_prog, &bad_w
+            )
+            .is_err(),
+            "tampered wire in v18 --wired --zk --batchfold must be rejected"
         );
     }
 }

@@ -318,6 +318,49 @@ impl Field for Goldilocks {
     }
 
     #[inline]
+    fn fold_coset_and_twiddle(
+        out: &mut [Self],
+        coeffs: &[Self],
+        s_k: Self,
+        alpha_k: Self,
+        apply_twiddle: bool,
+    ) {
+        #[cfg(target_arch = "x86_64")]
+        {
+            if out.len() >= 16
+                && coeffs.len() >= out.len()
+                && std::arch::is_x86_feature_detected!("avx512f")
+                && std::arch::is_x86_feature_detected!("avx512dq")
+                && std::arch::is_x86_feature_detected!("avx512vl")
+            {
+                unsafe {
+                    simd_avx512::fold_coset_and_twiddle_avx512(
+                        out,
+                        coeffs,
+                        s_k,
+                        alpha_k,
+                        apply_twiddle,
+                    );
+                }
+                return;
+            }
+        }
+        let m = out.len();
+        out.copy_from_slice(&coeffs[..m]);
+        let mut s_pow = s_k;
+        let mut offset = m;
+        while offset < coeffs.len() {
+            let chunk = &coeffs[offset..(offset + m).min(coeffs.len())];
+            Self::add_scaled_slice(&mut out[..chunk.len()], chunk, s_pow);
+            s_pow *= s_k;
+            offset += m;
+        }
+        if apply_twiddle {
+            Self::mul_geom_slice(out, Self::one(), alpha_k);
+        }
+    }
+
+    #[inline]
     fn eval_poly_multi_horner(coeffs: &[Self], xs: &[Self], out: &mut [Self]) {
         let m = xs.len().min(out.len());
         if m == 0 {

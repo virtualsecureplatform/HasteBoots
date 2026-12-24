@@ -212,6 +212,33 @@ pub trait Field:
         }
     }
 
+    /// Fused coset polynomial folding + geometric twiddle:
+    /// computes `out[j] = (sum_{c >= 0, c*m + j < coeffs.len()} coeffs[c*m + j] * s_k^c) * (apply_twiddle ? alpha_k^j : 1)`
+    /// in a single streaming pass over `out` (`m = out.len()`, `coeffs.len() >= m`).
+    #[inline]
+    fn fold_coset_and_twiddle(
+        out: &mut [Self],
+        coeffs: &[Self],
+        s_k: Self,
+        alpha_k: Self,
+        apply_twiddle: bool,
+    ) {
+        let m = out.len();
+        debug_assert!(m > 0 && coeffs.len() >= m);
+        out.copy_from_slice(&coeffs[..m]);
+        let mut s_pow = s_k;
+        let mut offset = m;
+        while offset < coeffs.len() {
+            let chunk = &coeffs[offset..(offset + m).min(coeffs.len())];
+            Self::add_scaled_slice(&mut out[..chunk.len()], chunk, s_pow);
+            s_pow *= s_k;
+            offset += m;
+        }
+        if apply_twiddle {
+            Self::mul_geom_slice(out, Self::one(), alpha_k);
+        }
+    }
+
     /// Strided twiddle multiply `dst[i] = src[i] * twiddles[i * stride]`.
     #[inline]
     fn mul_slice_twiddle(dst: &mut [Self], src: &[Self], twiddles: &[Self], stride: usize) {

@@ -160,11 +160,9 @@ where
         self.roles[0]
             .enable_batchfold()
             .map_err(|_| "BatchFold requires LiftWHIR")?;
-        if !self.profile.zk_blinding {
-            self.roles[2]
-                .enable_any_batchfold()
-                .map_err(|_| "Role-2 PlainBatchFold requires non-hiding WHIR")?;
-        }
+        self.roles[2]
+            .enable_any_batchfold()
+            .map_err(|_| "Role-2 BatchFold setup failed")?;
         let (_, has_unit_cols, has_beep) = parse_v5_suite(self.profile.transcript_suite);
         self.profile.transcript_suite = combine_v5_suite(true, has_unit_cols, has_beep);
         Ok(self)

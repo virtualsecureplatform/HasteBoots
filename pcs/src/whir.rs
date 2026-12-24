@@ -2270,13 +2270,13 @@ fn fft_bit_reversed_pruned_rec<F: Field>(
     }
     let active = src.len();
     // Multi-point AVX-512 Horner leaf for `block_size == 1` (`unit_cols = true`): stops recursion
-    // once a subtree has <= 8 queries (1 full 8-lane AVX-512 pass reading `src` ONCE!), or <= 16
-    // queries once `len <= 65536`. Returns strictly canonicalized (`< P`) evaluations.
-    if block_size == 1 && (want_blocks.len() <= 8 || (want_blocks.len() <= 16 && len <= 65536)) {
+    // once a subtree has <= 16 queries (1-2 AVX-512 8-lane passes reading `src` ONCE!), or <= 24
+    // queries once `len <= 262144`. Returns strictly canonicalized (`< P`) evaluations.
+    if block_size == 1 && (want_blocks.len() <= 16 || (want_blocks.len() <= 24 && len <= 262144)) {
         let log_len = len.ilog2() as usize;
         let k = want_blocks.len();
-        let mut xs = [F::zero(); 16];
-        let mut vals = [F::zero(); 16];
+        let mut xs = [F::zero(); 24];
+        let mut vals = [F::zero(); 24];
         for (i, &target) in want_blocks.iter().enumerate() {
             let local_idx = target - out_lo;
             let exp = (stride as u64) * (bit_reverse_index(local_idx, log_len) as u64);
@@ -2617,37 +2617,30 @@ fn eval_coset_bit_reversed_ntt_from_coeffs_into<F: NTTField>(
         }
         fft_bit_reversed_ntt_zero_padded_inplace(out, active, omega_sub);
     } else {
-        out.copy_from_slice(&coeffs[..m]);
         let s_k = pow_u64(alpha_k, m as u64);
-        let mut s_pow = s_k;
-        let mut offset = m;
-        while offset < coeffs.len() {
-            let chunk = &coeffs[offset..(offset + m).min(coeffs.len())];
-            F::add_scaled_slice(&mut out[..chunk.len()], chunk, s_pow);
-            s_pow *= s_k;
-            offset += m;
-        }
-        if rev_k != 0 {
-            F::mul_geom_slice(out, F::one(), alpha_k);
-        }
+        F::fold_coset_and_twiddle(out, coeffs, s_k, alpha_k, rev_k != 0);
         fft_bit_reversed_ntt_serial_inplace(out, omega_sub);
     }
 }
 
 /// Choose a power-of-2 coset chunk count `C >= 2` for streaming low-RAM LiftWHIR commit
-/// when total LDE exceeds `512 MiB`, keeping peak coset buffer `<= 1 GiB` and preferring
-/// `C = blowup` (zero folding passes) whenever that already fits within `1 GiB`.
+/// when total LDE exceeds `512 MiB`. When `allow_large_coset` is true (`!keep_evals && q == 0`),
+/// uses up to `4 GiB` for the transient coset buffer (which is dropped together with `evals`
+/// BEFORE Merkle tree generation and Mult-GKR), cutting K=128 coset re-reads by 8x!
 fn choose_lift_coset_count(
     total_rows: usize,
     row_len: usize,
     row_domain_len: usize,
     block_size: usize,
     elem_bytes: usize,
+    allow_large_coset: bool,
 ) -> Option<usize> {
     const STREAM_THRESHOLD_BYTES: usize = 512 * 1024 * 1024;
     let witness_bytes = total_rows.saturating_mul(row_len).saturating_mul(elem_bytes);
-    let target_coset_bytes: usize = if witness_bytes >= 8 * 1024 * 1024 * 1024 {
-        512 * 1024 * 1024
+    let target_coset_bytes: usize = if allow_large_coset && witness_bytes >= 2 * 1024 * 1024 * 1024 {
+        4 * 1024 * 1024 * 1024
+    } else if witness_bytes >= 8 * 1024 * 1024 * 1024 {
+        2 * 1024 * 1024 * 1024
     } else {
         1024 * 1024 * 1024
     };
@@ -2688,9 +2681,15 @@ where
     E: AbstractExtensionField<F>,
 {
     debug_assert!(domain_len.is_power_of_two() && coeffs.len() <= domain_len);
-    // All E::D coordinates run in parallel, so 2 top stages per coordinate yields
-    // 4 * E::D concurrent L3-resident `concrete-ntt` workers.
-    let top_stages = if domain_len >= 1 << 14 { 2 } else { 0 };
+    // All E::D coordinates run in parallel; 3 top stages on large domains yields
+    // 8 * E::D concurrent L3-resident `concrete-ntt` workers (saturating 20+ cores on E3).
+    let top_stages = if domain_len >= 1 << 18 {
+        3
+    } else if domain_len >= 1 << 14 {
+        2
+    } else {
+        0
+    };
     let coords: Vec<Vec<F>> = (0..E::D)
         .into_par_iter()
         .map(|d| {
@@ -6750,7 +6749,9 @@ fn hash_lift_column_leaves_offset_8x<F: NTTField + Serialize, H: Hash + Send + S
             let total_bytes = header_len + flat_elems * elem_bytes;
             let mut out = vec![H::Output::default(); num_blocks];
             const TILE_BLOCKS: usize = 32;
-            if num_blocks >= TILE_BLOCKS && num_blocks % TILE_BLOCKS == 0 {
+            // Use L1d-resident 8-leaf tile when `total_bytes >= 1536` (`total_rows >= 192`, e.g. K>=64):
+            // 8 * 3.7 KiB = 29.6 KiB fits in L1d instead of thrashing 118 KiB across 32 buffers!
+            if total_bytes < 1536 && num_blocks >= TILE_BLOCKS && num_blocks % TILE_BLOCKS == 0 {
                 out.par_chunks_exact_mut(TILE_BLOCKS)
                     .enumerate()
                     .for_each_init(
@@ -6808,12 +6809,34 @@ fn hash_lift_column_leaves_offset_8x<F: NTTField + Serialize, H: Hash + Send + S
                             set_lift_index(&mut bufs[lane], header_len, block_idx);
                         }
                         let mut pos = header_len;
-                        for cw in codewords {
-                            for lane in 0..8 {
-                                let src = lift_column_block(wire_bytes(cw), group_idx * 8 + lane, block_bytes);
-                                write_lift_bytes(&mut bufs[lane], pos, src);
+                        let group_base = group_idx * 8;
+                        if block_bytes == 8 {
+                            for cw in codewords {
+                                let row_bytes = wire_bytes(cw);
+                                let base_off = group_base * 8;
+                                let src = &row_bytes[base_off..base_off + 64];
+                                for lane in 0..8 {
+                                    write_lift_bytes(
+                                        &mut bufs[lane],
+                                        pos,
+                                        &src[lane * 8..(lane + 1) * 8],
+                                    );
+                                }
+                                pos += 8;
                             }
-                            pos += block_bytes;
+                        } else {
+                            for cw in codewords {
+                                let row_bytes = wire_bytes(cw);
+                                for lane in 0..8 {
+                                    let src = lift_column_block(
+                                        row_bytes,
+                                        group_base + lane,
+                                        block_bytes,
+                                    );
+                                    write_lift_bytes(&mut bufs[lane], pos, src);
+                                }
+                                pos += block_bytes;
+                            }
                         }
                         let refs: [&[u8]; 8] =
                             std::array::from_fn(|lane| &bufs[lane][..total_bytes]);
@@ -7482,6 +7505,7 @@ where
             row_domain_len,
             block_size,
             std::mem::size_of::<F>(),
+            !keep_evals && q == 0,
         )
     } else {
         None

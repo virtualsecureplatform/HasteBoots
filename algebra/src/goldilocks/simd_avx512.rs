@@ -386,6 +386,191 @@ pub unsafe fn mul_geom_inplace_avx512(
     }
 }
 
+/// Fused 8-wide AVX-512 coset folding + geometric twiddle:
+/// computes `out[j] = (sum_{c >= 0, c*m + j < coeffs.len()} coeffs[c*m + j] * s_k^c) * (apply_twiddle ? alpha_k^j : 1)`
+/// in a single write pass over `out`, eliminating `k` intermediate read/write sweeps.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx512f,avx512dq,avx512vl")]
+pub unsafe fn fold_coset_and_twiddle_avx512(
+    out: &mut [Goldilocks],
+    coeffs: &[Goldilocks],
+    s_k: Goldilocks,
+    alpha_k: Goldilocks,
+    apply_twiddle: bool,
+) {
+    unsafe {
+        let m = out.len();
+        let n = coeffs.len();
+        debug_assert!(m > 0 && n >= m);
+        let v_eps = _mm512_set1_epi64(EPSILON as i64);
+        let v_2p32 = _mm512_set1_epi64(1i64 << 32);
+        let v_s = _mm512_set1_epi64(s_k.0 as i64);
+
+        let mut pows = [0u64; 8];
+        let mut cur = Goldilocks::new(1);
+        for slot in &mut pows {
+            *slot = cur.0;
+            cur *= alpha_k;
+        }
+        let step2 = alpha_k * alpha_k;
+        let step4 = step2 * step2;
+        let step8 = step4 * step4;
+        let mut v_pow = _mm512_loadu_si512(pows.as_ptr() as *const __m512i);
+        let v_step8 = _mm512_set1_epi64(step8.0 as i64);
+
+        let k_full = n / m;
+        let rem_len = n - k_full * m;
+        let vec_chunks = m / 8;
+        let op = out.as_mut_ptr() as *mut __m512i;
+        let cp = coeffs.as_ptr();
+
+        if rem_len == 0 && k_full == 2 {
+            let p0 = cp as *const __m512i;
+            let p1 = cp.add(m) as *const __m512i;
+            if apply_twiddle {
+                for c in 0..vec_chunks {
+                    let v0 = _mm512_loadu_si512(p0.add(c));
+                    let v1 = _mm512_loadu_si512(p1.add(c));
+                    let acc = add_8x(v0, mul_8x(v1, v_s, v_eps, v_2p32), v_eps);
+                    _mm512_storeu_si512(op.add(c), mul_8x(acc, v_pow, v_eps, v_2p32));
+                    v_pow = mul_8x(v_pow, v_step8, v_eps, v_2p32);
+                }
+            } else {
+                for c in 0..vec_chunks {
+                    let v0 = _mm512_loadu_si512(p0.add(c));
+                    let v1 = _mm512_loadu_si512(p1.add(c));
+                    let acc = add_8x(v0, mul_8x(v1, v_s, v_eps, v_2p32), v_eps);
+                    _mm512_storeu_si512(op.add(c), acc);
+                }
+            }
+        } else if rem_len == 0 && k_full == 4 {
+            let p0 = cp as *const __m512i;
+            let p1 = cp.add(m) as *const __m512i;
+            let p2 = cp.add(2 * m) as *const __m512i;
+            let p3 = cp.add(3 * m) as *const __m512i;
+            if apply_twiddle {
+                for c in 0..vec_chunks {
+                    let mut acc = _mm512_loadu_si512(p3.add(c));
+                    acc = add_8x(_mm512_loadu_si512(p2.add(c)), mul_8x(acc, v_s, v_eps, v_2p32), v_eps);
+                    acc = add_8x(_mm512_loadu_si512(p1.add(c)), mul_8x(acc, v_s, v_eps, v_2p32), v_eps);
+                    acc = add_8x(_mm512_loadu_si512(p0.add(c)), mul_8x(acc, v_s, v_eps, v_2p32), v_eps);
+                    _mm512_storeu_si512(op.add(c), mul_8x(acc, v_pow, v_eps, v_2p32));
+                    v_pow = mul_8x(v_pow, v_step8, v_eps, v_2p32);
+                }
+            } else {
+                for c in 0..vec_chunks {
+                    let mut acc = _mm512_loadu_si512(p3.add(c));
+                    acc = add_8x(_mm512_loadu_si512(p2.add(c)), mul_8x(acc, v_s, v_eps, v_2p32), v_eps);
+                    acc = add_8x(_mm512_loadu_si512(p1.add(c)), mul_8x(acc, v_s, v_eps, v_2p32), v_eps);
+                    acc = add_8x(_mm512_loadu_si512(p0.add(c)), mul_8x(acc, v_s, v_eps, v_2p32), v_eps);
+                    _mm512_storeu_si512(op.add(c), acc);
+                }
+            }
+        } else if rem_len == 0 && k_full == 8 {
+            let p0 = cp as *const __m512i;
+            let p1 = cp.add(m) as *const __m512i;
+            let p2 = cp.add(2 * m) as *const __m512i;
+            let p3 = cp.add(3 * m) as *const __m512i;
+            let p4 = cp.add(4 * m) as *const __m512i;
+            let p5 = cp.add(5 * m) as *const __m512i;
+            let p6 = cp.add(6 * m) as *const __m512i;
+            let p7 = cp.add(7 * m) as *const __m512i;
+            if apply_twiddle {
+                for c in 0..vec_chunks {
+                    let mut acc = _mm512_loadu_si512(p7.add(c));
+                    acc = add_8x(_mm512_loadu_si512(p6.add(c)), mul_8x(acc, v_s, v_eps, v_2p32), v_eps);
+                    acc = add_8x(_mm512_loadu_si512(p5.add(c)), mul_8x(acc, v_s, v_eps, v_2p32), v_eps);
+                    acc = add_8x(_mm512_loadu_si512(p4.add(c)), mul_8x(acc, v_s, v_eps, v_2p32), v_eps);
+                    acc = add_8x(_mm512_loadu_si512(p3.add(c)), mul_8x(acc, v_s, v_eps, v_2p32), v_eps);
+                    acc = add_8x(_mm512_loadu_si512(p2.add(c)), mul_8x(acc, v_s, v_eps, v_2p32), v_eps);
+                    acc = add_8x(_mm512_loadu_si512(p1.add(c)), mul_8x(acc, v_s, v_eps, v_2p32), v_eps);
+                    acc = add_8x(_mm512_loadu_si512(p0.add(c)), mul_8x(acc, v_s, v_eps, v_2p32), v_eps);
+                    _mm512_storeu_si512(op.add(c), mul_8x(acc, v_pow, v_eps, v_2p32));
+                    v_pow = mul_8x(v_pow, v_step8, v_eps, v_2p32);
+                }
+            } else {
+                for c in 0..vec_chunks {
+                    let mut acc = _mm512_loadu_si512(p7.add(c));
+                    acc = add_8x(_mm512_loadu_si512(p6.add(c)), mul_8x(acc, v_s, v_eps, v_2p32), v_eps);
+                    acc = add_8x(_mm512_loadu_si512(p5.add(c)), mul_8x(acc, v_s, v_eps, v_2p32), v_eps);
+                    acc = add_8x(_mm512_loadu_si512(p4.add(c)), mul_8x(acc, v_s, v_eps, v_2p32), v_eps);
+                    acc = add_8x(_mm512_loadu_si512(p3.add(c)), mul_8x(acc, v_s, v_eps, v_2p32), v_eps);
+                    acc = add_8x(_mm512_loadu_si512(p2.add(c)), mul_8x(acc, v_s, v_eps, v_2p32), v_eps);
+                    acc = add_8x(_mm512_loadu_si512(p1.add(c)), mul_8x(acc, v_s, v_eps, v_2p32), v_eps);
+                    acc = add_8x(_mm512_loadu_si512(p0.add(c)), mul_8x(acc, v_s, v_eps, v_2p32), v_eps);
+                    _mm512_storeu_si512(op.add(c), acc);
+                }
+            }
+        } else {
+            // General `k_full >= 1` + optional partial tail (`rem_len > 0`, e.g. ZK tail `q > 0`).
+            let rem_full_vecs = rem_len / 8;
+            for c in 0..vec_chunks {
+                let off = c * 8;
+                let mut acc = if c < rem_full_vecs {
+                    _mm512_loadu_si512(cp.add(k_full * m + off) as *const __m512i)
+                } else if off < rem_len {
+                    let mut tbuf = [0u64; 8];
+                    let cnt = rem_len - off;
+                    for lane in 0..cnt {
+                        tbuf[lane] = (*cp.add(k_full * m + off + lane)).0;
+                    }
+                    _mm512_loadu_si512(tbuf.as_ptr() as *const __m512i)
+                } else {
+                    _mm512_setzero_si512()
+                };
+                if off < rem_len {
+                    acc = mul_8x(acc, v_s, v_eps, v_2p32);
+                }
+                let mut k = k_full;
+                while k > 0 {
+                    k -= 1;
+                    let vk = _mm512_loadu_si512(cp.add(k * m + off) as *const __m512i);
+                    acc = if k + 1 == k_full && off >= rem_len {
+                        vk
+                    } else if k + 1 == k_full {
+                        add_8x(vk, acc, v_eps)
+                    } else {
+                        add_8x(vk, mul_8x(acc, v_s, v_eps, v_2p32), v_eps)
+                    };
+                }
+                if apply_twiddle {
+                    _mm512_storeu_si512(op.add(c), mul_8x(acc, v_pow, v_eps, v_2p32));
+                    v_pow = mul_8x(v_pow, v_step8, v_eps, v_2p32);
+                } else {
+                    _mm512_storeu_si512(op.add(c), acc);
+                }
+            }
+        }
+
+        // Scalar tail for `m % 8 != 0`.
+        let tail_start = vec_chunks * 8;
+        if tail_start < m {
+            let mut tail_pows = [0u64; 8];
+            _mm512_storeu_si512(tail_pows.as_mut_ptr() as *mut __m512i, v_pow);
+            for (lane, j) in (tail_start..m).enumerate() {
+                let mut acc = if k_full * m + j < n {
+                    coeffs[k_full * m + j]
+                } else {
+                    Goldilocks::new(0)
+                };
+                let has_top = k_full * m + j < n;
+                for k in (0..k_full).rev() {
+                    if k + 1 == k_full && !has_top {
+                        acc = coeffs[k * m + j];
+                    } else {
+                        acc = acc * s_k + coeffs[k * m + j];
+                    }
+                }
+                out[j] = if apply_twiddle {
+                    acc * Goldilocks::new(tail_pows[lane])
+                } else {
+                    acc
+                };
+            }
+        }
+    }
+}
+
 /// 8-wide AVX-512 `dst[i] = src[i] * twiddles[i * stride]`.
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx512f,avx512dq,avx512vl")]
