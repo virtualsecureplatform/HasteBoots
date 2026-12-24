@@ -484,6 +484,104 @@ pub unsafe fn sub_mul_slice_twiddle_avx512(
     }
 }
 
+/// 8-query simultaneous 4-way unrolled AVX-512 Horner evaluation:
+/// evaluates ONE base-field polynomial `coeffs[0..n]` at up to 8 points `vx` in parallel,
+/// reading each coefficient ONCE from L1/L2 and returning strictly canonicalized (`< P`) outputs.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx512f,avx512dq,avx512vl")]
+#[inline]
+unsafe fn eval_poly_8q_4way_avx512(
+    coeffs: &[Goldilocks],
+    vx: __m512i,
+    v_eps: __m512i,
+    v_2p32: __m512i,
+    v_p: __m512i,
+) -> __m512i {
+    unsafe {
+        let n = coeffs.len();
+        let vx2 = mul_8x(vx, vx, v_eps, v_2p32);
+        let vx4 = mul_8x(vx2, vx2, v_eps, v_2p32);
+        let chunks = n / 4;
+        let rem = n % 4;
+        let mut a0 = _mm512_setzero_si512();
+        let mut a1 = _mm512_setzero_si512();
+        let mut a2 = _mm512_setzero_si512();
+        let mut a3 = _mm512_setzero_si512();
+        if rem > 0 {
+            let base = chunks * 4;
+            a0 = _mm512_set1_epi64(coeffs[base].0 as i64);
+            if rem > 1 {
+                a1 = _mm512_set1_epi64(coeffs[base + 1].0 as i64);
+            }
+            if rem > 2 {
+                a2 = _mm512_set1_epi64(coeffs[base + 2].0 as i64);
+            }
+        }
+        let cp = coeffs.as_ptr() as *const i64;
+        for ci in (0..chunks).rev() {
+            let b = ci * 4;
+            let c0 = _mm512_set1_epi64(*cp.add(b));
+            let c1 = _mm512_set1_epi64(*cp.add(b + 1));
+            let c2 = _mm512_set1_epi64(*cp.add(b + 2));
+            let c3 = _mm512_set1_epi64(*cp.add(b + 3));
+            a0 = add_8x(mul_8x(a0, vx4, v_eps, v_2p32), c0, v_eps);
+            a1 = add_8x(mul_8x(a1, vx4, v_eps, v_2p32), c1, v_eps);
+            a2 = add_8x(mul_8x(a2, vx4, v_eps, v_2p32), c2, v_eps);
+            a3 = add_8x(mul_8x(a3, vx4, v_eps, v_2p32), c3, v_eps);
+        }
+        let lo = add_8x(a0, mul_8x(vx, a1, v_eps, v_2p32), v_eps);
+        let hi = add_8x(a2, mul_8x(vx, a3, v_eps, v_2p32), v_eps);
+        canon_8x(add_8x(lo, mul_8x(vx2, hi, v_eps, v_2p32), v_eps), v_p, v_eps)
+    }
+}
+
+/// Evaluate `coeffs[0..n]` at `xs[0..m]` simultaneously in 8-query AVX-512 batches,
+/// storing strictly canonicalized (`< P`) outputs into `out[0..m]`.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx512f,avx512dq,avx512vl")]
+pub unsafe fn eval_poly_multi_horner_avx512(
+    coeffs: &[Goldilocks],
+    xs: &[Goldilocks],
+    out: &mut [Goldilocks],
+) {
+    unsafe {
+        let m = xs.len().min(out.len());
+        if m == 0 {
+            return;
+        }
+        if coeffs.is_empty() {
+            out[..m].fill(Goldilocks::new(0));
+            return;
+        }
+        let v_eps = _mm512_set1_epi64(EPSILON as i64);
+        let v_2p32 = _mm512_set1_epi64(1i64 << 32);
+        let v_p = _mm512_set1_epi64(GOLDILOCKS_P as i64);
+        let full = m / 8;
+        let xp = xs.as_ptr() as *const __m512i;
+        let op = out.as_mut_ptr() as *mut __m512i;
+        for b in 0..full {
+            let vx = _mm512_loadu_si512(xp.add(b));
+            let res = eval_poly_8q_4way_avx512(coeffs, vx, v_eps, v_2p32, v_p);
+            _mm512_storeu_si512(op.add(b), res);
+        }
+        let rem = m % 8;
+        if rem > 0 {
+            let base = full * 8;
+            let mut xbuf = [0u64; 8];
+            for i in 0..rem {
+                xbuf[i] = xs[base + i].0;
+            }
+            let vx = _mm512_loadu_si512(xbuf.as_ptr() as *const __m512i);
+            let res = eval_poly_8q_4way_avx512(coeffs, vx, v_eps, v_2p32, v_p);
+            let mut obuf = [0u64; 8];
+            _mm512_storeu_si512(obuf.as_mut_ptr() as *mut __m512i, res);
+            for i in 0..rem {
+                out[base + i] = Goldilocks::new(obuf[i]);
+            }
+        }
+    }
+}
+
 /// Transpose 4 `__m512i` holding 8 AoS `[Goldilocks; 4]` into 4 SoA `__m512i` (`c[d][lane]`).
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx512f,avx512dq,avx512vl")]

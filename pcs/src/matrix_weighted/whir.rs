@@ -2,7 +2,7 @@
 //! (`refs/2024-1586.pdf`, Construction 5.1 + Construction 5.5 batching).
 
 mod batchfold;
-pub use batchfold::{BatchFoldProof, PlainBatchFoldProof};
+pub use batchfold::{BatchFoldProof, PlainBatchFoldProof, ZkBatchFoldProof};
 
 use crate::{
     matrix_weighted::{
@@ -126,6 +126,8 @@ pub enum MultiRootProof<F, E, O> {
     DeferredLiftedBlinded(DeferredLiftBlindedMultiMatrixProof<F, E, O>),
     /// Sparse degree-2 sumcheck common-point reduction for `Lifted` WHIR (ePrint 2026/2878 §7).
     BatchFold(BatchFoldProof<F, E, O>),
+    /// Full-Transcript HVZK sparse degree-2 sumcheck common-point reduction for ZK `Lifted` WHIR.
+    ZkBatchFold(ZkBatchFoldProof<F, E, O>),
     /// Sparse degree-2 sumcheck common-point reduction for `Plain` WHIR (e.g., Role-2 key-switch).
     PlainBatchFold(PlainBatchFoldProof<F, E, O>),
 }
@@ -289,16 +291,16 @@ where
     }
 
     pub(crate) fn enable_batchfold(&mut self) -> Result<(), Error> {
-        if self.zk_blinding || !matches!(self.inner, InnerParams::Lifted(_)) {
-            return Err(Error("BatchFold requires non-hiding LiftWHIR"));
+        if !matches!(self.inner, InnerParams::Lifted(_)) {
+            return Err(Error("BatchFold requires LiftWHIR"));
         }
         self.batchfold = Some(());
         Ok(())
     }
 
     pub(crate) fn enable_any_batchfold(&mut self) -> Result<(), Error> {
-        if self.zk_blinding {
-            return Err(Error("BatchFold requires non-hiding WHIR"));
+        if self.zk_blinding && !matches!(self.inner, InnerParams::Lifted(_)) {
+            return Err(Error("Plain BatchFold requires non-hiding WHIR"));
         }
         self.batchfold = Some(());
         Ok(())
@@ -355,8 +357,8 @@ where
     ///   1-row VEIL mask at opening time (**0% NTT/Merkle doubling!**).
     /// - For small `Plain` tables (`logical_vars < 12`): Shamir-degree half-space blinding.
     pub fn with_zk_blinding(mut self, enabled: bool) -> Result<Self, Error> {
-        if enabled && self.batchfold.is_some() {
-            return Err(Error("BatchFold has no hiding profile"));
+        if enabled && self.batchfold.is_some() && !matches!(self.inner, InnerParams::Lifted(_)) {
+            return Err(Error("Plain BatchFold has no hiding profile"));
         }
         if self.zk_blinding == enabled {
             return Ok(self);
@@ -460,6 +462,9 @@ where
         }
         if self.zk_blinding {
             out = out.with_zk_blinding(true)?;
+            if self.batchfold.is_some() && matches!(out.inner, InnerParams::Lifted(_)) {
+                out.enable_batchfold()?;
+            }
             if beep_samples > 0 {
                 out.enable_beep_samples(beep_samples)?;
             }
@@ -2474,7 +2479,16 @@ where
 
                 if self.batchfold.is_some() {
                     if self.zk_blinding {
-                        return Err(Error("BatchFold does not support blinding"));
+                        let mut rng = rand::rng();
+                        let proof = batchfold::prove_zk::<F, E, H, _>(
+                            lp, &mut child, &lift_states, stages, &eff_layouts, row_evals,
+                            stage_weights, w, gamma, &mut rng,
+                        )?;
+                        if parent.is_classical() {
+                            parent.finish_classical_child(&mut child)
+                                .map_err(|_| Error("classical ZkBatchFold child finish"))?;
+                        }
+                        return Ok(MultiRootProof::ZkBatchFold(proof));
                     }
                     let proof = batchfold::prove::<F, E, H>(
                         lp, &mut child, &lift_states, stages, &eff_layouts, row_evals,
@@ -2799,6 +2813,7 @@ where
                 let rows = match (self.batchfold, proof) {
                     (None, MultiRootProof::DeferredLifted(dl)) => &dl.row_evals,
                     (Some(()), MultiRootProof::BatchFold(b)) if !self.zk_blinding => &b.row_evals,
+                    (Some(()), MultiRootProof::ZkBatchFold(b)) if self.zk_blinding => &b.row_evals,
                     _ => return Err(Error("deferred LiftWHIR profile mismatch")),
                 };
                 let lift_vars = lp.lift_vars;
@@ -2888,6 +2903,17 @@ where
                     if parent.is_classical() {
                         parent.finish_classical_child(&mut child)
                             .map_err(|_| Error("classical BatchFold child finish"))?;
+                    }
+                    return Ok(());
+                }
+                if let MultiRootProof::ZkBatchFold(b) = proof {
+                    batchfold::verify_zk::<F, E, H>(
+                        self, lp, &mut child, &whir_comms, stages, &eff_layouts,
+                        &canon_row_evals, &canon_stage_queries, gamma, b,
+                    )?;
+                    if parent.is_classical() {
+                        parent.finish_classical_child(&mut child)
+                            .map_err(|_| Error("classical ZkBatchFold child finish"))?;
                     }
                     return Ok(());
                 }
@@ -5630,6 +5656,65 @@ where
         match &self.inner {
             InnerParams::Plain(_) => None,
             InnerParams::Lifted(lp) => Some(lp.num_rows),
+        }
+    }
+
+    fn lift_row_len(&self) -> Option<usize> {
+        match &self.inner {
+            InnerParams::Plain(_) => None,
+            InnerParams::Lifted(lp) => Some(1usize << lp.inner.num_vars),
+        }
+    }
+
+    fn has_batchfold(&self) -> bool {
+        self.batchfold.is_some()
+    }
+
+    fn commit_lift_evals_suspended<R: Rng + CryptoRng>(
+        &self,
+        evals_per_table: Vec<Vec<F>>,
+        rng: &mut R,
+    ) -> Option<Result<(Vec<Commitment<H::Output>>, Vec<Self::State>), Self::Error>> {
+        let InnerParams::Lifted(lp) = &self.inner else {
+            return None;
+        };
+        if (1usize << self.lane_vars) != self.width {
+            return None;
+        }
+        let prepared: Vec<(PackedTable<F>, Vec<F>)> = evals_per_table
+            .into_iter()
+            .map(|evals| {
+                let empty = PackedTable::new(0, 1, vec![F::zero()])
+                    .expect("empty placeholder table");
+                (empty, evals)
+            })
+            .collect();
+        let res = whir::lift_commit_group_retaining_ex::<F, E, H, R, _>(
+            lp,
+            prepared,
+            Some(rng),
+            false,
+        )
+        .map(|(whir_comms, retained)| {
+            let context = self.context_digest::<H>();
+            let comms = whir_comms
+                .into_iter()
+                .map(|c| Commitment { root: c.root })
+                .collect();
+            let states = retained
+                .into_iter()
+                .map(|retained| wrap_lift_slot::<F, E, H>(retained, context))
+                .collect();
+            (comms, states)
+        });
+        Some(res)
+    }
+
+    fn restore_lift_evals(&self, states: &mut [Self::State], evals_per_table: Vec<Vec<F>>) {
+        for (s, evals) in states.iter_mut().zip(evals_per_table.into_iter()) {
+            if let InnerState::Lifted(st) = &mut s.inner {
+                st.evals = evals;
+            }
         }
     }
 

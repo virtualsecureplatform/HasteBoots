@@ -318,6 +318,77 @@ impl Field for Goldilocks {
     }
 
     #[inline]
+    fn eval_poly_multi_horner(coeffs: &[Self], xs: &[Self], out: &mut [Self]) {
+        let m = xs.len().min(out.len());
+        if m == 0 {
+            return;
+        }
+        if coeffs.is_empty() {
+            out[..m].fill(Self::zero());
+            return;
+        }
+        #[cfg(target_arch = "x86_64")]
+        {
+            if m >= 2
+                && coeffs.len() >= 16
+                && std::arch::is_x86_feature_detected!("avx512f")
+                && std::arch::is_x86_feature_detected!("avx512dq")
+                && std::arch::is_x86_feature_detected!("avx512vl")
+            {
+                unsafe {
+                    simd_avx512::eval_poly_multi_horner_avx512(coeffs, xs, out);
+                }
+                return;
+            }
+        }
+        let n = coeffs.len();
+        for idx in 0..m {
+            let x = xs[idx];
+            if n < 16 {
+                let mut acc = Self::zero();
+                for &c in coeffs.iter().rev() {
+                    acc = acc * x + c;
+                }
+                out[idx] = acc.canonicalized();
+            } else {
+                let x2 = x * x;
+                let x4 = x2 * x2;
+                let x8 = x4 * x4;
+                let rem = n % 8;
+                let chunks = n / 8;
+                let (mut a0, mut a1, mut a2, mut a3) =
+                    (Self::zero(), Self::zero(), Self::zero(), Self::zero());
+                let (mut a4, mut a5, mut a6, mut a7) =
+                    (Self::zero(), Self::zero(), Self::zero(), Self::zero());
+                if rem > 0 {
+                    let base = chunks * 8;
+                    if rem > 0 { a0 = coeffs[base]; }
+                    if rem > 1 { a1 = coeffs[base + 1]; }
+                    if rem > 2 { a2 = coeffs[base + 2]; }
+                    if rem > 3 { a3 = coeffs[base + 3]; }
+                    if rem > 4 { a4 = coeffs[base + 4]; }
+                    if rem > 5 { a5 = coeffs[base + 5]; }
+                    if rem > 6 { a6 = coeffs[base + 6]; }
+                }
+                for ci in (0..chunks).rev() {
+                    let b = ci * 8;
+                    a0 = a0 * x8 + coeffs[b];
+                    a1 = a1 * x8 + coeffs[b + 1];
+                    a2 = a2 * x8 + coeffs[b + 2];
+                    a3 = a3 * x8 + coeffs[b + 3];
+                    a4 = a4 * x8 + coeffs[b + 4];
+                    a5 = a5 * x8 + coeffs[b + 5];
+                    a6 = a6 * x8 + coeffs[b + 6];
+                    a7 = a7 * x8 + coeffs[b + 7];
+                }
+                let lo = (a0 + x * a1) + x2 * (a2 + x * a3);
+                let hi = (a4 + x * a5) + x2 * (a6 + x * a7);
+                out[idx] = (lo + x4 * hi).canonicalized();
+            }
+        }
+    }
+
+    #[inline]
     fn wide_dot_slice(a: &[Self], b: &[Self]) -> Self {
         let len = a.len().min(b.len());
         let mut lo0 = 0u128;

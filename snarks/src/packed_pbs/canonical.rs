@@ -6497,12 +6497,11 @@ fn expand_hadamard_query_with_tau<F: algebra::PrimeField>(
     Ok(out)
 }
 
-/// Stack `K` gates' per-gate Role-0 tables into `19` `[half | round | gate | poly]` tables
-/// (`num_vars = base_vars + g_bits`), preserving BOTH `half_dup` AND `728..1024` contiguous zero tail!
-/// Zero-copy streaming witness builder for **Protocol-18 Hypercube-Stacked** proofs (`K >= 1`):
-/// writes each gate's `PBSTrace` directly into the `2*d + 1` stacked `[half | round | gate | poly]`
-/// buffers and immediately drops `PBSTrace`, eliminating `O(K)` per-gate `PackedTable` allocations
-/// and unlocking `K = 64` inside `< 40 GiB` RAM!
+/// Zero-copy compact-active streaming witness builder for **Protocol-18 Hypercube-Stacked**
+/// proofs (`K >= 1`): when `radix <= 256` (TFHE `brBits = 8`), stores ONLY the active `lo_half`
+/// of the `2*d` digit tables as `u8` (`1.46 GiB` at `K=128` vs `32 GiB` dense!) plus active
+/// `(sum_prod_lo, sum_prod_hi)` (`1.42 GiB` at `K=128`), immediately dropping each `PBSTrace`
+/// and unlocking `K = 128` inside `< 35 GiB` RAM!
 pub struct StreamingV18Witness<F: Field> {
     cfg: Config,
     width: usize,
@@ -6512,9 +6511,83 @@ pub struct StreamingV18Witness<F: Field> {
     k_pad: usize,
     num_gates: usize,
     pushed: usize,
+    compact_u8: bool,
+    digits_u8: Vec<Vec<u8>>,
+    sum_prod_lo: Vec<F>,
+    sum_prod_hi: Vec<F>,
     co_bufs: Vec<Vec<F>>,
     final_accs: Vec<Vec<F>>,
     all_ks_co: Vec<Vec<PackedTable<F>>>,
+}
+
+pub(super) struct CompactV18Witness<F: Field> {
+    pub digits_u8: Vec<Vec<u8>>,
+    pub borrows_u8: Vec<Vec<u8>>,
+    pub sum_prod_lo: Vec<F>,
+    pub sum_prod_hi: Vec<F>,
+}
+
+fn extract_compact_v18_lift_evals<F: NTTField>(
+    compact: &CompactV18Witness<F>,
+    row_len: usize,
+    full_padded: &LiftRowLayout,
+    half_dup: &LiftRowLayout,
+) -> Result<Vec<Vec<F>>, Error> {
+    let active_half = half_dup.phys_rows;
+    if full_padded.phys_rows != 2 * active_half {
+        return Err(error("compact v18 LiftRowLayout phys_rows mismatch"));
+    }
+    let half_eval_len = active_half * row_len;
+    let active_total = compact.sum_prod_lo.len();
+    if active_total > half_eval_len {
+        return Err(error("compact v18 active slice exceeds physical row capacity"));
+    }
+    let mut u8_lut = [F::zero(); 256];
+    let mut cur = F::zero();
+    for slot in &mut u8_lut {
+        *slot = cur;
+        cur += F::one();
+    }
+    let d2 = compact.digits_u8.len();
+    let b_len = compact.borrows_u8.len();
+    let total_tables = d2 + 1 + b_len;
+
+    (0..total_tables)
+        .into_par_iter()
+        .map(|slot| -> Result<Vec<F>, Error> {
+            if slot < d2 {
+                let src = &compact.digits_u8[slot];
+                let mut evals = vec![F::zero(); half_eval_len];
+                for (dst, &b) in evals[..active_total].iter_mut().zip(src.iter()) {
+                    *dst = u8_lut[b as usize];
+                }
+                Ok(evals)
+            } else if slot == d2 {
+                let mut evals = vec![F::zero(); 2 * half_eval_len];
+                let (lo_dst, hi_dst) = evals.split_at_mut(half_eval_len);
+                for (dst, &v) in lo_dst[..active_total]
+                    .iter_mut()
+                    .zip(compact.sum_prod_lo.iter())
+                {
+                    *dst = v.canonicalized();
+                }
+                for (dst, &v) in hi_dst[..active_total]
+                    .iter_mut()
+                    .zip(compact.sum_prod_hi.iter())
+                {
+                    *dst = v.canonicalized();
+                }
+                Ok(evals)
+            } else {
+                let src = &compact.borrows_u8[slot - d2 - 1];
+                let mut evals = vec![F::zero(); half_eval_len];
+                for (dst, &b) in evals[..active_total].iter_mut().zip(src.iter()) {
+                    *dst = u8_lut[b as usize];
+                }
+                Ok(evals)
+            }
+        })
+        .collect()
 }
 
 impl<F: NTTField> StreamingV18Witness<F> {
@@ -6524,16 +6597,32 @@ impl<F: NTTField> StreamingV18Witness<F> {
         }
         let decomp_cfg = cfg.decomposition::<F>()?;
         let d = decomp_cfg.num_digits::<F>().map_err(convert)?;
+        let compact_u8 = decomp_cfg.radix().map_err(convert)? <= 256;
         let acc_shape = acc::Shape::new(cfg.n, cfg.lwe).map_err(convert)?;
         let padded_rounds = acc_shape.padded_rounds();
         let k_pad = num_gates.next_power_of_two();
         let g_bits = k_pad.ilog2() as usize;
         let stacked_vars = base_vars + g_bits;
-        let stacked_half = padded_rounds * k_pad * cfg.n;
-        let co_bufs = (0..2 * d + 1)
-            .into_par_iter()
-            .map(|_| vec![F::zero(); 2 * stacked_half])
-            .collect();
+        let round_stride = k_pad * cfg.n;
+        let active_total = cfg.lwe * round_stride;
+        let stacked_half = padded_rounds * round_stride;
+        let (digits_u8, sum_prod_lo, sum_prod_hi, co_bufs) = if compact_u8 {
+            let digits_u8 = (0..2 * d)
+                .into_par_iter()
+                .map(|_| vec![0u8; active_total])
+                .collect();
+            let (lo, hi) = rayon::join(
+                || vec![F::zero(); active_total],
+                || vec![F::zero(); active_total],
+            );
+            (digits_u8, lo, hi, Vec::new())
+        } else {
+            let co_bufs = (0..2 * d + 1)
+                .into_par_iter()
+                .map(|_| vec![F::zero(); 2 * stacked_half])
+                .collect();
+            (Vec::new(), Vec::new(), Vec::new(), co_bufs)
+        };
         Ok(Self {
             cfg,
             width,
@@ -6543,10 +6632,18 @@ impl<F: NTTField> StreamingV18Witness<F> {
             k_pad,
             num_gates,
             pushed: 0,
+            compact_u8,
+            digits_u8,
+            sum_prod_lo,
+            sum_prod_hi,
             co_bufs,
             final_accs: Vec::with_capacity(num_gates),
             all_ks_co: Vec::with_capacity(num_gates),
         })
+    }
+
+    pub(super) fn is_compact(&self) -> bool {
+        self.compact_u8
     }
 
     /// Stream one gate's `PBSTrace` directly into the stacked buffers and drop `trace` immediately!
@@ -6583,49 +6680,118 @@ impl<F: NTTField> StreamingV18Witness<F> {
             return Err(error("native final accumulator length"));
         }
 
+        let compact_u8 = self.compact_u8;
         let (br_res, ks_res) = rayon::join(
-            || {
-                self.co_bufs
-                    .par_iter_mut()
-                    .enumerate()
-                    .for_each(|(slot, buf)| {
-                        if slot < 2 * d {
-                            let src = &h.vec_hadamard[slot].bit.poly;
-                            for r in 0..active_rounds {
-                                let dst_off = r * round_stride + g * poly_len;
-                                let src_off = r * poly_len;
-                                buf[dst_off..dst_off + poly_len]
-                                    .copy_from_slice(&src[src_off..src_off + poly_len]);
-                            }
-                        } else {
+            || -> Result<Vec<F>, Error> {
+                if compact_u8 {
+                    use algebra::AsInto;
+                    let (dig_res, _) = rayon::join(
+                        || {
+                            self.digits_u8
+                                .par_iter_mut()
+                                .enumerate()
+                                .try_for_each(|(slot, buf)| {
+                                    let src = &h.vec_hadamard[slot].bit.poly;
+                                    for r in 0..active_rounds {
+                                        let dst_off = r * round_stride + g * poly_len;
+                                        let src_off = r * poly_len;
+                                        let dst_slice = &mut buf[dst_off..dst_off + poly_len];
+                                        let src_slice = &src[src_off..src_off + poly_len];
+                                        for (o, &v) in dst_slice.iter_mut().zip(src_slice.iter()) {
+                                            let u: u128 = v.canonicalized().value().as_into();
+                                            if u > 255 {
+                                                return Err(error(
+                                                    "compact u8 streaming digit exceeds 255",
+                                                ));
+                                            }
+                                            *o = u as u8;
+                                        }
+                                    }
+                                    Ok::<(), Error>(())
+                                })
+                        },
+                        || {
                             let src0 = &h.sum_prod.poly.0;
                             let src1 = &h.sum_prod.poly.1;
-                            let (lo, hi) = buf.split_at_mut(stacked_half);
                             for r in 0..active_rounds {
                                 let dst_off = r * round_stride + g * poly_len;
                                 let src_off = r * poly_len;
-                                lo[dst_off..dst_off + poly_len]
+                                self.sum_prod_lo[dst_off..dst_off + poly_len]
                                     .copy_from_slice(&src0[src_off..src_off + poly_len]);
-                                hi[dst_off..dst_off + poly_len]
+                                self.sum_prod_hi[dst_off..dst_off + poly_len]
                                     .copy_from_slice(&src1[src_off..src_off + poly_len]);
                             }
-                        }
-                    });
-                a.final_acc
+                        },
+                    );
+                    dig_res?;
+                } else {
+                    self.co_bufs
+                        .par_iter_mut()
+                        .enumerate()
+                        .for_each(|(slot, buf)| {
+                            if slot < 2 * d {
+                                let src = &h.vec_hadamard[slot].bit.poly;
+                                for r in 0..active_rounds {
+                                    let dst_off = r * round_stride + g * poly_len;
+                                    let src_off = r * poly_len;
+                                    buf[dst_off..dst_off + poly_len]
+                                        .copy_from_slice(&src[src_off..src_off + poly_len]);
+                                }
+                            } else {
+                                let src0 = &h.sum_prod.poly.0;
+                                let src1 = &h.sum_prod.poly.1;
+                                let (lo, hi) = buf.split_at_mut(stacked_half);
+                                for r in 0..active_rounds {
+                                    let dst_off = r * round_stride + g * poly_len;
+                                    let src_off = r * poly_len;
+                                    lo[dst_off..dst_off + poly_len]
+                                        .copy_from_slice(&src0[src_off..src_off + poly_len]);
+                                    hi[dst_off..dst_off + poly_len]
+                                        .copy_from_slice(&src1[src_off..src_off + poly_len]);
+                                }
+                            }
+                        });
+                }
+                Ok(a.final_acc
                     .poly
                     .0
                     .iter()
                     .chain(&a.final_acc.poly.1)
                     .copied()
-                    .collect::<Vec<F>>()
+                    .collect::<Vec<F>>())
             },
             || ks::from_native(self.width, &trace.key_switching_trace).map_err(convert),
         );
-        self.final_accs.push(br_res);
+        self.final_accs.push(br_res?);
         self.all_ks_co.push(ks_res?);
         self.pushed += 1;
         drop(trace);
         Ok(())
+    }
+
+    pub(super) fn finalize_compact(
+        self,
+    ) -> Result<(CompactV18Witness<F>, Vec<Vec<F>>, Vec<Vec<PackedTable<F>>>), Error> {
+        if self.pushed != self.num_gates || !self.compact_u8 {
+            return Err(error("v18 compact witness missing traces or not u8-compact"));
+        }
+        let decomp_cfg = self.cfg.decomposition::<F>()?;
+        let borrows_u8 = decomp::canonical::gkr::precompute_pair_borrow_u8_from_digits_u8::<F>(
+            &decomp_cfg,
+            &self.digits_u8,
+        )
+        .map_err(convert)?
+        .ok_or_else(|| error("compact v18 requires Goldilocks 1-bit radix-256 borrows"))?;
+        Ok((
+            CompactV18Witness {
+                digits_u8: self.digits_u8,
+                borrows_u8,
+                sum_prod_lo: self.sum_prod_lo,
+                sum_prod_hi: self.sum_prod_hi,
+            },
+            self.final_accs,
+            self.all_ks_co,
+        ))
     }
 
     pub(super) fn finalize(
@@ -6639,18 +6805,48 @@ impl<F: NTTField> StreamingV18Witness<F> {
         let stacked_half = self.padded_rounds * round_stride;
         let active_total = self.cfg.lwe * round_stride;
 
-        // Duplicate `lo_half -> hi_half` in parallel for the `2 * d` half-duplicated digit tables.
-        self.co_bufs[..2 * d].par_iter_mut().for_each(|buf| {
-            let (lo, hi) = buf.split_at_mut(stacked_half);
-            hi[..active_total].copy_from_slice(&lo[..active_total]);
-        });
-        let mut stacked_tables: Vec<PackedTable<F>> = self
-            .co_bufs
-            .into_iter()
-            .map(|vals| PackedTable::new(self.stacked_vars, self.width, vals).map_err(convert))
-            .collect::<Result<Vec<_>, _>>()?;
+        let mut stacked_tables: Vec<PackedTable<F>> = if self.compact_u8 {
+            let mut u8_lut = [F::zero(); 256];
+            let mut cur = F::zero();
+            for slot in &mut u8_lut {
+                *slot = cur;
+                cur += F::one();
+            }
+            let digits_u8 = self.digits_u8;
+            let sum_lo = self.sum_prod_lo;
+            let sum_hi = self.sum_prod_hi;
+            let sv = self.stacked_vars;
+            let w = self.width;
+            (0..2 * d + 1)
+                .into_par_iter()
+                .map(|slot| -> Result<PackedTable<F>, Error> {
+                    let mut vals = vec![F::zero(); 2 * stacked_half];
+                    let (lo, hi) = vals.split_at_mut(stacked_half);
+                    if slot < 2 * d {
+                        let src = &digits_u8[slot];
+                        for i in 0..active_total {
+                            let fv = u8_lut[src[i] as usize];
+                            lo[i] = fv;
+                            hi[i] = fv;
+                        }
+                    } else {
+                        lo[..active_total].copy_from_slice(&sum_lo);
+                        hi[..active_total].copy_from_slice(&sum_hi);
+                    }
+                    PackedTable::new(sv, w, vals).map_err(convert)
+                })
+                .collect::<Result<Vec<_>, _>>()?
+        } else {
+            self.co_bufs[..2 * d].par_iter_mut().for_each(|buf| {
+                let (lo, hi) = buf.split_at_mut(stacked_half);
+                hi[..active_total].copy_from_slice(&lo[..active_total]);
+            });
+            self.co_bufs
+                .into_iter()
+                .map(|vals| PackedTable::new(self.stacked_vars, self.width, vals).map_err(convert))
+                .collect::<Result<Vec<_>, _>>()?
+        };
 
-        // Compute the `borrow_len` stacked borrow tables DIRECTLY on the stacked digit tables!
         let decomp_cfg = self.cfg.decomposition::<F>()?;
         let stacked_borrows = decomp::canonical::gkr::precompute_pair_borrow_tables_from_digits::<F>(
             &decomp_cfg,
@@ -6756,27 +6952,62 @@ where
     }
 
     let t_prep = Instant::now();
-    let (stacked_tables, raw_final_accs, all_ks_co) = streamed.finalize()?;
-    let final_accs: Vec<Vec<F>> = raw_final_accs
-        .into_iter()
-        .map(|acc| pp.coefficients.normalize_values(acc))
-        .collect();
-    let gate_witness_len = stacked_tables.len();
-    let borrow_len = gate_witness_len
-        .checked_sub(2 * d + 1)
-        .ok_or_else(|| error("v18 stacked witness table count mismatch"))?;
+    let use_compact = streamed.is_compact()
+        && stacked_layout_pair.is_some()
+        && stacked_pp.lift_row_len().is_some()
+        && stacked_pp.has_batchfold()
+        && decomp::canonical::gkr::is_goldilocks_radix8::<F>(&decomp_cfg);
 
-    let stacked_layouts: Option<Vec<LiftRowLayout>> =
-        stacked_layout_pair.as_ref().map(|(full_padded, half_dup)| {
-            let mut layouts = Vec::with_capacity(gate_witness_len);
-            layouts.extend((0..2 * d).map(|_| half_dup.clone()));
-            layouts.push(full_padded.clone());
-            layouts.extend((0..borrow_len).map(|_| half_dup.clone()));
-            layouts
-        });
-
-    let (stacked_commits, mut stacked_states) =
-        if let Some(layouts) = &stacked_layouts {
+    let (
+        mut compact_witness,
+        raw_final_accs,
+        all_ks_co,
+        gate_witness_len,
+        borrow_len,
+        stacked_layouts,
+        stacked_commits,
+        mut stacked_states,
+    ) = if use_compact {
+        let (compact, raw_final_accs, all_ks_co) = streamed.finalize_compact()?;
+        let borrow_len = compact.borrows_u8.len();
+        let gate_witness_len = 2 * d + 1 + borrow_len;
+        let (full_padded, half_dup) = stacked_layout_pair.as_ref().unwrap();
+        let row_len = stacked_pp.lift_row_len().unwrap();
+        let mut layouts = Vec::with_capacity(gate_witness_len);
+        layouts.extend((0..2 * d).map(|_| half_dup.clone()));
+        layouts.push(full_padded.clone());
+        layouts.extend((0..borrow_len).map(|_| half_dup.clone()));
+        let evals_per_table =
+            extract_compact_v18_lift_evals(&compact, row_len, full_padded, half_dup)?;
+        let (commits, states) = stacked_pp
+            .commit_lift_evals_suspended(evals_per_table, rng)
+            .ok_or_else(|| error("compact v18 LiftWHIR suspended commit unavailable"))?
+            .map_err(convert)?;
+        (
+            Some(compact),
+            raw_final_accs,
+            all_ks_co,
+            gate_witness_len,
+            borrow_len,
+            Some(layouts),
+            commits,
+            states,
+        )
+    } else {
+        let (stacked_tables, raw_final_accs, all_ks_co) = streamed.finalize()?;
+        let gate_witness_len = stacked_tables.len();
+        let borrow_len = gate_witness_len
+            .checked_sub(2 * d + 1)
+            .ok_or_else(|| error("v18 stacked witness table count mismatch"))?;
+        let stacked_layouts: Option<Vec<LiftRowLayout>> =
+            stacked_layout_pair.as_ref().map(|(full_padded, half_dup)| {
+                let mut layouts = Vec::with_capacity(gate_witness_len);
+                layouts.extend((0..2 * d).map(|_| half_dup.clone()));
+                layouts.push(full_padded.clone());
+                layouts.extend((0..borrow_len).map(|_| half_dup.clone()));
+                layouts
+            });
+        let (commits, mut states) = if let Some(layouts) = &stacked_layouts {
             stacked_pp
                 .commit_group_with_layouts_owned(stacked_tables, layouts, rng)
                 .map_err(convert)?
@@ -6785,7 +7016,22 @@ where
                 .commit_group(&stacked_tables, rng)
                 .map_err(convert)?
         };
-    stacked_pp.suspend_lift_evals(&mut stacked_states);
+        stacked_pp.suspend_lift_evals(&mut states);
+        (
+            None,
+            raw_final_accs,
+            all_ks_co,
+            gate_witness_len,
+            borrow_len,
+            stacked_layouts,
+            commits,
+            states,
+        )
+    };
+    let final_accs: Vec<Vec<F>> = raw_final_accs
+        .into_iter()
+        .map(|acc| pp.coefficients.normalize_values(acc))
+        .collect();
 
     // Phase 1 of Hypercube-Stacked Role-2 KS: commit CONSTANT `26` stacked KS tables BEFORE
     // squeezing the zero-acc wire handoff challenge `(q_fin_poly, q_fin_gate, q_fin_half)`.
@@ -6843,9 +7089,21 @@ where
     let stacked_half = padded_rounds * round_stride;
     let ntt_batch = (16 * poly_len).min(active_len).max(poly_len);
 
-    let co_stacked_refs: Vec<&PackedTable<F>> = (0..2 * d + 1)
-        .map(|i| P::table(&stacked_states[i]))
-        .collect();
+    let co_stacked_refs: Vec<&PackedTable<F>> = if compact_witness.is_none() {
+        (0..2 * d + 1)
+            .map(|i| P::table(&stacked_states[i]))
+            .collect()
+    } else {
+        Vec::new()
+    };
+    let mut u8_lut = [F::zero(); 256];
+    {
+        let mut cur = F::zero();
+        for slot in &mut u8_lut {
+            *slot = cur;
+            cur += F::one();
+        }
+    }
 
     let mut had_checks = Vec::with_capacity(num_folds);
     let mut had_queries = Vec::with_capacity(num_folds);
@@ -6857,20 +7115,39 @@ where
         let tau = if num_gates > 1 { tp[1] } else { F::one() };
         let folded_ev: Vec<PackedTable<F>> = (0..2 * d + 1)
             .map(|idx| -> Result<PackedTable<F>, Error> {
-                let src = co_stacked_refs[idx].values();
                 let mut v = vec![F::zero(); table_len];
                 if idx < 2 * d {
-                    v[..active_len]
-                        .par_chunks_exact_mut(poly_len)
-                        .enumerate()
-                        .for_each(|(r, dst)| {
-                            let r_off = r * round_stride;
-                            for g in 0..num_gates {
-                                let sc = tp[g];
-                                let s = &src[r_off + g * poly_len..r_off + (g + 1) * poly_len];
-                                F::add_scaled_slice(dst, s, sc);
-                            }
-                        });
+                    if let Some(cw) = &compact_witness {
+                        let src_u8 = &cw.digits_u8[idx];
+                        v[..active_len]
+                            .par_chunks_exact_mut(poly_len)
+                            .enumerate()
+                            .for_each(|(r, dst)| {
+                                let r_off = r * round_stride;
+                                for g in 0..num_gates {
+                                    let sc = tp[g];
+                                    let s = &src_u8[r_off + g * poly_len..r_off + (g + 1) * poly_len];
+                                    for (o, &b) in dst.iter_mut().zip(s.iter()) {
+                                        if b != 0 {
+                                            *o += sc * u8_lut[b as usize];
+                                        }
+                                    }
+                                }
+                            });
+                    } else {
+                        let src = co_stacked_refs[idx].values();
+                        v[..active_len]
+                            .par_chunks_exact_mut(poly_len)
+                            .enumerate()
+                            .for_each(|(r, dst)| {
+                                let r_off = r * round_stride;
+                                for g in 0..num_gates {
+                                    let sc = tp[g];
+                                    let s = &src[r_off + g * poly_len..r_off + (g + 1) * poly_len];
+                                    F::add_scaled_slice(dst, s, sc);
+                                }
+                            });
+                    }
                     v[..active_len]
                         .par_chunks_mut(ntt_batch)
                         .try_for_each(|batch| {
@@ -6883,6 +7160,12 @@ where
                     let (lo, hi) = v.split_at_mut(half_len);
                     hi[..active_len].copy_from_slice(&lo[..active_len]);
                 } else {
+                    let (src_lo, src_hi): (&[F], &[F]) = if let Some(cw) = &compact_witness {
+                        (&cw.sum_prod_lo, &cw.sum_prod_hi)
+                    } else {
+                        let src = co_stacked_refs[idx].values();
+                        (&src[..stacked_half], &src[stacked_half..])
+                    };
                     let (lo_half, hi_half) = v.split_at_mut(half_len);
                     let (r0, r1) = rayon::join(
                         || {
@@ -6893,7 +7176,7 @@ where
                                     let r_off = r * round_stride;
                                     for g in 0..num_gates {
                                         let sc = tp[g];
-                                        let s = &src[r_off + g * poly_len..r_off + (g + 1) * poly_len];
+                                        let s = &src_lo[r_off + g * poly_len..r_off + (g + 1) * poly_len];
                                         for (o, &x) in dst.iter_mut().zip(s.iter()) {
                                             *o += sc * x;
                                         }
@@ -6914,10 +7197,10 @@ where
                                 .par_chunks_exact_mut(poly_len)
                                 .enumerate()
                                 .for_each(|(r, dst)| {
-                                    let r_off = stacked_half + r * round_stride;
+                                    let r_off = r * round_stride;
                                     for g in 0..num_gates {
                                         let sc = tp[g];
-                                        let s = &src[r_off + g * poly_len..r_off + (g + 1) * poly_len];
+                                        let s = &src_hi[r_off + g * poly_len..r_off + (g + 1) * poly_len];
                                         for (o, &x) in dst.iter_mut().zip(s.iter()) {
                                             *o += sc * x;
                                         }
@@ -6966,23 +7249,48 @@ where
         .iter()
         .map(|q| VirtualNttQueryPlan::new(poly_len, width, q).map_err(convert))
         .collect::<Result<Vec<_>, _>>()?;
-    let stacked_coeff_ntt_values: Vec<Vec<Vec<F>>> = co_stacked_refs
-        .par_iter()
-        .map(|&t| {
-            had_stacked_plans
-                .iter()
-                .map(|pl| pl.evaluate(t).map_err(convert))
-                .collect::<Result<Vec<_>, _>>()
-        })
-        .collect::<Result<Vec<_>, _>>()?
-        .into_iter()
-        .map(|per_fold| {
-            per_fold
-                .into_iter()
-                .map(|v| stacked_pp.normalize_values(v))
-                .collect()
-        })
-        .collect();
+    let stacked_vars_num = stacked_pp.num_vars();
+    let stacked_coeff_ntt_values: Vec<Vec<Vec<F>>> = if let Some(cw) = &compact_witness {
+        (0..2 * d + 1)
+            .into_par_iter()
+            .map(|slot| {
+                had_stacked_plans
+                    .iter()
+                    .map(|pl| {
+                        if slot < 2 * d {
+                            pl.evaluate_u8_half_dup(&cw.digits_u8[slot], stacked_vars_num)
+                                .map_err(convert)
+                        } else {
+                            pl.evaluate_active_halves(
+                                &cw.sum_prod_lo,
+                                &cw.sum_prod_hi,
+                                stacked_vars_num,
+                            )
+                            .map_err(convert)
+                        }
+                    })
+                    .collect::<Result<Vec<_>, _>>()
+            })
+            .collect::<Result<Vec<_>, _>>()?
+    } else {
+        co_stacked_refs
+            .par_iter()
+            .map(|&t| {
+                had_stacked_plans
+                    .iter()
+                    .map(|pl| pl.evaluate(t).map_err(convert))
+                    .collect::<Result<Vec<_>, _>>()
+            })
+            .collect::<Result<Vec<_>, _>>()?
+    }
+    .into_iter()
+    .map(|per_fold| {
+        per_fold
+            .into_iter()
+            .map(|v| stacked_pp.normalize_values(v))
+            .collect()
+    })
+    .collect();
     trans.append_message(
         b"HasteBoots v18 hypercube hadamard evals",
         &(&had_key_values, &stacked_coeff_ntt_values),
@@ -7007,7 +7315,55 @@ where
         .collect();
     let gkr_oracle_refs: Vec<&CanonicalProverOracle<'_, F, H, P>> =
         gkr_oracles_owned.iter().collect();
-    let (decomposition, gkr_claims) = if zk_mode {
+    let (decomposition, gkr_claims) = if let Some(cw) = &compact_witness {
+        let u8_refs: Vec<&[u8]> = cw
+            .digits_u8
+            .iter()
+            .chain(cw.borrows_u8.iter())
+            .map(Vec::as_slice)
+            .collect();
+        if zk_mode {
+            let (p, c) =
+                decomp::canonical::gkr::prove_hypercube_stacked_virtual_zk_masked_compact_u8_deferred::<
+                    F,
+                    EF,
+                    H,
+                    P,
+                    R,
+                >(
+                    &mut trans,
+                    &decomp_cfg,
+                    &stacked_helper,
+                    &gkr_oracle_refs,
+                    &u8_refs,
+                    k_pad,
+                    &mut stats.canonical_lookup,
+                    rng,
+                )
+                .map_err(convert)?;
+            (HypercubeDecompProof::ZkMasked(p), c)
+        } else {
+            let (p, c) =
+                decomp::canonical::gkr::prove_hypercube_stacked_virtual_compact_u8_deferred::<
+                    F,
+                    EF,
+                    H,
+                    P,
+                    R,
+                >(
+                    &mut trans,
+                    &decomp_cfg,
+                    &stacked_helper,
+                    &gkr_oracle_refs,
+                    &u8_refs,
+                    k_pad,
+                    &mut stats.canonical_lookup,
+                    rng,
+                )
+                .map_err(convert)?;
+            (HypercubeDecompProof::Plain(p), c)
+        }
+    } else if zk_mode {
         let (p, c) = decomp::canonical::gkr::prove_hypercube_stacked_virtual_zk_masked_deferred::<
             F,
             EF,
@@ -7051,7 +7407,20 @@ where
     // 3. ONE Hypercube-Stacked Prefix-Sum Monomial Proof (`CONSTANT` 26 eval vectors in `K`!)
     let t_mono = Instant::now();
     let init_refs: Vec<&[F]> = initials.iter().map(Vec::as_slice).collect();
-    let (monomial, gt_queries, q_h0, q_h1) =
+    let (monomial, gt_queries, q_h0, q_h1) = if let Some(cw) = &compact_witness {
+        mono::canonical::prove_hypercube_prefix_monomial_compact::<F, H, P>(
+            &mut trans,
+            &plans,
+            &init_refs,
+            &stacked_pp,
+            &cw.digits_u8,
+            &cw.sum_prod_lo,
+            &cw.sum_prod_hi,
+            d,
+            radix,
+        )
+        .map_err(convert)?
+    } else {
         mono::canonical::prove_hypercube_prefix_monomial::<F, H, P>(
             &mut trans,
             &plans,
@@ -7061,10 +7430,20 @@ where
             d,
             radix,
         )
-        .map_err(convert)?;
+        .map_err(convert)?
+    };
     stats.monomial += t_mono.elapsed();
     drop(co_stacked_refs);
-    stacked_pp.release_tables_for_batchfold_open(&mut stacked_states, stacked_layouts.as_deref());
+    if let Some(cw) = compact_witness.take() {
+        let (full_padded, half_dup) = stacked_layout_pair.as_ref().unwrap();
+        let row_len = stacked_pp.lift_row_len().unwrap();
+        let evals_per_table =
+            extract_compact_v18_lift_evals(&cw, row_len, full_padded, half_dup)?;
+        drop(cw);
+        stacked_pp.restore_lift_evals(&mut stacked_states, evals_per_table);
+    } else {
+        stacked_pp.release_tables_for_batchfold_open(&mut stacked_states, stacked_layouts.as_deref());
+    }
 
     // 4. Wave-7 Zero-Acc Wire Elimination on the SINGLE stacked `co_stacked[2d]`:
     //    Replaces `final_accumulators_per_gate` (`16.0 KiB/gate`) with `final_acc_b0s` (`8 B/gate`)

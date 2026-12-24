@@ -154,15 +154,17 @@ where
     /// Role-0 (`LiftWHIR`) and Role-2 (`Plain` WHIR), eliminating all missing `(table, stage)`
     /// cross-evaluations across single-PBS and `K`-gate multi-PBS proofs.
     pub fn with_batchfold(mut self) -> Result<Self, &'static str> {
-        if self.profile.version != 5 || self.profile.zk_blinding {
-            return Err("BatchFold requires the non-hiding atomic column profile");
+        if self.profile.version != 5 {
+            return Err("BatchFold requires the atomic column profile");
         }
         self.roles[0]
             .enable_batchfold()
             .map_err(|_| "BatchFold requires LiftWHIR")?;
-        self.roles[2]
-            .enable_any_batchfold()
-            .map_err(|_| "Role-2 PlainBatchFold requires non-hiding WHIR")?;
+        if !self.profile.zk_blinding {
+            self.roles[2]
+                .enable_any_batchfold()
+                .map_err(|_| "Role-2 PlainBatchFold requires non-hiding WHIR")?;
+        }
         let (_, has_unit_cols, has_beep) = parse_v5_suite(self.profile.transcript_suite);
         self.profile.transcript_suite = combine_v5_suite(true, has_unit_cols, has_beep);
         Ok(self)

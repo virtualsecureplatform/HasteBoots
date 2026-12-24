@@ -2253,58 +2253,6 @@ pub(crate) fn monomial_coeffs_to_evals_serial<F: Field>(values: &mut [F]) {
 /// from the bit-reversed RS codeword of `src[..active_len]` on `domain_len`, skipping all
 /// unqueried DIF subtrees and eliminating >75% of lower butterfly stages + 8 MiB per-row allocs!
 #[allow(clippy::too_many_arguments)]
-#[inline]
-fn eval_poly_horner_8x<F: Field>(coeffs: &[F], x: F) -> F {
-    let n = coeffs.len();
-    if n == 0 {
-        return F::zero();
-    }
-    if n < 16 {
-        let mut acc = F::zero();
-        for &c in coeffs.iter().rev() {
-            acc = acc * x + c;
-        }
-        return acc.canonicalized();
-    }
-    let x2 = x * x;
-    let x4 = x2 * x2;
-    let x8 = x4 * x4;
-    let rem = n % 8;
-    let mut a0 = F::zero();
-    let mut a1 = F::zero();
-    let mut a2 = F::zero();
-    let mut a3 = F::zero();
-    let mut a4 = F::zero();
-    let mut a5 = F::zero();
-    let mut a6 = F::zero();
-    let mut a7 = F::zero();
-    let chunks = n / 8;
-    if rem > 0 {
-        let base = chunks * 8;
-        if rem > 0 { a0 = coeffs[base]; }
-        if rem > 1 { a1 = coeffs[base + 1]; }
-        if rem > 2 { a2 = coeffs[base + 2]; }
-        if rem > 3 { a3 = coeffs[base + 3]; }
-        if rem > 4 { a4 = coeffs[base + 4]; }
-        if rem > 5 { a5 = coeffs[base + 5]; }
-        if rem > 6 { a6 = coeffs[base + 6]; }
-    }
-    for ci in (0..chunks).rev() {
-        let b = ci * 8;
-        a0 = a0 * x8 + coeffs[b];
-        a1 = a1 * x8 + coeffs[b + 1];
-        a2 = a2 * x8 + coeffs[b + 2];
-        a3 = a3 * x8 + coeffs[b + 3];
-        a4 = a4 * x8 + coeffs[b + 4];
-        a5 = a5 * x8 + coeffs[b + 5];
-        a6 = a6 * x8 + coeffs[b + 6];
-        a7 = a7 * x8 + coeffs[b + 7];
-    }
-    let lo = (a0 + x * a1) + x2 * (a2 + x * a3);
-    let hi = (a4 + x * a5) + x2 * (a6 + x * a7);
-    (lo + x4 * hi).canonicalized()
-}
-
 fn fft_bit_reversed_pruned_rec<F: Field>(
     src: &[F],
     len: usize,
@@ -2321,16 +2269,21 @@ fn fft_bit_reversed_pruned_rec<F: Field>(
         return;
     }
     let active = src.len();
-    // Single/pair-point leaf for `block_size == 1` (`unit_cols = true`): stops recursion the instant
-    // a subtree isolates 1–2 query points, avoiding all remaining butterfly copies & twiddle gathers!
-    if block_size == 1 && (want_blocks.len() == 1 || (want_blocks.len() == 2 && len <= 16384)) {
+    // Multi-point AVX-512 Horner leaf for `block_size == 1` (`unit_cols = true`): stops recursion
+    // once a subtree has <= 8 queries (1 full 8-lane AVX-512 pass reading `src` ONCE!), or <= 16
+    // queries once `len <= 65536`. Returns strictly canonicalized (`< P`) evaluations.
+    if block_size == 1 && (want_blocks.len() <= 8 || (want_blocks.len() <= 16 && len <= 65536)) {
         let log_len = len.ilog2() as usize;
-        for &target in want_blocks {
+        let k = want_blocks.len();
+        let mut xs = [F::zero(); 16];
+        let mut vals = [F::zero(); 16];
+        for (i, &target) in want_blocks.iter().enumerate() {
             let local_idx = target - out_lo;
             let exp = (stride as u64) * (bit_reverse_index(local_idx, log_len) as u64);
-            let x = pow_u64(omega, exp);
-            out.push(eval_poly_horner_8x(src, x));
+            xs[i] = pow_u64(omega, exp);
         }
+        F::eval_poly_multi_horner(src, &xs[..k], &mut vals[..k]);
+        out.extend_from_slice(&vals[..k]);
         return;
     }
     if len == block_size {
@@ -7092,7 +7045,7 @@ fn finish_lift_slot<F, E, H: Hash + Send + Sync, T, B: Fn(u32, u32) -> H::Output
     let Some(words) = phys_rows.checked_mul(row_len) else {
         return None;
     };
-    if words != evals.len() {
+    if !evals.is_empty() && words != evals.len() {
         return None;
     }
     let group_index = index as u32;
@@ -7423,8 +7376,26 @@ where
 /// tree construction and the final move into the prover state.
 pub(crate) fn lift_commit_group_retaining<F, E, H, R, T: Sync + Send>(
     params: &LiftParameters<F, E>,
+    evals_list: Vec<(T, Vec<F>)>,
+    rng: Option<&mut R>,
+) -> Result<(Vec<Commitment<H::Output>>, Vec<(T, LiftState<F, E, H>)>), Error>
+where
+    F: NTTField + Serialize,
+    E: AbstractExtensionField<F> + Serialize,
+    H: Hash + Send + Sync,
+    R: Rng + CryptoRng,
+{
+    lift_commit_group_retaining_ex(params, evals_list, rng, true)
+}
+
+/// Same as `lift_commit_group_retaining`, with `keep_evals = false` skipping the post-commit
+/// inverse Möbius restoration (`monomial_coeffs_to_evals_serial`) and dropping `evals` BEFORE
+/// Merkle tree generation when the caller will reconstruct `evals` on demand for opening.
+pub(crate) fn lift_commit_group_retaining_ex<F, E, H, R, T: Sync + Send>(
+    params: &LiftParameters<F, E>,
     mut evals_list: Vec<(T, Vec<F>)>,
     rng: Option<&mut R>,
+    keep_evals: bool,
 ) -> Result<(Vec<Commitment<H::Output>>, Vec<(T, LiftState<F, E, H>)>), Error>
 where
     F: NTTField + Serialize,
@@ -7562,11 +7533,17 @@ where
                 all_leaves[block_off..block_off + coset_blocks].copy_from_slice(&part);
             }
             drop(coset_bufs);
-            evals_list.par_iter_mut().for_each(|(_, evals)| {
-                evals.par_chunks_exact_mut(row_len).for_each(|row| {
-                    monomial_coeffs_to_evals_serial(row);
+            if keep_evals {
+                evals_list.par_iter_mut().for_each(|(_, evals)| {
+                    evals.par_chunks_exact_mut(row_len).for_each(|row| {
+                        monomial_coeffs_to_evals_serial(row);
+                    });
                 });
-            });
+            } else {
+                for (_, evals) in &mut evals_list {
+                    *evals = Vec::new();
+                }
+            }
             all_leaves
         } else {
             let encoded_coeffs: Vec<(Vec<F>, Vec<F>)> = (0..total_rows)
@@ -7708,6 +7685,11 @@ where
     };
 
     let mut tree = MerkleTree::<H>::new();
+    if !keep_evals && q == 0 {
+        for (_, evals) in &mut evals_list {
+            *evals = Vec::new();
+        }
+    }
     tree.generate(&leaves);
     drop(leaves);
     let tree_root = tree.root;

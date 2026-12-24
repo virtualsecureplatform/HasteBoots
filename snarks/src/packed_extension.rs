@@ -219,6 +219,98 @@ pub fn evaluate_many_scalar_direct<F: algebra::PrimeField, EF: AbstractExtension
         })
         .collect()
 }
+
+/// Evaluate compact active half-duplicated `u8` witness columns directly at `point` (`total_vars`)
+/// without ever materializing full dense `PackedTable<F>` buffers (eliminates `36 GiB` at `K=128`!).
+pub fn evaluate_many_scalar_direct_u8_half_dup<
+    F: algebra::PrimeField,
+    EF: AbstractExtensionField<F>,
+>(
+    active_u8_cols: &[&[u8]],
+    used: &[bool],
+    width: usize,
+    point: &[EF],
+) -> Result<Vec<Vec<F>>, ShapeError> {
+    use rayon::prelude::*;
+    dimensions::<F, EF>(width)?;
+    if !width.is_power_of_two() {
+        return Err(ShapeError("scalar source width must be a power of two"));
+    }
+    let lane_bits = width.ilog2() as usize;
+    let total_vars = point.len();
+    if total_vars <= lane_bits {
+        return Err(ShapeError("zero source_vars requires scalar_query"));
+    }
+    let build_small_eq = |pts: &[EF]| -> Vec<EF> {
+        let mut buf = vec![EF::zero(); 1usize << pts.len()];
+        buf[0] = EF::one();
+        let mut sz = 1usize;
+        for &p in pts.iter().rev() {
+            let one_m_p = EF::one() - p;
+            for i in (0..sz).rev() {
+                let v = buf[i];
+                buf[2 * i] = v * one_m_p;
+                buf[2 * i + 1] = v * p;
+            }
+            sz *= 2;
+        }
+        buf
+    };
+    let half_vars = total_vars - 1;
+    let eq_half: Vec<EF> = if half_vars < 12 {
+        build_small_eq(&point[..half_vars])
+    } else {
+        let lo_m = half_vars / 2;
+        let lo_tbl = build_small_eq(&point[..lo_m]);
+        let hi_tbl = build_small_eq(&point[lo_m..half_vars]);
+        let lo_len = lo_tbl.len();
+        let mut buf = vec![EF::zero(); 1usize << half_vars];
+        buf.par_chunks_exact_mut(lo_len)
+            .zip(hi_tbl.par_iter())
+            .for_each(|(dst, &h)| {
+                for (d, &l) in dst.iter_mut().zip(&lo_tbl) {
+                    *d = h * l;
+                }
+            });
+        buf
+    };
+    let half_len = eq_half.len();
+    let mut u8_lut = [F::zero(); 256];
+    let mut cur = F::zero();
+    for slot in &mut u8_lut {
+        *slot = cur;
+        cur += F::one();
+    }
+    (0..active_u8_cols.len())
+        .into_par_iter()
+        .map(|i| {
+            if !used[i] {
+                return Ok(vec![F::zero(); width]);
+            }
+            let src = active_u8_cols[i];
+            if src.len() > half_len {
+                return Err(ShapeError("compact u8 half_dup column exceeds half table length"));
+            }
+            let active = src.iter().rposition(|&b| b != 0).map_or(0, |p| p + 1);
+            let mut ef_val = EF::zero();
+            if active > 0 {
+                const TILE: usize = 4096;
+                let mut tmp = [F::zero(); TILE];
+                let mut off = 0usize;
+                while off < active {
+                    let end = (off + TILE).min(active);
+                    let len = end - off;
+                    for j in 0..len {
+                        tmp[j] = u8_lut[src[off + j] as usize];
+                    }
+                    ef_val += EF::dot_base(&eq_half[off..end], &tmp[..len]);
+                    off = end;
+                }
+            }
+            vector::<F, EF>(width, ef_val)
+        })
+        .collect()
+}
 /// Build a base-field helper table from extension Boolean values.
 pub fn table<F: Field, EF: AbstractExtensionField<F>>(
     num_vars: usize,

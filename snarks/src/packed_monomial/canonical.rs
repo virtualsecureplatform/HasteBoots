@@ -1482,6 +1482,79 @@ impl<F: NTTField> VirtualNttQueryPlan<F> {
         PackedTable::evaluate_slice(hi_vars, self.width, &reduced, &self.high_pairs)
             .map_err(convert)
     }
+
+    /// Evaluate `(I ⊗ NTT_N)` on a compact active `lo_half` `u8` half-duplicated table
+    /// without materializing a dense `PackedTable<F>`.
+    pub fn evaluate_u8_half_dup(
+        &self,
+        active_u8: &[u8],
+        num_vars: usize,
+    ) -> Result<Vec<F>, Error> {
+        if num_vars != self.low_vars + self.high_pairs.len() {
+            return Err(error("VirtualNttQueryPlan compact u8 shape mismatch"));
+        }
+        let total_len = (1usize << num_vars) * self.width;
+        let num_polys = total_len / self.poly_size;
+        let half_polys = num_polys / 2;
+        let hi_vars = self.high_pairs.len();
+        let active_polys = (active_u8.len() / self.poly_size).min(half_polys);
+        let mut u8_lut = [F::zero(); 256];
+        let mut cur = F::zero();
+        for slot in &mut u8_lut {
+            *slot = cur;
+            cur += F::one();
+        }
+        let mut reduced = vec![F::zero(); num_polys * self.width];
+        let mut poly_buf = vec![F::zero(); self.poly_size];
+        for p in 0..active_polys {
+            let src = &active_u8[p * self.poly_size..(p + 1) * self.poly_size];
+            for (dst, &b) in poly_buf.iter_mut().zip(src.iter()) {
+                *dst = u8_lut[b as usize];
+            }
+            for c in 0..self.width {
+                let dot = F::wide_dot_slice(&self.w_lo_ntt_t[c], &poly_buf);
+                reduced[p * self.width + c] = dot;
+                reduced[(half_polys + p) * self.width + c] = dot;
+            }
+        }
+        PackedTable::evaluate_slice(hi_vars, self.width, &reduced, &self.high_pairs)
+            .map_err(convert)
+    }
+
+    /// Evaluate `(I ⊗ NTT_N)` on a compact active `(lo_active, hi_active)` table
+    /// without materializing the zero-padded tail rounds.
+    pub fn evaluate_active_halves(
+        &self,
+        lo_active: &[F],
+        hi_active: &[F],
+        num_vars: usize,
+    ) -> Result<Vec<F>, Error> {
+        if num_vars != self.low_vars + self.high_pairs.len() {
+            return Err(error("VirtualNttQueryPlan compact halves shape mismatch"));
+        }
+        let total_len = (1usize << num_vars) * self.width;
+        let num_polys = total_len / self.poly_size;
+        let half_polys = num_polys / 2;
+        let hi_vars = self.high_pairs.len();
+        let active_lo_polys = (lo_active.len() / self.poly_size).min(half_polys);
+        let active_hi_polys = (hi_active.len() / self.poly_size).min(half_polys);
+        let mut reduced = vec![F::zero(); num_polys * self.width];
+        for p in 0..active_lo_polys {
+            let poly = &lo_active[p * self.poly_size..(p + 1) * self.poly_size];
+            for c in 0..self.width {
+                reduced[p * self.width + c] = F::wide_dot_slice(&self.w_lo_ntt_t[c], poly);
+            }
+        }
+        for p in 0..active_hi_polys {
+            let poly = &hi_active[p * self.poly_size..(p + 1) * self.poly_size];
+            for c in 0..self.width {
+                reduced[(half_polys + p) * self.width + c] =
+                    F::wide_dot_slice(&self.w_lo_ntt_t[c], poly);
+            }
+        }
+        PackedTable::evaluate_slice(hi_vars, self.width, &reduced, &self.high_pairs)
+            .map_err(convert)
+    }
 }
 
 /// Coefficient-domain variant of `prove_virtual_cmux_deferred` (used in `K`-gate fused Multi-PBS
@@ -3086,6 +3159,325 @@ where
     let digit_b_ntt_values: Vec<Vec<F>> = (0..d)
         .into_par_iter()
         .map(|j| plan_h1.evaluate(co_stacked[d + j]).map_err(convert))
+        .collect::<Result<Vec<_>, Error>>()?
+        .into_iter()
+        .map(|v| stacked_parameters.normalize_values(v))
+        .collect();
+
+    let mut term_ac0 = hypercube_eval_init_ntt_at_query(
+        poly_size,
+        padded_rounds,
+        g_bits,
+        width,
+        initials,
+        &subclaim.query,
+    )?;
+    for gt_v in &co2d_gt_ntt_values {
+        for (o, &x) in term_ac0.iter_mut().zip(gt_v.iter()) {
+            *o += x;
+        }
+    }
+    let term_ac0 = stacked_parameters.normalize_values(term_ac0);
+    let term_delta = stacked_parameters.normalize_values(hypercube_eval_delta_at_query(
+        plans,
+        g_bits,
+        width,
+        &subclaim.query,
+    )?);
+    let term_e = stacked_parameters.normalize_values(reconstruct_virtual_ext_input_terminal(
+        width,
+        radix,
+        &digit_a_ntt_values,
+        &digit_b_ntt_values,
+    ));
+    subclaim
+        .check(&shape, &[term_ac0, term_delta, term_e])
+        .map_err(convert)?;
+
+    trans.append_message(
+        b"HasteBoots hypercube prefix-acc monomial values v18",
+        &(&co2d_gt_ntt_values, &digit_a_ntt_values, &digit_b_ntt_values),
+    );
+    Ok((
+        HypercubePrefixMonomialProof {
+            product,
+            co2d_gt_ntt_values,
+            digit_a_ntt_values,
+            digit_b_ntt_values,
+        },
+        gt_queries,
+        q_h0,
+        q_h1,
+    ))
+}
+
+/// Compact-memory variant of `prove_hypercube_prefix_monomial` reading `2*d` active `u8`
+/// half-duplicated digit buffers + `(sum_prod_lo, sum_prod_hi)` directly (eliminating `36 GiB`
+/// of dense `PackedTable<F>` buffers at `K=128`!).
+#[allow(clippy::too_many_arguments)]
+pub fn prove_hypercube_prefix_monomial_compact<F, H, P>(
+    trans: &mut Transcript<F>,
+    plans: &[Plan],
+    initials: &[&[F]],
+    stacked_parameters: &P,
+    digits_u8: &[Vec<u8>],
+    sum_prod_lo: &[F],
+    sum_prod_hi: &[F],
+    d: usize,
+    radix: F,
+) -> Result<
+    (
+        HypercubePrefixMonomialProof<F>,
+        Vec<Vec<MatrixPair<F>>>,
+        Vec<MatrixPair<F>>,
+        Vec<MatrixPair<F>>,
+    ),
+    Error,
+>
+where
+    F: NTTField + Serialize,
+    H: Hash + Send + Sync,
+    P: CanonicalPcs<F, H>,
+{
+    let num_gates = plans.len();
+    if num_gates == 0 || initials.len() != num_gates || digits_u8.len() != 2 * d {
+        return Err(error("compact hypercube prefix monomial gate/table count mismatch"));
+    }
+    let width = stacked_parameters.width();
+    let stacked_vars = stacked_parameters.num_vars();
+    let poly_size = plans[0].polynomial_size();
+    let padded_rounds = plans[0].padded_rounds();
+    let active_rounds = plans[0].rotations().len();
+    let k_pad = num_gates.next_power_of_two();
+    let g_bits = k_pad.ilog2() as usize;
+    let exp_vars = plans[0].variables(width)?;
+    if stacked_vars != exp_vars + g_bits {
+        return Err(error("compact hypercube prefix monomial stacked_vars mismatch"));
+    }
+    let total_len = (1usize << stacked_vars) * width;
+    let half_len = total_len / 2;
+    let round_stride = k_pad * poly_size;
+    let active_total = active_rounds * round_stride;
+    if sum_prod_lo.len() != active_total
+        || sum_prod_hi.len() != active_total
+        || digits_u8.iter().any(|b| b.len() != active_total)
+    {
+        return Err(error("compact hypercube prefix monomial active buffer length mismatch"));
+    }
+    let log_n = poly_size.ilog2();
+    ntt_table::<F>(poly_size)?;
+    trans.append_message(
+        b"HasteBoots hypercube prefix-acc monomial v18",
+        &(
+            num_gates as u64,
+            stacked_vars as u64,
+            plans,
+            stacked_parameters.context().map_err(convert)?,
+        ),
+    );
+
+    let mut powers = Vec::with_capacity(d);
+    let mut pw = F::one();
+    for _ in 0..d {
+        powers.push(pw);
+        pw *= radix;
+    }
+    let mut u8_lut = [F::zero(); 256];
+    let mut cur = F::zero();
+    for slot in &mut u8_lut {
+        *slot = cur;
+        cur += F::one();
+    }
+
+    let mut ntt_ac0 = vec![F::zero(); total_len];
+    let mut delta_vals = vec![F::zero(); total_len];
+    let mut ntt_e = vec![F::zero(); total_len];
+
+    let per_gate_ac0: Vec<(Vec<F>, Vec<F>)> = (0..num_gates)
+        .into_par_iter()
+        .map(|g| -> Result<(Vec<F>, Vec<F>), Error> {
+            let native = F::get_ntt_table(log_n).map_err(convert)?;
+            let mut init_h0 = initials[g][..poly_size].to_vec();
+            let mut init_h1 = initials[g][poly_size..2 * poly_size].to_vec();
+            if init_h0.iter().any(|v| !v.is_zero()) {
+                native.transform_slice(&mut init_h0);
+            }
+            if init_h1.iter().any(|v| !v.is_zero()) {
+                native.transform_slice(&mut init_h1);
+            }
+            let mut out0 = vec![F::zero(); padded_rounds * poly_size];
+            let mut out1 = vec![F::zero(); padded_rounds * poly_size];
+            let mut acc0 = init_h0;
+            let mut acc1 = init_h1;
+            let mut tmp = vec![F::zero(); poly_size];
+            for r in 0..padded_rounds {
+                out0[r * poly_size..(r + 1) * poly_size].copy_from_slice(&acc0);
+                out1[r * poly_size..(r + 1) * poly_size].copy_from_slice(&acc1);
+                if r < active_rounds {
+                    let src0 = r * round_stride + g * poly_size;
+                    tmp.copy_from_slice(&sum_prod_lo[src0..src0 + poly_size]);
+                    if tmp.iter().any(|v| !v.is_zero()) {
+                        native.transform_slice(&mut tmp);
+                        for (a, &b) in acc0.iter_mut().zip(&tmp) {
+                            *a += b;
+                        }
+                    }
+                    tmp.copy_from_slice(&sum_prod_hi[src0..src0 + poly_size]);
+                    if tmp.iter().any(|v| !v.is_zero()) {
+                        native.transform_slice(&mut tmp);
+                        for (a, &b) in acc1.iter_mut().zip(&tmp) {
+                            *a += b;
+                        }
+                    }
+                }
+            }
+            Ok((out0, out1))
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    {
+        let (ac0_lo, ac0_hi) = ntt_ac0.split_at_mut(half_len);
+        rayon::join(
+            || {
+                ac0_lo
+                    .par_chunks_exact_mut(round_stride)
+                    .enumerate()
+                    .for_each(|(r, dst_round)| {
+                        for (g, (g0, _)) in per_gate_ac0.iter().enumerate() {
+                            dst_round[g * poly_size..(g + 1) * poly_size]
+                                .copy_from_slice(&g0[r * poly_size..(r + 1) * poly_size]);
+                        }
+                    });
+            },
+            || {
+                ac0_hi
+                    .par_chunks_exact_mut(round_stride)
+                    .enumerate()
+                    .for_each(|(r, dst_round)| {
+                        for (g, (_, g1)) in per_gate_ac0.iter().enumerate() {
+                            dst_round[g * poly_size..(g + 1) * poly_size]
+                                .copy_from_slice(&g1[r * poly_size..(r + 1) * poly_size]);
+                        }
+                    });
+            },
+        );
+    }
+    drop(per_gate_ac0);
+
+    let gate_deltas: Vec<Vec<F>> = plans
+        .par_iter()
+        .map(|pl| Ok(pl.delta_table::<F>(width)?.values().to_vec()))
+        .collect::<Result<Vec<_>, Error>>()?;
+    {
+        let (d_lo, d_hi) = delta_vals.split_at_mut(half_len);
+        d_lo[..active_total]
+            .par_chunks_exact_mut(round_stride)
+            .enumerate()
+            .for_each(|(r, dst_round)| {
+                for (g, dg) in gate_deltas.iter().enumerate() {
+                    dst_round[g * poly_size..(g + 1) * poly_size]
+                        .copy_from_slice(&dg[r * poly_size..(r + 1) * poly_size]);
+                }
+            });
+        d_hi[..active_total].copy_from_slice(&d_lo[..active_total]);
+    }
+    drop(gate_deltas);
+
+    {
+        let (e_lo, e_hi) = ntt_e.split_at_mut(half_len);
+        let (r0, r1) = rayon::join(
+            || {
+                e_lo[..active_total]
+                    .par_chunks_exact_mut(poly_size)
+                    .enumerate()
+                    .try_for_each(|(pi, dst)| {
+                        let off = pi * poly_size;
+                        for j in 0..d {
+                            let sc = powers[j];
+                            let src = &digits_u8[j][off..off + poly_size];
+                            for (o, &b) in dst.iter_mut().zip(src.iter()) {
+                                if b != 0 {
+                                    *o += sc * u8_lut[b as usize];
+                                }
+                            }
+                        }
+                        if dst.iter().any(|v| !v.is_zero()) {
+                            F::get_ntt_table(log_n).map_err(convert)?.transform_slice(dst);
+                        }
+                        Ok::<(), Error>(())
+                    })
+            },
+            || {
+                e_hi[..active_total]
+                    .par_chunks_exact_mut(poly_size)
+                    .enumerate()
+                    .try_for_each(|(pi, dst)| {
+                        let off = pi * poly_size;
+                        for j in 0..d {
+                            let sc = powers[j];
+                            let src = &digits_u8[d + j][off..off + poly_size];
+                            for (o, &b) in dst.iter_mut().zip(src.iter()) {
+                                if b != 0 {
+                                    *o += sc * u8_lut[b as usize];
+                                }
+                            }
+                        }
+                        if dst.iter().any(|v| !v.is_zero()) {
+                            F::get_ntt_table(log_n).map_err(convert)?.transform_slice(dst);
+                        }
+                        Ok::<(), Error>(())
+                    })
+            },
+        );
+        r0?;
+        r1?;
+    }
+
+    let tbl_ac0 = PackedTable::new(stacked_vars, width, ntt_ac0).map_err(convert)?;
+    let tbl_delta = PackedTable::new(stacked_vars, width, delta_vals).map_err(convert)?;
+    let tbl_e = PackedTable::new(stacked_vars, width, ntt_e).map_err(convert)?;
+    let shape = product_shape(stacked_vars, width);
+    let (product, subclaim) =
+        packed_zero::prove(trans, &shape, &[tbl_ac0, tbl_delta, tbl_e]).map_err(convert)?;
+
+    let gt_queries =
+        hypercube_prefix_gt_queries(poly_size, padded_rounds, g_bits, width, &subclaim.query)?;
+    let (q_h0, q_h1) = project_half_queries(width, &subclaim.query)?;
+
+    let gt_plans: Vec<VirtualNttQueryPlan<F>> = gt_queries
+        .iter()
+        .map(|q| VirtualNttQueryPlan::new(poly_size, width, q).map_err(convert))
+        .collect::<Result<Vec<_>, _>>()?;
+    let plan_h0 = VirtualNttQueryPlan::new(poly_size, width, &q_h0).map_err(convert)?;
+    let plan_h1 = VirtualNttQueryPlan::new(poly_size, width, &q_h1).map_err(convert)?;
+
+    let co2d_gt_ntt_values: Vec<Vec<F>> = gt_plans
+        .par_iter()
+        .map(|pl| {
+            pl.evaluate_active_halves(sum_prod_lo, sum_prod_hi, stacked_vars)
+                .map_err(convert)
+        })
+        .collect::<Result<Vec<_>, Error>>()?
+        .into_iter()
+        .map(|v| stacked_parameters.normalize_values(v))
+        .collect();
+    let digit_a_ntt_values: Vec<Vec<F>> = (0..d)
+        .into_par_iter()
+        .map(|j| {
+            plan_h0
+                .evaluate_u8_half_dup(&digits_u8[j], stacked_vars)
+                .map_err(convert)
+        })
+        .collect::<Result<Vec<_>, Error>>()?
+        .into_iter()
+        .map(|v| stacked_parameters.normalize_values(v))
+        .collect();
+    let digit_b_ntt_values: Vec<Vec<F>> = (0..d)
+        .into_par_iter()
+        .map(|j| {
+            plan_h1
+                .evaluate_u8_half_dup(&digits_u8[d + j], stacked_vars)
+                .map_err(convert)
+        })
         .collect::<Result<Vec<_>, Error>>()?
         .into_iter()
         .map(|v| stacked_parameters.normalize_values(v))

@@ -213,6 +213,26 @@ pub trait CanonicalPcs<F: PrimeField, H: Hash + Send + Sync> {
     fn lift_logical_rows(&self) -> Option<usize> {
         None
     }
+    /// Number of scalar elements per LiftWHIR physical row (`2^{inner.num_vars}`), or `None`.
+    fn lift_row_len(&self) -> Option<usize> {
+        None
+    }
+    /// Whether sparse `BatchFold` (non-hiding or ZK-blinded) is active on this PCS role.
+    fn has_batchfold(&self) -> bool {
+        false
+    }
+    /// Commit pre-extracted compact LiftWHIR physical-row buffers directly into ONE joint tree,
+    /// skipping inverse Möbius restoration and dropping `evals` before Merkle tree construction
+    /// (`keep_evals = false`) so the caller never materializes dense `PackedTable`s!
+    fn commit_lift_evals_suspended<R: Rng + CryptoRng>(
+        &self,
+        _evals_per_table: Vec<Vec<F>>,
+        _rng: &mut R,
+    ) -> Option<Result<(Vec<Commitment<H::Output>>, Vec<Self::State>), Self::Error>> {
+        None
+    }
+    /// Restore compact physical-row `evals` into suspended LiftWHIR states right before opening.
+    fn restore_lift_evals(&self, _states: &mut [Self::State], _evals_per_table: Vec<Vec<F>>) {}
     /// Clone this PCS parameter set with `extra_vars` additional logical Boolean variables
     /// (preserving blowup, query count, PoW bits, unit-columns, BatchFold, and ZK blinding)
     /// for Protocol-18 hypercube gate-stacking. Returns `None` if unsupported by this backend.

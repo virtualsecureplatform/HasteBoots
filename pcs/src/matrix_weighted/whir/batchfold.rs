@@ -19,6 +19,29 @@ pub struct BatchFoldProof<F, E, O> {
     pub lift_proof: whir::LiftMultiRootProof<F, E, O>,
 }
 
+/// **Wave-8 Full-Transcript HVZK Sparse `BatchFold` Proof** (CFS17 / HyperPlonk degree-2
+/// univariate-sum masking polynomial `M(X) = c_0 + sum_i (a_i X_i + b_i X_i^2)` committed via
+/// a tiny `m_vars = 8` ZK-WHIR proof + VEIL-blinded `LiftWHIR` multi-root opening!).
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct ZkBatchFoldProof<F, E, O> {
+    /// Physical row evaluations per stage/table/query.
+    pub row_evals: Vec<Vec<Vec<Vec<F>>>>,
+    /// ZK-WHIR commitment root of the CFS17 degree-2 univariate-sum masking polynomial `M`.
+    pub mask_commitment: O,
+    /// Boolean hypercube sum `S_M = sum_{x in {0,1}^v} M(x)`.
+    pub mask_sum: E,
+    /// Constant and quadratic coefficients of each masked degree-2 sumcheck round.
+    pub rounds: Vec<[E; 2]>,
+    /// Final evaluation `M(r^*)` at the sumcheck challenge point `r^*`.
+    pub mask_eval: E,
+    /// Tiny ZK-WHIR opening authenticating `(M(r^*), S_M)` against `mask_commitment`.
+    pub mask_opening: whir::ZkProof<F, E, O>,
+    /// Common-point MLE evaluations `U_{t, r}(r^*)` in table and physical-row order.
+    pub openings: Vec<Vec<E>>,
+    /// VEIL-blinded LiftWHIR multi-root authentication of `openings` at `eq(r^*)`.
+    pub lift_proof: whir::LiftMultiRootProof<F, E, O>,
+}
+
 /// Sparse degree-2 sumcheck Single-Point Claim Aggregation for deferred `Plain` WHIR
 /// (e.g., Role-2 key-switch across 1 or `K` batched PBS gates, eliminating `O(K^2)` `cross_evals`).
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -427,6 +450,367 @@ where
     if terminal != sum {
         return Err(Error("BatchFold terminal equation"));
     }
+    whir::lift_verify_multi_root::<F, E, H, _>(
+        lp,
+        child,
+        commitments,
+        &proof.openings,
+        &proof.lift_proof,
+        |prefix| final_cube(&point, prefix, lp.inner.final_vars),
+    )
+}
+
+fn zk_mask_logical_vars(sumcheck_vars: usize, ext_deg: usize) -> usize {
+    let base_elems = (2 * sumcheck_vars + 1) * ext_deg;
+    (base_elems.next_power_of_two().ilog2() as usize).max(6)
+}
+
+fn zk_mask_weights<F: NTTField, E: AbstractExtensionField<F>>(
+    point: &[E],
+    mask_gamma: E,
+    m_vars: usize,
+) -> Vec<E> {
+    let vars = point.len();
+    let total = 1usize << m_vars;
+    let mut w = vec![E::zero(); total];
+    let basis: Vec<E> = (0..E::D).map(E::monomial).collect();
+    let mut pow2_v = E::one();
+    for _ in 0..vars {
+        pow2_v += pow2_v;
+    }
+    let mut pow2_vm1 = E::one();
+    for _ in 1..vars {
+        pow2_vm1 += pow2_vm1;
+    }
+    let c0_w = E::one() + mask_gamma * pow2_v;
+    for d in 0..E::D {
+        w[d] = c0_w * basis[d];
+    }
+    for (i, &r) in point.iter().enumerate() {
+        let ai_w = r + mask_gamma * pow2_vm1;
+        let bi_w = r * r + mask_gamma * pow2_vm1;
+        let a_off = (1 + 2 * i) * E::D;
+        let b_off = (2 + 2 * i) * E::D;
+        for d in 0..E::D {
+            w[a_off + d] = ai_w * basis[d];
+            w[b_off + d] = bi_w * basis[d];
+        }
+    }
+    w
+}
+
+fn eval_mle_small<E: Field>(table: &[E], point: &[E]) -> E {
+    let mut cur = table.to_vec();
+    for &r in point {
+        let half = cur.len() / 2;
+        for j in 0..half {
+            let a = cur[2 * j];
+            cur[j] = a + r * (cur[2 * j + 1] - a);
+        }
+        cur.truncate(half);
+    }
+    cur[0]
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn prove_zk<F, E, H, R>(
+    lp: &whir::LiftParameters<F, E>,
+    child: &mut Transcript<E>,
+    states: &[&whir::LiftState<F, E, H>],
+    stages: &[DeferredStageClaim<F>],
+    layouts: &[LiftRowLayout],
+    row_evals: Vec<Vec<Vec<Vec<F>>>>,
+    weights: Vec<Vec<E>>,
+    width: usize,
+    gamma: E,
+    rng: &mut R,
+) -> Result<ZkBatchFoldProof<F, E, H::Output>, Error>
+where
+    F: NTTField + Serialize,
+    E: AbstractExtensionField<F> + Serialize,
+    H: Hash + Send + Sync,
+    R: Rng + CryptoRng,
+{
+    let rho = child.get_challenge(b"LiftWHIR sparse BatchFold row v1");
+    let (terms, sum) = statement(stages, layouts, &row_evals, width, gamma, rho);
+    let vars = lp.inner.num_vars;
+    let len = 1usize << vars;
+
+    // 1. Sample CFS17 / HyperPlonk degree-2 univariate-sum mask `M(X) = c_0 + sum_i (a_i X_i + b_i X_i^2)`.
+    let c0 = E::random(rng);
+    let mut a_coeffs = Vec::with_capacity(vars);
+    let mut b_coeffs = Vec::with_capacity(vars);
+    let mut ab_sum = E::zero();
+    for _ in 0..vars {
+        let ai = E::random(rng);
+        let bi = E::random(rng);
+        ab_sum += ai + bi;
+        a_coeffs.push(ai);
+        b_coeffs.push(bi);
+    }
+    let mut pow2_v = E::one();
+    for _ in 0..vars {
+        pow2_v += pow2_v;
+    }
+    let mut pow2_vm1 = E::one();
+    for _ in 1..vars {
+        pow2_vm1 += pow2_vm1;
+    }
+    let mask_sum = pow2_v * c0 + pow2_vm1 * ab_sum;
+
+    let m_vars = zk_mask_logical_vars(vars, E::D);
+    let mut mask_base = vec![F::zero(); 1usize << m_vars];
+    for (d, &v) in c0.as_base_slice().iter().enumerate() {
+        mask_base[d] = v.canonicalized();
+    }
+    for i in 0..vars {
+        let a_off = (1 + 2 * i) * E::D;
+        let b_off = (2 + 2 * i) * E::D;
+        for (d, &v) in a_coeffs[i].as_base_slice().iter().enumerate() {
+            mask_base[a_off + d] = v.canonicalized();
+        }
+        for (d, &v) in b_coeffs[i].as_base_slice().iter().enumerate() {
+            mask_base[b_off + d] = v.canonicalized();
+        }
+    }
+    let params_zk = whir::Parameters::<F, E>::new_zk(
+        m_vars,
+        lp.inner.blowup,
+        lp.inner.queries[0],
+        lp.inner.pow_bits,
+    )?
+    .with_beep_samples(lp.inner.beep_samples)?;
+    let (mask_comm, mask_state) = whir::commit_zk::<F, E, H, R>(&params_zk, &mask_base, rng)?;
+
+    child.append_message(
+        b"LiftWHIR ZK BatchFold mask commit v1",
+        &(mask_comm.root, mask_sum, m_vars as u64),
+    );
+    let alpha: E = child.get_challenge(b"LiftWHIR ZK BatchFold mask alpha v1");
+
+    // 2. Run degree-2 masked sumcheck on `F(X) + alpha * M(X)` with claimed sum `sum + alpha * mask_sum`.
+    let mut sum_masked = sum + alpha * mask_sum;
+    let mut rounds = Vec::with_capacity(vars);
+    let mut point = Vec::with_capacity(vars);
+    let mut prefix = c0;
+    let mut suffix_sum = ab_sum;
+
+    // Precompute powers of 2 in `E` up to `vars`.
+    let mut pow2s = Vec::with_capacity(vars + 1);
+    let mut p2 = E::one();
+    for _ in 0..=vars {
+        pow2s.push(p2);
+        p2 += p2;
+    }
+
+    let mask_round_poly = |step: usize, prefix_v: E, suffix_v: E, b_i: E| -> [E; 2] {
+        let scale = pow2s[vars - 1 - step];
+        let half_scale = if step + 1 < vars {
+            pow2s[vars - 2 - step]
+        } else {
+            E::zero()
+        };
+        let m0 = scale * prefix_v + half_scale * suffix_v;
+        let m2 = scale * b_i;
+        [m0, m2]
+    };
+
+    let (mut pairs, start_step) = if vars >= 1 && len >= 4096 && len % 1024 == 0 {
+        let coeff0 = round0_stream(&terms, &weights, states, len);
+        suffix_sum -= a_coeffs[0] + b_coeffs[0];
+        let [m0, m2] = mask_round_poly(0, prefix, suffix_sum, b_coeffs[0]);
+        let masked0 = [coeff0[0] + alpha * m0, coeff0[1] + alpha * m2];
+        let x0 = challenge(child, &mut sum_masked, 0, masked0);
+        prefix += a_coeffs[0] * x0 + b_coeffs[0] * x0 * x0;
+        rounds.push(masked0);
+        point.push(x0);
+        let pairs: Vec<(Vec<E>, Vec<E>)> = weights
+            .into_iter()
+            .zip(terms.iter())
+            .map(|(mut w, t)| {
+                let a = mix_and_bind0(t, states, len, x0);
+                bind(&mut w, x0);
+                w.shrink_to_fit();
+                (a, w)
+            })
+            .collect();
+        (pairs, 1usize)
+    } else {
+        let pairs: Vec<_> = weights
+            .into_par_iter()
+            .zip(terms.par_iter())
+            .map(|(w, t)| (mix(t, states, len), w))
+            .collect();
+        (pairs, 0usize)
+    };
+
+    for step in start_step..vars {
+        let coeff = round(&pairs);
+        suffix_sum -= a_coeffs[step] + b_coeffs[step];
+        let [m0, m2] = mask_round_poly(step, prefix, suffix_sum, b_coeffs[step]);
+        let masked = [coeff[0] + alpha * m0, coeff[1] + alpha * m2];
+        let x = challenge(child, &mut sum_masked, step, masked);
+        prefix += a_coeffs[step] * x + b_coeffs[step] * x * x;
+        rounds.push(masked);
+        point.push(x);
+        if pairs[0].0.len() >= 32768 {
+            for (a, b) in &mut pairs {
+                bind(a, x);
+                bind(b, x);
+            }
+        } else if pairs[0].0.len() >= 4096 {
+            pairs.par_iter_mut().for_each(|(a, b)| {
+                bind(a, x);
+                bind(b, x);
+            });
+        } else {
+            for (a, b) in &mut pairs {
+                bind(a, x);
+                bind(b, x);
+            }
+        }
+    }
+    let mask_eval = prefix;
+    let end = pairs.iter().fold(E::zero(), |v, (a, b)| v + a[0] * b[0]);
+    if end + alpha * mask_eval != sum_masked {
+        return Err(Error("ZK BatchFold inconsistent masked row claim"));
+    }
+    drop(pairs);
+
+    // 3. Open `(mask_eval, mask_sum)` via tiny `m_vars = 8` ZK-WHIR proof!
+    child.append_message(b"LiftWHIR ZK BatchFold mask eval v1", &mask_eval);
+    let mask_gamma: E = child.get_challenge(b"LiftWHIR ZK BatchFold mask open gamma v1");
+    let w_mask = zk_mask_weights::<F, E>(&point, mask_gamma, m_vars);
+    let mask_claim = mask_eval + mask_gamma * mask_sum;
+    let mask_opening =
+        whir::prove_zk::<F, E, H, R>(&params_zk, child, &mask_state, &w_mask, mask_claim, rng)?;
+
+    // 4. Open all physical rows at `eq(point)` via VEIL-blinded `lift_prove_multi_root`!
+    let eq = whir::build_eq_table(&point);
+    let mut row_offsets = Vec::with_capacity(states.len());
+    let mut flat_tasks: Vec<(usize, usize)> = Vec::new();
+    for (t, st) in states.iter().enumerate() {
+        row_offsets.push(flat_tasks.len());
+        let pr = st.evals.len() / len;
+        for r in 0..pr {
+            flat_tasks.push((t, r));
+        }
+    }
+    let flat_openings: Vec<E> = flat_tasks
+        .par_iter()
+        .map(|&(t, r)| E::dot_base(&eq, &states[t].evals[r * len..(r + 1) * len]))
+        .collect();
+    let openings: Vec<Vec<E>> = states
+        .iter()
+        .enumerate()
+        .map(|(t, st)| {
+            let pr = st.evals.len() / len;
+            flat_openings[row_offsets[t]..row_offsets[t] + pr].to_vec()
+        })
+        .collect();
+    let lift_proof = whir::lift_prove_multi_root::<F, E, H>(lp, child, states, eq, &openings)?;
+    Ok(ZkBatchFoldProof {
+        row_evals,
+        mask_commitment: mask_comm.root,
+        mask_sum,
+        rounds,
+        mask_eval,
+        mask_opening,
+        openings,
+        lift_proof,
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn verify_zk<F, E, H>(
+    params: &Parameters<F, E>,
+    lp: &whir::LiftParameters<F, E>,
+    child: &mut Transcript<E>,
+    commitments: &[whir::Commitment<H::Output>],
+    stages: &[DeferredStageClaim<F>],
+    layouts: &[LiftRowLayout],
+    claims: &[Vec<Vec<Vec<F>>>],
+    queries: &[Vec<Vec<MatrixPair<F>>>],
+    gamma: E,
+    proof: &ZkBatchFoldProof<F, E, H::Output>,
+) -> Result<(), Error>
+where
+    F: NTTField + Serialize,
+    E: AbstractExtensionField<F> + Serialize,
+    H: Hash + Send + Sync,
+{
+    let vars = lp.inner.num_vars;
+    if proof.rounds.len() != vars
+        || proof.openings.len() != layouts.len()
+        || proof
+            .openings
+            .iter()
+            .zip(layouts)
+            .any(|(o, l)| o.len() != l.phys_rows)
+    {
+        return Err(Error("ZK BatchFold proof dimensions"));
+    }
+    let rho = child.get_challenge(b"LiftWHIR sparse BatchFold row v1");
+    let (support, sum) = statement(stages, layouts, claims, params.width, gamma, rho);
+    let m_vars = zk_mask_logical_vars(vars, E::D);
+    child.append_message(
+        b"LiftWHIR ZK BatchFold mask commit v1",
+        &(proof.mask_commitment, proof.mask_sum, m_vars as u64),
+    );
+    let alpha: E = child.get_challenge(b"LiftWHIR ZK BatchFold mask alpha v1");
+    let mut sum_masked = sum + alpha * proof.mask_sum;
+    let point: Vec<_> = proof
+        .rounds
+        .iter()
+        .enumerate()
+        .map(|(step, &coeff)| challenge(child, &mut sum_masked, step, coeff))
+        .collect();
+    let low = params.logical_vars - lp.lift_vars;
+    let mut terminal = E::zero();
+    for (s, terms) in support.iter().enumerate() {
+        let refs: Vec<_> = queries[s].iter().map(|q| &q[..low]).collect();
+        let weight = params.eval_batched_weights_on_final_cube_with_ntt(
+            low,
+            vars,
+            0,
+            &refs,
+            gamma,
+            &point,
+            stages[s].ntt_poly_size,
+        )?[0];
+        let row = terms.iter().fold(E::zero(), |v, t| {
+            v + t.scale * proof.openings[t.table][t.row]
+        });
+        terminal += weight * row;
+    }
+    if terminal + alpha * proof.mask_eval != sum_masked {
+        return Err(Error("ZK BatchFold terminal equation"));
+    }
+
+    child.append_message(b"LiftWHIR ZK BatchFold mask eval v1", &proof.mask_eval);
+    let mask_gamma: E = child.get_challenge(b"LiftWHIR ZK BatchFold mask open gamma v1");
+    let w_mask = zk_mask_weights::<F, E>(&point, mask_gamma, m_vars);
+    let mask_claim = proof.mask_eval + mask_gamma * proof.mask_sum;
+    let params_zk = whir::Parameters::<F, E>::new_zk(
+        m_vars,
+        lp.inner.blowup,
+        lp.inner.queries[0],
+        lp.inner.pow_bits,
+    )?
+    .with_beep_samples(lp.inner.beep_samples)?;
+    let mask_comm = whir::Commitment {
+        root: proof.mask_commitment,
+    };
+    whir::verify_zk::<F, E, H, _>(
+        &params_zk,
+        child,
+        &mask_comm,
+        m_vars,
+        mask_claim,
+        &proof.mask_opening,
+        |z| Ok(eval_mle_small(&w_mask, z)),
+    )?;
+
     whir::lift_verify_multi_root::<F, E, H, _>(
         lp,
         child,

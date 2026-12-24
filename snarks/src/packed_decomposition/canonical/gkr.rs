@@ -2453,6 +2453,165 @@ where
     .map_err(convert)
 }
 
+/// Compact-`u8` active half-duplicated variant of `prove_hypercube_stacked_virtual_deferred`
+/// (eliminates `36 GiB` of dense `PackedTable<F>` allocations at `K=128`!).
+#[allow(clippy::too_many_arguments)]
+pub fn prove_hypercube_stacked_virtual_compact_u8_deferred<F, EF, H, P, R>(
+    trans: &mut Transcript<F>,
+    config: &Config,
+    stacked_helper: &P,
+    registry: &[&CanonicalProverOracle<'_, F, H, P>],
+    compact_u8_half_dup: &[&[u8]],
+    k_pad: usize,
+    statistics: &mut crate::packed_extension_lookup::ProverStatistics,
+    rng: &mut R,
+) -> Result<
+    (
+        mult_gkr::Proof<F, EF, ()>,
+        comparisons::DeferredClaims<F>,
+    ),
+    Error,
+>
+where
+    F: PrimeField + Serialize,
+    EF: AbstractExtensionField<F> + Serialize,
+    H: Hash + Send + Sync,
+    P: CanonicalPcs<F, H>,
+    R: Rng + CryptoRng,
+{
+    let goldilocks_1bit = is_goldilocks_radix8::<F>(config);
+    let stacked_cfg = Config::new::<F>(
+        config.basis_bits,
+        k_pad * (1usize << (stacked_helper.num_vars() - k_pad.ilog2() as usize)),
+        config.repetitions,
+    )?;
+    let (reqs, vls) = if goldilocks_1bit {
+        comparison_requests_goldilocks_1bit_pair::<F>(&stacked_cfg)?
+    } else {
+        (comparison_requests_interior_pair::<F>(&stacked_cfg)?, Vec::new())
+    };
+    mult_gkr::prove_deferred_with_virtual_compact_u8_statistics::<F, EF, H, P, R>(
+        trans,
+        stacked_helper,
+        registry,
+        compact_u8_half_dup,
+        &reqs,
+        &vls,
+        statistics,
+        rng,
+    )
+    .map_err(convert)
+}
+
+/// Compact-`u8` active half-duplicated variant of `prove_hypercube_stacked_virtual_zk_masked_deferred`.
+#[allow(clippy::too_many_arguments)]
+pub fn prove_hypercube_stacked_virtual_zk_masked_compact_u8_deferred<F, EF, H, P, R>(
+    trans: &mut Transcript<F>,
+    config: &Config,
+    stacked_helper: &P,
+    registry: &[&CanonicalProverOracle<'_, F, H, P>],
+    compact_u8_half_dup: &[&[u8]],
+    k_pad: usize,
+    statistics: &mut crate::packed_extension_lookup::ProverStatistics,
+    rng: &mut R,
+) -> Result<
+    (
+        mult_gkr::ZkMaskedProof<F, EF, H::Output, ()>,
+        comparisons::DeferredClaims<F>,
+    ),
+    Error,
+>
+where
+    F: algebra::NTTField + Serialize,
+    EF: AbstractExtensionField<F> + Serialize,
+    H: Hash + Send + Sync,
+    P: CanonicalPcs<F, H>,
+    R: Rng + CryptoRng,
+{
+    let goldilocks_1bit = is_goldilocks_radix8::<F>(config);
+    let stacked_cfg = Config::new::<F>(
+        config.basis_bits,
+        k_pad * (1usize << (stacked_helper.num_vars() - k_pad.ilog2() as usize)),
+        config.repetitions,
+    )?;
+    let (reqs, vls) = if goldilocks_1bit {
+        comparison_requests_goldilocks_1bit_pair::<F>(&stacked_cfg)?
+    } else {
+        (comparison_requests_interior_pair::<F>(&stacked_cfg)?, Vec::new())
+    };
+    let (blowup, initial_queries, pow_bits) = stacked_helper.zk_mask_params();
+    mult_gkr::prove_deferred_zk_masked_with_virtual_compact_u8_pow_statistics::<F, EF, H, P, R>(
+        trans,
+        stacked_helper,
+        registry,
+        compact_u8_half_dup,
+        &reqs,
+        &vls,
+        blowup,
+        initial_queries,
+        pow_bits,
+        statistics,
+        rng,
+    )
+    .map_err(convert)
+}
+
+/// Precompute the 2 compact active `u8` Goldilocks 1-bit borrow buffers directly from `2 * 8`
+/// compact active `u8` digit buffers (`0.18 GiB` at `K=128` vs `4.0 GiB` dense `PackedTable`s!).
+pub fn precompute_pair_borrow_u8_from_digits_u8<F: PrimeField>(
+    config: &Config,
+    digits_u8: &[Vec<u8>],
+) -> Result<Option<Vec<Vec<u8>>>, Error> {
+    if !is_goldilocks_radix8::<F>(config) || digits_u8.len() != 16 {
+        return Ok(None);
+    }
+    let len = digits_u8[0].len();
+    if digits_u8.iter().any(|b| b.len() != len) {
+        return Err(error("compact u8 digit buffer length mismatch"));
+    }
+    let compute_one = |base: usize| -> Result<Vec<u8>, Error> {
+        let mut out = vec![0u8; len];
+        let d0 = &digits_u8[base];
+        let d1 = &digits_u8[base + 1];
+        let d2 = &digits_u8[base + 2];
+        let d3 = &digits_u8[base + 3];
+        let d4 = &digits_u8[base + 4];
+        let d5 = &digits_u8[base + 5];
+        let d6 = &digits_u8[base + 6];
+        let d7 = &digits_u8[base + 7];
+        const CHUNK: usize = 65536;
+        out.par_chunks_mut(CHUNK)
+            .enumerate()
+            .try_for_each(|(ci, dst)| {
+                let start = ci * CHUNK;
+                for i in 0..dst.len() {
+                    let idx = start + i;
+                    let b = u8::from(
+                        d4[idx] == 255 && d5[idx] == 255 && d6[idx] == 255 && d7[idx] == 255,
+                    );
+                    let arr = [
+                        d0[idx] as u64,
+                        d1[idx] as u64,
+                        d2[idx] as u64,
+                        d3[idx] as u64,
+                        d4[idx] as u64,
+                        d5[idx] as u64,
+                        d6[idx] as u64,
+                        d7[idx] as u64,
+                    ];
+                    if !goldilocks_1bit_canonical_check(arr, b as u64) {
+                        return Err(error("compact u8 digit string is not below Goldilocks modulus"));
+                    }
+                    dst[i] = b;
+                }
+                Ok::<(), Error>(())
+            })?;
+        Ok(out)
+    };
+    let (b0, b1) = rayon::join(|| compute_one(0), || compute_one(8));
+    Ok(Some(vec![b0?, b1?]))
+}
+
 /// Verify Protocol-18 non-ZK Hypercube-Stacked Role-0 Radix Canonicity.
 pub fn verify_hypercube_stacked_virtual_deferred<F, EF, H, P>(
     trans: &mut Transcript<F>,

@@ -297,6 +297,42 @@ where
         statistics,
         rng,
         None,
+        None,
+    )?;
+    Ok((proof, claims))
+}
+
+/// Compact-`u8` half-duplicated variant of `prove_deferred_with_virtual_statistics`:
+/// reads active `lo_half` `u8` witness columns directly (`1.6 GiB` at `K=128` vs `36 GiB`!)
+/// without requiring materialized dense `PackedTable<F>`s inside `sources`.
+#[allow(clippy::too_many_arguments)]
+pub fn prove_deferred_with_virtual_compact_u8_statistics<F, EF, H, P, R>(
+    parent: &mut Transcript<F>,
+    helper: &P,
+    sources: &[&CanonicalProverOracle<'_, F, H, P>],
+    compact_u8_half_dup: &[&[u8]],
+    requests: &[Request<F>],
+    virtual_linear: &[Option<VirtualLinear<F>>],
+    statistics: &mut ProverStatistics,
+    rng: &mut R,
+) -> Result<(Proof<F, EF, ()>, DeferredClaims<F>), Error>
+where
+    F: PrimeField + Serialize,
+    EF: AbstractExtensionField<F> + Serialize,
+    H: Hash + Send + Sync,
+    P: CanonicalPcs<F, H>,
+    R: Rng + CryptoRng,
+{
+    let (proof, _all_rhos, _cur_r, claims) = prove_inner_algebra::<F, EF, H, P, R>(
+        parent,
+        helper,
+        sources,
+        requests,
+        virtual_linear,
+        statistics,
+        rng,
+        None,
+        Some(compact_u8_half_dup),
     )?;
     Ok((proof, claims))
 }
@@ -372,6 +408,99 @@ where
         statistics,
         rng,
         Some((&masks, &layer_sums, mask_root)),
+        None,
+    )?;
+    let mask_proof = if parent.is_classical() {
+        let mut zk_t = parent
+            .fork_classical_extension::<F, EF>(
+                b"Mult-GKR HyperPlonk ZK mask open v1",
+                b"HyperPlonk ZK Mult-GKR",
+            )
+            .map_err(|e| error(e))?;
+        zk_t.append_message(b"Mult-GKR HyperPlonk ZK mask root v1", &mask_root);
+        let proof = zk::open_zk_layer_masks::<F, EF, H, R>(
+            &mut zk_t,
+            &masks,
+            &all_rhos,
+            mask_root,
+            &mask_state,
+            layer_sums,
+            m_vars,
+            &params_zk,
+            rng,
+        )
+        .map_err(|e| error(&e))?;
+        parent
+            .finish_classical_child(&mut zk_t)
+            .map_err(|e| error(e))?;
+        proof
+    } else {
+        let mut seed = [0u8; 32];
+        parent.get_challenge_bytes(b"Mult-GKR HyperPlonk ZK mask seed v1", &mut seed);
+        let mut zk_t = Transcript::<EF>::new_direct_extension::<F>();
+        zk_t.append_message(b"Mult-GKR HyperPlonk ZK mask open v1", &(seed, mask_root));
+        zk::open_zk_layer_masks::<F, EF, H, R>(
+            &mut zk_t,
+            &masks,
+            &all_rhos,
+            mask_root,
+            &mask_state,
+            layer_sums,
+            m_vars,
+            &params_zk,
+            rng,
+        )
+        .map_err(|e| error(&e))?
+    };
+    Ok((ZkMaskedProof { inner, mask_proof }, claims))
+}
+
+/// Compact-`u8` half-duplicated variant of `prove_deferred_zk_masked_with_virtual_pow_statistics`
+/// for low-RAM HyperPlonk-masked `v18 --zk` (`K=64/128`).
+#[allow(clippy::too_many_arguments)]
+pub fn prove_deferred_zk_masked_with_virtual_compact_u8_pow_statistics<F, EF, H, P, R>(
+    parent: &mut Transcript<F>,
+    helper: &P,
+    sources: &[&CanonicalProverOracle<'_, F, H, P>],
+    compact_u8_half_dup: &[&[u8]],
+    requests: &[Request<F>],
+    virtual_linear: &[Option<VirtualLinear<F>>],
+    blowup: usize,
+    initial_queries: usize,
+    pow_bits: usize,
+    statistics: &mut ProverStatistics,
+    rng: &mut R,
+) -> Result<(ZkMaskedProof<F, EF, H::Output, ()>, DeferredClaims<F>), Error>
+where
+    F: algebra::NTTField + Serialize,
+    EF: AbstractExtensionField<F> + Serialize,
+    H: Hash + Send + Sync,
+    P: CanonicalPcs<F, H>,
+    R: Rng + CryptoRng,
+{
+    let n = helper.num_vars();
+    let masks: Vec<zk::ZkLayerMask<EF>> = (1..n)
+        .map(|k| zk::ZkLayerMask::<EF>::random::<F, _>(k, rng))
+        .collect();
+    let (mask_root, mask_state, layer_sums, m_vars, params_zk) =
+        zk::commit_zk_layer_masks_with_pow::<F, EF, H, R>(
+            &masks,
+            blowup,
+            initial_queries,
+            pow_bits,
+            rng,
+        )
+        .map_err(|e| error(&e))?;
+    let (inner, all_rhos, _cur_r, claims) = prove_inner_algebra::<F, EF, H, P, R>(
+        parent,
+        helper,
+        sources,
+        requests,
+        virtual_linear,
+        statistics,
+        rng,
+        Some((&masks, &layer_sums, mask_root)),
+        Some(compact_u8_half_dup),
     )?;
     let mask_proof = if parent.is_classical() {
         let mut zk_t = parent
@@ -505,6 +634,7 @@ fn prove_inner_algebra<F, EF, H, P, R>(
     statistics: &mut ProverStatistics,
     _rng: &mut R,
     zk_cfg: Option<(&[zk::ZkLayerMask<EF>], &[EF], H::Output)>,
+    compact_u8_half_dup: Option<&[&[u8]]>,
 ) -> Result<(Proof<F, EF, ()>, Vec<Vec<EF>>, Vec<EF>, DeferredClaims<F>), Error>
 where
     F: PrimeField + Serialize,
@@ -546,17 +676,64 @@ where
         return Err(error("mult-gkr table size exceeds u32"));
     }
 
-    for (table, source) in witness.iter().zip(sources) {
-        table.validate().map_err(convert)?;
-        if table.num_vars() != source.parameters.num_vars() || table.width() != k {
-            return Err(error("mult-gkr lookup source witness shape"));
+    #[derive(Clone, Copy)]
+    enum WitnessCol<'a, F: Field> {
+        Full(&'a [F]),
+        U8HalfDup(&'a [u8]),
+    }
+    let mut u8_lut = [F::zero(); 256];
+    {
+        let mut cur = F::zero();
+        for slot in &mut u8_lut {
+            *slot = cur;
+            cur += F::one();
         }
     }
+    let u8_lut_ref = &u8_lut;
+    impl<'a, F: PrimeField> WitnessCol<'a, F> {
+        #[inline(always)]
+        fn get_f(&self, j: usize, lut: &[F; 256]) -> F {
+            match self {
+                WitnessCol::Full(sl) => sl[j],
+                WitnessCol::U8HalfDup(sl) => lut[sl[j] as usize],
+            }
+        }
+        #[inline(always)]
+        fn get_u128(&self, j: usize) -> u128 {
+            match self {
+                WitnessCol::Full(sl) => sl[j].value().as_into(),
+                WitnessCol::U8HalfDup(sl) => sl[j] as u128,
+            }
+        }
+    }
+
+    let witness_cols: Vec<WitnessCol<'_, F>> = if let Some(u8_cols) = compact_u8_half_dup {
+        if u8_cols.len() != sources.len() {
+            return Err(error("mult-gkr compact u8 column count mismatch"));
+        }
+        u8_cols.iter().map(|&s| WitnessCol::U8HalfDup(s)).collect()
+    } else {
+        for (table, source) in witness.iter().zip(sources) {
+            table.validate().map_err(convert)?;
+            if table.num_vars() != source.parameters.num_vars() || table.width() != k {
+                return Err(error("mult-gkr lookup source witness shape"));
+            }
+        }
+        witness.iter().map(|t| WitnessCol::Full(t.values())).collect()
+    };
 
     // Detect exact half-duplication + trailing-zero padding across ALL used source columns
     // (always true for native Blind Rotation: `co[0..16]` and `borrows[0..2]` are `[pad(x), pad(x)]`).
     let half_n = size / 2;
-    let half_dup_active: Option<usize> = if n >= 2
+    let half_dup_active: Option<usize> = if let Some(u8_cols) = compact_u8_half_dup {
+        let max_active = (0..sources.len())
+            .filter(|&slot| used[slot])
+            .map(|slot| u8_cols[slot].len())
+            .max()
+            .unwrap_or(0)
+            .clamp(1, half_n);
+        Some(max_active)
+    } else if n >= 2
         && (0..sources.len())
             .into_par_iter()
             .filter(|&slot| used[slot])
@@ -628,10 +805,10 @@ where
             let mut counts = vec![0u32; table.len()];
 
             if let Some(Some(vl)) = virtual_linear.get(req_idx) {
-                let slices: Vec<(F, &[F])> = vl
+                let slices: Vec<(F, WitnessCol<'_, F>)> = vl
                     .terms
                     .iter()
-                    .map(|&(coeff, slot)| (coeff, witness[slot].values()))
+                    .map(|&(coeff, slot)| (coeff, witness_cols[slot]))
                     .collect();
                 let can_small_lut = table.len() <= 2048
                     && table.iter().all(|row| {
@@ -659,13 +836,13 @@ where
                     for row in 0..active_len {
                         let mut acc = vl.constant;
                         for &sl in &pos_slices {
-                            acc += sl[row];
+                            acc += sl.get_f(row, u8_lut_ref);
                         }
                         for &sl in &neg_slices {
-                            acc -= sl[row];
+                            acc -= sl.get_f(row, u8_lut_ref);
                         }
                         for &(coeff, sl) in &gen_slices {
-                            acc += coeff * sl[row];
+                            acc += coeff * sl.get_f(row, u8_lut_ref);
                         }
                         let v: u128 = acc.canonicalized().value().as_into();
                         let idx = if v < 2048 { lut[v as usize] } else { u16::MAX };
@@ -691,7 +868,7 @@ where
                     for row in 0..active_len {
                         let mut acc = vl.constant;
                         for &(coeff, sl) in &slices {
-                            acc += coeff * sl[row];
+                            acc += coeff * sl.get_f(row, u8_lut_ref);
                         }
                         let at = *index
                             .get(&acc.canonicalized())
@@ -708,7 +885,7 @@ where
                 return Ok(counts);
             }
 
-            let slices: Vec<&[F]> = slots.iter().map(|&s| witness[s].values()).collect();
+            let slices: Vec<WitnessCol<'_, F>> = slots.iter().map(|&s| witness_cols[s]).collect();
             let can_small_lut = !slots.is_empty()
                 && slots.len() <= 3
                 && table.len() <= 1024
@@ -736,7 +913,7 @@ where
                     1 => {
                         let s0 = slices[0];
                         for row in 0..active_len {
-                            let d0: u128 = s0[row].value().as_into();
+                            let d0 = s0.get_u128(row);
                             let idx = if d0 < 256 { lut[d0 as usize] } else { u16::MAX };
                             if idx == u16::MAX {
                                 return Err(error("mult-gkr lookup witness outside public table"));
@@ -748,8 +925,8 @@ where
                         let s0 = slices[0];
                         let s1 = slices[1];
                         for row in 0..active_len {
-                            let d0: u128 = s0[row].value().as_into();
-                            let b1: u128 = s1[row].value().as_into();
+                            let d0 = s0.get_u128(row);
+                            let b1 = s1.get_u128(row);
                             let idx = if d0 < 256 && b1 < 2 {
                                 lut[(d0 as usize) | ((b1 as usize) << 8)]
                             } else {
@@ -766,9 +943,9 @@ where
                         let s1 = slices[1];
                         let s2 = slices[2];
                         for row in 0..active_len {
-                            let d0: u128 = s0[row].value().as_into();
-                            let b1: u128 = s1[row].value().as_into();
-                            let b2: u128 = s2[row].value().as_into();
+                            let d0 = s0.get_u128(row);
+                            let b1 = s1.get_u128(row);
+                            let b2 = s2.get_u128(row);
                             let idx = if d0 < 256 && b1 < 2 && b2 < 2 {
                                 lut[(d0 as usize) | ((b1 as usize) << 8) | ((b2 as usize) << 9)]
                             } else {
@@ -800,7 +977,7 @@ where
                 for row in 0..active_len {
                     tuple.clear();
                     for &s in &slices {
-                        tuple.push(s[row].canonicalized());
+                        tuple.push(s.get_f(row, u8_lut_ref).canonicalized());
                     }
                     let at = *index
                         .get(&tuple)
@@ -853,61 +1030,67 @@ where
     enum LeafKind<'a, F: Field, EF: Field> {
         VirtualLinear {
             constant: F,
-            pos_slices: Vec<&'a [F]>,
-            neg_slices: Vec<&'a [F]>,
-            gen_terms: Vec<(F, &'a [F])>,
+            pos_slices: Vec<WitnessCol<'a, F>>,
+            neg_slices: Vec<WitnessCol<'a, F>>,
+            gen_terms: Vec<(F, WitnessCol<'a, F>)>,
             p0: EF,
             r: EF,
             z_lut: Box<[EF; 2048]>,
+            u8_lut: &'a [F; 256],
         },
         Slots1 {
-            s0: &'a [F],
+            s0: WitnessCol<'a, F>,
             p0: EF,
             r: EF,
             digit_lut: Box<[EF; 256]>,
+            u8_lut: &'a [F; 256],
         },
         Slots2 {
-            s0: &'a [F],
-            s1: &'a [F],
+            s0: WitnessCol<'a, F>,
+            s1: WitnessCol<'a, F>,
             p0: EF,
             p1: EF,
             r: EF,
             digit_lut: Box<[EF; 256]>,
+            u8_lut: &'a [F; 256],
         },
         Slots3 {
-            s0: &'a [F],
-            s1: &'a [F],
-            s2: &'a [F],
+            s0: WitnessCol<'a, F>,
+            s1: WitnessCol<'a, F>,
+            s2: WitnessCol<'a, F>,
             p0: EF,
             p1: EF,
             p2: EF,
             r: EF,
             digit_lut: Box<[EF; 256]>,
+            u8_lut: &'a [F; 256],
         },
         General {
-            slices: Vec<&'a [F]>,
+            slices: Vec<WitnessCol<'a, F>>,
             powers: &'a [EF],
             r: EF,
+            u8_lut: &'a [F; 256],
         },
     }
     impl<'a, F: PrimeField, EF: AbstractExtensionField<F>> LeafKind<'a, F, EF> {
         #[inline(always)]
         fn eval_virtual_base(
             constant: F,
-            pos_slices: &[&[F]],
-            neg_slices: &[&[F]],
-            gen_terms: &[(F, &[F])],
+            pos_slices: &[WitnessCol<'a, F>],
+            neg_slices: &[WitnessCol<'a, F>],
+            gen_terms: &[(F, WitnessCol<'a, F>)],
             j: usize,
+            u8_lut: &[F; 256],
         ) -> F {
             let mut acc = constant;
             for &sl in pos_slices {
-                acc += sl[j];
+                acc += sl.get_f(j, u8_lut);
             }
             for &sl in neg_slices {
-                acc -= sl[j];
+                acc -= sl.get_f(j, u8_lut);
             }
             for &(coeff, sl) in gen_terms {
-                acc += coeff * sl[j];
+                acc += coeff * sl.get_f(j, u8_lut);
             }
             acc
         }
@@ -932,24 +1115,27 @@ where
                     pos_slices,
                     neg_slices,
                     gen_terms,
+                    u8_lut,
                     ..
                 } => {
-                    let x0 =
-                        Self::eval_virtual_base(*constant, pos_slices, neg_slices, gen_terms, j0);
-                    let x1 =
-                        Self::eval_virtual_base(*constant, pos_slices, neg_slices, gen_terms, j1);
+                    let x0 = Self::eval_virtual_base(
+                        *constant, pos_slices, neg_slices, gen_terms, j0, u8_lut,
+                    );
+                    let x1 = Self::eval_virtual_base(
+                        *constant, pos_slices, neg_slices, gen_terms, j1, u8_lut,
+                    );
                     r2 + rp0 * (x0 + x1) + p02 * (x0 * x1)
                 }
-                LeafKind::Slots1 { s0, .. } => {
-                    let x0 = s0[j0];
-                    let x1 = s0[j1];
+                LeafKind::Slots1 { s0, u8_lut, .. } => {
+                    let x0 = s0.get_f(j0, u8_lut);
+                    let x1 = s0.get_f(j1, u8_lut);
                     r2 + rp0 * (x0 + x1) + p02 * (x0 * x1)
                 }
-                LeafKind::Slots2 { s0, s1, .. } => {
-                    let x0 = s0[j0];
-                    let x1 = s0[j1];
-                    let b0 = s1[j0];
-                    let b1 = s1[j1];
+                LeafKind::Slots2 { s0, s1, u8_lut, .. } => {
+                    let x0 = s0.get_f(j0, u8_lut);
+                    let x1 = s0.get_f(j1, u8_lut);
+                    let b0 = s1.get_f(j0, u8_lut);
+                    let b1 = s1.get_f(j1, u8_lut);
                     let mut acc = r2 + rp0 * (x0 + x1) + p02 * (x0 * x1);
                     if !b0.is_zero() {
                         let t = rp1 + p0p1 * x1;
@@ -1008,9 +1194,11 @@ where
                     p0,
                     r,
                     z_lut,
+                    u8_lut,
                 } => {
-                    let acc =
-                        Self::eval_virtual_base(*constant, pos_slices, neg_slices, gen_terms, j);
+                    let acc = Self::eval_virtual_base(
+                        *constant, pos_slices, neg_slices, gen_terms, j, u8_lut,
+                    );
                     let val: u128 = acc.canonicalized().value().as_into();
                     if val < 2048 {
                         z_lut[val as usize]
@@ -1018,54 +1206,54 @@ where
                         *r + *p0 * acc
                     }
                 }
-                LeafKind::Slots1 { s0, p0, r, digit_lut } => {
-                    let d0: u128 = s0[j].value().as_into();
+                LeafKind::Slots1 { s0, p0, r, digit_lut, u8_lut } => {
+                    let d0 = s0.get_u128(j);
                     if d0 < 256 {
                         digit_lut[d0 as usize]
                     } else {
-                        *r + *p0 * s0[j]
+                        *r + *p0 * s0.get_f(j, u8_lut)
                     }
                 }
-                LeafKind::Slots2 { s0, s1, p0, p1, r, digit_lut } => {
-                    let d0: u128 = s0[j].value().as_into();
-                    let b1: u128 = s1[j].value().as_into();
+                LeafKind::Slots2 { s0, s1, p0, p1, r, digit_lut, u8_lut } => {
+                    let d0 = s0.get_u128(j);
+                    let b1 = s1.get_u128(j);
                     let mut acc = if d0 < 256 {
                         digit_lut[d0 as usize]
                     } else {
-                        *r + *p0 * s0[j]
+                        *r + *p0 * s0.get_f(j, u8_lut)
                     };
                     if b1 == 1 {
                         acc += *p1;
                     } else if b1 != 0 {
-                        acc += *p1 * s1[j];
+                        acc += *p1 * s1.get_f(j, u8_lut);
                     }
                     acc
                 }
-                LeafKind::Slots3 { s0, s1, s2, p0, p1, p2, r, digit_lut } => {
-                    let d0: u128 = s0[j].value().as_into();
-                    let b1: u128 = s1[j].value().as_into();
-                    let b2: u128 = s2[j].value().as_into();
+                LeafKind::Slots3 { s0, s1, s2, p0, p1, p2, r, digit_lut, u8_lut } => {
+                    let d0 = s0.get_u128(j);
+                    let b1 = s1.get_u128(j);
+                    let b2 = s2.get_u128(j);
                     let mut acc = if d0 < 256 {
                         digit_lut[d0 as usize]
                     } else {
-                        *r + *p0 * s0[j]
+                        *r + *p0 * s0.get_f(j, u8_lut)
                     };
                     if b1 == 1 {
                         acc += *p1;
                     } else if b1 != 0 {
-                        acc += *p1 * s1[j];
+                        acc += *p1 * s1.get_f(j, u8_lut);
                     }
                     if b2 == 1 {
                         acc += *p2;
                     } else if b2 != 0 {
-                        acc += *p2 * s2[j];
+                        acc += *p2 * s2.get_f(j, u8_lut);
                     }
                     acc
                 }
-                LeafKind::General { slices, powers, r } => {
+                LeafKind::General { slices, powers, r, u8_lut } => {
                     let mut acc = *r;
                     for (sl, &pw) in slices.iter().zip(*powers) {
-                        acc += pw * sl[j];
+                        acc += pw * sl.get_f(j, u8_lut);
                     }
                     acc
                 }
@@ -1083,7 +1271,7 @@ where
                 let mut neg_slices = Vec::new();
                 let mut gen_terms = Vec::new();
                 for &(coeff, slot) in &vl.terms {
-                    let sl = witness[slot].values();
+                    let sl = witness_cols[slot];
                     if coeff == F::one() {
                         pos_slices.push(sl);
                     } else if coeff == -F::one() {
@@ -1106,10 +1294,11 @@ where
                     p0,
                     r,
                     z_lut,
+                    u8_lut: u8_lut_ref,
                 };
             }
             let slots = &requests[req_idx].source_slots;
-            let slices: Vec<&[F]> = slots.iter().map(|&s| witness[s].values()).collect();
+            let slices: Vec<WitnessCol<'_, F>> = slots.iter().map(|&s| witness_cols[s]).collect();
             if !slots.is_empty() && slots.len() <= 3 {
                 let p0 = powers[0];
                 let mut digit_lut = Box::new([EF::zero(); 256]);
@@ -1124,6 +1313,7 @@ where
                         p0,
                         r,
                         digit_lut,
+                        u8_lut: u8_lut_ref,
                     },
                     2 => LeafKind::Slots2 {
                         s0: slices[0],
@@ -1132,6 +1322,7 @@ where
                         p1: powers[1],
                         r,
                         digit_lut,
+                        u8_lut: u8_lut_ref,
                     },
                     _ => LeafKind::Slots3 {
                         s0: slices[0],
@@ -1142,10 +1333,16 @@ where
                         p2: powers[2],
                         r,
                         digit_lut,
+                        u8_lut: u8_lut_ref,
                     },
                 }
             } else {
-                LeafKind::General { slices, powers, r }
+                LeafKind::General {
+                    slices,
+                    powers,
+                    r,
+                    u8_lut: u8_lut_ref,
+                }
             }
         })
         .collect();
@@ -1529,7 +1726,12 @@ where
                             s1 += EF::dot_ext_stride2(w_slice, &pv[2 * start + 1..2 * full_b0]);
                         }
                         match lo {
-                            LeafKind::Slots1 { s0: sl0, p0, .. } => {
+                            LeafKind::Slots1 {
+                                s0: sl0,
+                                p0,
+                                u8_lut,
+                                ..
+                            } => {
                                 let mut prod_buf = [F::zero(); 256];
                                 let mut acc00 = EF::zero();
                                 let mut b0 = start;
@@ -1537,8 +1739,10 @@ where
                                     let len = (full_b0 - b0).min(256);
                                     for i in 0..len {
                                         let base = 4 * (b0 + i);
-                                        prod_buf[i] =
-                                            (sl0[base + 2] - sl0[base]) * (sl0[base + 3] - sl0[base + 1]);
+                                        prod_buf[i] = (sl0.get_f(base + 2, u8_lut)
+                                            - sl0.get_f(base, u8_lut))
+                                            * (sl0.get_f(base + 3, u8_lut)
+                                                - sl0.get_f(base + 1, u8_lut));
                                     }
                                     acc00 += EF::dot_base(&tail_eq0[b0..b0 + len], &prod_buf[..len]);
                                     b0 += len;
@@ -1551,6 +1755,7 @@ where
                                 neg_slices,
                                 gen_terms,
                                 p0,
+                                u8_lut,
                                 ..
                             } => {
                                 let mut prod_buf = [F::zero(); 256];
@@ -1566,12 +1771,14 @@ where
                                             neg_slices,
                                             gen_terms,
                                             base + 2,
+                                            u8_lut,
                                         ) - LeafKind::<F, EF>::eval_virtual_base(
                                             *constant,
                                             pos_slices,
                                             neg_slices,
                                             gen_terms,
                                             base,
+                                            u8_lut,
                                         );
                                         let dx1 = LeafKind::<F, EF>::eval_virtual_base(
                                             *constant,
@@ -1579,12 +1786,14 @@ where
                                             neg_slices,
                                             gen_terms,
                                             base + 3,
+                                            u8_lut,
                                         ) - LeafKind::<F, EF>::eval_virtual_base(
                                             *constant,
                                             pos_slices,
                                             neg_slices,
                                             gen_terms,
                                             base + 1,
+                                            u8_lut,
                                         );
                                         prod_buf[i] = dx0 * dx1;
                                     }
@@ -1593,7 +1802,14 @@ where
                                 }
                                 sinf += (*p0 * *p0) * acc00;
                             }
-                            LeafKind::Slots2 { s0: sl0, s1: sl1, p0, p1, .. } => {
+                            LeafKind::Slots2 {
+                                s0: sl0,
+                                s1: sl1,
+                                p0,
+                                p1,
+                                u8_lut,
+                                ..
+                            } => {
                                 let mut prod00_buf = [F::zero(); 256];
                                 let mut acc00 = EF::zero();
                                 let mut acc01 = EF::zero();
@@ -1604,13 +1820,19 @@ where
                                     for i in 0..len {
                                         let b = b0 + i;
                                         let base = 4 * b;
-                                        let dx0 = sl0[base + 2] - sl0[base];
-                                        let dx1 = sl0[base + 3] - sl0[base + 1];
+                                        let dx0 = sl0.get_f(base + 2, u8_lut)
+                                            - sl0.get_f(base, u8_lut);
+                                        let dx1 = sl0.get_f(base + 3, u8_lut)
+                                            - sl0.get_f(base + 1, u8_lut);
                                         prod00_buf[i] = dx0 * dx1;
-                                        if sl1[base + 2] != sl1[base] || sl1[base + 3] != sl1[base + 1] {
+                                        let s1_0 = sl1.get_f(base, u8_lut);
+                                        let s1_1 = sl1.get_f(base + 1, u8_lut);
+                                        let s1_2 = sl1.get_f(base + 2, u8_lut);
+                                        let s1_3 = sl1.get_f(base + 3, u8_lut);
+                                        if s1_2 != s1_0 || s1_3 != s1_1 {
                                             let w = tail_eq0[b];
-                                            let db0 = sl1[base + 2] - sl1[base];
-                                            let db1 = sl1[base + 3] - sl1[base + 1];
+                                            let db0 = s1_2 - s1_0;
+                                            let db1 = s1_3 - s1_1;
                                             let cross = dx0 * db1 + db0 * dx1;
                                             if !cross.is_zero() {
                                                 acc01 += w * cross;
@@ -1896,7 +2118,7 @@ where
 
         enum R0LeafFold<'a, F: Field, EF: Field> {
             Slots1 {
-                sl0: &'a [F],
+                sl0: WitnessCol<'a, F>,
                 a_r: EF,
                 a_1m_p0: EF,
                 a_rho_p0: EF,
@@ -1909,8 +2131,8 @@ where
                 blut1: Box<[EF; 256]>,
             },
             Slots2 {
-                sl0: &'a [F],
-                sl1: &'a [F],
+                sl0: WitnessCol<'a, F>,
+                sl1: WitnessCol<'a, F>,
                 a_r: EF,
                 a_1m_p0: EF,
                 a_rho_p0: EF,
@@ -1928,9 +2150,9 @@ where
             },
             VirtualLinear {
                 constant: F,
-                pos_slices: &'a [&'a [F]],
-                neg_slices: &'a [&'a [F]],
-                gen_terms: &'a [(F, &'a [F])],
+                pos_slices: &'a [WitnessCol<'a, F>],
+                neg_slices: &'a [WitnessCol<'a, F>],
+                gen_terms: &'a [(F, WitnessCol<'a, F>)],
                 a_r: EF,
                 a_1m_p0: EF,
                 a_rho_p0: EF,
@@ -1973,7 +2195,7 @@ where
                                 cb1 += b_rho_p0;
                             }
                             R0LeafFold::Slots1 {
-                                sl0,
+                                sl0: *sl0,
                                 a_r,
                                 a_1m_p0,
                                 a_rho_p0,
@@ -2020,8 +2242,8 @@ where
                                 cb1 += b_rho_p0;
                             }
                             R0LeafFold::Slots2 {
-                                sl0,
-                                sl1,
+                                sl0: *sl0,
+                                sl1: *sl1,
                                 a_r,
                                 a_1m_p0,
                                 a_rho_p0,
@@ -2070,9 +2292,9 @@ where
                             }
                             R0LeafFold::VirtualLinear {
                                 constant: *constant,
-                                pos_slices,
-                                neg_slices,
-                                gen_terms,
+                                pos_slices: pos_slices.as_slice(),
+                                neg_slices: neg_slices.as_slice(),
+                                gen_terms: gen_terms.as_slice(),
                                 a_r,
                                 a_1m_p0,
                                 a_rho_p0,
@@ -2120,31 +2342,27 @@ where
                             } => {
                                 for lb in 0..full_cnt {
                                     let base = 4 * (b_start + lb);
-                                    let x0 = sl0[base];
-                                    let x1 = sl0[base + 1];
-                                    let x2 = sl0[base + 2];
-                                    let x3 = sl0[base + 3];
-                                    let d0: u128 = x0.value().as_into();
-                                    let d2: u128 = x2.value().as_into();
+                                    let d0 = sl0.get_u128(base);
+                                    let d2 = sl0.get_u128(base + 2);
                                     let v0 = (if d0 < 256 {
                                         lut0[d0 as usize]
                                     } else {
-                                        *a_r + *a_1m_p0 * x0
+                                        *a_r + *a_1m_p0 * sl0.get_f(base, u8_lut_ref)
                                     }) + (if d2 < 256 {
                                         lut1[d2 as usize]
                                     } else {
-                                        *a_rho_p0 * x2
+                                        *a_rho_p0 * sl0.get_f(base + 2, u8_lut_ref)
                                     });
-                                    let d1: u128 = x1.value().as_into();
-                                    let d3: u128 = x3.value().as_into();
+                                    let d1 = sl0.get_u128(base + 1);
+                                    let d3 = sl0.get_u128(base + 3);
                                     let v1 = (if d1 < 256 {
                                         blut0[d1 as usize]
                                     } else {
-                                        *r + *b_1m_p0 * x1
+                                        *r + *b_1m_p0 * sl0.get_f(base + 1, u8_lut_ref)
                                     }) + (if d3 < 256 {
                                         blut1[d3 as usize]
                                     } else {
-                                        *b_rho_p0 * x3
+                                        *b_rho_p0 * sl0.get_f(base + 3, u8_lut_ref)
                                     });
                                     dst[lb * stride + col_off] = [v0, v1];
                                 }
@@ -2169,24 +2387,20 @@ where
                             } => {
                                 for lb in 0..full_cnt {
                                     let base = 4 * (b_start + lb);
-                                    let x0 = sl0[base];
-                                    let x1 = sl0[base + 1];
-                                    let x2 = sl0[base + 2];
-                                    let x3 = sl0[base + 3];
-                                    let f0 = sl1[base];
-                                    let f1 = sl1[base + 1];
-                                    let f2 = sl1[base + 2];
-                                    let f3 = sl1[base + 3];
-                                    let d0: u128 = x0.value().as_into();
-                                    let d2: u128 = x2.value().as_into();
+                                    let f0 = sl1.get_f(base, u8_lut_ref);
+                                    let f1 = sl1.get_f(base + 1, u8_lut_ref);
+                                    let f2 = sl1.get_f(base + 2, u8_lut_ref);
+                                    let f3 = sl1.get_f(base + 3, u8_lut_ref);
+                                    let d0 = sl0.get_u128(base);
+                                    let d2 = sl0.get_u128(base + 2);
                                     let mut v0 = (if d0 < 256 {
                                         lut0[d0 as usize]
                                     } else {
-                                        *a_r + *a_1m_p0 * x0
+                                        *a_r + *a_1m_p0 * sl0.get_f(base, u8_lut_ref)
                                     }) + (if d2 < 256 {
                                         lut1[d2 as usize]
                                     } else {
-                                        *a_rho_p0 * x2
+                                        *a_rho_p0 * sl0.get_f(base + 2, u8_lut_ref)
                                     });
                                     if !f0.is_zero() {
                                         v0 += if f0 == F::one() { *a_1m_p1 } else { *a_1m_p1 * f0 };
@@ -2194,16 +2408,16 @@ where
                                     if !f2.is_zero() {
                                         v0 += if f2 == F::one() { *a_rho_p1 } else { *a_rho_p1 * f2 };
                                     }
-                                    let d1: u128 = x1.value().as_into();
-                                    let d3: u128 = x3.value().as_into();
+                                    let d1 = sl0.get_u128(base + 1);
+                                    let d3 = sl0.get_u128(base + 3);
                                     let mut v1 = (if d1 < 256 {
                                         blut0[d1 as usize]
                                     } else {
-                                        *r + *b_1m_p0 * x1
+                                        *r + *b_1m_p0 * sl0.get_f(base + 1, u8_lut_ref)
                                     }) + (if d3 < 256 {
                                         blut1[d3 as usize]
                                     } else {
-                                        *b_rho_p0 * x3
+                                        *b_rho_p0 * sl0.get_f(base + 3, u8_lut_ref)
                                     });
                                     if !f1.is_zero() {
                                         v1 += if f1 == F::one() { *b_1m_p1 } else { *b_1m_p1 * f1 };
@@ -2233,7 +2447,12 @@ where
                                 for lb in 0..full_cnt {
                                     let base = 4 * (b_start + lb);
                                     let z0 = LeafKind::<F, EF>::eval_virtual_base(
-                                        *constant, pos_slices, neg_slices, gen_terms, base,
+                                        *constant,
+                                        pos_slices,
+                                        neg_slices,
+                                        gen_terms,
+                                        base,
+                                        u8_lut_ref,
                                     );
                                     let z1 = LeafKind::<F, EF>::eval_virtual_base(
                                         *constant,
@@ -2241,6 +2460,7 @@ where
                                         neg_slices,
                                         gen_terms,
                                         base + 1,
+                                        u8_lut_ref,
                                     );
                                     let z2 = LeafKind::<F, EF>::eval_virtual_base(
                                         *constant,
@@ -2248,6 +2468,7 @@ where
                                         neg_slices,
                                         gen_terms,
                                         base + 2,
+                                        u8_lut_ref,
                                     );
                                     let z3 = LeafKind::<F, EF>::eval_virtual_base(
                                         *constant,
@@ -2255,6 +2476,7 @@ where
                                         neg_slices,
                                         gen_terms,
                                         base + 3,
+                                        u8_lut_ref,
                                     );
                                     let d0: u128 = z0.value().as_into();
                                     let d2: u128 = z2.value().as_into();
@@ -3001,7 +3223,10 @@ where
     let timer = std::time::Instant::now();
     let pulled = bridge::scalar_query::<F, EF>(sources[0].parameters.num_vars(), k, &cur_r)
         .map_err(convert)?;
-    let raw_source_values: Vec<Vec<F>> = if sources[0].parameters.num_vars() >= 1 {
+    let raw_source_values: Vec<Vec<F>> = if let Some(u8_cols) = compact_u8_half_dup {
+        bridge::evaluate_many_scalar_direct_u8_half_dup::<F, EF>(u8_cols, &used, k, &cur_r)
+            .map_err(convert)?
+    } else if sources[0].parameters.num_vars() >= 1 {
         bridge::evaluate_many_scalar_direct::<F, EF>(&witness, &used, k, &cur_r)
             .map_err(convert)?
     } else {
@@ -3495,6 +3720,7 @@ where
             virtual_linear,
             statistics,
             rng,
+            None,
             None,
         )?;
     Ok((proof, cur_r))

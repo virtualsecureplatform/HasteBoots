@@ -1063,7 +1063,7 @@ fn run_benchmark_v18_with_hash<Ext, H>(
 {
     let cfg = pbs::Config::new::<F>(1024, 728, 8, 5, 1, 1).unwrap();
     let dims = cfg.variables(width).unwrap();
-    let batchfold = !use_zk && std::env::args().any(|arg| arg == "--batchfold");
+    let batchfold = std::env::args().any(|arg| arg == "--batchfold");
     let unit_cols = !use_zk && !std::env::args().any(|arg| arg == "--no-unit-cols");
     let use_beep = std::env::args().any(|arg| arg == "--beep");
     println!(
@@ -1101,6 +1101,11 @@ fn run_benchmark_v18_with_hash<Ext, H>(
         .with_hash_suite(hash_suite);
     let bundle = if use_zk {
         let zk_b = profile.whir_parameters_zk::<F, Ext>(pow_bits).unwrap();
+        let zk_b = if batchfold {
+            zk_b.with_batchfold().unwrap()
+        } else {
+            zk_b
+        };
         if use_beep {
             zk_b.with_beep(5).unwrap()
         } else {
@@ -1156,8 +1161,10 @@ fn run_benchmark_v18_with_hash<Ext, H>(
     );
 
     let mode_label = match (use_zk, batchfold, unit_cols, use_wired) {
-        (true, _, _, true) => "v18 ZK+GeneralWired+Hypercube",
-        (true, _, _, false) => "v18 ZK+Hypercube",
+        (true, true, _, true) => "v18 ZK+GeneralWired+Hypercube+ZkBatchFold",
+        (true, true, _, false) => "v18 ZK+Hypercube+ZkBatchFold",
+        (true, false, _, true) => "v18 ZK+GeneralWired+Hypercube",
+        (true, false, _, false) => "v18 ZK+Hypercube",
         (false, true, true, true) => "v18 GeneralWired+Hypercube+UnitCols+BatchFold",
         (false, true, true, false) => "v18 Hypercube+UnitCols+BatchFold",
         (false, true, false, true) => "v18 GeneralWired+Hypercube+BatchFold",

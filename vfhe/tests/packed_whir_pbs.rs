@@ -2556,4 +2556,128 @@ fn protocol19_beep_zk_and_wired_v18_roundtrip() {
         )
         .expect("honest Protocol-19 BEEP(5) + VEIL HVZK E5 PQ-128 v18 must verify");
     }
+
+    // 3. Wave-8 v18 --zk --batchfold --beep (Full-Transcript HVZK ZkBatchFold over E3 + tamper check!)
+    //    Uses `N=128, lwe=85` so `dims[0] = 13 >= LIFT_MIN_LOGICAL_VARS`, activating LiftWHIR + ZkBatchFold.
+    {
+        use algebra::utils::{Block, Prg};
+        use fhe_core::{
+            ConstParameters, LWESecretKeyType, Parameters as FheParameters, RingSecretKeyType,
+            SecretKeyPack,
+        };
+        let lift_fhe_params = FheParameters::<F>::new(ConstParameters {
+            lwe_dimension: 85,
+            lwe_plain_modulus: 4usize.as_into(),
+            lwe_noise_standard_deviation: 1.0,
+            lwe_secret_key_type: LWESecretKeyType::Binary,
+            ring_dimension: 128,
+            ring_modulus: F::MODULUS_VALUE,
+            ring_noise_standard_deviation: 1.0,
+            ring_secret_key_type: RingSecretKeyType::Ternary,
+            blind_rotation_basis_bits: 8,
+            key_switching_basis_bits: 5,
+            key_switching_standard_deviation: 1.0,
+        })
+        .unwrap();
+        let sk_l = SecretKeyPack::with_rng(lift_fhe_params, Prg::from_seed(Block::from([198u8; 16])));
+        let enc_l = Encryptor::new(sk_l.clone());
+        let eval_l =
+            Evaluator::from_public_evaluation_key(Evaluator::new(&sk_l).public_evaluation_key());
+        let cfg_l = pbs::Config::new::<F>(128, 85, 8, 5, 1, 1).unwrap();
+
+        let width = 4usize;
+        let dims = cfg_l.variables(width).unwrap();
+        assert!(dims[0] >= 12, "N=128, lwe=85 must activate LiftWHIR");
+        let roles = dims.map(|num_vars| Role {
+            num_vars,
+            width,
+            queries: 16,
+            left_vars: None,
+            block_width: None,
+        });
+        let spec = Specification {
+            backend: Backend::Whir,
+            roles,
+            blowup: 4,
+            fragment_vars: None,
+        };
+        let bundle = ClassicalProfile::new_atomic_columns::<F, E3>(spec)
+            .unwrap()
+            .with_hash_suite(HashSuite::Blake3_256)
+            .whir_parameters_zk::<F, E3>(0)
+            .unwrap()
+            .with_batchfold()
+            .unwrap()
+            .with_beep(5)
+            .unwrap();
+        let setup = classical::preprocess_gkr_with_hash::<F, E3, Blake3_256Hash, _, _>(
+            &bundle,
+            cfg_l.clone(),
+            eval_l.binary_bootstrap_key().unwrap(),
+            eval_l.rlwe_key_switching_key().unwrap().as_slice(),
+            &mut StdRng::seed_from_u64(1975),
+        )
+        .unwrap();
+        let expected = setup.verifier();
+        let lx0 = enc_l.encrypt(1usize.as_into());
+        let ly0 = enc_l.encrypt(0usize.as_into());
+        let (lout0, t0_z) = eval_l.nand(&lx0, &ly0);
+        let lx1 = enc_l.encrypt(1usize.as_into());
+        let ly1 = enc_l.encrypt(1usize.as_into());
+        let (lout1, t1_z) = eval_l.nand(&lx1, &ly1);
+        let stmts_z = vec![
+            pbs::Statement {
+                left_a: lx0.a(),
+                left_b: lx0.b(),
+                right_a: ly0.a(),
+                right_b: ly0.b(),
+                output_a: lout0.a(),
+                output_b: lout0.b(),
+            },
+            pbs::Statement {
+                left_a: lx1.a(),
+                left_b: lx1.b(),
+                right_a: ly1.a(),
+                right_b: ly1.b(),
+                output_a: lout1.a(),
+                output_b: lout1.b(),
+            },
+        ];
+        let mut stats = pbs::ProverStatistics::default();
+        let proof = classical::prove_v18_with_hash_consuming::<F, E3, Blake3_256Hash, _, _>(
+            &bundle,
+            &setup,
+            &stmts_z,
+            vec![t0_z, t1_z],
+            &mut StdRng::seed_from_u64(1976),
+            &mut stats,
+        )
+        .unwrap();
+        assert!(
+            matches!(
+                proof.payload.role0_witness_opening,
+                pcs::matrix_weighted::whir::MultiRootProof::ZkBatchFold(_)
+            ),
+            "v18 --zk --batchfold must emit MultiRootProof::ZkBatchFold"
+        );
+        classical::verify_v18_with_hash::<F, E3, Blake3_256Hash, _>(
+            &bundle, &expected, &stmts_z, &proof,
+        )
+        .expect("honest Wave-8 v18 --zk --batchfold --beep E3 must verify");
+
+        // Tamper mask_eval inside ZkBatchFold -> must reject!
+        let mut bad = proof.clone();
+        if let pcs::matrix_weighted::whir::MultiRootProof::ZkBatchFold(ref mut zbf) =
+            bad.payload.role0_witness_opening
+        {
+            zbf.mask_eval += <E3 as algebra::AbstractExtensionField<F>>::from_base(F::new(1));
+        }
+        assert!(
+            classical::verify_v18_with_hash::<F, E3, Blake3_256Hash, _>(
+                &bundle, &expected, &stmts_z, &bad
+            )
+            .is_err(),
+            "tampered ZkBatchFold mask_eval must be rejected"
+        );
+    }
 }
