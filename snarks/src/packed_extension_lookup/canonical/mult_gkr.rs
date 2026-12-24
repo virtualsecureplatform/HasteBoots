@@ -2184,16 +2184,15 @@ where
                     }
                 } else {
                     let cv = &child_tree_layer[ci];
-                    for lb in 0..full_cnt {
-                        let base = 4 * (b_start + lb);
-                        let a0 = cv[base];
-                        let b0 = cv[base + 1];
-                        let a1 = cv[base + 2];
-                        let b1 = cv[base + 3];
-                        dst[lb * stride + col_off] = [
-                            a_scale * (a0 + rho0 * (a1 - a0)),
-                            b0 + rho0 * (b1 - b0),
-                        ];
+                    if full_cnt > 0 {
+                        EF::mult_gkr_fold_quads_strided(
+                            dst,
+                            &cv[4 * b_start..4 * (b_start + full_cnt)],
+                            stride,
+                            col_off,
+                            a_scale,
+                            rho0,
+                        );
                     }
                     for lb in full_cnt..t_len {
                         let b = b_start + lb;
@@ -2406,11 +2405,12 @@ where
                                 let r0 = &src[2 * lb * count..(2 * lb + 1) * count];
                                 let r1 = &src[(2 * lb + 1) * count..(2 * lb + 2) * count];
                                 let out = &mut dst_tile[lb * count..(lb + 1) * count];
-                                for ci in 0..count {
-                                    let [a0, b0] = r0[ci];
-                                    let [a1, b1] = r1[ci];
-                                    out[ci] = [a0 + rho * (a1 - a0), b0 + rho * (b1 - b0)];
-                                }
+                                EF::fold_rows_linear(
+                                    out.as_flattened_mut(),
+                                    r0.as_flattened(),
+                                    r1.as_flattened(),
+                                    rho,
+                                );
                             }
                         });
                 } else {
@@ -2418,11 +2418,12 @@ where
                         let r0 = &flat_cur_pairs[(2 * b) * count..(2 * b + 1) * count];
                         let r1 = &flat_cur_pairs[(2 * b + 1) * count..(2 * b + 2) * count];
                         let out = &mut flat_next_pairs[b * count..(b + 1) * count];
-                        for ci in 0..count {
-                            let [a0, b0] = r0[ci];
-                            let [a1, b1] = r1[ci];
-                            out[ci] = [a0 + rho * (a1 - a0), b0 + rho * (b1 - b0)];
-                        }
+                        EF::fold_rows_linear(
+                            out.as_flattened_mut(),
+                            r0.as_flattened(),
+                            r1.as_flattened(),
+                            rho,
+                        );
                     }
                 }
                 for b in full_b..active_b {
@@ -2733,14 +2734,8 @@ where
                 let prev_len = v0v.len();
                 let active_b = active_b_per_ci[ci];
                 let full_b = (prev_len / 2).min(active_b);
-                for b in 0..full_b {
-                    let a0 = v0v[2 * b];
-                    let a1 = v0v[2 * b + 1];
-                    v0v[b] = a0 + rho * (a1 - a0);
-                    let b0 = v1v[2 * b];
-                    let b1 = v1v[2 * b + 1];
-                    v1v[b] = b0 + rho * (b1 - b0);
-                }
+                EF::fold_pairs_linear_inplace(v0v, full_b, rho);
+                EF::fold_pairs_linear_inplace(v1v, full_b, rho);
                 for b in full_b..active_b {
                     let a0 = if 2 * b < prev_len { v0v[2 * b] } else { pv0 };
                     let a1 = if 2 * b + 1 < prev_len { v0v[2 * b + 1] } else { pv0 };

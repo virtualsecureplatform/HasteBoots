@@ -405,6 +405,28 @@ pub trait BinomialExtensionParameters<const D: usize>: Field {
     ) -> bool {
         false
     }
+    /// Optional specialized linear row fold `dst[i] = row0[i] + alpha * (row1[i] - row0[i])`.
+    #[inline]
+    fn specialized_fold_rows_linear(
+        _dst: &mut [[Self; D]],
+        _row0: &[[Self; D]],
+        _row1: &[[Self; D]],
+        _alpha: &[Self; D],
+    ) -> bool {
+        false
+    }
+    /// Optional specialized Mult-GKR Round-0->1 strided quad fold.
+    #[inline]
+    fn specialized_mult_gkr_fold_quads_strided(
+        _dst_flat: &mut [[Self; D]],
+        _src: &[[Self; D]],
+        _stride: usize,
+        _col_off: usize,
+        _a_scale: &[Self; D],
+        _rho: &[Self; D],
+    ) -> bool {
+        false
+    }
     /// Optional specialized LogUp-GKR Round-0 internal kernel with cached parent `(pp_v, pq_v)`.
     #[inline]
     fn specialized_logup_gkr_internal_round0_with_parent_chunk(

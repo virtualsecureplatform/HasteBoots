@@ -429,6 +429,113 @@ pub(super) fn goldilocks_ext_fold_pairs_linear_inplace_scalar<const D: usize, co
 }
 
 #[inline]
+pub(super) fn goldilocks_ext_dot_stride2_scalar<const D: usize, const W: i64>(
+    a: &[[Goldilocks; D]],
+    b: &[[Goldilocks; D]],
+) -> [Goldilocks; D] {
+    let n = a.len().min(b.len().div_ceil(2));
+    let mut acc = [Goldilocks::new(0); D];
+    for i in 0..n {
+        acc = ext_add(acc, goldilocks_ext_mul_const::<D, W>(&a[i], &b[2 * i]));
+    }
+    acc
+}
+
+#[inline]
+pub(super) fn goldilocks_ext_dot_quad_diff_scalar<const D: usize, const W: i64>(
+    w: &[[Goldilocks; D]],
+    cv: &[[Goldilocks; D]],
+) -> [Goldilocks; D] {
+    let n = w.len().min(cv.len() / 4);
+    let mut acc = [Goldilocks::new(0); D];
+    for i in 0..n {
+        let dv0 = ext_sub(&cv[4 * i + 2], &cv[4 * i]);
+        let dv1 = ext_sub(&cv[4 * i + 3], &cv[4 * i + 1]);
+        let prod = goldilocks_ext_mul_const::<D, W>(&dv0, &dv1);
+        acc = ext_add(acc, goldilocks_ext_mul_const::<D, W>(&w[i], &prod));
+    }
+    acc
+}
+
+#[inline]
+pub(super) fn goldilocks_ext_fold_rows_linear_scalar<const D: usize, const W: i64>(
+    dst: &mut [[Goldilocks; D]],
+    row0: &[[Goldilocks; D]],
+    row1: &[[Goldilocks; D]],
+    alpha: &[Goldilocks; D],
+) {
+    let n = dst.len().min(row0.len()).min(row1.len());
+    for i in 0..n {
+        let a = row0[i];
+        let diff = ext_sub(&row1[i], &a);
+        dst[i] = ext_add(a, goldilocks_ext_mul_const::<D, W>(alpha, &diff));
+    }
+}
+
+#[inline]
+pub(super) fn goldilocks_ext_mult_gkr_fold_quads_strided_scalar<const D: usize, const W: i64>(
+    dst_flat: &mut [[Goldilocks; D]],
+    src: &[[Goldilocks; D]],
+    stride: usize,
+    col_off: usize,
+    a_scale: &[Goldilocks; D],
+    rho: &[Goldilocks; D],
+    start: usize,
+    end: usize,
+) {
+    for lb in start..end {
+        let base = 4 * lb;
+        let a0 = src[base];
+        let b0 = src[base + 1];
+        let da = ext_sub(&src[base + 2], &a0);
+        let db = ext_sub(&src[base + 3], &b0);
+        let fa = ext_add(a0, goldilocks_ext_mul_const::<D, W>(rho, &da));
+        let pair_idx = lb * stride + col_off;
+        dst_flat[2 * pair_idx] = goldilocks_ext_mul_const::<D, W>(a_scale, &fa);
+        dst_flat[2 * pair_idx + 1] = ext_add(b0, goldilocks_ext_mul_const::<D, W>(rho, &db));
+    }
+}
+
+#[inline]
+pub(super) fn goldilocks_ext_sumcheck_tile_pairs_scalar<const D: usize, const W: i64>(
+    weights: &[[Goldilocks; D]],
+    pairs_flat: &[[Goldilocks; D]],
+    count: usize,
+) -> ([Goldilocks; D], [Goldilocks; D], [Goldilocks; D]) {
+    let row_stride = 2 * count;
+    if row_stride == 0 {
+        return (
+            [Goldilocks::new(0); D],
+            [Goldilocks::new(0); D],
+            [Goldilocks::new(0); D],
+        );
+    }
+    let num_b = weights.len().min(pairs_flat.len() / (2 * row_stride));
+    let mut s0 = [Goldilocks::new(0); D];
+    let mut sinf = [Goldilocks::new(0); D];
+    for b in 0..num_b {
+        let base = 2 * b * row_stride;
+        let row0 = &pairs_flat[base..base + row_stride];
+        let row1 = &pairs_flat[base + row_stride..base + 2 * row_stride];
+        let mut p0 = [Goldilocks::new(0); D];
+        let mut pinf = [Goldilocks::new(0); D];
+        for i in 0..count {
+            let v0_0 = &row0[2 * i];
+            let v1_0 = &row0[2 * i + 1];
+            let v0_1 = &row1[2 * i];
+            let v1_1 = &row1[2 * i + 1];
+            p0 = ext_add(p0, goldilocks_ext_mul_const::<D, W>(v0_0, v1_0));
+            let dv0 = ext_sub(v0_1, v0_0);
+            let dv1 = ext_sub(v1_1, v1_0);
+            pinf = ext_add(pinf, goldilocks_ext_mul_const::<D, W>(&dv0, &dv1));
+        }
+        s0 = ext_add(s0, goldilocks_ext_mul_const::<D, W>(&weights[b], &p0));
+        sinf = ext_add(sinf, goldilocks_ext_mul_const::<D, W>(&weights[b], &pinf));
+    }
+    (s0, [Goldilocks::new(0); D], sinf)
+}
+
+#[inline]
 pub(super) fn goldilocks_ext_logup_int_r0_parent_scalar<const D: usize, const W: i64>(
     tail_eq: &[[Goldilocks; D]],
     pp_v: &[[Goldilocks; D]],
@@ -781,6 +888,10 @@ fn goldilocks_ext4_dot(a: &[[Goldilocks; 4]], b: &[[Goldilocks; 4]]) -> [Goldilo
 
 #[inline]
 fn goldilocks_ext4_dot_stride2(a: &[[Goldilocks; 4]], b: &[[Goldilocks; 4]]) -> [Goldilocks; 4] {
+    #[cfg(target_arch = "x86_64")]
+    if a.len().min(b.len() / 2) >= 16 && has_avx512_dq_vl() {
+        return unsafe { super::simd_avx512::ext4_dot_stride2_avx512(a, b) };
+    }
     let n = a.len().min(b.len().div_ceil(2));
     let mut total = [Goldilocks::zero(); 4];
     let mut start = 0usize;
@@ -799,6 +910,10 @@ fn goldilocks_ext4_dot_stride2(a: &[[Goldilocks; 4]], b: &[[Goldilocks; 4]]) -> 
 
 #[inline]
 fn goldilocks_ext4_dot_quad_diff(w: &[[Goldilocks; 4]], cv: &[[Goldilocks; 4]]) -> [Goldilocks; 4] {
+    #[cfg(target_arch = "x86_64")]
+    if w.len().min(cv.len() / 4) >= 16 && has_avx512_dq_vl() {
+        return unsafe { super::simd_avx512::ext4_dot_quad_diff_avx512(w, cv) };
+    }
     let n = w.len().min(cv.len() / 4);
     let mut total = [Goldilocks::zero(); 4];
     let mut start = 0usize;
@@ -892,6 +1007,13 @@ fn goldilocks_ext4_sumcheck_tile_pairs(
 ) -> ([Goldilocks; 4], [Goldilocks; 4], [Goldilocks; 4]) {
     let row_stride = 2 * count;
     let num_b = weights.len().min(pairs_flat.len() / (2 * row_stride));
+    #[cfg(target_arch = "x86_64")]
+    if !need_g1 && count <= 64 && num_b >= 8 && has_avx512_dq_vl() {
+        let (s0, sinf) = unsafe {
+            super::simd_avx512::ext4_sumcheck_tile_pairs_avx512(weights, pairs_flat, count)
+        };
+        return (s0, [Goldilocks::zero(); 4], sinf);
+    }
     let mut s0_tot = [Goldilocks::zero(); 4];
     let mut s1_tot = [Goldilocks::zero(); 4];
     let mut sinf_tot = [Goldilocks::zero(); 4];
@@ -1195,6 +1317,40 @@ impl crate::BinomialExtensionParameters<4> for Goldilocks {
         #[cfg(target_arch = "x86_64")]
         if len >= 16 && has_avx512_dq_vl() {
             unsafe { super::simd_avx512::ext4_fold_pairs_linear_inplace_avx512(buf, len, alpha) };
+            return true;
+        }
+        false
+    }
+    #[inline]
+    fn specialized_fold_rows_linear(
+        dst: &mut [[Self; 4]],
+        row0: &[[Self; 4]],
+        row1: &[[Self; 4]],
+        alpha: &[Self; 4],
+    ) -> bool {
+        #[cfg(target_arch = "x86_64")]
+        if dst.len().min(row0.len()).min(row1.len()) >= 8 && has_avx512_dq_vl() {
+            unsafe { super::simd_avx512::ext4_fold_rows_linear_avx512(dst, row0, row1, alpha) };
+            return true;
+        }
+        false
+    }
+    #[inline]
+    fn specialized_mult_gkr_fold_quads_strided(
+        dst_flat: &mut [[Self; 4]],
+        src: &[[Self; 4]],
+        stride: usize,
+        col_off: usize,
+        a_scale: &[Self; 4],
+        rho: &[Self; 4],
+    ) -> bool {
+        #[cfg(target_arch = "x86_64")]
+        if src.len() >= 32 && has_avx512_dq_vl() {
+            unsafe {
+                super::simd_avx512::ext4_mult_gkr_fold_quads_strided_avx512(
+                    dst_flat, src, stride, col_off, a_scale, rho,
+                )
+            };
             return true;
         }
         false
@@ -1539,6 +1695,10 @@ fn goldilocks_ext5_dot(a: &[[Goldilocks; 5]], b: &[[Goldilocks; 5]]) -> [Goldilo
 
 #[inline]
 fn goldilocks_ext5_dot_stride2(a: &[[Goldilocks; 5]], b: &[[Goldilocks; 5]]) -> [Goldilocks; 5] {
+    #[cfg(target_arch = "x86_64")]
+    if a.len().min(b.len() / 2) >= 16 && has_avx512_dq_vl() {
+        return unsafe { super::simd_avx512::ext5_dot_stride2_avx512(a, b) };
+    }
     let n = a.len().min(b.len().div_ceil(2));
     let mut total = [Goldilocks::zero(); 5];
     let mut start = 0usize;
@@ -1557,6 +1717,10 @@ fn goldilocks_ext5_dot_stride2(a: &[[Goldilocks; 5]], b: &[[Goldilocks; 5]]) -> 
 
 #[inline]
 fn goldilocks_ext5_dot_quad_diff(w: &[[Goldilocks; 5]], cv: &[[Goldilocks; 5]]) -> [Goldilocks; 5] {
+    #[cfg(target_arch = "x86_64")]
+    if w.len().min(cv.len() / 4) >= 16 && has_avx512_dq_vl() {
+        return unsafe { super::simd_avx512::ext5_dot_quad_diff_avx512(w, cv) };
+    }
     let n = w.len().min(cv.len() / 4);
     let mut total = [Goldilocks::zero(); 5];
     let mut start = 0usize;
@@ -1650,6 +1814,13 @@ fn goldilocks_ext5_sumcheck_tile_pairs(
 ) -> ([Goldilocks; 5], [Goldilocks; 5], [Goldilocks; 5]) {
     let row_stride = 2 * count;
     let num_b = weights.len().min(pairs_flat.len() / (2 * row_stride));
+    #[cfg(target_arch = "x86_64")]
+    if !need_g1 && count <= 64 && num_b >= 8 && has_avx512_dq_vl() {
+        let (s0, sinf) = unsafe {
+            super::simd_avx512::ext5_sumcheck_tile_pairs_avx512(weights, pairs_flat, count)
+        };
+        return (s0, [Goldilocks::zero(); 5], sinf);
+    }
     let mut s0_tot = [Goldilocks::zero(); 5];
     let mut s1_tot = [Goldilocks::zero(); 5];
     let mut sinf_tot = [Goldilocks::zero(); 5];
@@ -1912,6 +2083,40 @@ impl crate::BinomialExtensionParameters<5> for Goldilocks {
         false
     }
     #[inline]
+    fn specialized_fold_rows_linear(
+        dst: &mut [[Self; 5]],
+        row0: &[[Self; 5]],
+        row1: &[[Self; 5]],
+        alpha: &[Self; 5],
+    ) -> bool {
+        #[cfg(target_arch = "x86_64")]
+        if dst.len().min(row0.len()).min(row1.len()) >= 8 && has_avx512_dq_vl() {
+            unsafe { super::simd_avx512::ext5_fold_rows_linear_avx512(dst, row0, row1, alpha) };
+            return true;
+        }
+        false
+    }
+    #[inline]
+    fn specialized_mult_gkr_fold_quads_strided(
+        dst_flat: &mut [[Self; 5]],
+        src: &[[Self; 5]],
+        stride: usize,
+        col_off: usize,
+        a_scale: &[Self; 5],
+        rho: &[Self; 5],
+    ) -> bool {
+        #[cfg(target_arch = "x86_64")]
+        if src.len() >= 32 && has_avx512_dq_vl() {
+            unsafe {
+                super::simd_avx512::ext5_mult_gkr_fold_quads_strided_avx512(
+                    dst_flat, src, stride, col_off, a_scale, rho,
+                )
+            };
+            return true;
+        }
+        false
+    }
+    #[inline]
     fn specialized_logup_gkr_internal_round0_with_parent_chunk(
         tail_eq: &[[Self; 5]],
         pp_v: &[[Self; 5]],
@@ -2080,6 +2285,10 @@ fn goldilocks_ext3_dot(a: &[[Goldilocks; 3]], b: &[[Goldilocks; 3]]) -> [Goldilo
 
 #[inline]
 fn goldilocks_ext3_dot_stride2(a: &[[Goldilocks; 3]], b: &[[Goldilocks; 3]]) -> [Goldilocks; 3] {
+    #[cfg(target_arch = "x86_64")]
+    if a.len().min(b.len() / 2) >= 16 && has_avx512_dq_vl() {
+        return unsafe { super::simd_avx512::ext3_dot_stride2_avx512(a, b) };
+    }
     let n = a.len().min(b.len().div_ceil(2));
     let mut total = [Goldilocks::zero(); 3];
     let mut start = 0usize;
@@ -2098,6 +2307,10 @@ fn goldilocks_ext3_dot_stride2(a: &[[Goldilocks; 3]], b: &[[Goldilocks; 3]]) -> 
 
 #[inline]
 fn goldilocks_ext3_dot_quad_diff(w: &[[Goldilocks; 3]], cv: &[[Goldilocks; 3]]) -> [Goldilocks; 3] {
+    #[cfg(target_arch = "x86_64")]
+    if w.len().min(cv.len() / 4) >= 16 && has_avx512_dq_vl() {
+        return unsafe { super::simd_avx512::ext3_dot_quad_diff_avx512(w, cv) };
+    }
     let n = w.len().min(cv.len() / 4);
     let mut total = [Goldilocks::zero(); 3];
     let mut start = 0usize;
@@ -2191,6 +2404,13 @@ fn goldilocks_ext3_sumcheck_tile_pairs(
 ) -> ([Goldilocks; 3], [Goldilocks; 3], [Goldilocks; 3]) {
     let row_stride = 2 * count;
     let num_b = weights.len().min(pairs_flat.len() / (2 * row_stride));
+    #[cfg(target_arch = "x86_64")]
+    if !need_g1 && count <= 64 && num_b >= 8 && has_avx512_dq_vl() {
+        let (s0, sinf) = unsafe {
+            super::simd_avx512::ext3_sumcheck_tile_pairs_avx512(weights, pairs_flat, count)
+        };
+        return (s0, [Goldilocks::zero(); 3], sinf);
+    }
     let mut s0_tot = [Goldilocks::zero(); 3];
     let mut s1_tot = [Goldilocks::zero(); 3];
     let mut sinf_tot = [Goldilocks::zero(); 3];
@@ -2448,6 +2668,40 @@ impl crate::BinomialExtensionParameters<3> for Goldilocks {
         #[cfg(target_arch = "x86_64")]
         if len >= 16 && has_avx512_dq_vl() {
             unsafe { super::simd_avx512::ext3_fold_pairs_linear_inplace_avx512(buf, len, alpha) };
+            return true;
+        }
+        false
+    }
+    #[inline]
+    fn specialized_fold_rows_linear(
+        dst: &mut [[Self; 3]],
+        row0: &[[Self; 3]],
+        row1: &[[Self; 3]],
+        alpha: &[Self; 3],
+    ) -> bool {
+        #[cfg(target_arch = "x86_64")]
+        if dst.len().min(row0.len()).min(row1.len()) >= 8 && has_avx512_dq_vl() {
+            unsafe { super::simd_avx512::ext3_fold_rows_linear_avx512(dst, row0, row1, alpha) };
+            return true;
+        }
+        false
+    }
+    #[inline]
+    fn specialized_mult_gkr_fold_quads_strided(
+        dst_flat: &mut [[Self; 3]],
+        src: &[[Self; 3]],
+        stride: usize,
+        col_off: usize,
+        a_scale: &[Self; 3],
+        rho: &[Self; 3],
+    ) -> bool {
+        #[cfg(target_arch = "x86_64")]
+        if src.len() >= 32 && has_avx512_dq_vl() {
+            unsafe {
+                super::simd_avx512::ext3_mult_gkr_fold_quads_strided_avx512(
+                    dst_flat, src, stride, col_off, a_scale, rho,
+                )
+            };
             return true;
         }
         false
@@ -2833,6 +3087,10 @@ fn goldilocks_ext6_dot(a: &[[Goldilocks; 6]], b: &[[Goldilocks; 6]]) -> [Goldilo
 
 #[inline]
 fn goldilocks_ext6_dot_stride2(a: &[[Goldilocks; 6]], b: &[[Goldilocks; 6]]) -> [Goldilocks; 6] {
+    #[cfg(target_arch = "x86_64")]
+    if a.len().min(b.len() / 2) >= 16 && has_avx512_dq_vl() {
+        return unsafe { super::simd_avx512::ext6_dot_stride2_avx512(a, b) };
+    }
     let n = a.len().min(b.len().div_ceil(2));
     let mut total = [Goldilocks::zero(); 6];
     let mut start = 0usize;
@@ -2851,6 +3109,10 @@ fn goldilocks_ext6_dot_stride2(a: &[[Goldilocks; 6]], b: &[[Goldilocks; 6]]) -> 
 
 #[inline]
 fn goldilocks_ext6_dot_quad_diff(w: &[[Goldilocks; 6]], cv: &[[Goldilocks; 6]]) -> [Goldilocks; 6] {
+    #[cfg(target_arch = "x86_64")]
+    if w.len().min(cv.len() / 4) >= 16 && has_avx512_dq_vl() {
+        return unsafe { super::simd_avx512::ext6_dot_quad_diff_avx512(w, cv) };
+    }
     let n = w.len().min(cv.len() / 4);
     let mut total = [Goldilocks::zero(); 6];
     let mut start = 0usize;
@@ -2944,6 +3206,13 @@ fn goldilocks_ext6_sumcheck_tile_pairs(
 ) -> ([Goldilocks; 6], [Goldilocks; 6], [Goldilocks; 6]) {
     let row_stride = 2 * count;
     let num_b = weights.len().min(pairs_flat.len() / (2 * row_stride));
+    #[cfg(target_arch = "x86_64")]
+    if !need_g1 && count <= 64 && num_b >= 8 && has_avx512_dq_vl() {
+        let (s0, sinf) = unsafe {
+            super::simd_avx512::ext6_sumcheck_tile_pairs_avx512(weights, pairs_flat, count)
+        };
+        return (s0, [Goldilocks::zero(); 6], sinf);
+    }
     let mut s0_tot = [Goldilocks::zero(); 6];
     let mut s1_tot = [Goldilocks::zero(); 6];
     let mut sinf_tot = [Goldilocks::zero(); 6];
@@ -3203,6 +3472,40 @@ impl crate::BinomialExtensionParameters<6> for Goldilocks {
         #[cfg(target_arch = "x86_64")]
         if len >= 16 && has_avx512_dq_vl() {
             unsafe { super::simd_avx512::ext6_fold_pairs_linear_inplace_avx512(buf, len, alpha) };
+            return true;
+        }
+        false
+    }
+    #[inline]
+    fn specialized_fold_rows_linear(
+        dst: &mut [[Self; 6]],
+        row0: &[[Self; 6]],
+        row1: &[[Self; 6]],
+        alpha: &[Self; 6],
+    ) -> bool {
+        #[cfg(target_arch = "x86_64")]
+        if dst.len().min(row0.len()).min(row1.len()) >= 8 && has_avx512_dq_vl() {
+            unsafe { super::simd_avx512::ext6_fold_rows_linear_avx512(dst, row0, row1, alpha) };
+            return true;
+        }
+        false
+    }
+    #[inline]
+    fn specialized_mult_gkr_fold_quads_strided(
+        dst_flat: &mut [[Self; 6]],
+        src: &[[Self; 6]],
+        stride: usize,
+        col_off: usize,
+        a_scale: &[Self; 6],
+        rho: &[Self; 6],
+    ) -> bool {
+        #[cfg(target_arch = "x86_64")]
+        if src.len() >= 32 && has_avx512_dq_vl() {
+            unsafe {
+                super::simd_avx512::ext6_mult_gkr_fold_quads_strided_avx512(
+                    dst_flat, src, stride, col_off, a_scale, rho,
+                )
+            };
             return true;
         }
         false
@@ -3574,6 +3877,64 @@ fn avx512_logup_gkr_and_fold_kernels_match_scalar() {
                     .zip(&xs)
                     .fold(Ext::<D>::zero(), |acc, (&w, &x)| acc + w * x);
                 assert_eq!(got[k], expected);
+            }
+
+            // 9. dot_ext_stride2 (even and odd-length b), dot_ext_quad_diff, fold_rows_linear,
+            //    mult_gkr_fold_quads_strided, and b-wide sumcheck_tile_pairs
+            let exp_s2 = (0..n).fold(Ext::<D>::zero(), |acc, i| acc + tail_eq[i] * p0[2 * i]);
+            assert_eq!(Ext::<D>::dot_ext_stride2(&tail_eq, &p0), exp_s2);
+            if n > 0 {
+                let exp_s2_odd =
+                    (0..n).fold(Ext::<D>::zero(), |acc, i| acc + tail_eq[i] * p0[2 * i + 1]);
+                assert_eq!(Ext::<D>::dot_ext_stride2(&tail_eq, &p0[1..]), exp_s2_odd);
+            }
+            let exp_qd = (0..n).fold(Ext::<D>::zero(), |acc, i| {
+                acc + tail_eq[i] * ((pc[4 * i + 2] - pc[4 * i]) * (pc[4 * i + 3] - pc[4 * i + 1]))
+            });
+            assert_eq!(Ext::<D>::dot_ext_quad_diff(&tail_eq, &pc), exp_qd);
+
+            let mut row_dst = vec![Ext::<D>::zero(); 2 * n];
+            Ext::<D>::fold_rows_linear(&mut row_dst, &p0, &q0, alpha);
+            for i in 0..2 * n {
+                assert_eq!(row_dst[i], p0[i] + alpha * (q0[i] - p0[i]));
+            }
+
+            let stride = 7usize;
+            let col_off = 3usize;
+            let a_scale = next_e();
+            let mut strided = vec![[Ext::<D>::zero(); 2]; n * stride];
+            Ext::<D>::mult_gkr_fold_quads_strided(&mut strided, &pc, stride, col_off, a_scale, alpha);
+            for lb in 0..n {
+                let a0 = pc[4 * lb];
+                let b0 = pc[4 * lb + 1];
+                let a1 = pc[4 * lb + 2];
+                let b1 = pc[4 * lb + 3];
+                assert_eq!(
+                    strided[lb * stride + col_off],
+                    [a_scale * (a0 + alpha * (a1 - a0)), b0 + alpha * (b1 - b0)]
+                );
+            }
+
+            for count in [1usize, 7, 18] {
+                let pairs: Vec<[Ext<D>; 2]> =
+                    (0..2 * n * count).map(|_| [next_e(), next_e()]).collect();
+                let mut exp0 = Ext::<D>::zero();
+                let mut expinf = Ext::<D>::zero();
+                for b in 0..n {
+                    let mut sp0 = Ext::<D>::zero();
+                    let mut spinf = Ext::<D>::zero();
+                    let base = 2 * b * count;
+                    for ci in 0..count {
+                        let [v0_0, v1_0] = pairs[base + ci];
+                        let [v0_1, v1_1] = pairs[base + count + ci];
+                        sp0 += v0_0 * v1_0;
+                        spinf += (v0_1 - v0_0) * (v1_1 - v1_0);
+                    }
+                    exp0 += tail_eq[b] * sp0;
+                    expinf += tail_eq[b] * spinf;
+                }
+                let (g0, g1, ginf) = Ext::<D>::sumcheck_tile_pairs(&tail_eq, &pairs, count, false);
+                assert_eq!((g0, g1, ginf), (exp0, Ext::<D>::zero(), expinf));
             }
         }
     }

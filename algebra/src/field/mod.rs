@@ -400,6 +400,45 @@ pub trait Field:
         }
     }
 
+    /// Linear row fold: `dst[i] = row0[i] + alpha * (row1[i] - row0[i])`.
+    #[inline]
+    fn fold_rows_linear(dst: &mut [Self], row0: &[Self], row1: &[Self], alpha: Self) {
+        let n = dst.len().min(row0.len()).min(row1.len());
+        for i in 0..n {
+            let a = row0[i];
+            dst[i] = a + alpha * (row1[i] - a);
+        }
+    }
+
+    /// Mult-GKR Round-0->1 strided quad fold:
+    /// for `lb in 0..n`, writes `dst[lb * stride + col_off] = [a_scale * (a0 + rho*(a1-a0)), b0 + rho*(b1-b0)]`
+    /// where `[a0, b0, a1, b1] = src[4*lb..4*lb+4]`.
+    #[inline]
+    fn mult_gkr_fold_quads_strided(
+        dst: &mut [[Self; 2]],
+        src: &[Self],
+        stride: usize,
+        col_off: usize,
+        a_scale: Self,
+        rho: Self,
+    ) {
+        if stride == 0 || col_off >= stride {
+            return;
+        }
+        let n = (src.len() / 4).min((dst.len() - col_off).div_ceil(stride));
+        for lb in 0..n {
+            let base = 4 * lb;
+            let a0 = src[base];
+            let b0 = src[base + 1];
+            let a1 = src[base + 2];
+            let b1 = src[base + 3];
+            dst[lb * stride + col_off] = [
+                a_scale * (a0 + rho * (a1 - a0)),
+                b0 + rho * (b1 - b0),
+            ];
+        }
+    }
+
     /// LogUp-GKR `unit_cols` Round-0 internal kernel with cached parent `(pp_v, pq_v)`:
     /// returns `(sum w*pp_v[2*b], sum w*pq_v[2*b], sum w*(dp0*dq1 + dq0*(dp1 + alpha*dq1)))`.
     #[inline]

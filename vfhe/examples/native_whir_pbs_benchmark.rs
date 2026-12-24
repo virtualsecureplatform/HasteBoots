@@ -1690,8 +1690,8 @@ fn main() {
         .and_then(|w| w[1].parse::<usize>().ok())
         .unwrap_or(4usize);
     assert!(
-        matches!(blowup, 2 | 4 | 8),
-        "--blowup must be 2, 4, or 8 for 128-bit calibrated schedules"
+        matches!(blowup, 2 | 4 | 8 | 16),
+        "--blowup must be 2, 4, 8, or 16 for 128-bit calibrated schedules"
     );
     let batch_gates: usize = args
         .windows(2)
@@ -1709,11 +1709,10 @@ fn main() {
     let use_wired = args.iter().any(|a| a == "--wired");
     let use_pq128 = args.iter().any(|a| a == "--pq128");
     let use_beep = args.iter().any(|a| a == "--beep");
-    let use_pow16 = args.iter().any(|a| a == "--pow16");
     // Protocol 13 only. See FormalProof4FHETest/HasteBootsNoPow.lean.
     let pow17 = args.iter().any(|a| a == "--pow17");
     assert!(
-        !pow17 || !(use_johnson || no_pow || use_zk || use_v12 || use_pq128 || use_beep || use_pow16),
+        !pow17 || !(use_johnson || no_pow || use_zk || use_v12 || use_pq128 || use_beep),
         "--pow17 requires the classical Protocol 13 profile"
     );
     assert!(
@@ -1731,19 +1730,14 @@ fn main() {
             !matches!(hash_name.as_str(), "shake256-256" | "blake3-256"),
             "--pq128 QROM 128-bit security requires a 512-bit hash (SHAKE256-512 or BLAKE3-512) against quantum BHT collision search"
         );
-        let (pq_queries, pq_pow) = if use_pow16 {
-            let t0 = match blowup {
-                2 => 540usize,
-                4 => 238usize,
-                8 => 157usize,
-                _ => unreachable!(),
-            };
-            (t0, 16usize)
-        } else if no_pow {
+        // Protocol-19 BEEP always enforces `pow_bits = 0` (zero grinding / no adversary query-budget
+        // assumption for PoW). Legacy non-BEEP keeps `--no-pow` vs `pow_bits = 20`.
+        let (pq_queries, pq_pow) = if use_beep || no_pow {
             let t0 = match blowup {
                 2 => 576usize,
                 4 => 254usize,
                 8 => 168usize,
+                16 => 126usize,
                 _ => unreachable!(),
             };
             (t0, 0usize)
@@ -1752,9 +1746,10 @@ fn main() {
                 2 => 520usize,
                 4 => 244usize,
                 8 => 152usize,
+                16 => 126usize,
                 _ => unreachable!(),
             };
-            (t0, 20usize)
+            (t0, if blowup == 16 { 0usize } else { 20usize })
         };
         if use_beep {
             dispatch_hash::<E5>(
@@ -1792,26 +1787,17 @@ fn main() {
     } else {
         let (queries, pow_bits) = if use_johnson {
             (146usize, 0usize)
-        } else if use_pow16 {
-            let t0 = match (use_v18, blowup) {
-                (_, 2) => 246usize,
-                (true, 4) => 109usize,
-                (false, 4) => 108usize,
-                (true, 8) => 74usize,
-                (false, 8) => 73usize,
-                _ => unreachable!(),
-            };
-            (t0, 16usize)
-        } else if no_pow {
-            // Protocol 18 opens preprocessed `br_key` separately from the stacked witness
-            // (3 WHIR openings total), so Lean `protocol18_classical_rbr_129` / `protocol19_beep_v18_k32_k64_and_pow16_sound`
-            // calibrates `t_0 = 123` (`B=4`) and `t_0 = 83` (`B=8`) for `K <= 64`.
+        } else if use_beep || no_pow {
+            // Protocol-19 BEEP strictly enforces `pow_bits = 0` (zero grinding / query-independent RBR).
+            // Matches Lean `protocol19_beep_e3_classical_rbr_129` and
+            // `protocol19_beep_v18_k32_k64_and_b16_nopow_sound`.
             let t0 = match (use_v18, blowup) {
                 (_, 2) => 278usize,
                 (true, 4) => 123usize,
                 (false, 4) => 122usize,
                 (true, 8) => 83usize,
                 (false, 8) => 82usize,
+                (_, 16) => 62usize,
                 _ => unreachable!(),
             };
             (t0, 0usize)
@@ -1822,9 +1808,10 @@ fn main() {
                 2 => 242usize,
                 4 => 106usize,
                 8 => 71usize,
+                16 => 62usize,
                 _ => unreachable!(),
             };
-            (t0, 18usize)
+            (t0, if blowup == 16 { 0usize } else { 18usize })
         };
         if use_beep {
             dispatch_hash::<E3>(

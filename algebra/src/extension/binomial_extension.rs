@@ -584,6 +584,59 @@ impl<F: Field + BinomialExtensionParameters<D> + Packable, const D: usize> Field
     }
 
     #[inline]
+    fn fold_rows_linear(dst: &mut [Self], row0: &[Self], row1: &[Self], alpha: Self) {
+        if F::specialized_fold_rows_linear(
+            Self::peel_slice_mut(dst),
+            Self::peel_slice(row0),
+            Self::peel_slice(row1),
+            &alpha.value,
+        ) {
+            return;
+        }
+        let n = dst.len().min(row0.len()).min(row1.len());
+        for i in 0..n {
+            let a = row0[i];
+            dst[i] = a + alpha * (row1[i] - a);
+        }
+    }
+
+    #[inline]
+    fn mult_gkr_fold_quads_strided(
+        dst: &mut [[Self; 2]],
+        src: &[Self],
+        stride: usize,
+        col_off: usize,
+        a_scale: Self,
+        rho: Self,
+    ) {
+        if stride == 0 || col_off >= stride {
+            return;
+        }
+        if F::specialized_mult_gkr_fold_quads_strided(
+            Self::peel_slice_mut(dst.as_flattened_mut()),
+            Self::peel_slice(src),
+            stride,
+            col_off,
+            &a_scale.value,
+            &rho.value,
+        ) {
+            return;
+        }
+        let n = (src.len() / 4).min((dst.len() - col_off).div_ceil(stride));
+        for lb in 0..n {
+            let base = 4 * lb;
+            let a0 = src[base];
+            let b0 = src[base + 1];
+            let a1 = src[base + 2];
+            let b1 = src[base + 3];
+            dst[lb * stride + col_off] = [
+                a_scale * (a0 + rho * (a1 - a0)),
+                b0 + rho * (b1 - b0),
+            ];
+        }
+    }
+
+    #[inline]
     fn logup_gkr_internal_round0_with_parent_chunk(
         tail_eq: &[Self],
         pp_v: &[Self],

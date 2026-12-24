@@ -207,6 +207,23 @@ where
         blowup: usize,
         initial_queries: usize,
     ) -> Result<Self, Error> {
+        Self::new_with_lift_vars(
+            logical_vars,
+            width,
+            DEFAULT_LIFT_VARS,
+            blowup,
+            initial_queries,
+        )
+    }
+
+    /// Construct WHIR/LiftWHIR parameters with an explicit `lift_vars` row-split exponent.
+    pub fn new_with_lift_vars(
+        logical_vars: usize,
+        width: usize,
+        lift_vars: usize,
+        blowup: usize,
+        initial_queries: usize,
+    ) -> Result<Self, Error> {
         if width == 0
             || width.checked_mul(width).is_none()
             || blowup < 2
@@ -224,7 +241,7 @@ where
         let inner = if logical_vars >= LIFT_MIN_LOGICAL_VARS {
             InnerParams::Lifted(whir::LiftParameters::<F, E>::new(
                 total_vars,
-                DEFAULT_LIFT_VARS,
+                lift_vars,
                 blowup,
                 initial_queries,
             )?)
@@ -421,7 +438,18 @@ where
         let pow_bits = self.whir().pow_bits;
         let beep_samples = self.whir().beep_samples;
         let unit_cols = self.whir().folding_factors.first() == Some(&0);
-        let mut out = Self::new(new_logical, self.width, blowup, initial_queries)?;
+        let new_total = new_logical
+            .checked_add(self.lane_vars)
+            .ok_or(Error("variable count overflow"))?;
+        // Cap inner LiftWHIR row variables at 22 so K=32/64 stacked tables grow `lift_vars`
+        // (`4` at K=32, `5` at K=64) instead of creating L3-thrashing 2^27-2^28 Merkle trees
+        // (cuts K=64 Merkle RAM by 4x and unlocks B=16 inside 62 GiB RAM!).
+        const MAX_STACKED_INNER_VARS: usize = 22;
+        let lift_vars = new_total
+            .saturating_sub(MAX_STACKED_INNER_VARS)
+            .max(DEFAULT_LIFT_VARS);
+        let mut out =
+            Self::new_with_lift_vars(new_logical, self.width, lift_vars, blowup, initial_queries)?;
         if pow_bits > 0 {
             out = out.with_pow_bits(pow_bits)?;
         }

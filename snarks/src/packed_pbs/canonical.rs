@@ -6529,6 +6529,7 @@ impl<F: NTTField> StreamingV18Witness<F> {
         let stacked_vars = base_vars + g_bits;
         let stacked_half = padded_rounds * k_pad * cfg.n;
         let co_bufs = (0..2 * d + 1)
+            .into_par_iter()
             .map(|_| vec![F::zero(); 2 * stacked_half])
             .collect();
         Ok(Self {

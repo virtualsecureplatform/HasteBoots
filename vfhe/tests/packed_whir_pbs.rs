@@ -2144,3 +2144,116 @@ fn protocol19_beep_e3_and_e5_roundtrip() {
         .expect("honest Protocol-19 BEEP(5) E5 PQ-128 v18 must verify");
     }
 }
+
+/// Rust <-> Lean lock-step verification against `Protocol19BeepSecurity.lean` (`Protocol19RustDescriptor`,
+/// `rustBeepE3Descriptor`, `rustBeepE5Descriptor`, and `protocol19_beep_v18_k32_k64_and_b16_nopow_sound`).
+/// Ensures field modulus, extension degrees, PCS widths, `beep_samples = 5`, `pow_bits = 0`,
+/// `v18` stacked `lift_vars` cap (`inner.num_vars = 22` for `K=16,32,64`), and WHIR query schedules
+/// (`B=4,8,16`) match the machine-checked Lean proof parameters element-for-element.
+#[test]
+fn protocol19_rust_lean_descriptor_lockstep() {
+    use algebra::{AbstractExtensionField, Field, GoldilocksExtension3 as E3, GoldilocksExtension5 as E5};
+    use pcs::classical_profile::{Backend, ClassicalProfile, Role, Specification};
+    use pcs::matrix_weighted::whir::Parameters as MwWhirParams;
+
+    assert_eq!(F::MODULUS_VALUE, 0xFFFF_FFFF_0000_0001u64);
+    assert_eq!(E3::D, 3);
+    assert_eq!(E5::D, 5);
+
+    let make_bundle = |width: usize, dims: [usize; 4], blowup: usize, queries: usize| {
+        let roles = dims.map(|num_vars| Role {
+            num_vars,
+            width,
+            queries,
+            left_vars: None,
+            block_width: None,
+        });
+        Specification {
+            backend: Backend::Whir,
+            roles,
+            blowup,
+            fragment_vars: None,
+        }
+    };
+
+    // 1. E3 Classical-128 (width = 4, m_beep = 5, pow_bits = 0)
+    let bundle_e3_b8 = ClassicalProfile::new_atomic_columns::<F, E3>(make_bundle(4, [19, 21, 9, 11], 8, 83))
+        .unwrap()
+        .whir_parameters::<F, E3>()
+        .unwrap()
+        .with_batchfold()
+        .unwrap()
+        .with_unit_columns()
+        .unwrap()
+        .with_beep(5)
+        .unwrap();
+    assert_eq!(bundle_e3_b8.profile().version(), 5);
+    assert_eq!(bundle_e3_b8.roles()[0].whir().beep_samples, 5);
+    assert_eq!(bundle_e3_b8.roles()[0].whir().pow_bits, 0);
+    assert_eq!(bundle_e3_b8.roles()[0].whir().queries, vec![83, 83, 55, 40]);
+
+    // Stacked v18 K=16, 32, 64 must ALL cap inner.num_vars at 22 (`lift_vars = 3, 4, 5`)!
+    for (g_bits, expected_rows) in [(4usize, 8usize), (5usize, 16usize), (6usize, 32usize)] {
+        let stacked = bundle_e3_b8.roles()[0].with_extra_logical_vars(g_bits).unwrap();
+        assert_eq!(stacked.whir().num_vars, 22);
+        assert_eq!(stacked.whir().pow_bits, 0);
+        assert_eq!(stacked.whir().beep_samples, 5);
+        assert_eq!(stacked.whir().folding_factors, vec![0, 4, 4, 4, 4]);
+        assert_eq!(stacked.whir().queries, vec![83, 83, 55, 40, 31]);
+        assert_eq!(
+            <MwWhirParams<F, E3> as pcs::matrix_weighted::backend::CanonicalPcs<
+                F,
+                pcs::utils::hash::Shake256_256Hash,
+            >>::lift_logical_rows(&stacked),
+            Some(expected_rows)
+        );
+    }
+
+    // 2. E3 Classical-128 B=16 (`t_0 = 62, pow_bits = 0`)
+    let bundle_e3_b16 = ClassicalProfile::new_atomic_columns::<F, E3>(make_bundle(4, [19, 21, 9, 11], 16, 62))
+        .unwrap()
+        .whir_parameters::<F, E3>()
+        .unwrap()
+        .with_batchfold()
+        .unwrap()
+        .with_unit_columns()
+        .unwrap()
+        .with_beep(5)
+        .unwrap();
+    assert_eq!(bundle_e3_b16.roles()[0].whir().pow_bits, 0);
+    assert_eq!(bundle_e3_b16.roles()[0].whir().queries, vec![62, 62, 46, 35]);
+    assert_eq!(bundle_e3_b16.roles()[2].whir().queries, vec![62, 62, 46]);
+    let stacked_b16 = bundle_e3_b16.roles()[0].with_extra_logical_vars(6).unwrap();
+    assert_eq!(stacked_b16.whir().num_vars, 22);
+    assert_eq!(stacked_b16.whir().pow_bits, 0);
+    assert_eq!(stacked_b16.whir().queries, vec![62, 62, 46, 35, 28]);
+
+    // 3. E5 PQ-128 QROM B=4 (`t_0 = 254`) and B=16 (`t_0 = 126`), strictly `pow_bits = 0`!
+    let bundle_e5_b4 = ClassicalProfile::new_atomic_columns::<F, E5>(make_bundle(8, [18, 21, 8, 11], 4, 254))
+        .unwrap()
+        .whir_parameters::<F, E5>()
+        .unwrap()
+        .with_batchfold()
+        .unwrap()
+        .with_unit_columns()
+        .unwrap()
+        .with_beep(5)
+        .unwrap();
+    assert_eq!(bundle_e5_b4.roles()[0].whir().pow_bits, 0);
+    assert_eq!(bundle_e5_b4.roles()[0].whir().beep_samples, 5);
+    assert_eq!(bundle_e5_b4.roles()[0].whir().queries, vec![254, 254, 140, 94]);
+
+    let bundle_e5_b16 = ClassicalProfile::new_atomic_columns::<F, E5>(make_bundle(8, [18, 21, 8, 11], 16, 126))
+        .unwrap()
+        .whir_parameters::<F, E5>()
+        .unwrap()
+        .with_batchfold()
+        .unwrap()
+        .with_unit_columns()
+        .unwrap()
+        .with_beep(5)
+        .unwrap();
+    assert_eq!(bundle_e5_b16.roles()[0].whir().pow_bits, 0);
+    assert_eq!(bundle_e5_b16.roles()[0].whir().queries, vec![126, 126, 93, 70]);
+    assert_eq!(bundle_e5_b16.roles()[2].whir().queries, vec![126, 126, 93]);
+}
