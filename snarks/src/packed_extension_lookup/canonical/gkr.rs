@@ -1242,7 +1242,19 @@ where
                 let mut sq1 = EF::zero();
                 let mut spinf = EF::zero();
                 let mut sqinf = EF::zero();
-                for b in start..end {
+                let full_end = llen / 4;
+                let bulk_end = end.min(full_end);
+                if !need_g1_0 && start < bulk_end {
+                    let (b_sp0, b_sq0, b_sqinf) = EF::logup_gkr_leaf_round0_chunk(
+                        &tail_eq0[start..bulk_end],
+                        &qn[4 * start..4 * bulk_end],
+                    );
+                    sp0 += b_sp0;
+                    sq0 += b_sq0;
+                    sqinf += b_sqinf;
+                }
+                let rem_start = if !need_g1_0 && start < bulk_end { bulk_end } else { start };
+                for b in rem_start..end {
                     let w = tail_eq0[b];
                     let base = 4 * b;
                     let q0_0 = qn[base];
@@ -1317,6 +1329,15 @@ where
                 let pc = &p_next[ci];
                 let qc = &q_next[ci];
                 let ap = alpha_p[ci];
+                if !need_g1_0 {
+                    let (s0, sinf) = EF::logup_gkr_internal_round0_chunk(
+                        &tail_eq0[start..end],
+                        &pc[4 * start..4 * end],
+                        &qc[4 * start..4 * end],
+                        batch_alpha,
+                    );
+                    return (ap * s0, EF::zero(), ap * sinf);
+                }
                 let mut s0 = EF::zero();
                 let mut s1 = EF::zero();
                 let mut sinf = EF::zero();
@@ -1613,16 +1634,25 @@ where
                     let mut sqinf = EF::zero();
                     let mid1 = end.min(full_end);
                     if start < mid1 {
-                        for b in start..mid1 {
-                            let w = tail_eq[b];
-                            let q0_0 = q0v[2 * b];
-                            let dq0 = q0v[2 * b + 1];
-                            let q1_0 = q1v[2 * b];
-                            let dq1 = q1v[2 * b + 1];
-                            sp0 += w * (q1_0 + q0_0);
-                            sq0 += w * (q0_0 * q1_0);
-                            sqinf += w * (dq0 * dq1);
-                            if need_g1 {
+                        if !need_g1 {
+                            let (b_sp0, b_sq0, b_sqinf) = EF::logup_gkr_leaf_projective_chunk(
+                                &tail_eq[start..mid1],
+                                &q0v[2 * start..2 * mid1],
+                                &q1v[2 * start..2 * mid1],
+                            );
+                            sp0 += b_sp0;
+                            sq0 += b_sq0;
+                            sqinf += b_sqinf;
+                        } else {
+                            for b in start..mid1 {
+                                let w = tail_eq[b];
+                                let q0_0 = q0v[2 * b];
+                                let dq0 = q0v[2 * b + 1];
+                                let q1_0 = q1v[2 * b];
+                                let dq1 = q1v[2 * b + 1];
+                                sp0 += w * (q1_0 + q0_0);
+                                sq0 += w * (q0_0 * q1_0);
+                                sqinf += w * (dq0 * dq1);
                                 let q0_1 = q0_0 + dq0;
                                 let q1_1 = q1_0 + dq1;
                                 sp1 += w * (q1_1 + q0_1);
@@ -1680,6 +1710,17 @@ where
                 } else {
                     let p0v = &p0_vecs[ci];
                     let p1v = &p1_vecs[ci];
+                    if !need_g1 {
+                        let (s0, sinf) = EF::logup_gkr_projective_chunk(
+                            &tail_eq[start..end],
+                            &p0v[2 * start..2 * end],
+                            &p1v[2 * start..2 * end],
+                            &q0v[2 * start..2 * end],
+                            &q1v[2 * start..2 * end],
+                            batch_alpha,
+                        );
+                        return (ap * s0, EF::zero(), ap * sinf);
+                    }
                     let mut s0 = EF::zero();
                     let mut s1 = EF::zero();
                     let mut sinf = EF::zero();
@@ -5186,29 +5227,48 @@ pub mod committed {
                         };
                         if start < full_b0 {
                             if let Some((pp_v, pq_v)) = parent_pq {
-                                let mut sp0 = EF::zero();
-                                let mut sq0 = EF::zero();
-                                let mut sp1 = EF::zero();
-                                let mut sq1 = EF::zero();
-                                for b in start..full_b0 {
-                                    let w = tail_eq0[b];
-                                    let base = 4 * b;
-                                    sp0 += w * pp_v[2 * b];
-                                    sq0 += w * pq_v[2 * b];
-                                    let dp0 = pc[base + 2] - pc[base];
-                                    let dp1 = pc[base + 3] - pc[base + 1];
-                                    let dq0 = qc[base + 2] - qc[base];
-                                    let dq1 = qc[base + 3] - qc[base + 1];
-                                    sinf += w * (dp0 * dq1 + dq0 * (dp1 + batch_alpha * dq1));
-                                    if need_g1_0 {
+                                if !need_g1_0 {
+                                    let (sp0, sq0, b_sinf) =
+                                        EF::logup_gkr_internal_round0_with_parent_chunk(
+                                            &tail_eq0[start..full_b0],
+                                            &pp_v[2 * start..2 * full_b0],
+                                            &pq_v[2 * start..2 * full_b0],
+                                            &pc[4 * start..4 * full_b0],
+                                            &qc[4 * start..4 * full_b0],
+                                            batch_alpha,
+                                        );
+                                    s0 += sp0 + batch_alpha * sq0;
+                                    sinf += b_sinf;
+                                } else {
+                                    let mut sp0 = EF::zero();
+                                    let mut sq0 = EF::zero();
+                                    let mut sp1 = EF::zero();
+                                    let mut sq1 = EF::zero();
+                                    for b in start..full_b0 {
+                                        let w = tail_eq0[b];
+                                        let base = 4 * b;
+                                        sp0 += w * pp_v[2 * b];
+                                        sq0 += w * pq_v[2 * b];
+                                        let dp0 = pc[base + 2] - pc[base];
+                                        let dp1 = pc[base + 3] - pc[base + 1];
+                                        let dq0 = qc[base + 2] - qc[base];
+                                        let dq1 = qc[base + 3] - qc[base + 1];
+                                        sinf += w * (dp0 * dq1 + dq0 * (dp1 + batch_alpha * dq1));
                                         sp1 += w * pp_v[2 * b + 1];
                                         sq1 += w * pq_v[2 * b + 1];
                                     }
-                                }
-                                s0 += sp0 + batch_alpha * sq0;
-                                if need_g1_0 {
+                                    s0 += sp0 + batch_alpha * sq0;
                                     s1 += sp1 + batch_alpha * sq1;
                                 }
+                            } else if !need_g1_0 {
+                                let (b_s0, b_sinf) = EF::logup_gkr_internal_round0_chunk(
+                                    &tail_eq0[start..full_b0],
+                                    &pc[4 * start..4 * full_b0],
+                                    &qc[4 * start..4 * full_b0],
+                                    batch_alpha,
+                                );
+                                s0 += b_s0;
+                                sinf += b_sinf;
                             } else {
                                 for b in start..full_b0 {
                                     let w = tail_eq0[b];
@@ -5227,9 +5287,7 @@ pub mod committed {
                                     let dq1 = q1_1 - q1_0;
                                     s0 += w * (p0_0 * q1_0 + q0_0 * (p1_0 + batch_alpha * q1_0));
                                     sinf += w * (dp0 * dq1 + dq0 * (dp1 + batch_alpha * dq1));
-                                    if need_g1_0 {
-                                        s1 += w * (p0_1 * q1_1 + q0_1 * (p1_1 + batch_alpha * q1_1));
-                                    }
+                                    s1 += w * (p0_1 * q1_1 + q0_1 * (p1_1 + batch_alpha * q1_1));
                                 }
                             }
                         }
@@ -5625,37 +5683,57 @@ pub mod committed {
                             let mut s1 = EF::zero();
                             let mut s1_u = EF::zero();
                             let mut sinf = EF::zero();
-                            for b in start..fast_end {
-                                let w = tail_eq[b];
-                                let mut acc_u0 = EF::zero();
-                                let mut acc0 = EF::zero();
-                                let mut acc_u1 = EF::zero();
-                                let mut acc1 = EF::zero();
-                                let mut accinf = EF::zero();
-                                for ci in 0..count {
-                                    let ap = alpha_p[ci];
-                                    let u0v = &q0_vecs[ci];
-                                    let q1v = &q1_vecs[ci];
-                                    let u0_0 = u0v[2 * b];
-                                    let u0_1 = u0v[2 * b + 1];
-                                    let q1_0 = q1v[2 * b];
-                                    let q1_1 = q1v[2 * b + 1];
-                                    let du0 = u0_1 - u0_0;
-                                    let dq1 = q1_1 - q1_0;
-                                    acc_u0 += u0_0;
-                                    acc0 += (ap + u0_0) * q1_0;
-                                    accinf += du0 * dq1;
-                                    if need_g1 {
-                                        acc_u1 += u0_1;
-                                        acc1 += (ap + u0_1) * q1_1;
+                            if !need_g1 && start < fast_end {
+                                let u0_slices: Vec<&[EF]> = q0_vecs
+                                    .iter()
+                                    .map(|v| &v[2 * start..2 * fast_end])
+                                    .collect();
+                                let q1_slices: Vec<&[EF]> = q1_vecs
+                                    .iter()
+                                    .map(|v| &v[2 * start..2 * fast_end])
+                                    .collect();
+                                let (b_s0_u, b_s0, b_sinf) = EF::logup_gkr_scaled_leaf_tile(
+                                    &tail_eq[start..fast_end],
+                                    &alpha_p,
+                                    &u0_slices,
+                                    &q1_slices,
+                                );
+                                s0_u += b_s0_u;
+                                s0 += b_s0;
+                                sinf += b_sinf;
+                            } else {
+                                for b in start..fast_end {
+                                    let w = tail_eq[b];
+                                    let mut acc_u0 = EF::zero();
+                                    let mut acc0 = EF::zero();
+                                    let mut acc_u1 = EF::zero();
+                                    let mut acc1 = EF::zero();
+                                    let mut accinf = EF::zero();
+                                    for ci in 0..count {
+                                        let ap = alpha_p[ci];
+                                        let u0v = &q0_vecs[ci];
+                                        let q1v = &q1_vecs[ci];
+                                        let u0_0 = u0v[2 * b];
+                                        let u0_1 = u0v[2 * b + 1];
+                                        let q1_0 = q1v[2 * b];
+                                        let q1_1 = q1v[2 * b + 1];
+                                        let du0 = u0_1 - u0_0;
+                                        let dq1 = q1_1 - q1_0;
+                                        acc_u0 += u0_0;
+                                        acc0 += (ap + u0_0) * q1_0;
+                                        accinf += du0 * dq1;
+                                        if need_g1 {
+                                            acc_u1 += u0_1;
+                                            acc1 += (ap + u0_1) * q1_1;
+                                        }
                                     }
-                                }
-                                s0_u += w * acc_u0;
-                                s0 += w * acc0;
-                                sinf += w * accinf;
-                                if need_g1 {
-                                    s1_u += w * acc_u1;
-                                    s1 += w * acc1;
+                                    s0_u += w * acc_u0;
+                                    s0 += w * acc0;
+                                    sinf += w * accinf;
+                                    if need_g1 {
+                                        s1_u += w * acc_u1;
+                                        s1 += w * acc1;
+                                    }
                                 }
                             }
                             for b in start.max(fast_end)..end {
@@ -5732,38 +5810,66 @@ pub mod committed {
                             let mut s0 = EF::zero();
                             let mut s1 = EF::zero();
                             let mut sinf = EF::zero();
-                            for b in start..fast_end {
-                                let w = tail_eq[b];
-                                let mut acc0 = EF::zero();
-                                let mut acc1 = EF::zero();
-                                let mut accinf = EF::zero();
-                                for ci in 0..count {
-                                    let p0v = &p0_vecs[ci];
-                                    let p1v = &p1_vecs[ci];
-                                    let q0v = &q0_vecs[ci];
-                                    let q1v = &q1_vecs[ci];
-                                    let p0_0 = p0v[2 * b];
-                                    let p0_1 = p0v[2 * b + 1];
-                                    let p1_0 = p1v[2 * b];
-                                    let p1_1 = p1v[2 * b + 1];
-                                    let q0_0 = q0v[2 * b];
-                                    let q0_1 = q0v[2 * b + 1];
-                                    let q1_0 = q1v[2 * b];
-                                    let q1_1 = q1v[2 * b + 1];
-                                    let dp0 = p0_1 - p0_0;
-                                    let dp1 = p1_1 - p1_0;
-                                    let dq0 = q0_1 - q0_0;
-                                    let dq1 = q1_1 - q1_0;
-                                    acc0 += p0_0 * q1_0 + q0_0 * p1_0;
-                                    accinf += dp0 * dq1 + dq0 * dp1;
-                                    if need_g1 {
-                                        acc1 += p0_1 * q1_1 + q0_1 * p1_1;
+                            if !need_g1 && start < fast_end {
+                                let p0_slices: Vec<&[EF]> = p0_vecs
+                                    .iter()
+                                    .map(|v| &v[2 * start..2 * fast_end])
+                                    .collect();
+                                let p1_slices: Vec<&[EF]> = p1_vecs
+                                    .iter()
+                                    .map(|v| &v[2 * start..2 * fast_end])
+                                    .collect();
+                                let q0_slices: Vec<&[EF]> = q0_vecs
+                                    .iter()
+                                    .map(|v| &v[2 * start..2 * fast_end])
+                                    .collect();
+                                let q1_slices: Vec<&[EF]> = q1_vecs
+                                    .iter()
+                                    .map(|v| &v[2 * start..2 * fast_end])
+                                    .collect();
+                                let (b_s0, b_sinf) = EF::logup_gkr_scaled_interior_tile(
+                                    &tail_eq[start..fast_end],
+                                    &p0_slices,
+                                    &p1_slices,
+                                    &q0_slices,
+                                    &q1_slices,
+                                );
+                                s0 += b_s0;
+                                sinf += b_sinf;
+                            } else {
+                                for b in start..fast_end {
+                                    let w = tail_eq[b];
+                                    let mut acc0 = EF::zero();
+                                    let mut acc1 = EF::zero();
+                                    let mut accinf = EF::zero();
+                                    for ci in 0..count {
+                                        let p0v = &p0_vecs[ci];
+                                        let p1v = &p1_vecs[ci];
+                                        let q0v = &q0_vecs[ci];
+                                        let q1v = &q1_vecs[ci];
+                                        let p0_0 = p0v[2 * b];
+                                        let p0_1 = p0v[2 * b + 1];
+                                        let p1_0 = p1v[2 * b];
+                                        let p1_1 = p1v[2 * b + 1];
+                                        let q0_0 = q0v[2 * b];
+                                        let q0_1 = q0v[2 * b + 1];
+                                        let q1_0 = q1v[2 * b];
+                                        let q1_1 = q1v[2 * b + 1];
+                                        let dp0 = p0_1 - p0_0;
+                                        let dp1 = p1_1 - p1_0;
+                                        let dq0 = q0_1 - q0_0;
+                                        let dq1 = q1_1 - q1_0;
+                                        acc0 += p0_0 * q1_0 + q0_0 * p1_0;
+                                        accinf += dp0 * dq1 + dq0 * dp1;
+                                        if need_g1 {
+                                            acc1 += p0_1 * q1_1 + q0_1 * p1_1;
+                                        }
                                     }
-                                }
-                                s0 += w * acc0;
-                                sinf += w * accinf;
-                                if need_g1 {
-                                    s1 += w * acc1;
+                                    s0 += w * acc0;
+                                    sinf += w * accinf;
+                                    if need_g1 {
+                                        s1 += w * acc1;
+                                    }
                                 }
                             }
                             for b in start.max(fast_end)..end {
@@ -6002,14 +6108,8 @@ pub mod committed {
                             let prev_len = q0v.len();
                             let active_b = active_b_per_ci[ci];
                             let full_b = (prev_len / 2).min(active_b);
-                            for b in 0..full_b {
-                                let a0 = q0v[2 * b];
-                                let a1 = q0v[2 * b + 1];
-                                q0v[b] = a0 + rho * (a1 - a0);
-                                let b0 = q1v[2 * b];
-                                let b1 = q1v[2 * b + 1];
-                                q1v[b] = b0 + rho * (b1 - b0);
-                            }
+                            EF::fold_pairs_linear_inplace(q0v, full_b, rho);
+                            EF::fold_pairs_linear_inplace(q1v, full_b, rho);
                             for b in full_b..active_b {
                                 let a0 = if 2 * b < prev_len { q0v[2 * b] } else { pq0 };
                                 let a1 = if 2 * b + 1 < prev_len { q0v[2 * b + 1] } else { pq0 };
@@ -6046,20 +6146,10 @@ pub mod committed {
                             let prev_len = q0v.len();
                             let active_b = active_b_per_ci[ci];
                             let full_b = (prev_len / 2).min(active_b);
-                            for b in 0..full_b {
-                                let pa0 = p0v[2 * b];
-                                let pa1 = p0v[2 * b + 1];
-                                p0v[b] = pa0 + rho * (pa1 - pa0);
-                                let pb0 = p1v[2 * b];
-                                let pb1 = p1v[2 * b + 1];
-                                p1v[b] = pb0 + rho * (pb1 - pb0);
-                                let qa0 = q0v[2 * b];
-                                let qa1 = q0v[2 * b + 1];
-                                q0v[b] = qa0 + rho * (qa1 - qa0);
-                                let qb0 = q1v[2 * b];
-                                let qb1 = q1v[2 * b + 1];
-                                q1v[b] = qb0 + rho * (qb1 - qb0);
-                            }
+                            EF::fold_pairs_linear_inplace(p0v, full_b, rho);
+                            EF::fold_pairs_linear_inplace(p1v, full_b, rho);
+                            EF::fold_pairs_linear_inplace(q0v, full_b, rho);
+                            EF::fold_pairs_linear_inplace(q1v, full_b, rho);
                             for b in full_b..active_b {
                                 let pa0 = if 2 * b < prev_len { p0v[2 * b] } else { pp0 };
                                 let pa1 = if 2 * b + 1 < prev_len { p0v[2 * b + 1] } else { pp0 };

@@ -263,6 +263,262 @@ pub trait Field:
         }
         (s0, s2)
     }
+
+    /// LogUp-GKR leaf-layer Round-0 bulk kernel (`p = 1` everywhere):
+    /// for `b in 0..tail_eq.len()`, with `qn[4*b..4*b+4] = [q0_0, q1_0, q0_1, q1_1]`,
+    /// returns `(sum w*(q0_0+q1_0), sum w*(q0_0*q1_0), sum w*((q0_1-q0_0)*(q1_1-q1_0)))`.
+    #[inline]
+    fn logup_gkr_leaf_round0_chunk(tail_eq: &[Self], qn: &[Self]) -> (Self, Self, Self) {
+        let n = tail_eq.len().min(qn.len() / 4);
+        let mut sp0 = Self::zero();
+        let mut sq0 = Self::zero();
+        let mut sqinf = Self::zero();
+        for b in 0..n {
+            let w = tail_eq[b];
+            let base = 4 * b;
+            let q0_0 = qn[base];
+            let q1_0 = qn[base + 1];
+            let dq0 = qn[base + 2] - q0_0;
+            let dq1 = qn[base + 3] - q1_0;
+            sp0 += w * (q1_0 + q0_0);
+            sq0 += w * (q0_0 * q1_0);
+            sqinf += w * (dq0 * dq1);
+        }
+        (sp0, sq0, sqinf)
+    }
+
+    /// LogUp-GKR internal-layer Round-0 kernel:
+    /// for `b in 0..tail_eq.len()`, returns `(sum w*t0, sum w*tinf)` where
+    /// `t0 = p0_0*q1_0 + q0_0*(p1_0 + alpha*q1_0)`, `tinf = dp0*dq1 + dq0*(dp1 + alpha*dq1)`.
+    #[inline]
+    fn logup_gkr_internal_round0_chunk(
+        tail_eq: &[Self],
+        pc: &[Self],
+        qc: &[Self],
+        batch_alpha: Self,
+    ) -> (Self, Self) {
+        let n = tail_eq.len().min(pc.len() / 4).min(qc.len() / 4);
+        let mut s0 = Self::zero();
+        let mut sinf = Self::zero();
+        for b in 0..n {
+            let w = tail_eq[b];
+            let base = 4 * b;
+            let p0_0 = pc[base];
+            let p1_0 = pc[base + 1];
+            let dp0 = pc[base + 2] - p0_0;
+            let dp1 = pc[base + 3] - p1_0;
+            let q0_0 = qc[base];
+            let q1_0 = qc[base + 1];
+            let dq0 = qc[base + 2] - q0_0;
+            let dq1 = qc[base + 3] - q1_0;
+            let t0 = p0_0 * q1_0 + q0_0 * (p1_0 + batch_alpha * q1_0);
+            let tinf = dp0 * dq1 + dq0 * (dp1 + batch_alpha * dq1);
+            s0 += w * t0;
+            sinf += w * tinf;
+        }
+        (s0, sinf)
+    }
+
+    /// LogUp-GKR leaf-layer projective `{0, ∞}` bulk kernel (`p = 1` everywhere):
+    /// `q0[2*b..2*b+2] = [q0_0, dq0]`, `q1[2*b..2*b+2] = [q1_0, dq1]`.
+    #[inline]
+    fn logup_gkr_leaf_projective_chunk(
+        tail_eq: &[Self],
+        q0: &[Self],
+        q1: &[Self],
+    ) -> (Self, Self, Self) {
+        let n = tail_eq.len().min(q0.len() / 2).min(q1.len() / 2);
+        let mut sp0 = Self::zero();
+        let mut sq0 = Self::zero();
+        let mut sqinf = Self::zero();
+        for b in 0..n {
+            let w = tail_eq[b];
+            let q0_0 = q0[2 * b];
+            let dq0 = q0[2 * b + 1];
+            let q1_0 = q1[2 * b];
+            let dq1 = q1[2 * b + 1];
+            sp0 += w * (q1_0 + q0_0);
+            sq0 += w * (q0_0 * q1_0);
+            sqinf += w * (dq0 * dq1);
+        }
+        (sp0, sq0, sqinf)
+    }
+
+    /// LogUp-GKR projective `{0, ∞}` general kernel (`rounds 1..layer`).
+    #[inline]
+    fn logup_gkr_projective_chunk(
+        tail_eq: &[Self],
+        p0: &[Self],
+        p1: &[Self],
+        q0: &[Self],
+        q1: &[Self],
+        batch_alpha: Self,
+    ) -> (Self, Self) {
+        let n = tail_eq
+            .len()
+            .min(p0.len() / 2)
+            .min(p1.len() / 2)
+            .min(q0.len() / 2)
+            .min(q1.len() / 2);
+        let mut s0 = Self::zero();
+        let mut sinf = Self::zero();
+        for b in 0..n {
+            let w = tail_eq[b];
+            let p0_0 = p0[2 * b];
+            let dp0 = p0[2 * b + 1];
+            let p1_0 = p1[2 * b];
+            let dp1 = p1[2 * b + 1];
+            let q0_0 = q0[2 * b];
+            let dq0 = q0[2 * b + 1];
+            let q1_0 = q1[2 * b];
+            let dq1 = q1[2 * b + 1];
+            let t0 = p0_0 * q1_0 + q0_0 * (p1_0 + batch_alpha * q1_0);
+            let tinf = dp0 * dq1 + dq0 * (dp1 + batch_alpha * dq1);
+            s0 += w * t0;
+            sinf += w * tinf;
+        }
+        (s0, sinf)
+    }
+
+    /// Linear pair fold: `dst[i] = src[2*i] + alpha * (src[2*i+1] - src[2*i])`.
+    #[inline]
+    fn fold_pairs_linear(dst: &mut [Self], src: &[Self], alpha: Self) {
+        let n = dst.len().min(src.len() / 2);
+        for i in 0..n {
+            let a = src[2 * i];
+            dst[i] = a + alpha * (src[2 * i + 1] - a);
+        }
+    }
+
+    /// In-place linear pair fold: `buf[i] = buf[2*i] + alpha * (buf[2*i+1] - buf[2*i])` for `0..len`.
+    #[inline]
+    fn fold_pairs_linear_inplace(buf: &mut [Self], len: usize, alpha: Self) {
+        let n = len.min(buf.len() / 2);
+        for i in 0..n {
+            let a = buf[2 * i];
+            buf[i] = a + alpha * (buf[2 * i + 1] - a);
+        }
+    }
+
+    /// LogUp-GKR `unit_cols` Round-0 internal kernel with cached parent `(pp_v, pq_v)`:
+    /// returns `(sum w*pp_v[2*b], sum w*pq_v[2*b], sum w*(dp0*dq1 + dq0*(dp1 + alpha*dq1)))`.
+    #[inline]
+    fn logup_gkr_internal_round0_with_parent_chunk(
+        tail_eq: &[Self],
+        pp_v: &[Self],
+        pq_v: &[Self],
+        pc: &[Self],
+        qc: &[Self],
+        batch_alpha: Self,
+    ) -> (Self, Self, Self) {
+        let n = tail_eq
+            .len()
+            .min(pp_v.len() / 2)
+            .min(pq_v.len() / 2)
+            .min(pc.len() / 4)
+            .min(qc.len() / 4);
+        let mut sp0 = Self::zero();
+        let mut sq0 = Self::zero();
+        let mut sinf = Self::zero();
+        for b in 0..n {
+            let w = tail_eq[b];
+            let base = 4 * b;
+            sp0 += w * pp_v[2 * b];
+            sq0 += w * pq_v[2 * b];
+            let dp0 = pc[base + 2] - pc[base];
+            let dp1 = pc[base + 3] - pc[base + 1];
+            let dq0 = qc[base + 2] - qc[base];
+            let dq1 = qc[base + 3] - qc[base + 1];
+            sinf += w * (dp0 * dq1 + dq0 * (dp1 + batch_alpha * dq1));
+        }
+        (sp0, sq0, sinf)
+    }
+
+    /// LogUp-GKR `unit_cols` `b`-outer scaled leaf tile (`rounds >= 1`):
+    /// returns `(sum_b w * sum_ci u0_0, sum_b w * sum_ci (ap + u0_0)*q1_0, sum_b w * sum_ci du0*dq1)`.
+    #[inline]
+    fn logup_gkr_scaled_leaf_tile(
+        tail_eq: &[Self],
+        alpha_p: &[Self],
+        u0_vecs: &[&[Self]],
+        q1_vecs: &[&[Self]],
+    ) -> (Self, Self, Self) {
+        let count = alpha_p.len().min(u0_vecs.len()).min(q1_vecs.len());
+        let mut n = tail_eq.len();
+        for ci in 0..count {
+            n = n.min(u0_vecs[ci].len() / 2).min(q1_vecs[ci].len() / 2);
+        }
+        let mut s0_u = Self::zero();
+        let mut s0 = Self::zero();
+        let mut sinf = Self::zero();
+        for b in 0..n {
+            let w = tail_eq[b];
+            let mut acc_u0 = Self::zero();
+            let mut acc0 = Self::zero();
+            let mut accinf = Self::zero();
+            for ci in 0..count {
+                let ap = alpha_p[ci];
+                let u0_0 = u0_vecs[ci][2 * b];
+                let u0_1 = u0_vecs[ci][2 * b + 1];
+                let q1_0 = q1_vecs[ci][2 * b];
+                let q1_1 = q1_vecs[ci][2 * b + 1];
+                acc_u0 += u0_0;
+                acc0 += (ap + u0_0) * q1_0;
+                accinf += (u0_1 - u0_0) * (q1_1 - q1_0);
+            }
+            s0_u += w * acc_u0;
+            s0 += w * acc0;
+            sinf += w * accinf;
+        }
+        (s0_u, s0, sinf)
+    }
+
+    /// LogUp-GKR `unit_cols` `b`-outer scaled interior tile (`rounds >= 1`):
+    /// returns `(sum_b w * sum_ci (p0_0*q1_0 + q0_0*p1_0), sum_b w * sum_ci (dp0*dq1 + dq0*dp1))`.
+    #[inline]
+    fn logup_gkr_scaled_interior_tile(
+        tail_eq: &[Self],
+        p0_vecs: &[&[Self]],
+        p1_vecs: &[&[Self]],
+        q0_vecs: &[&[Self]],
+        q1_vecs: &[&[Self]],
+    ) -> (Self, Self) {
+        let count = p0_vecs
+            .len()
+            .min(p1_vecs.len())
+            .min(q0_vecs.len())
+            .min(q1_vecs.len());
+        let mut n = tail_eq.len();
+        for ci in 0..count {
+            n = n
+                .min(p0_vecs[ci].len() / 2)
+                .min(p1_vecs[ci].len() / 2)
+                .min(q0_vecs[ci].len() / 2)
+                .min(q1_vecs[ci].len() / 2);
+        }
+        let mut s0 = Self::zero();
+        let mut sinf = Self::zero();
+        for b in 0..n {
+            let w = tail_eq[b];
+            let mut acc0 = Self::zero();
+            let mut accinf = Self::zero();
+            for ci in 0..count {
+                let p0_0 = p0_vecs[ci][2 * b];
+                let p0_1 = p0_vecs[ci][2 * b + 1];
+                let p1_0 = p1_vecs[ci][2 * b];
+                let p1_1 = p1_vecs[ci][2 * b + 1];
+                let q0_0 = q0_vecs[ci][2 * b];
+                let q0_1 = q0_vecs[ci][2 * b + 1];
+                let q1_0 = q1_vecs[ci][2 * b];
+                let q1_1 = q1_vecs[ci][2 * b + 1];
+                acc0 += p0_0 * q1_0 + q0_0 * p1_0;
+                accinf += (p0_1 - p0_0) * (q1_1 - q1_0) + (q0_1 - q0_0) * (p1_1 - p1_0);
+            }
+            s0 += w * acc0;
+            sinf += w * accinf;
+        }
+        (s0, sinf)
+    }
 }
 
 /// A trait defined for decomposable field, this is mainly for base field in FHE.

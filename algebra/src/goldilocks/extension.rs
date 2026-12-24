@@ -181,8 +181,8 @@ fn dot_160_matches_per_product_reduction() {
     check::<6>();
 }
 
-/// Cache-tiled lazy 160-bit multi-vector inner product `[sum_i ws_list[k][i] * xs[i]]_k`,
-/// streaming `xs` once in L1 tiles with ONE `reduce160` per output coordinate.
+/// Cache-tiled lazy 160-bit / AVX-512 multi-vector inner product `[sum_i ws_list[k][i] * xs[i]]_k`,
+/// streaming `xs` once in L1 tiles.
 #[inline]
 fn goldilocks_dot_base_multi_160<const D: usize>(
     ws_list: &[&[[Goldilocks; D]]],
@@ -194,6 +194,32 @@ fn goldilocks_dot_base_multi_160<const D: usize>(
         return None;
     }
     let m = ws_list.len();
+    #[cfg(target_arch = "x86_64")]
+    {
+        if n >= 32
+            && (D == 3 || D == 4 || D == 5 || D == 6)
+            && std::arch::is_x86_feature_detected!("avx512f")
+            && std::arch::is_x86_feature_detected!("avx512dq")
+            && std::arch::is_x86_feature_detected!("avx512vl")
+        {
+            let mut accs = vec![[Goldilocks::zero(); D]; m];
+            const TILE: usize = 512; // 4 KiB of base-field `xs`: 100% L1d-resident across all `m`!
+            let mut j0 = 0usize;
+            while j0 < n {
+                let j1 = (j0 + TILE).min(n);
+                let x_tile = &xs[j0..j1];
+                for (k, ws) in ws_list.iter().enumerate() {
+                    let w_tile = &ws[j0..j1];
+                    let part = goldilocks_dot_base_160::<D>(w_tile, x_tile)?;
+                    for d in 0..D {
+                        accs[k][d] += part[d];
+                    }
+                }
+                j0 = j1;
+            }
+            return Some(accs);
+        }
+    }
     let mut lo = vec![[0u128; D]; m];
     let mut hi = vec![[0u64; D]; m];
     let tile = 256usize.min(n).max(1);
@@ -222,6 +248,322 @@ fn goldilocks_dot_base_multi_160<const D: usize>(
             .map(|k| core::array::from_fn(|d| Goldilocks::new(reduce160(lo[k][d], hi[k][d]))))
             .collect(),
     )
+}
+
+#[inline(always)]
+fn goldilocks_ext_mul_const<const D: usize, const W: i64>(
+    a: &[Goldilocks; D],
+    b: &[Goldilocks; D],
+) -> [Goldilocks; D] {
+    let w = Goldilocks::new(W as u64);
+    let mut out = [Goldilocks::zero(); D];
+    for i in 0..D {
+        for j in 0..D {
+            let p = a[i] * b[j];
+            if i + j < D {
+                out[i + j] += p;
+            } else {
+                out[i + j - D] += w * p;
+            }
+        }
+    }
+    out
+}
+
+#[inline]
+pub(super) fn goldilocks_ext_logup_leaf_r0_scalar<const D: usize, const W: i64>(
+    tail_eq: &[[Goldilocks; D]],
+    qn: &[[Goldilocks; D]],
+) -> ([Goldilocks; D], [Goldilocks; D], [Goldilocks; D]) {
+    let n = tail_eq.len().min(qn.len() / 4);
+    let mut sp0 = [Goldilocks::zero(); D];
+    let mut sq0 = [Goldilocks::zero(); D];
+    let mut sqinf = [Goldilocks::zero(); D];
+    for b in 0..n {
+        let w = &tail_eq[b];
+        let q0_0 = &qn[4 * b];
+        let q1_0 = &qn[4 * b + 1];
+        let dq0 = ext_sub(&qn[4 * b + 2], q0_0);
+        let dq1 = ext_sub(&qn[4 * b + 3], q1_0);
+        let qsum = ext_add(*q0_0, *q1_0);
+        let qprod = goldilocks_ext_mul_const::<D, W>(q0_0, q1_0);
+        let dqprod = goldilocks_ext_mul_const::<D, W>(&dq0, &dq1);
+        sp0 = ext_add(sp0, goldilocks_ext_mul_const::<D, W>(w, &qsum));
+        sq0 = ext_add(sq0, goldilocks_ext_mul_const::<D, W>(w, &qprod));
+        sqinf = ext_add(sqinf, goldilocks_ext_mul_const::<D, W>(w, &dqprod));
+    }
+    (sp0, sq0, sqinf)
+}
+
+#[inline]
+pub(super) fn goldilocks_ext_logup_int_r0_scalar<const D: usize, const W: i64>(
+    tail_eq: &[[Goldilocks; D]],
+    pc: &[[Goldilocks; D]],
+    qc: &[[Goldilocks; D]],
+    batch_alpha: &[Goldilocks; D],
+) -> ([Goldilocks; D], [Goldilocks; D]) {
+    let n = tail_eq.len().min(pc.len() / 4).min(qc.len() / 4);
+    let mut s0 = [Goldilocks::zero(); D];
+    let mut sinf = [Goldilocks::zero(); D];
+    for b in 0..n {
+        let w = &tail_eq[b];
+        let p0_0 = &pc[4 * b];
+        let p1_0 = &pc[4 * b + 1];
+        let dp0 = ext_sub(&pc[4 * b + 2], p0_0);
+        let dp1 = ext_sub(&pc[4 * b + 3], p1_0);
+        let q0_0 = &qc[4 * b];
+        let q1_0 = &qc[4 * b + 1];
+        let dq0 = ext_sub(&qc[4 * b + 2], q0_0);
+        let dq1 = ext_sub(&qc[4 * b + 3], q1_0);
+        let p1_aq1 = ext_add(*p1_0, goldilocks_ext_mul_const::<D, W>(batch_alpha, q1_0));
+        let t0 = ext_add(
+            goldilocks_ext_mul_const::<D, W>(p0_0, q1_0),
+            goldilocks_ext_mul_const::<D, W>(q0_0, &p1_aq1),
+        );
+        let dp1_adq1 = ext_add(dp1, goldilocks_ext_mul_const::<D, W>(batch_alpha, &dq1));
+        let tinf = ext_add(
+            goldilocks_ext_mul_const::<D, W>(&dp0, &dq1),
+            goldilocks_ext_mul_const::<D, W>(&dq0, &dp1_adq1),
+        );
+        s0 = ext_add(s0, goldilocks_ext_mul_const::<D, W>(w, &t0));
+        sinf = ext_add(sinf, goldilocks_ext_mul_const::<D, W>(w, &tinf));
+    }
+    (s0, sinf)
+}
+
+#[inline]
+pub(super) fn goldilocks_ext_logup_leaf_proj_scalar<const D: usize, const W: i64>(
+    tail_eq: &[[Goldilocks; D]],
+    q0: &[[Goldilocks; D]],
+    q1: &[[Goldilocks; D]],
+) -> ([Goldilocks; D], [Goldilocks; D], [Goldilocks; D]) {
+    let n = tail_eq.len().min(q0.len() / 2).min(q1.len() / 2);
+    let mut sp0 = [Goldilocks::zero(); D];
+    let mut sq0 = [Goldilocks::zero(); D];
+    let mut sqinf = [Goldilocks::zero(); D];
+    for b in 0..n {
+        let w = &tail_eq[b];
+        let q0_0 = &q0[2 * b];
+        let dq0 = &q0[2 * b + 1];
+        let q1_0 = &q1[2 * b];
+        let dq1 = &q1[2 * b + 1];
+        let qsum = ext_add(*q0_0, *q1_0);
+        let qprod = goldilocks_ext_mul_const::<D, W>(q0_0, q1_0);
+        let dqprod = goldilocks_ext_mul_const::<D, W>(dq0, dq1);
+        sp0 = ext_add(sp0, goldilocks_ext_mul_const::<D, W>(w, &qsum));
+        sq0 = ext_add(sq0, goldilocks_ext_mul_const::<D, W>(w, &qprod));
+        sqinf = ext_add(sqinf, goldilocks_ext_mul_const::<D, W>(w, &dqprod));
+    }
+    (sp0, sq0, sqinf)
+}
+
+#[inline]
+pub(super) fn goldilocks_ext_logup_proj_scalar<const D: usize, const W: i64>(
+    tail_eq: &[[Goldilocks; D]],
+    p0: &[[Goldilocks; D]],
+    p1: &[[Goldilocks; D]],
+    q0: &[[Goldilocks; D]],
+    q1: &[[Goldilocks; D]],
+    batch_alpha: &[Goldilocks; D],
+) -> ([Goldilocks; D], [Goldilocks; D]) {
+    let n = tail_eq
+        .len()
+        .min(p0.len() / 2)
+        .min(p1.len() / 2)
+        .min(q0.len() / 2)
+        .min(q1.len() / 2);
+    let mut s0 = [Goldilocks::zero(); D];
+    let mut sinf = [Goldilocks::zero(); D];
+    for b in 0..n {
+        let w = &tail_eq[b];
+        let p0_0 = &p0[2 * b];
+        let dp0 = &p0[2 * b + 1];
+        let p1_0 = &p1[2 * b];
+        let dp1 = &p1[2 * b + 1];
+        let q0_0 = &q0[2 * b];
+        let dq0 = &q0[2 * b + 1];
+        let q1_0 = &q1[2 * b];
+        let dq1 = &q1[2 * b + 1];
+        let p1_aq1 = ext_add(*p1_0, goldilocks_ext_mul_const::<D, W>(batch_alpha, q1_0));
+        let t0 = ext_add(
+            goldilocks_ext_mul_const::<D, W>(p0_0, q1_0),
+            goldilocks_ext_mul_const::<D, W>(q0_0, &p1_aq1),
+        );
+        let dp1_adq1 = ext_add(*dp1, goldilocks_ext_mul_const::<D, W>(batch_alpha, dq1));
+        let tinf = ext_add(
+            goldilocks_ext_mul_const::<D, W>(dp0, dq1),
+            goldilocks_ext_mul_const::<D, W>(dq0, &dp1_adq1),
+        );
+        s0 = ext_add(s0, goldilocks_ext_mul_const::<D, W>(w, &t0));
+        sinf = ext_add(sinf, goldilocks_ext_mul_const::<D, W>(w, &tinf));
+    }
+    (s0, sinf)
+}
+
+#[inline]
+pub(super) fn goldilocks_ext_fold_pairs_linear_scalar<const D: usize, const W: i64>(
+    dst: &mut [[Goldilocks; D]],
+    src: &[[Goldilocks; D]],
+    alpha: &[Goldilocks; D],
+) {
+    let n = dst.len().min(src.len() / 2);
+    for i in 0..n {
+        let a = &src[2 * i];
+        let diff = ext_sub(&src[2 * i + 1], a);
+        dst[i] = ext_add(*a, goldilocks_ext_mul_const::<D, W>(alpha, &diff));
+    }
+}
+
+#[inline]
+pub(super) fn goldilocks_ext_fold_pairs_linear_inplace_scalar<const D: usize, const W: i64>(
+    buf: &mut [[Goldilocks; D]],
+    start: usize,
+    end: usize,
+    alpha: &[Goldilocks; D],
+) {
+    for i in start..end {
+        let a = buf[2 * i];
+        let diff = ext_sub(&buf[2 * i + 1], &a);
+        buf[i] = ext_add(a, goldilocks_ext_mul_const::<D, W>(alpha, &diff));
+    }
+}
+
+#[inline]
+pub(super) fn goldilocks_ext_logup_int_r0_parent_scalar<const D: usize, const W: i64>(
+    tail_eq: &[[Goldilocks; D]],
+    pp_v: &[[Goldilocks; D]],
+    pq_v: &[[Goldilocks; D]],
+    pc: &[[Goldilocks; D]],
+    qc: &[[Goldilocks; D]],
+    batch_alpha: &[Goldilocks; D],
+) -> ([Goldilocks; D], [Goldilocks; D], [Goldilocks; D]) {
+    let n = tail_eq
+        .len()
+        .min(pp_v.len() / 2)
+        .min(pq_v.len() / 2)
+        .min(pc.len() / 4)
+        .min(qc.len() / 4);
+    let mut sp0 = [Goldilocks::new(0); D];
+    let mut sq0 = [Goldilocks::new(0); D];
+    let mut sinf = [Goldilocks::new(0); D];
+    for b in 0..n {
+        let w = &tail_eq[b];
+        let base = 4 * b;
+        sp0 = ext_add(sp0, goldilocks_ext_mul_const::<D, W>(w, &pp_v[2 * b]));
+        sq0 = ext_add(sq0, goldilocks_ext_mul_const::<D, W>(w, &pq_v[2 * b]));
+        let dp0 = ext_sub(&pc[base + 2], &pc[base]);
+        let dp1 = ext_sub(&pc[base + 3], &pc[base + 1]);
+        let dq0 = ext_sub(&qc[base + 2], &qc[base]);
+        let dq1 = ext_sub(&qc[base + 3], &qc[base + 1]);
+        let dp1_adq1 = ext_add(dp1, goldilocks_ext_mul_const::<D, W>(batch_alpha, &dq1));
+        let tinf = ext_add(
+            goldilocks_ext_mul_const::<D, W>(&dp0, &dq1),
+            goldilocks_ext_mul_const::<D, W>(&dq0, &dp1_adq1),
+        );
+        sinf = ext_add(sinf, goldilocks_ext_mul_const::<D, W>(w, &tinf));
+    }
+    (sp0, sq0, sinf)
+}
+
+#[inline]
+pub(super) fn goldilocks_ext_logup_scaled_leaf_scalar<const D: usize, const W: i64>(
+    tail_eq: &[[Goldilocks; D]],
+    alpha_p: &[[Goldilocks; D]],
+    u0_vecs: &[&[[Goldilocks; D]]],
+    q1_vecs: &[&[[Goldilocks; D]]],
+    start: usize,
+    end: usize,
+) -> ([Goldilocks; D], [Goldilocks; D], [Goldilocks; D]) {
+    let count = alpha_p.len().min(u0_vecs.len()).min(q1_vecs.len());
+    let mut s0_u = [Goldilocks::new(0); D];
+    let mut s0 = [Goldilocks::new(0); D];
+    let mut sinf = [Goldilocks::new(0); D];
+    for b in start..end {
+        let w = &tail_eq[b];
+        let mut acc_u0 = [Goldilocks::new(0); D];
+        let mut acc0 = [Goldilocks::new(0); D];
+        let mut accinf = [Goldilocks::new(0); D];
+        for ci in 0..count {
+            let ap = alpha_p[ci];
+            let u0_0 = u0_vecs[ci][2 * b];
+            let u0_1 = u0_vecs[ci][2 * b + 1];
+            let q1_0 = q1_vecs[ci][2 * b];
+            let q1_1 = q1_vecs[ci][2 * b + 1];
+            let du0 = ext_sub(&u0_1, &u0_0);
+            let dq1 = ext_sub(&q1_1, &q1_0);
+            let ap_u0 = ext_add(ap, u0_0);
+            acc_u0 = ext_add(acc_u0, u0_0);
+            acc0 = ext_add(acc0, goldilocks_ext_mul_const::<D, W>(&ap_u0, &q1_0));
+            accinf = ext_add(accinf, goldilocks_ext_mul_const::<D, W>(&du0, &dq1));
+        }
+        s0_u = ext_add(s0_u, goldilocks_ext_mul_const::<D, W>(w, &acc_u0));
+        s0 = ext_add(s0, goldilocks_ext_mul_const::<D, W>(w, &acc0));
+        sinf = ext_add(sinf, goldilocks_ext_mul_const::<D, W>(w, &accinf));
+    }
+    (s0_u, s0, sinf)
+}
+
+#[inline]
+pub(super) fn goldilocks_ext_logup_scaled_interior_scalar<const D: usize, const W: i64>(
+    tail_eq: &[[Goldilocks; D]],
+    p0_vecs: &[&[[Goldilocks; D]]],
+    p1_vecs: &[&[[Goldilocks; D]]],
+    q0_vecs: &[&[[Goldilocks; D]]],
+    q1_vecs: &[&[[Goldilocks; D]]],
+    start: usize,
+    end: usize,
+) -> ([Goldilocks; D], [Goldilocks; D]) {
+    let count = p0_vecs
+        .len()
+        .min(p1_vecs.len())
+        .min(q0_vecs.len())
+        .min(q1_vecs.len());
+    let mut s0 = [Goldilocks::new(0); D];
+    let mut sinf = [Goldilocks::new(0); D];
+    for b in start..end {
+        let w = &tail_eq[b];
+        let mut acc0 = [Goldilocks::new(0); D];
+        let mut accinf = [Goldilocks::new(0); D];
+        for ci in 0..count {
+            let p0_0 = p0_vecs[ci][2 * b];
+            let p0_1 = p0_vecs[ci][2 * b + 1];
+            let p1_0 = p1_vecs[ci][2 * b];
+            let p1_1 = p1_vecs[ci][2 * b + 1];
+            let q0_0 = q0_vecs[ci][2 * b];
+            let q0_1 = q0_vecs[ci][2 * b + 1];
+            let q1_0 = q1_vecs[ci][2 * b];
+            let q1_1 = q1_vecs[ci][2 * b + 1];
+            let dp0 = ext_sub(&p0_1, &p0_0);
+            let dp1 = ext_sub(&p1_1, &p1_0);
+            let dq0 = ext_sub(&q0_1, &q0_0);
+            let dq1 = ext_sub(&q1_1, &q1_0);
+            acc0 = ext_add(
+                acc0,
+                ext_add(
+                    goldilocks_ext_mul_const::<D, W>(&p0_0, &q1_0),
+                    goldilocks_ext_mul_const::<D, W>(&q0_0, &p1_0),
+                ),
+            );
+            accinf = ext_add(
+                accinf,
+                ext_add(
+                    goldilocks_ext_mul_const::<D, W>(&dp0, &dq1),
+                    goldilocks_ext_mul_const::<D, W>(&dq0, &dp1),
+                ),
+            );
+        }
+        s0 = ext_add(s0, goldilocks_ext_mul_const::<D, W>(w, &acc0));
+        sinf = ext_add(sinf, goldilocks_ext_mul_const::<D, W>(w, &accinf));
+    }
+    (s0, sinf)
+}
+
+#[cfg(target_arch = "x86_64")]
+#[inline]
+fn has_avx512_dq_vl() -> bool {
+    std::arch::is_x86_feature_detected!("avx512f")
+        && std::arch::is_x86_feature_detected!("avx512dq")
+        && std::arch::is_x86_feature_detected!("avx512vl")
 }
 
 /// L2-resident, register-accumulated lazy 160-bit base-row combination
@@ -771,6 +1113,145 @@ impl crate::BinomialExtensionParameters<4> for Goldilocks {
         b: &[[Self; 4]],
     ) -> Option<([Self; 4], [Self; 4])> {
         Some(goldilocks_ext4_sumcheck_quad_pairs(a, b))
+    }
+    #[inline]
+    fn specialized_logup_gkr_leaf_round0_chunk(
+        tail_eq: &[[Self; 4]],
+        qn: &[[Self; 4]],
+    ) -> Option<([Self; 4], [Self; 4], [Self; 4])> {
+        #[cfg(target_arch = "x86_64")]
+        if tail_eq.len() >= 16 && has_avx512_dq_vl() {
+            return Some(unsafe { super::simd_avx512::ext4_logup_gkr_leaf_round0_avx512(tail_eq, qn) });
+        }
+        None
+    }
+    #[inline]
+    fn specialized_logup_gkr_internal_round0_chunk(
+        tail_eq: &[[Self; 4]],
+        pc: &[[Self; 4]],
+        qc: &[[Self; 4]],
+        batch_alpha: &[Self; 4],
+    ) -> Option<([Self; 4], [Self; 4])> {
+        #[cfg(target_arch = "x86_64")]
+        if tail_eq.len() >= 16 && has_avx512_dq_vl() {
+            return Some(unsafe {
+                super::simd_avx512::ext4_logup_gkr_internal_round0_avx512(tail_eq, pc, qc, batch_alpha)
+            });
+        }
+        None
+    }
+    #[inline]
+    fn specialized_logup_gkr_leaf_projective_chunk(
+        tail_eq: &[[Self; 4]],
+        q0: &[[Self; 4]],
+        q1: &[[Self; 4]],
+    ) -> Option<([Self; 4], [Self; 4], [Self; 4])> {
+        #[cfg(target_arch = "x86_64")]
+        if tail_eq.len() >= 16 && has_avx512_dq_vl() {
+            return Some(unsafe {
+                super::simd_avx512::ext4_logup_gkr_leaf_projective_avx512(tail_eq, q0, q1)
+            });
+        }
+        None
+    }
+    #[inline]
+    fn specialized_logup_gkr_projective_chunk(
+        tail_eq: &[[Self; 4]],
+        p0: &[[Self; 4]],
+        p1: &[[Self; 4]],
+        q0: &[[Self; 4]],
+        q1: &[[Self; 4]],
+        batch_alpha: &[Self; 4],
+    ) -> Option<([Self; 4], [Self; 4])> {
+        #[cfg(target_arch = "x86_64")]
+        if tail_eq.len() >= 16 && has_avx512_dq_vl() {
+            return Some(unsafe {
+                super::simd_avx512::ext4_logup_gkr_projective_avx512(
+                    tail_eq, p0, p1, q0, q1, batch_alpha,
+                )
+            });
+        }
+        None
+    }
+    #[inline]
+    fn specialized_fold_pairs_linear(
+        dst: &mut [[Self; 4]],
+        src: &[[Self; 4]],
+        alpha: &[Self; 4],
+    ) -> bool {
+        #[cfg(target_arch = "x86_64")]
+        if dst.len() >= 16 && has_avx512_dq_vl() {
+            unsafe { super::simd_avx512::ext4_fold_pairs_linear_avx512(dst, src, alpha) };
+            return true;
+        }
+        false
+    }
+    #[inline]
+    fn specialized_fold_pairs_linear_inplace(
+        buf: &mut [[Self; 4]],
+        len: usize,
+        alpha: &[Self; 4],
+    ) -> bool {
+        #[cfg(target_arch = "x86_64")]
+        if len >= 16 && has_avx512_dq_vl() {
+            unsafe { super::simd_avx512::ext4_fold_pairs_linear_inplace_avx512(buf, len, alpha) };
+            return true;
+        }
+        false
+    }
+    #[inline]
+    fn specialized_logup_gkr_internal_round0_with_parent_chunk(
+        tail_eq: &[[Self; 4]],
+        pp_v: &[[Self; 4]],
+        pq_v: &[[Self; 4]],
+        pc: &[[Self; 4]],
+        qc: &[[Self; 4]],
+        batch_alpha: &[Self; 4],
+    ) -> Option<([Self; 4], [Self; 4], [Self; 4])> {
+        #[cfg(target_arch = "x86_64")]
+        if tail_eq.len() >= 16 && has_avx512_dq_vl() {
+            return Some(unsafe {
+                super::simd_avx512::ext4_logup_gkr_int_r0_parent_avx512(
+                    tail_eq, pp_v, pq_v, pc, qc, batch_alpha,
+                )
+            });
+        }
+        None
+    }
+    #[inline]
+    fn specialized_logup_gkr_scaled_leaf_tile(
+        tail_eq: &[[Self; 4]],
+        alpha_p: &[[Self; 4]],
+        u0_vecs: &[&[[Self; 4]]],
+        q1_vecs: &[&[[Self; 4]]],
+    ) -> Option<([Self; 4], [Self; 4], [Self; 4])> {
+        #[cfg(target_arch = "x86_64")]
+        if tail_eq.len() >= 16 && has_avx512_dq_vl() {
+            return Some(unsafe {
+                super::simd_avx512::ext4_logup_gkr_scaled_leaf_avx512(
+                    tail_eq, alpha_p, u0_vecs, q1_vecs,
+                )
+            });
+        }
+        None
+    }
+    #[inline]
+    fn specialized_logup_gkr_scaled_interior_tile(
+        tail_eq: &[[Self; 4]],
+        p0_vecs: &[&[[Self; 4]]],
+        p1_vecs: &[&[[Self; 4]]],
+        q0_vecs: &[&[[Self; 4]]],
+        q1_vecs: &[&[[Self; 4]]],
+    ) -> Option<([Self; 4], [Self; 4])> {
+        #[cfg(target_arch = "x86_64")]
+        if tail_eq.len() >= 16 && has_avx512_dq_vl() {
+            return Some(unsafe {
+                super::simd_avx512::ext4_logup_gkr_scaled_interior_avx512(
+                    tail_eq, p0_vecs, p1_vecs, q0_vecs, q1_vecs,
+                )
+            });
+        }
+        None
     }
 }
 
@@ -1345,6 +1826,145 @@ impl crate::BinomialExtensionParameters<5> for Goldilocks {
     ) -> Option<([Self; 5], [Self; 5])> {
         Some(goldilocks_ext5_sumcheck_quad_pairs(a, b))
     }
+    #[inline]
+    fn specialized_logup_gkr_leaf_round0_chunk(
+        tail_eq: &[[Self; 5]],
+        qn: &[[Self; 5]],
+    ) -> Option<([Self; 5], [Self; 5], [Self; 5])> {
+        #[cfg(target_arch = "x86_64")]
+        if tail_eq.len() >= 16 && has_avx512_dq_vl() {
+            return Some(unsafe { super::simd_avx512::ext5_logup_gkr_leaf_round0_avx512(tail_eq, qn) });
+        }
+        None
+    }
+    #[inline]
+    fn specialized_logup_gkr_internal_round0_chunk(
+        tail_eq: &[[Self; 5]],
+        pc: &[[Self; 5]],
+        qc: &[[Self; 5]],
+        batch_alpha: &[Self; 5],
+    ) -> Option<([Self; 5], [Self; 5])> {
+        #[cfg(target_arch = "x86_64")]
+        if tail_eq.len() >= 16 && has_avx512_dq_vl() {
+            return Some(unsafe {
+                super::simd_avx512::ext5_logup_gkr_internal_round0_avx512(tail_eq, pc, qc, batch_alpha)
+            });
+        }
+        None
+    }
+    #[inline]
+    fn specialized_logup_gkr_leaf_projective_chunk(
+        tail_eq: &[[Self; 5]],
+        q0: &[[Self; 5]],
+        q1: &[[Self; 5]],
+    ) -> Option<([Self; 5], [Self; 5], [Self; 5])> {
+        #[cfg(target_arch = "x86_64")]
+        if tail_eq.len() >= 16 && has_avx512_dq_vl() {
+            return Some(unsafe {
+                super::simd_avx512::ext5_logup_gkr_leaf_projective_avx512(tail_eq, q0, q1)
+            });
+        }
+        None
+    }
+    #[inline]
+    fn specialized_logup_gkr_projective_chunk(
+        tail_eq: &[[Self; 5]],
+        p0: &[[Self; 5]],
+        p1: &[[Self; 5]],
+        q0: &[[Self; 5]],
+        q1: &[[Self; 5]],
+        batch_alpha: &[Self; 5],
+    ) -> Option<([Self; 5], [Self; 5])> {
+        #[cfg(target_arch = "x86_64")]
+        if tail_eq.len() >= 16 && has_avx512_dq_vl() {
+            return Some(unsafe {
+                super::simd_avx512::ext5_logup_gkr_projective_avx512(
+                    tail_eq, p0, p1, q0, q1, batch_alpha,
+                )
+            });
+        }
+        None
+    }
+    #[inline]
+    fn specialized_fold_pairs_linear(
+        dst: &mut [[Self; 5]],
+        src: &[[Self; 5]],
+        alpha: &[Self; 5],
+    ) -> bool {
+        #[cfg(target_arch = "x86_64")]
+        if dst.len() >= 16 && has_avx512_dq_vl() {
+            unsafe { super::simd_avx512::ext5_fold_pairs_linear_avx512(dst, src, alpha) };
+            return true;
+        }
+        false
+    }
+    #[inline]
+    fn specialized_fold_pairs_linear_inplace(
+        buf: &mut [[Self; 5]],
+        len: usize,
+        alpha: &[Self; 5],
+    ) -> bool {
+        #[cfg(target_arch = "x86_64")]
+        if len >= 16 && has_avx512_dq_vl() {
+            unsafe { super::simd_avx512::ext5_fold_pairs_linear_inplace_avx512(buf, len, alpha) };
+            return true;
+        }
+        false
+    }
+    #[inline]
+    fn specialized_logup_gkr_internal_round0_with_parent_chunk(
+        tail_eq: &[[Self; 5]],
+        pp_v: &[[Self; 5]],
+        pq_v: &[[Self; 5]],
+        pc: &[[Self; 5]],
+        qc: &[[Self; 5]],
+        batch_alpha: &[Self; 5],
+    ) -> Option<([Self; 5], [Self; 5], [Self; 5])> {
+        #[cfg(target_arch = "x86_64")]
+        if tail_eq.len() >= 16 && has_avx512_dq_vl() {
+            return Some(unsafe {
+                super::simd_avx512::ext5_logup_gkr_int_r0_parent_avx512(
+                    tail_eq, pp_v, pq_v, pc, qc, batch_alpha,
+                )
+            });
+        }
+        None
+    }
+    #[inline]
+    fn specialized_logup_gkr_scaled_leaf_tile(
+        tail_eq: &[[Self; 5]],
+        alpha_p: &[[Self; 5]],
+        u0_vecs: &[&[[Self; 5]]],
+        q1_vecs: &[&[[Self; 5]]],
+    ) -> Option<([Self; 5], [Self; 5], [Self; 5])> {
+        #[cfg(target_arch = "x86_64")]
+        if tail_eq.len() >= 16 && has_avx512_dq_vl() {
+            return Some(unsafe {
+                super::simd_avx512::ext5_logup_gkr_scaled_leaf_avx512(
+                    tail_eq, alpha_p, u0_vecs, q1_vecs,
+                )
+            });
+        }
+        None
+    }
+    #[inline]
+    fn specialized_logup_gkr_scaled_interior_tile(
+        tail_eq: &[[Self; 5]],
+        p0_vecs: &[&[[Self; 5]]],
+        p1_vecs: &[&[[Self; 5]]],
+        q0_vecs: &[&[[Self; 5]]],
+        q1_vecs: &[&[[Self; 5]]],
+    ) -> Option<([Self; 5], [Self; 5])> {
+        #[cfg(target_arch = "x86_64")]
+        if tail_eq.len() >= 16 && has_avx512_dq_vl() {
+            return Some(unsafe {
+                super::simd_avx512::ext5_logup_gkr_scaled_interior_avx512(
+                    tail_eq, p0_vecs, p1_vecs, q0_vecs, q1_vecs,
+                )
+            });
+        }
+        None
+    }
 }
 /// Degree-5 polynomial-basis extension defined by X^5-3 (`|E| = p^5 ≈ 2^320`),
 /// enabling full 128-bit adaptive post-quantum QROM security under BEEP (`refs/2026-2930.pdf`).
@@ -1746,6 +2366,145 @@ impl crate::BinomialExtensionParameters<3> for Goldilocks {
         b: &[[Self; 3]],
     ) -> Option<([Self; 3], [Self; 3])> {
         Some(goldilocks_ext3_sumcheck_quad_pairs(a, b))
+    }
+    #[inline]
+    fn specialized_logup_gkr_leaf_round0_chunk(
+        tail_eq: &[[Self; 3]],
+        qn: &[[Self; 3]],
+    ) -> Option<([Self; 3], [Self; 3], [Self; 3])> {
+        #[cfg(target_arch = "x86_64")]
+        if tail_eq.len() >= 16 && has_avx512_dq_vl() {
+            return Some(unsafe { super::simd_avx512::ext3_logup_gkr_leaf_round0_avx512(tail_eq, qn) });
+        }
+        None
+    }
+    #[inline]
+    fn specialized_logup_gkr_internal_round0_chunk(
+        tail_eq: &[[Self; 3]],
+        pc: &[[Self; 3]],
+        qc: &[[Self; 3]],
+        batch_alpha: &[Self; 3],
+    ) -> Option<([Self; 3], [Self; 3])> {
+        #[cfg(target_arch = "x86_64")]
+        if tail_eq.len() >= 16 && has_avx512_dq_vl() {
+            return Some(unsafe {
+                super::simd_avx512::ext3_logup_gkr_internal_round0_avx512(tail_eq, pc, qc, batch_alpha)
+            });
+        }
+        None
+    }
+    #[inline]
+    fn specialized_logup_gkr_leaf_projective_chunk(
+        tail_eq: &[[Self; 3]],
+        q0: &[[Self; 3]],
+        q1: &[[Self; 3]],
+    ) -> Option<([Self; 3], [Self; 3], [Self; 3])> {
+        #[cfg(target_arch = "x86_64")]
+        if tail_eq.len() >= 16 && has_avx512_dq_vl() {
+            return Some(unsafe {
+                super::simd_avx512::ext3_logup_gkr_leaf_projective_avx512(tail_eq, q0, q1)
+            });
+        }
+        None
+    }
+    #[inline]
+    fn specialized_logup_gkr_projective_chunk(
+        tail_eq: &[[Self; 3]],
+        p0: &[[Self; 3]],
+        p1: &[[Self; 3]],
+        q0: &[[Self; 3]],
+        q1: &[[Self; 3]],
+        batch_alpha: &[Self; 3],
+    ) -> Option<([Self; 3], [Self; 3])> {
+        #[cfg(target_arch = "x86_64")]
+        if tail_eq.len() >= 16 && has_avx512_dq_vl() {
+            return Some(unsafe {
+                super::simd_avx512::ext3_logup_gkr_projective_avx512(
+                    tail_eq, p0, p1, q0, q1, batch_alpha,
+                )
+            });
+        }
+        None
+    }
+    #[inline]
+    fn specialized_fold_pairs_linear(
+        dst: &mut [[Self; 3]],
+        src: &[[Self; 3]],
+        alpha: &[Self; 3],
+    ) -> bool {
+        #[cfg(target_arch = "x86_64")]
+        if dst.len() >= 16 && has_avx512_dq_vl() {
+            unsafe { super::simd_avx512::ext3_fold_pairs_linear_avx512(dst, src, alpha) };
+            return true;
+        }
+        false
+    }
+    #[inline]
+    fn specialized_fold_pairs_linear_inplace(
+        buf: &mut [[Self; 3]],
+        len: usize,
+        alpha: &[Self; 3],
+    ) -> bool {
+        #[cfg(target_arch = "x86_64")]
+        if len >= 16 && has_avx512_dq_vl() {
+            unsafe { super::simd_avx512::ext3_fold_pairs_linear_inplace_avx512(buf, len, alpha) };
+            return true;
+        }
+        false
+    }
+    #[inline]
+    fn specialized_logup_gkr_internal_round0_with_parent_chunk(
+        tail_eq: &[[Self; 3]],
+        pp_v: &[[Self; 3]],
+        pq_v: &[[Self; 3]],
+        pc: &[[Self; 3]],
+        qc: &[[Self; 3]],
+        batch_alpha: &[Self; 3],
+    ) -> Option<([Self; 3], [Self; 3], [Self; 3])> {
+        #[cfg(target_arch = "x86_64")]
+        if tail_eq.len() >= 16 && has_avx512_dq_vl() {
+            return Some(unsafe {
+                super::simd_avx512::ext3_logup_gkr_int_r0_parent_avx512(
+                    tail_eq, pp_v, pq_v, pc, qc, batch_alpha,
+                )
+            });
+        }
+        None
+    }
+    #[inline]
+    fn specialized_logup_gkr_scaled_leaf_tile(
+        tail_eq: &[[Self; 3]],
+        alpha_p: &[[Self; 3]],
+        u0_vecs: &[&[[Self; 3]]],
+        q1_vecs: &[&[[Self; 3]]],
+    ) -> Option<([Self; 3], [Self; 3], [Self; 3])> {
+        #[cfg(target_arch = "x86_64")]
+        if tail_eq.len() >= 16 && has_avx512_dq_vl() {
+            return Some(unsafe {
+                super::simd_avx512::ext3_logup_gkr_scaled_leaf_avx512(
+                    tail_eq, alpha_p, u0_vecs, q1_vecs,
+                )
+            });
+        }
+        None
+    }
+    #[inline]
+    fn specialized_logup_gkr_scaled_interior_tile(
+        tail_eq: &[[Self; 3]],
+        p0_vecs: &[&[[Self; 3]]],
+        p1_vecs: &[&[[Self; 3]]],
+        q0_vecs: &[&[[Self; 3]]],
+        q1_vecs: &[&[[Self; 3]]],
+    ) -> Option<([Self; 3], [Self; 3])> {
+        #[cfg(target_arch = "x86_64")]
+        if tail_eq.len() >= 16 && has_avx512_dq_vl() {
+            return Some(unsafe {
+                super::simd_avx512::ext3_logup_gkr_scaled_interior_avx512(
+                    tail_eq, p0_vecs, p1_vecs, q0_vecs, q1_vecs,
+                )
+            });
+        }
+        None
     }
 }
 /// Degree-3 polynomial-basis extension defined by X^3-7 (`|E| = p^3 ≈ 2^192`),
@@ -2363,6 +3122,145 @@ impl crate::BinomialExtensionParameters<6> for Goldilocks {
     ) -> Option<([Self; 6], [Self; 6])> {
         Some(goldilocks_ext6_sumcheck_quad_pairs(a, b))
     }
+    #[inline]
+    fn specialized_logup_gkr_leaf_round0_chunk(
+        tail_eq: &[[Self; 6]],
+        qn: &[[Self; 6]],
+    ) -> Option<([Self; 6], [Self; 6], [Self; 6])> {
+        #[cfg(target_arch = "x86_64")]
+        if tail_eq.len() >= 16 && has_avx512_dq_vl() {
+            return Some(unsafe { super::simd_avx512::ext6_logup_gkr_leaf_round0_avx512(tail_eq, qn) });
+        }
+        None
+    }
+    #[inline]
+    fn specialized_logup_gkr_internal_round0_chunk(
+        tail_eq: &[[Self; 6]],
+        pc: &[[Self; 6]],
+        qc: &[[Self; 6]],
+        batch_alpha: &[Self; 6],
+    ) -> Option<([Self; 6], [Self; 6])> {
+        #[cfg(target_arch = "x86_64")]
+        if tail_eq.len() >= 16 && has_avx512_dq_vl() {
+            return Some(unsafe {
+                super::simd_avx512::ext6_logup_gkr_internal_round0_avx512(tail_eq, pc, qc, batch_alpha)
+            });
+        }
+        None
+    }
+    #[inline]
+    fn specialized_logup_gkr_leaf_projective_chunk(
+        tail_eq: &[[Self; 6]],
+        q0: &[[Self; 6]],
+        q1: &[[Self; 6]],
+    ) -> Option<([Self; 6], [Self; 6], [Self; 6])> {
+        #[cfg(target_arch = "x86_64")]
+        if tail_eq.len() >= 16 && has_avx512_dq_vl() {
+            return Some(unsafe {
+                super::simd_avx512::ext6_logup_gkr_leaf_projective_avx512(tail_eq, q0, q1)
+            });
+        }
+        None
+    }
+    #[inline]
+    fn specialized_logup_gkr_projective_chunk(
+        tail_eq: &[[Self; 6]],
+        p0: &[[Self; 6]],
+        p1: &[[Self; 6]],
+        q0: &[[Self; 6]],
+        q1: &[[Self; 6]],
+        batch_alpha: &[Self; 6],
+    ) -> Option<([Self; 6], [Self; 6])> {
+        #[cfg(target_arch = "x86_64")]
+        if tail_eq.len() >= 16 && has_avx512_dq_vl() {
+            return Some(unsafe {
+                super::simd_avx512::ext6_logup_gkr_projective_avx512(
+                    tail_eq, p0, p1, q0, q1, batch_alpha,
+                )
+            });
+        }
+        None
+    }
+    #[inline]
+    fn specialized_fold_pairs_linear(
+        dst: &mut [[Self; 6]],
+        src: &[[Self; 6]],
+        alpha: &[Self; 6],
+    ) -> bool {
+        #[cfg(target_arch = "x86_64")]
+        if dst.len() >= 16 && has_avx512_dq_vl() {
+            unsafe { super::simd_avx512::ext6_fold_pairs_linear_avx512(dst, src, alpha) };
+            return true;
+        }
+        false
+    }
+    #[inline]
+    fn specialized_fold_pairs_linear_inplace(
+        buf: &mut [[Self; 6]],
+        len: usize,
+        alpha: &[Self; 6],
+    ) -> bool {
+        #[cfg(target_arch = "x86_64")]
+        if len >= 16 && has_avx512_dq_vl() {
+            unsafe { super::simd_avx512::ext6_fold_pairs_linear_inplace_avx512(buf, len, alpha) };
+            return true;
+        }
+        false
+    }
+    #[inline]
+    fn specialized_logup_gkr_internal_round0_with_parent_chunk(
+        tail_eq: &[[Self; 6]],
+        pp_v: &[[Self; 6]],
+        pq_v: &[[Self; 6]],
+        pc: &[[Self; 6]],
+        qc: &[[Self; 6]],
+        batch_alpha: &[Self; 6],
+    ) -> Option<([Self; 6], [Self; 6], [Self; 6])> {
+        #[cfg(target_arch = "x86_64")]
+        if tail_eq.len() >= 16 && has_avx512_dq_vl() {
+            return Some(unsafe {
+                super::simd_avx512::ext6_logup_gkr_int_r0_parent_avx512(
+                    tail_eq, pp_v, pq_v, pc, qc, batch_alpha,
+                )
+            });
+        }
+        None
+    }
+    #[inline]
+    fn specialized_logup_gkr_scaled_leaf_tile(
+        tail_eq: &[[Self; 6]],
+        alpha_p: &[[Self; 6]],
+        u0_vecs: &[&[[Self; 6]]],
+        q1_vecs: &[&[[Self; 6]]],
+    ) -> Option<([Self; 6], [Self; 6], [Self; 6])> {
+        #[cfg(target_arch = "x86_64")]
+        if tail_eq.len() >= 16 && has_avx512_dq_vl() {
+            return Some(unsafe {
+                super::simd_avx512::ext6_logup_gkr_scaled_leaf_avx512(
+                    tail_eq, alpha_p, u0_vecs, q1_vecs,
+                )
+            });
+        }
+        None
+    }
+    #[inline]
+    fn specialized_logup_gkr_scaled_interior_tile(
+        tail_eq: &[[Self; 6]],
+        p0_vecs: &[&[[Self; 6]]],
+        p1_vecs: &[&[[Self; 6]]],
+        q0_vecs: &[&[[Self; 6]]],
+        q1_vecs: &[&[[Self; 6]]],
+    ) -> Option<([Self; 6], [Self; 6])> {
+        #[cfg(target_arch = "x86_64")]
+        if tail_eq.len() >= 16 && has_avx512_dq_vl() {
+            return Some(unsafe {
+                super::simd_avx512::ext6_logup_gkr_scaled_interior_avx512(
+                    tail_eq, p0_vecs, p1_vecs, q0_vecs, q1_vecs,
+                )
+            });
+        }
+        None
+    }
 }
 /// Degree-6 polynomial-basis extension defined by X^6-7 (`|E| = p^6 ≈ 2^384`),
 /// enabling full 128-bit adaptive post-quantum QROM security under `refs/2025-2166.pdf`.
@@ -2478,4 +3376,210 @@ fn ext6_lazy_kernels_match_naive() {
             );
         }
     }
+}
+
+#[test]
+fn avx512_logup_gkr_and_fold_kernels_match_scalar() {
+    use crate::AbstractExtensionField;
+
+    fn check_ext<const D: usize>()
+    where
+        Goldilocks: crate::BinomialExtensionParameters<D>,
+        BinomialExtensionField<Goldilocks, D>: AbstractExtensionField<Goldilocks>,
+    {
+        type Ext<const D: usize> = BinomialExtensionField<Goldilocks, D>;
+        let mut seed = 0x9e37_79b9_7f4a_7c15u64 ^ (D as u64);
+        let mut next_f = || -> Goldilocks {
+            seed = seed
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            if (seed & 15) == 0 {
+                Goldilocks::new(u64::MAX)
+            } else {
+                Goldilocks::new(seed)
+            }
+        };
+        let mut next_e = || -> Ext<D> {
+            Ext::<D> {
+                value: core::array::from_fn(|_| next_f()),
+            }
+        };
+
+        for n in [0usize, 1, 7, 15, 16, 17, 33, 64] {
+            let tail_eq: Vec<_> = (0..n).map(|_| next_e()).collect();
+            let qn: Vec<_> = (0..4 * n).map(|_| next_e()).collect();
+            let pc: Vec<_> = (0..4 * n).map(|_| next_e()).collect();
+            let p0: Vec<_> = (0..2 * n).map(|_| next_e()).collect();
+            let p1: Vec<_> = (0..2 * n).map(|_| next_e()).collect();
+            let q0: Vec<_> = (0..2 * n).map(|_| next_e()).collect();
+            let q1: Vec<_> = (0..2 * n).map(|_| next_e()).collect();
+            let alpha = next_e();
+
+            // 1. leaf_round0
+            let mut exp_sp0 = Ext::<D>::zero();
+            let mut exp_sq0 = Ext::<D>::zero();
+            let mut exp_sqinf = Ext::<D>::zero();
+            for b in 0..n {
+                let w = tail_eq[b];
+                let q0_0 = qn[4 * b];
+                let q1_0 = qn[4 * b + 1];
+                let dq0 = qn[4 * b + 2] - q0_0;
+                let dq1 = qn[4 * b + 3] - q1_0;
+                exp_sp0 += w * (q0_0 + q1_0);
+                exp_sq0 += w * (q0_0 * q1_0);
+                exp_sqinf += w * (dq0 * dq1);
+            }
+            assert_eq!(
+                Ext::<D>::logup_gkr_leaf_round0_chunk(&tail_eq, &qn),
+                (exp_sp0, exp_sq0, exp_sqinf)
+            );
+
+            // 2. internal_round0
+            let mut exp_s0 = Ext::<D>::zero();
+            let mut exp_sinf = Ext::<D>::zero();
+            for b in 0..n {
+                let w = tail_eq[b];
+                let p0_0 = pc[4 * b];
+                let p1_0 = pc[4 * b + 1];
+                let dp0 = pc[4 * b + 2] - p0_0;
+                let dp1 = pc[4 * b + 3] - p1_0;
+                let q0_0 = qn[4 * b];
+                let q1_0 = qn[4 * b + 1];
+                let dq0 = qn[4 * b + 2] - q0_0;
+                let dq1 = qn[4 * b + 3] - q1_0;
+                exp_s0 += w * (p0_0 * q1_0 + q0_0 * (p1_0 + alpha * q1_0));
+                exp_sinf += w * (dp0 * dq1 + dq0 * (dp1 + alpha * dq1));
+            }
+            assert_eq!(
+                Ext::<D>::logup_gkr_internal_round0_chunk(&tail_eq, &pc, &qn, alpha),
+                (exp_s0, exp_sinf)
+            );
+
+            // 3. leaf_projective
+            let mut lp_sp0 = Ext::<D>::zero();
+            let mut lp_sq0 = Ext::<D>::zero();
+            let mut lp_sqinf = Ext::<D>::zero();
+            for b in 0..n {
+                let w = tail_eq[b];
+                lp_sp0 += w * (q0[2 * b] + q1[2 * b]);
+                lp_sq0 += w * (q0[2 * b] * q1[2 * b]);
+                lp_sqinf += w * (q0[2 * b + 1] * q1[2 * b + 1]);
+            }
+            assert_eq!(
+                Ext::<D>::logup_gkr_leaf_projective_chunk(&tail_eq, &q0, &q1),
+                (lp_sp0, lp_sq0, lp_sqinf)
+            );
+
+            // 4. general projective
+            let mut gp_s0 = Ext::<D>::zero();
+            let mut gp_sinf = Ext::<D>::zero();
+            for b in 0..n {
+                let w = tail_eq[b];
+                gp_s0 += w * (p0[2 * b] * q1[2 * b] + q0[2 * b] * (p1[2 * b] + alpha * q1[2 * b]));
+                gp_sinf += w
+                    * (p0[2 * b + 1] * q1[2 * b + 1]
+                        + q0[2 * b + 1] * (p1[2 * b + 1] + alpha * q1[2 * b + 1]));
+            }
+            assert_eq!(
+                Ext::<D>::logup_gkr_projective_chunk(&tail_eq, &p0, &p1, &q0, &q1, alpha),
+                (gp_s0, gp_sinf)
+            );
+
+            // 5. fold_pairs_linear & fold_pairs_linear_inplace
+            let mut dst = vec![Ext::<D>::zero(); n];
+            Ext::<D>::fold_pairs_linear(&mut dst, &p0, alpha);
+            let mut inplace = p0.clone();
+            Ext::<D>::fold_pairs_linear_inplace(&mut inplace, n, alpha);
+            for i in 0..n {
+                let exp = p0[2 * i] + alpha * (p0[2 * i + 1] - p0[2 * i]);
+                assert_eq!(dst[i], exp);
+                assert_eq!(inplace[i], exp);
+            }
+
+            // 6. internal_round0_with_parent
+            let mut exp_pp = Ext::<D>::zero();
+            let mut exp_pq = Ext::<D>::zero();
+            let mut exp_inf = Ext::<D>::zero();
+            for b in 0..n {
+                let w = tail_eq[b];
+                exp_pp += w * p0[2 * b];
+                exp_pq += w * q0[2 * b];
+                let dp0 = pc[4 * b + 2] - pc[4 * b];
+                let dp1 = pc[4 * b + 3] - pc[4 * b + 1];
+                let dq0 = qn[4 * b + 2] - qn[4 * b];
+                let dq1 = qn[4 * b + 3] - qn[4 * b + 1];
+                exp_inf += w * (dp0 * dq1 + dq0 * (dp1 + alpha * dq1));
+            }
+            assert_eq!(
+                Ext::<D>::logup_gkr_internal_round0_with_parent_chunk(
+                    &tail_eq, &p0, &q0, &pc, &qn, alpha
+                ),
+                (exp_pp, exp_pq, exp_inf)
+            );
+
+            // 7. scaled_leaf_tile & scaled_interior_tile across 5 columns
+            let cols = 5usize;
+            let alpha_p: Vec<Ext<D>> = (0..cols).map(|_| next_e()).collect();
+            let col_p0: Vec<Vec<Ext<D>>> = (0..cols).map(|_| (0..2 * n).map(|_| next_e()).collect()).collect();
+            let col_p1: Vec<Vec<Ext<D>>> = (0..cols).map(|_| (0..2 * n).map(|_| next_e()).collect()).collect();
+            let col_q0: Vec<Vec<Ext<D>>> = (0..cols).map(|_| (0..2 * n).map(|_| next_e()).collect()).collect();
+            let col_q1: Vec<Vec<Ext<D>>> = (0..cols).map(|_| (0..2 * n).map(|_| next_e()).collect()).collect();
+            let p0_refs: Vec<&[Ext<D>]> = col_p0.iter().map(Vec::as_slice).collect();
+            let p1_refs: Vec<&[Ext<D>]> = col_p1.iter().map(Vec::as_slice).collect();
+            let q0_refs: Vec<&[Ext<D>]> = col_q0.iter().map(Vec::as_slice).collect();
+            let q1_refs: Vec<&[Ext<D>]> = col_q1.iter().map(Vec::as_slice).collect();
+            let (mut sl_u, mut sl_0, mut sl_inf) = (Ext::<D>::zero(), Ext::<D>::zero(), Ext::<D>::zero());
+            let (mut si_0, mut si_inf) = (Ext::<D>::zero(), Ext::<D>::zero());
+            for b in 0..n {
+                let w = tail_eq[b];
+                let (mut au, mut a0, mut ainf) = (Ext::<D>::zero(), Ext::<D>::zero(), Ext::<D>::zero());
+                let (mut b0, mut binf) = (Ext::<D>::zero(), Ext::<D>::zero());
+                for ci in 0..cols {
+                    au += col_q0[ci][2 * b];
+                    a0 += (alpha_p[ci] + col_q0[ci][2 * b]) * col_q1[ci][2 * b];
+                    ainf += (col_q0[ci][2 * b + 1] - col_q0[ci][2 * b])
+                        * (col_q1[ci][2 * b + 1] - col_q1[ci][2 * b]);
+                    b0 += col_p0[ci][2 * b] * col_q1[ci][2 * b]
+                        + col_q0[ci][2 * b] * col_p1[ci][2 * b];
+                    binf += (col_p0[ci][2 * b + 1] - col_p0[ci][2 * b])
+                        * (col_q1[ci][2 * b + 1] - col_q1[ci][2 * b])
+                        + (col_q0[ci][2 * b + 1] - col_q0[ci][2 * b])
+                            * (col_p1[ci][2 * b + 1] - col_p1[ci][2 * b]);
+                }
+                sl_u += w * au;
+                sl_0 += w * a0;
+                sl_inf += w * ainf;
+                si_0 += w * b0;
+                si_inf += w * binf;
+            }
+            assert_eq!(
+                Ext::<D>::logup_gkr_scaled_leaf_tile(&tail_eq, &alpha_p, &q0_refs, &q1_refs),
+                (sl_u, sl_0, sl_inf)
+            );
+            assert_eq!(
+                Ext::<D>::logup_gkr_scaled_interior_tile(&tail_eq, &p0_refs, &p1_refs, &q0_refs, &q1_refs),
+                (si_0, si_inf)
+            );
+
+            // 8. dot_base_multi across 5 vectors (BEEP m=5)
+            let xs: Vec<_> = (0..4 * n).map(|_| next_e().value[0]).collect();
+            let ws_vecs: Vec<Vec<Ext<D>>> = (0..5)
+                .map(|_| (0..4 * n).map(|_| next_e()).collect())
+                .collect();
+            let ws_refs: Vec<&[Ext<D>]> = ws_vecs.iter().map(Vec::as_slice).collect();
+            let got = Ext::<D>::dot_base_multi(&ws_refs, &xs);
+            for k in 0..5 {
+                let expected = ws_vecs[k]
+                    .iter()
+                    .zip(&xs)
+                    .fold(Ext::<D>::zero(), |acc, (&w, &x)| acc + w * x);
+                assert_eq!(got[k], expected);
+            }
+        }
+    }
+
+    check_ext::<3>();
+    check_ext::<4>();
+    check_ext::<5>();
+    check_ext::<6>();
 }

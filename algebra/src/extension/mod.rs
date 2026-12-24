@@ -348,6 +348,96 @@ pub trait BinomialExtensionParameters<const D: usize>: Field {
     ) -> Option<([Self; D], [Self; D])> {
         None
     }
+    /// Optional specialized LogUp-GKR leaf-layer Round-0 bulk kernel.
+    #[inline]
+    fn specialized_logup_gkr_leaf_round0_chunk(
+        _tail_eq: &[[Self; D]],
+        _qn: &[[Self; D]],
+    ) -> Option<([Self; D], [Self; D], [Self; D])> {
+        None
+    }
+    /// Optional specialized LogUp-GKR internal-layer Round-0 kernel.
+    #[inline]
+    fn specialized_logup_gkr_internal_round0_chunk(
+        _tail_eq: &[[Self; D]],
+        _pc: &[[Self; D]],
+        _qc: &[[Self; D]],
+        _batch_alpha: &[Self; D],
+    ) -> Option<([Self; D], [Self; D])> {
+        None
+    }
+    /// Optional specialized LogUp-GKR leaf-layer projective `{0, ∞}` bulk kernel.
+    #[inline]
+    fn specialized_logup_gkr_leaf_projective_chunk(
+        _tail_eq: &[[Self; D]],
+        _q0: &[[Self; D]],
+        _q1: &[[Self; D]],
+    ) -> Option<([Self; D], [Self; D], [Self; D])> {
+        None
+    }
+    /// Optional specialized LogUp-GKR projective `{0, ∞}` general kernel.
+    #[inline]
+    fn specialized_logup_gkr_projective_chunk(
+        _tail_eq: &[[Self; D]],
+        _p0: &[[Self; D]],
+        _p1: &[[Self; D]],
+        _q0: &[[Self; D]],
+        _q1: &[[Self; D]],
+        _batch_alpha: &[Self; D],
+    ) -> Option<([Self; D], [Self; D])> {
+        None
+    }
+    /// Optional specialized linear pair fold `dst[i] = src[2*i] + alpha * (src[2*i+1] - src[2*i])`.
+    #[inline]
+    fn specialized_fold_pairs_linear(
+        _dst: &mut [[Self; D]],
+        _src: &[[Self; D]],
+        _alpha: &[Self; D],
+    ) -> bool {
+        false
+    }
+    /// Optional specialized in-place linear pair fold.
+    #[inline]
+    fn specialized_fold_pairs_linear_inplace(
+        _buf: &mut [[Self; D]],
+        _len: usize,
+        _alpha: &[Self; D],
+    ) -> bool {
+        false
+    }
+    /// Optional specialized LogUp-GKR Round-0 internal kernel with cached parent `(pp_v, pq_v)`.
+    #[inline]
+    fn specialized_logup_gkr_internal_round0_with_parent_chunk(
+        _tail_eq: &[[Self; D]],
+        _pp_v: &[[Self; D]],
+        _pq_v: &[[Self; D]],
+        _pc: &[[Self; D]],
+        _qc: &[[Self; D]],
+        _batch_alpha: &[Self; D],
+    ) -> Option<([Self; D], [Self; D], [Self; D])> {
+        None
+    }
+    /// Optional specialized LogUp-GKR `unit_cols` `b`-outer scaled leaf tile.
+    #[inline]
+    fn specialized_logup_gkr_scaled_leaf_tile(
+        _tail_eq: &[[Self; D]],
+        _alpha_p: &[[Self; D]],
+        _u0_vecs: &[&[[Self; D]]],
+        _q1_vecs: &[&[[Self; D]]],
+    ) -> Option<([Self; D], [Self; D], [Self; D])> {
+        None
+    }
+    /// Optional specialized LogUp-GKR `unit_cols` `b`-outer scaled interior tile.
+    #[inline]
+    fn specialized_logup_gkr_scaled_interior_tile(
+        _tail_eq: &[[Self; D]],
+        _p0_vecs: &[&[[Self; D]]],
+        _p1_vecs: &[&[[Self; D]]],
+        _q0_vecs: &[&[[Self; D]]],
+        _q1_vecs: &[&[[Self; D]]],
+    ) -> Option<([Self; D], [Self; D])> {
+        None
+    }
 }
 impl<F: BinomiallyExtendable<D>, const D: usize> BinomialExtensionParameters<D> for F {
     fn binomial_w() -> Self {

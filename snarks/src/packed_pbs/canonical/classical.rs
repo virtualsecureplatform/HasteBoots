@@ -1463,12 +1463,32 @@ pub struct HypercubeVirtualGkrProof<F: Field, EF: Field, S, B, M, O = Digest512>
     _marker: std::marker::PhantomData<(S, B)>,
 }
 
-/// Prove `K >= 1` general-LUT TFHE PBS gates with **Protocol-18** and explicit hash `H`.
-pub fn prove_v18_general_with_hash_consuming<F, EF, H, P, R>(
+pub use super::StreamingV18Witness;
+
+/// Construct a zero-copy streaming witness builder for **Protocol-18** (`K >= 1` gates).
+/// Calling `.push_trace(trace)` immediately writes each gate into the `2*d + 1` stacked buffers
+/// and drops `PBSTrace`, keeping peak RAM independent of `K` traces!
+pub fn new_v18_streaming_builder<F, P, H>(
+    bundle: &ProfileParameters<P>,
+    setup: &ProverSetup<F, P, H>,
+    num_gates: usize,
+) -> Result<StreamingV18Witness<F>, Error>
+where
+    F: NTTField + Serialize,
+    H: Hash + Send + Sync,
+    P: CanonicalPcs<F, H> + Sized,
+{
+    let pp = parameters(bundle);
+    let cfg = setup.inner.verifier().config.clone();
+    StreamingV18Witness::new(cfg, pp.coefficients.num_vars(), pp.coefficients.width(), num_gates)
+}
+
+/// Prove `K >= 1` general-LUT TFHE PBS gates from a pre-populated `StreamingV18Witness`.
+pub fn prove_v18_general_from_streamed<F, EF, H, P, R>(
     bundle: &ProfileParameters<P>,
     setup: &ProverSetup<F, P, H>,
     statements: &[super::GeneralPbsStatement<F>],
-    traces: Vec<PBSTrace<F>>,
+    streamed: StreamingV18Witness<F>,
     rng: &mut R,
     stats: &mut ProverStatistics,
 ) -> Result<
@@ -1498,19 +1518,13 @@ where
         return Err(error("classical prover profile or hash suite mismatch"));
     }
     let pp = parameters(bundle);
-    let cfg = &setup.inner.verifier().config;
-    let width = pp.coefficients.width();
-    let prepared: Vec<_> = traces
-        .into_iter()
-        .map(|tr| super::prepare_prefix_witness::<F>(cfg, width, &tr))
-        .collect::<Result<Vec<_>, _>>()?;
     let mut transcript = bundle.profile().parent_transcript::<F>().map_err(convert)?;
     transcript.append_message(b"HasteBoots merkle hash suite v1", &H::SUITE_ID);
-    let payload = super::prove_hypercube_v18_prepared::<F, EF, H, P, R>(
+    let payload = super::prove_hypercube_v18_streamed::<F, EF, H, P, R>(
         &pp,
         &setup.inner,
         statements,
-        prepared,
+        streamed,
         rng,
         stats,
         Some(transcript),
@@ -1520,6 +1534,77 @@ where
         payload,
         _marker: std::marker::PhantomData,
     })
+}
+
+/// Prove `K >= 1` standard NAND TFHE PBS gates from a pre-populated `StreamingV18Witness`.
+pub fn prove_v18_from_streamed<F, EF, H, P, R>(
+    bundle: &ProfileParameters<P>,
+    setup: &ProverSetup<F, P, H>,
+    statements: &[Statement<'_, F>],
+    streamed: StreamingV18Witness<F>,
+    rng: &mut R,
+    stats: &mut ProverStatistics,
+) -> Result<
+    HypercubeVirtualGkrProof<
+        F,
+        EF,
+        P::SingleProof,
+        P::BatchProof,
+        P::MultiRootProof,
+        H::Output,
+    >,
+    Error,
+>
+where
+    F: NTTField + Serialize,
+    EF: AbstractExtensionField<F> + Serialize,
+    H: Hash + Send + Sync,
+    P: CanonicalPcs<F, H> + Sized,
+    R: Rng + CryptoRng,
+{
+    let cfg = &setup.inner.verifier().config;
+    let gen_stmts: Vec<_> = statements
+        .iter()
+        .map(|s| super::GeneralPbsStatement::from_nand(cfg, s))
+        .collect::<Result<Vec<_>, _>>()?;
+    prove_v18_general_from_streamed::<F, EF, H, P, R>(
+        bundle, setup, &gen_stmts, streamed, rng, stats,
+    )
+}
+
+/// Prove `K >= 1` general-LUT TFHE PBS gates with **Protocol-18** and explicit hash `H`.
+pub fn prove_v18_general_with_hash_consuming<F, EF, H, P, R>(
+    bundle: &ProfileParameters<P>,
+    setup: &ProverSetup<F, P, H>,
+    statements: &[super::GeneralPbsStatement<F>],
+    traces: Vec<PBSTrace<F>>,
+    rng: &mut R,
+    stats: &mut ProverStatistics,
+) -> Result<
+    HypercubeVirtualGkrProof<
+        F,
+        EF,
+        P::SingleProof,
+        P::BatchProof,
+        P::MultiRootProof,
+        H::Output,
+    >,
+    Error,
+>
+where
+    F: NTTField + Serialize,
+    EF: AbstractExtensionField<F> + Serialize,
+    H: Hash + Send + Sync,
+    P: CanonicalPcs<F, H> + Sized,
+    R: Rng + CryptoRng,
+{
+    let mut builder = new_v18_streaming_builder(bundle, setup, traces.len())?;
+    for tr in traces {
+        builder.push_trace(tr)?;
+    }
+    prove_v18_general_from_streamed::<F, EF, H, P, R>(
+        bundle, setup, statements, builder, rng, stats,
+    )
 }
 
 /// Verify `K >= 1` general-LUT TFHE PBS gates under **Protocol-18** with explicit hash `H`.

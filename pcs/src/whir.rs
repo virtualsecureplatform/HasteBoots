@@ -1344,16 +1344,24 @@ fn prove_sumcheck_rounds_with_offset<E: Field + Serialize>(
         let alpha = transcript.get_challenge(b"WHIR sumcheck alpha v1");
         *sigma = poly.eval(alpha);
 
-        // Fold f_evals and w_evals in place.
+        // Fold f_evals and w_evals in place (using AVX-512 8-wide linear fold when large).
         if half >= 4096 {
-            let next_f: Vec<E> = (0..half)
-                .into_par_iter()
-                .map(|i| f_evals[2 * i] + alpha * (f_evals[2 * i + 1] - f_evals[2 * i]))
-                .collect();
-            let next_w: Vec<E> = (0..half)
-                .into_par_iter()
-                .map(|i| w_evals[2 * i] + alpha * (w_evals[2 * i + 1] - w_evals[2 * i]))
-                .collect();
+            let mut next_f = vec![E::zero(); half];
+            let mut next_w = vec![E::zero(); half];
+            rayon::join(
+                || {
+                    next_f
+                        .par_chunks_mut(2048)
+                        .zip(f_evals.par_chunks(4096))
+                        .for_each(|(dst, src)| E::fold_pairs_linear(dst, src, alpha));
+                },
+                || {
+                    next_w
+                        .par_chunks_mut(2048)
+                        .zip(w_evals.par_chunks(4096))
+                        .for_each(|(dst, src)| E::fold_pairs_linear(dst, src, alpha));
+                },
+            );
             *f_evals = next_f;
             *w_evals = next_w;
         } else {
@@ -1508,14 +1516,22 @@ fn prove_sumcheck_rounds_beep<E: Field + Serialize>(
         }
 
         if half >= 4096 {
-            let next_f: Vec<E> = (0..half)
-                .into_par_iter()
-                .map(|i| f_evals[2 * i] + alpha * (f_evals[2 * i + 1] - f_evals[2 * i]))
-                .collect();
-            let next_w: Vec<E> = (0..half)
-                .into_par_iter()
-                .map(|i| w_evals[2 * i] + alpha * (w_evals[2 * i + 1] - w_evals[2 * i]))
-                .collect();
+            let mut next_f = vec![E::zero(); half];
+            let mut next_w = vec![E::zero(); half];
+            rayon::join(
+                || {
+                    next_f
+                        .par_chunks_mut(2048)
+                        .zip(f_evals.par_chunks(4096))
+                        .for_each(|(dst, src)| E::fold_pairs_linear(dst, src, alpha));
+                },
+                || {
+                    next_w
+                        .par_chunks_mut(2048)
+                        .zip(w_evals.par_chunks(4096))
+                        .for_each(|(dst, src)| E::fold_pairs_linear(dst, src, alpha));
+                },
+            );
             *f_evals = next_f;
             *w_evals = next_w;
         } else {
@@ -3707,27 +3723,36 @@ where
 
         transcript.append_message(b"WHIR round root v1", &(round as u64, root_i));
         let z_ood = sample_ext_challenge::<F, E>(transcript, b"WHIR ood point v1");
-        let y_ood = eval_multilinear_at_pow(&f_evals, z_ood, m_i);
-        transcript.append_message(b"WHIR ood eval v1", &(round as u64, y_ood));
-
         let mut beep_zs = Vec::new();
         let mut beep_ys = Vec::new();
         let mut beep_extra_ood_evals = Vec::new();
-        if params.beep_samples >= 2 {
+        let y_ood = if params.beep_samples >= 2 {
+            // BEEP simultaneous OOD sampling (`BEEP.Scalar.Setup.main_thm`, Z = F^m):
+            // draw all `m` OOD points BEFORE evaluating & absorbing replies in parallel!
             beep_zs.reserve(params.beep_samples);
-            beep_ys.reserve(params.beep_samples);
-            beep_extra_ood_evals.reserve(params.beep_samples - 1);
             beep_zs.push(z_ood);
-            beep_ys.push(y_ood);
-            for s in 1..params.beep_samples {
-                let zs = sample_ext_challenge::<F, E>(transcript, b"BEEP extra ood point v1");
-                let ys = eval_multilinear_at_pow(&f_evals, zs, m_i).canonicalized();
-                transcript.append_message(b"BEEP extra ood eval v1", &(round as u64, s as u64, ys));
-                beep_zs.push(zs);
-                beep_ys.push(ys);
-                beep_extra_ood_evals.push(ys);
+            for _ in 1..params.beep_samples {
+                beep_zs.push(sample_ext_challenge::<F, E>(
+                    transcript,
+                    b"BEEP extra ood point v1",
+                ));
             }
-        }
+            beep_ys = beep_zs
+                .par_iter()
+                .map(|&zs| eval_multilinear_at_pow(&f_evals, zs, m_i).canonicalized())
+                .collect();
+            let y0 = beep_ys[0];
+            beep_extra_ood_evals.extend_from_slice(&beep_ys[1..]);
+            transcript.append_message(
+                b"WHIR BEEP ood evals v2",
+                &(round as u64, y0, &beep_extra_ood_evals),
+            );
+            y0
+        } else {
+            let y0 = eval_multilinear_at_pow(&f_evals, z_ood, m_i);
+            transcript.append_message(b"WHIR ood eval v1", &(round as u64, y0));
+            y0
+        };
 
         let round_pow_nonce = grind_pow::<H, E>(transcript, params.pow_bits);
 
@@ -4276,7 +4301,6 @@ where
 
         transcript.append_message(b"WHIR round root v1", &(round as u64, rp.root));
         let z_ood = sample_ext_challenge::<F, E>(transcript, b"WHIR ood point v1");
-        transcript.append_message(b"WHIR ood eval v1", &(round as u64, rp.ood_eval));
 
         let expected_extra = params.beep_samples.saturating_sub(1);
         if rp.beep_extra_ood_evals.len() != expected_extra {
@@ -4288,16 +4312,20 @@ where
             beep_zs.reserve(params.beep_samples);
             beep_ys.reserve(params.beep_samples);
             beep_zs.push(z_ood);
-            beep_ys.push(rp.ood_eval);
-            for (idx_s, &ys) in rp.beep_extra_ood_evals.iter().enumerate() {
-                let zs = sample_ext_challenge::<F, E>(transcript, b"BEEP extra ood point v1");
-                transcript.append_message(
-                    b"BEEP extra ood eval v1",
-                    &(round as u64, (idx_s + 1) as u64, ys),
-                );
-                beep_zs.push(zs);
-                beep_ys.push(ys);
+            for _ in 1..params.beep_samples {
+                beep_zs.push(sample_ext_challenge::<F, E>(
+                    transcript,
+                    b"BEEP extra ood point v1",
+                ));
             }
+            beep_ys.push(rp.ood_eval);
+            beep_ys.extend_from_slice(&rp.beep_extra_ood_evals);
+            transcript.append_message(
+                b"WHIR BEEP ood evals v2",
+                &(round as u64, rp.ood_eval, &rp.beep_extra_ood_evals),
+            );
+        } else {
+            transcript.append_message(b"WHIR ood eval v1", &(round as u64, rp.ood_eval));
         }
 
         verify_pow::<H, E>(transcript, params.pow_bits, rp.pow_nonce)?;
@@ -8616,89 +8644,165 @@ where
             claims_for_transcript,
         ),
     );
-    // Two-round DEEP-OOD (`refs/2026-3053.pdf`, Theorem 1.1 & 3.1):
-    // Round 1 OOD sample -> prover replies -> absorbed BEFORE drawing Round 2 OOD sample!
-    let batch_deep_alpha = sample_ext_challenge::<F, E>(transcript, b"LiftWHIR batch DEEP alpha");
     let q = params.zk_tail_len;
-    let batch_alpha_row_pow = if q > 0 {
-        pow_ext::<F, E>(batch_deep_alpha, row_len)
-    } else {
-        E::zero()
-    };
-    let batch_deep_eq = build_pow_eq_table::<E>(batch_deep_alpha, params.inner.num_vars);
-    let flat_deep: Vec<E> = (0..total_phys_rows)
-        .into_par_iter()
-        .map(|idx| {
-            let (t, i) = flat_row_map[idx];
-            let row = &states[t].evals[i * row_len..(i + 1) * row_len];
-            let mut v = E::dot_base(&batch_deep_eq, row);
-            if q > 0 {
-                v += batch_alpha_row_pow
-                    * eval_poly_base_at_ext::<F, E>(&states[t].zk_tails[i], batch_deep_alpha);
-            }
-            v
-        })
-        .collect();
-    let batch_deep_evals: Vec<Vec<E>> = (0..num_tables)
-        .map(|t| flat_deep[row_offsets[t]..row_offsets[t] + table_phys_rows[t]].to_vec())
-        .collect();
-    transcript.append_message(b"LiftWHIR batch DEEP evals", &batch_deep_evals);
-
-    let batch_deep_alpha_2 =
-        sample_ext_challenge::<F, E>(transcript, b"LiftWHIR batch DEEP alpha round 2");
-    let batch_alpha_row_pow_2 = if q > 0 {
-        pow_ext::<F, E>(batch_deep_alpha_2, row_len)
-    } else {
-        E::zero()
-    };
-    let batch_deep_eq_2 = build_pow_eq_table::<E>(batch_deep_alpha_2, params.inner.num_vars);
-    let flat_deep_2: Vec<E> = (0..total_phys_rows)
-        .into_par_iter()
-        .map(|idx| {
-            let (t, i) = flat_row_map[idx];
-            let row = &states[t].evals[i * row_len..(i + 1) * row_len];
-            let mut v = E::dot_base(&batch_deep_eq_2, row);
-            if q > 0 {
-                v += batch_alpha_row_pow_2
-                    * eval_poly_base_at_ext::<F, E>(&states[t].zk_tails[i], batch_deep_alpha_2);
-            }
-            v
-        })
-        .collect();
-    let batch_deep_evals_2: Vec<Vec<E>> = (0..num_tables)
-        .map(|t| flat_deep_2[row_offsets[t]..row_offsets[t] + table_phys_rows[t]].to_vec())
-        .collect();
-    transcript.append_message(b"LiftWHIR batch DEEP evals round 2", &batch_deep_evals_2);
-
     let extra_deep_rounds = params.inner.beep_samples.saturating_sub(2);
-    if extra_deep_rounds > 0 && q > 0 {
+    if params.inner.beep_samples >= 2 && q > 0 {
         return Err(Error("LiftWHIR BEEP mode does not support ZK tail blinding"));
     }
-    let mut beep_extra_deep_alphas: Vec<E> = Vec::with_capacity(extra_deep_rounds);
-    let mut beep_extra_deep_eqs: Vec<Vec<E>> = Vec::with_capacity(extra_deep_rounds);
-    let mut beep_extra_deep_evals: Vec<Vec<Vec<E>>> = Vec::with_capacity(extra_deep_rounds);
-    for extra_idx in 0..extra_deep_rounds {
-        let alpha_k = sample_ext_challenge::<F, E>(transcript, b"LiftWHIR BEEP extra DEEP alpha v1");
-        let eq_k = build_pow_eq_table::<E>(alpha_k, params.inner.num_vars);
-        let flat_k: Vec<E> = (0..total_phys_rows)
+    let (
+        batch_deep_alpha,
+        batch_alpha_row_pow,
+        batch_deep_eq,
+        batch_deep_evals,
+        batch_deep_alpha_2,
+        batch_alpha_row_pow_2,
+        batch_deep_eq_2,
+        batch_deep_evals_2,
+        beep_extra_deep_alphas,
+        beep_extra_deep_eqs,
+        beep_extra_deep_evals,
+    ) = if params.inner.beep_samples >= 2 {
+        // BEEP simultaneous Round-0 DEEP sampling (`BEEP.Scalar.Setup.main_thm`, Z = F^m):
+        // draw ALL `m` points first, then compute all `m` inner products in ONE L1-cache-hot pass!
+        let m_deep = params.inner.beep_samples;
+        let alpha_0 = sample_ext_challenge::<F, E>(transcript, b"LiftWHIR batch DEEP alpha");
+        let alpha_1 = sample_ext_challenge::<F, E>(transcript, b"LiftWHIR batch DEEP alpha round 2");
+        let mut extra_alphas = Vec::with_capacity(extra_deep_rounds);
+        for _ in 0..extra_deep_rounds {
+            extra_alphas.push(sample_ext_challenge::<F, E>(
+                transcript,
+                b"LiftWHIR BEEP extra DEEP alpha v1",
+            ));
+        }
+        let mut all_alphas = Vec::with_capacity(m_deep);
+        all_alphas.push(alpha_0);
+        all_alphas.push(alpha_1);
+        all_alphas.extend_from_slice(&extra_alphas);
+
+        let all_eqs: Vec<Vec<E>> = all_alphas
+            .par_iter()
+            .map(|&a| build_pow_eq_table::<E>(a, params.inner.num_vars))
+            .collect();
+        let eq_slices: Vec<&[E]> = all_eqs.iter().map(Vec::as_slice).collect();
+
+        // ONE single cache-hot RAM scan over all physical rows for all `m` DEEP samples!
+        let flat_all: Vec<Vec<E>> = (0..total_phys_rows)
             .into_par_iter()
             .map(|idx| {
                 let (t, i) = flat_row_map[idx];
                 let row = &states[t].evals[i * row_len..(i + 1) * row_len];
-                E::dot_base(&eq_k, row).canonicalized()
+                let mut res = E::dot_base_multi(&eq_slices, row);
+                for v in &mut res {
+                    *v = v.canonicalized();
+                }
+                res
             })
             .collect();
-        let evals_k: Vec<Vec<E>> = (0..num_tables)
-            .map(|t| flat_k[row_offsets[t]..row_offsets[t] + table_phys_rows[t]].to_vec())
+
+        let mut per_sample: Vec<Vec<Vec<E>>> = (0..m_deep)
+            .map(|s| {
+                (0..num_tables)
+                    .map(|t| {
+                        let off = row_offsets[t];
+                        (0..table_phys_rows[t])
+                            .map(|i| flat_all[off + i][s])
+                            .collect()
+                    })
+                    .collect()
+            })
             .collect();
+        let mut eq_iter = all_eqs.into_iter();
+        let eq_0 = eq_iter.next().unwrap();
+        let eq_1 = eq_iter.next().unwrap();
+        let extra_eqs: Vec<Vec<E>> = eq_iter.collect();
+        let mut eval_iter = per_sample.drain(..);
+        let evals_0 = eval_iter.next().unwrap();
+        let evals_1 = eval_iter.next().unwrap();
+        let extra_evals: Vec<Vec<Vec<E>>> = eval_iter.collect();
         transcript.append_message(
-            b"LiftWHIR BEEP extra DEEP evals v1",
-            &(extra_idx as u64, &evals_k),
+            b"LiftWHIR BEEP batch DEEP evals v2",
+            &(&evals_0, &evals_1, &extra_evals),
         );
-        beep_extra_deep_alphas.push(alpha_k);
-        beep_extra_deep_eqs.push(eq_k);
-        beep_extra_deep_evals.push(evals_k);
-    }
+        (
+            alpha_0,
+            E::zero(),
+            eq_0,
+            evals_0,
+            alpha_1,
+            E::zero(),
+            eq_1,
+            evals_1,
+            extra_alphas,
+            extra_eqs,
+            extra_evals,
+        )
+    } else {
+        // Two-round DEEP-OOD (`refs/2026-3053.pdf`, Theorem 1.1 & 3.1):
+        // Round 1 OOD sample -> prover replies -> absorbed BEFORE drawing Round 2 OOD sample!
+        let batch_deep_alpha = sample_ext_challenge::<F, E>(transcript, b"LiftWHIR batch DEEP alpha");
+        let batch_alpha_row_pow = if q > 0 {
+            pow_ext::<F, E>(batch_deep_alpha, row_len)
+        } else {
+            E::zero()
+        };
+        let batch_deep_eq = build_pow_eq_table::<E>(batch_deep_alpha, params.inner.num_vars);
+        let flat_deep: Vec<E> = (0..total_phys_rows)
+            .into_par_iter()
+            .map(|idx| {
+                let (t, i) = flat_row_map[idx];
+                let row = &states[t].evals[i * row_len..(i + 1) * row_len];
+                let mut v = E::dot_base(&batch_deep_eq, row);
+                if q > 0 {
+                    v += batch_alpha_row_pow
+                        * eval_poly_base_at_ext::<F, E>(&states[t].zk_tails[i], batch_deep_alpha);
+                }
+                v
+            })
+            .collect();
+        let batch_deep_evals: Vec<Vec<E>> = (0..num_tables)
+            .map(|t| flat_deep[row_offsets[t]..row_offsets[t] + table_phys_rows[t]].to_vec())
+            .collect();
+        transcript.append_message(b"LiftWHIR batch DEEP evals", &batch_deep_evals);
+
+        let batch_deep_alpha_2 =
+            sample_ext_challenge::<F, E>(transcript, b"LiftWHIR batch DEEP alpha round 2");
+        let batch_alpha_row_pow_2 = if q > 0 {
+            pow_ext::<F, E>(batch_deep_alpha_2, row_len)
+        } else {
+            E::zero()
+        };
+        let batch_deep_eq_2 = build_pow_eq_table::<E>(batch_deep_alpha_2, params.inner.num_vars);
+        let flat_deep_2: Vec<E> = (0..total_phys_rows)
+            .into_par_iter()
+            .map(|idx| {
+                let (t, i) = flat_row_map[idx];
+                let row = &states[t].evals[i * row_len..(i + 1) * row_len];
+                let mut v = E::dot_base(&batch_deep_eq_2, row);
+                if q > 0 {
+                    v += batch_alpha_row_pow_2
+                        * eval_poly_base_at_ext::<F, E>(&states[t].zk_tails[i], batch_deep_alpha_2);
+                }
+                v
+            })
+            .collect();
+        let batch_deep_evals_2: Vec<Vec<E>> = (0..num_tables)
+            .map(|t| flat_deep_2[row_offsets[t]..row_offsets[t] + table_phys_rows[t]].to_vec())
+            .collect();
+        transcript.append_message(b"LiftWHIR batch DEEP evals round 2", &batch_deep_evals_2);
+        (
+            batch_deep_alpha,
+            batch_alpha_row_pow,
+            batch_deep_eq,
+            batch_deep_evals,
+            batch_deep_alpha_2,
+            batch_alpha_row_pow_2,
+            batch_deep_eq_2,
+            batch_deep_evals_2,
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+        )
+    };
 
     // Optional VEIL/CFW26 full-extension random mask (`E::D` independent base-field rows
     // folded with `E::monomial(d)`) committed BEFORE `row_challenges` so EVERY coordinate
@@ -8948,27 +9052,34 @@ where
 
         transcript.append_message(b"WHIR round root v1", &(round as u64, root_i));
         let z_ood = sample_ext_challenge::<F, E>(transcript, b"WHIR ood point v1");
-        let y_ood = eval_multilinear_at_pow(&f_evals, z_ood, m_i);
-        transcript.append_message(b"WHIR ood eval v1", &(round as u64, y_ood));
-
         let mut beep_zs = Vec::new();
         let mut beep_ys = Vec::new();
         let mut beep_extra_ood_evals = Vec::new();
-        if inner.beep_samples >= 2 {
+        let y_ood = if inner.beep_samples >= 2 {
             beep_zs.reserve(inner.beep_samples);
-            beep_ys.reserve(inner.beep_samples);
-            beep_extra_ood_evals.reserve(inner.beep_samples - 1);
             beep_zs.push(z_ood);
-            beep_ys.push(y_ood);
-            for s in 1..inner.beep_samples {
-                let zs = sample_ext_challenge::<F, E>(transcript, b"BEEP extra ood point v1");
-                let ys = eval_multilinear_at_pow(&f_evals, zs, m_i).canonicalized();
-                transcript.append_message(b"BEEP extra ood eval v1", &(round as u64, s as u64, ys));
-                beep_zs.push(zs);
-                beep_ys.push(ys);
-                beep_extra_ood_evals.push(ys);
+            for _ in 1..inner.beep_samples {
+                beep_zs.push(sample_ext_challenge::<F, E>(
+                    transcript,
+                    b"BEEP extra ood point v1",
+                ));
             }
-        }
+            beep_ys = beep_zs
+                .par_iter()
+                .map(|&zs| eval_multilinear_at_pow(&f_evals, zs, m_i).canonicalized())
+                .collect();
+            let y0 = beep_ys[0];
+            beep_extra_ood_evals.extend_from_slice(&beep_ys[1..]);
+            transcript.append_message(
+                b"WHIR BEEP ood evals v2",
+                &(round as u64, y0, &beep_extra_ood_evals),
+            );
+            y0
+        } else {
+            let y0 = eval_multilinear_at_pow(&f_evals, z_ood, m_i);
+            transcript.append_message(b"WHIR ood eval v1", &(round as u64, y0));
+            y0
+        };
 
         let round_pow_nonce = grind_pow::<H, E>(transcript, inner.pow_bits);
 
@@ -9419,29 +9530,42 @@ where
             row_eval_claims,
         ),
     );
-    let batch_deep_alpha = sample_ext_challenge::<F, E>(transcript, b"LiftWHIR batch DEEP alpha");
-    transcript.append_message(b"LiftWHIR batch DEEP evals", &proof.batch_deep_evals);
-    let batch_deep_alpha_2 =
-        sample_ext_challenge::<F, E>(transcript, b"LiftWHIR batch DEEP alpha round 2");
-    transcript.append_message(
-        b"LiftWHIR batch DEEP evals round 2",
-        &proof.batch_deep_evals_2,
-    );
-
-    let mut beep_extra_deep_alphas: Vec<E> = Vec::with_capacity(extra_deep_rounds);
-    for (extra_idx, evals_k) in proof.beep_extra_deep_evals.iter().enumerate() {
-        let alpha_k = sample_ext_challenge::<F, E>(transcript, b"LiftWHIR BEEP extra DEEP alpha v1");
-        transcript.append_message(
-            b"LiftWHIR BEEP extra DEEP evals v1",
-            &(extra_idx as u64, evals_k),
-        );
-        beep_extra_deep_alphas.push(alpha_k);
-    }
-
     let q = params.zk_tail_len;
-    if extra_deep_rounds > 0 && q > 0 {
+    if inner.beep_samples >= 2 && q > 0 {
         return Err(Error("LiftWHIR BEEP mode does not support ZK tail blinding"));
     }
+    let (batch_deep_alpha, batch_deep_alpha_2, beep_extra_deep_alphas) =
+        if inner.beep_samples >= 2 {
+            let alpha_0 = sample_ext_challenge::<F, E>(transcript, b"LiftWHIR batch DEEP alpha");
+            let alpha_1 =
+                sample_ext_challenge::<F, E>(transcript, b"LiftWHIR batch DEEP alpha round 2");
+            let mut extra_alphas = Vec::with_capacity(extra_deep_rounds);
+            for _ in 0..extra_deep_rounds {
+                extra_alphas.push(sample_ext_challenge::<F, E>(
+                    transcript,
+                    b"LiftWHIR BEEP extra DEEP alpha v1",
+                ));
+            }
+            transcript.append_message(
+                b"LiftWHIR BEEP batch DEEP evals v2",
+                &(
+                    &proof.batch_deep_evals,
+                    &proof.batch_deep_evals_2,
+                    &proof.beep_extra_deep_evals,
+                ),
+            );
+            (alpha_0, alpha_1, extra_alphas)
+        } else {
+            let alpha_0 = sample_ext_challenge::<F, E>(transcript, b"LiftWHIR batch DEEP alpha");
+            transcript.append_message(b"LiftWHIR batch DEEP evals", &proof.batch_deep_evals);
+            let alpha_1 =
+                sample_ext_challenge::<F, E>(transcript, b"LiftWHIR batch DEEP alpha round 2");
+            transcript.append_message(
+                b"LiftWHIR batch DEEP evals round 2",
+                &proof.batch_deep_evals_2,
+            );
+            (alpha_0, alpha_1, Vec::new())
+        };
     let row_len = 1usize << inner.num_vars;
     let zk_opt = if q > 0 {
         let zko = proof
@@ -9535,7 +9659,6 @@ where
 
         transcript.append_message(b"WHIR round root v1", &(round as u64, rp.root));
         let z_ood = sample_ext_challenge::<F, E>(transcript, b"WHIR ood point v1");
-        transcript.append_message(b"WHIR ood eval v1", &(round as u64, rp.ood_eval));
 
         let expected_extra = inner.beep_samples.saturating_sub(1);
         if rp.beep_extra_ood_evals.len() != expected_extra {
@@ -9547,16 +9670,20 @@ where
             beep_zs.reserve(inner.beep_samples);
             beep_ys.reserve(inner.beep_samples);
             beep_zs.push(z_ood);
-            beep_ys.push(rp.ood_eval);
-            for (idx_s, &ys) in rp.beep_extra_ood_evals.iter().enumerate() {
-                let zs = sample_ext_challenge::<F, E>(transcript, b"BEEP extra ood point v1");
-                transcript.append_message(
-                    b"BEEP extra ood eval v1",
-                    &(round as u64, (idx_s + 1) as u64, ys),
-                );
-                beep_zs.push(zs);
-                beep_ys.push(ys);
+            for _ in 1..inner.beep_samples {
+                beep_zs.push(sample_ext_challenge::<F, E>(
+                    transcript,
+                    b"BEEP extra ood point v1",
+                ));
             }
+            beep_ys.push(rp.ood_eval);
+            beep_ys.extend_from_slice(&rp.beep_extra_ood_evals);
+            transcript.append_message(
+                b"WHIR BEEP ood evals v2",
+                &(round as u64, rp.ood_eval, &rp.beep_extra_ood_evals),
+            );
+        } else {
+            transcript.append_message(b"WHIR ood eval v1", &(round as u64, rp.ood_eval));
         }
 
         verify_pow::<H, E>(transcript, inner.pow_bits, rp.pow_nonce)?;

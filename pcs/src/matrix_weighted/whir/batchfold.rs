@@ -120,19 +120,14 @@ fn round<E: Field>(pairs: &[(Vec<E>, Vec<E>)]) -> [E; 2] {
 fn bind<E: Field>(v: &mut Vec<E>, x: E) {
     let half = v.len() / 2;
     if half >= 16384 {
-        let out: Vec<E> = v
-            .par_chunks_exact(2 * 2048)
-            .flat_map_iter(|chunk| {
-                chunk.chunks_exact(2).map(move |pair| {
-                    let a = pair[0];
-                    a + x * (pair[1] - a)
-                })
-            })
-            .collect();
-        if out.len() == half {
-            *v = out;
-            return;
-        }
+        let mut out = vec![E::zero(); half];
+        out.par_chunks_mut(2048)
+            .zip(v.par_chunks(4096))
+            .for_each(|(dst, src)| {
+                E::fold_pairs_linear(dst, src, x);
+            });
+        *v = out;
+        return;
     }
     for j in 0..half {
         let a = v[2 * j];

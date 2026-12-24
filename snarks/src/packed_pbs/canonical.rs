@@ -6497,95 +6497,180 @@ fn expand_hadamard_query_with_tau<F: algebra::PrimeField>(
 
 /// Stack `K` gates' per-gate Role-0 tables into `19` `[half | round | gate | poly]` tables
 /// (`num_vars = base_vars + g_bits`), preserving BOTH `half_dup` AND `728..1024` contiguous zero tail!
-/// Streams slot-by-slot, freeing each gate's source slot immediately to halve peak RAM (~-10 GiB at K=32).
-fn stack_role0_witness_round_outer<F: algebra::PrimeField>(
-    mut all_co_tables: Vec<Vec<PackedTable<F>>>,
-    mut borrows_per_gate: Vec<Vec<PackedTable<F>>>,
-    d: usize,
-    borrow_len: usize,
-    poly_len: usize,
-    padded_rounds: usize,
-    active_rounds: usize,
-    base_vars: usize,
+/// Zero-copy streaming witness builder for **Protocol-18 Hypercube-Stacked** proofs (`K >= 1`):
+/// writes each gate's `PBSTrace` directly into the `2*d + 1` stacked `[half | round | gate | poly]`
+/// buffers and immediately drops `PBSTrace`, eliminating `O(K)` per-gate `PackedTable` allocations
+/// and unlocking `K = 64` inside `< 40 GiB` RAM!
+pub struct StreamingV18Witness<F: Field> {
+    cfg: Config,
     width: usize,
-) -> Result<Vec<PackedTable<F>>, Error> {
-    let num_gates = all_co_tables.len();
-    let k_pad = num_gates.next_power_of_two();
-    let g_bits = k_pad.ilog2() as usize;
-    let stacked_vars = base_vars + g_bits;
-    let gate_witness_len = 2 * d + 1 + borrow_len;
-    if g_bits == 0 {
-        let mut out = Vec::with_capacity(gate_witness_len);
-        out.extend(all_co_tables.into_iter().next().unwrap());
-        out.extend(borrows_per_gate.into_iter().next().unwrap());
-        return Ok(out);
-    }
-    let round_stride = k_pad * poly_len;
-    let stacked_half = padded_rounds * round_stride;
-    let gate_half = padded_rounds * poly_len;
-    let active_total = active_rounds * round_stride;
+    stacked_vars: usize,
+    d: usize,
+    padded_rounds: usize,
+    k_pad: usize,
+    num_gates: usize,
+    pushed: usize,
+    co_bufs: Vec<Vec<F>>,
+    final_accs: Vec<Vec<F>>,
+    all_ks_co: Vec<Vec<PackedTable<F>>>,
+}
 
-    // Build slots in reverse order so `.pop()` frees each gate's per-slot buffer immediately!
-    let mut stacked_rev: Vec<PackedTable<F>> = Vec::with_capacity(gate_witness_len);
-    for slot in (0..gate_witness_len).rev() {
-        let is_half_dup = slot != 2 * d;
-        let slot_srcs: Vec<PackedTable<F>> = if slot <= 2 * d {
-            all_co_tables
-                .iter_mut()
-                .map(|co_g| co_g.pop().expect("co slot"))
-                .collect()
-        } else {
-            borrows_per_gate
-                .iter_mut()
-                .map(|b_g| b_g.pop().expect("borrow slot"))
-                .collect()
-        };
-        let mut vals = vec![F::zero(); 2 * stacked_half];
-        let (lo_half, hi_half) = vals.split_at_mut(stacked_half);
-        lo_half[..active_total]
-            .par_chunks_exact_mut(round_stride)
-            .enumerate()
-            .for_each(|(r, dst_round)| {
-                let s0 = r * poly_len;
-                for g in 0..num_gates {
-                    let src = slot_srcs[g].values();
-                    dst_round[g * poly_len..(g + 1) * poly_len]
-                        .copy_from_slice(&src[s0..s0 + poly_len]);
-                }
-            });
-        if is_half_dup {
-            hi_half[..active_total].copy_from_slice(&lo_half[..active_total]);
-        } else {
-            hi_half[..active_total]
-                .par_chunks_exact_mut(round_stride)
-                .enumerate()
-                .for_each(|(r, dst_round)| {
-                    let s0 = gate_half + r * poly_len;
-                    for g in 0..num_gates {
-                        let src = slot_srcs[g].values();
-                        dst_round[g * poly_len..(g + 1) * poly_len]
-                            .copy_from_slice(&src[s0..s0 + poly_len]);
-                    }
-                });
+impl<F: NTTField> StreamingV18Witness<F> {
+    pub fn new(cfg: Config, base_vars: usize, width: usize, num_gates: usize) -> Result<Self, Error> {
+        if num_gates == 0 {
+            return Err(error("v18 streaming witness requires num_gates >= 1"));
         }
-        drop(slot_srcs);
-        stacked_rev.push(PackedTable::new(stacked_vars, width, vals).map_err(convert)?);
+        let decomp_cfg = cfg.decomposition::<F>()?;
+        let d = decomp_cfg.num_digits::<F>().map_err(convert)?;
+        let acc_shape = acc::Shape::new(cfg.n, cfg.lwe).map_err(convert)?;
+        let padded_rounds = acc_shape.padded_rounds();
+        let k_pad = num_gates.next_power_of_two();
+        let g_bits = k_pad.ilog2() as usize;
+        let stacked_vars = base_vars + g_bits;
+        let stacked_half = padded_rounds * k_pad * cfg.n;
+        let co_bufs = (0..2 * d + 1)
+            .map(|_| vec![F::zero(); 2 * stacked_half])
+            .collect();
+        Ok(Self {
+            cfg,
+            width,
+            stacked_vars,
+            d,
+            padded_rounds,
+            k_pad,
+            num_gates,
+            pushed: 0,
+            co_bufs,
+            final_accs: Vec::with_capacity(num_gates),
+            all_ks_co: Vec::with_capacity(num_gates),
+        })
     }
-    drop(all_co_tables);
-    drop(borrows_per_gate);
-    stacked_rev.reverse();
-    Ok(stacked_rev)
+
+    /// Stream one gate's `PBSTrace` directly into the stacked buffers and drop `trace` immediately!
+    pub fn push_trace(&mut self, trace: PBSTrace<F>) -> Result<(), Error> {
+        if self.pushed >= self.num_gates {
+            return Err(error("v18 streaming witness received more traces than num_gates"));
+        }
+        let g = self.pushed;
+        let poly_len = self.cfg.n;
+        let active_rounds = self.cfg.lwe;
+        let active = poly_len * active_rounds;
+        let half = poly_len * self.padded_rounds;
+        let round_stride = self.k_pad * poly_len;
+        let stacked_half = self.padded_rounds * round_stride;
+        let d = self.d;
+
+        let h = &trace.blind_rotation_trace.hadamard_trace;
+        if h.num_hadamard != 2 * d || h.vec_hadamard.len() != 2 * d {
+            return Err(error("native blind-rotation digit count"));
+        }
+        for hv in &h.vec_hadamard {
+            let len = hv.bit.poly.len();
+            if len != active && len != half {
+                return Err(error("native active/padded source length"));
+            }
+        }
+        if (h.sum_prod.poly.0.len() != active && h.sum_prod.poly.0.len() != half)
+            || (h.sum_prod.poly.1.len() != active && h.sum_prod.poly.1.len() != half)
+        {
+            return Err(error("native active/padded sum_prod length"));
+        }
+        let a = &trace.blind_rotation_trace.acc_trace;
+        if a.final_acc.poly.0.len() != poly_len || a.final_acc.poly.1.len() != poly_len {
+            return Err(error("native final accumulator length"));
+        }
+
+        let (br_res, ks_res) = rayon::join(
+            || {
+                self.co_bufs
+                    .par_iter_mut()
+                    .enumerate()
+                    .for_each(|(slot, buf)| {
+                        if slot < 2 * d {
+                            let src = &h.vec_hadamard[slot].bit.poly;
+                            for r in 0..active_rounds {
+                                let dst_off = r * round_stride + g * poly_len;
+                                let src_off = r * poly_len;
+                                buf[dst_off..dst_off + poly_len]
+                                    .copy_from_slice(&src[src_off..src_off + poly_len]);
+                            }
+                        } else {
+                            let src0 = &h.sum_prod.poly.0;
+                            let src1 = &h.sum_prod.poly.1;
+                            let (lo, hi) = buf.split_at_mut(stacked_half);
+                            for r in 0..active_rounds {
+                                let dst_off = r * round_stride + g * poly_len;
+                                let src_off = r * poly_len;
+                                lo[dst_off..dst_off + poly_len]
+                                    .copy_from_slice(&src0[src_off..src_off + poly_len]);
+                                hi[dst_off..dst_off + poly_len]
+                                    .copy_from_slice(&src1[src_off..src_off + poly_len]);
+                            }
+                        }
+                    });
+                a.final_acc
+                    .poly
+                    .0
+                    .iter()
+                    .chain(&a.final_acc.poly.1)
+                    .copied()
+                    .collect::<Vec<F>>()
+            },
+            || ks::from_native(self.width, &trace.key_switching_trace).map_err(convert),
+        );
+        self.final_accs.push(br_res);
+        self.all_ks_co.push(ks_res?);
+        self.pushed += 1;
+        drop(trace);
+        Ok(())
+    }
+
+    pub(super) fn finalize(
+        mut self,
+    ) -> Result<(Vec<PackedTable<F>>, Vec<Vec<F>>, Vec<Vec<PackedTable<F>>>), Error> {
+        if self.pushed != self.num_gates {
+            return Err(error("v18 streaming witness missing traces before finalize"));
+        }
+        let d = self.d;
+        let round_stride = self.k_pad * self.cfg.n;
+        let stacked_half = self.padded_rounds * round_stride;
+        let active_total = self.cfg.lwe * round_stride;
+
+        // Duplicate `lo_half -> hi_half` in parallel for the `2 * d` half-duplicated digit tables.
+        self.co_bufs[..2 * d].par_iter_mut().for_each(|buf| {
+            let (lo, hi) = buf.split_at_mut(stacked_half);
+            hi[..active_total].copy_from_slice(&lo[..active_total]);
+        });
+        let mut stacked_tables: Vec<PackedTable<F>> = self
+            .co_bufs
+            .into_iter()
+            .map(|vals| PackedTable::new(self.stacked_vars, self.width, vals).map_err(convert))
+            .collect::<Result<Vec<_>, _>>()?;
+
+        // Compute the `borrow_len` stacked borrow tables DIRECTLY on the stacked digit tables!
+        let decomp_cfg = self.cfg.decomposition::<F>()?;
+        let stacked_borrows = decomp::canonical::gkr::precompute_pair_borrow_tables_from_digits::<F>(
+            &decomp_cfg,
+            self.stacked_vars,
+            self.width,
+            [&stacked_tables[..d], &stacked_tables[d..2 * d]],
+        )
+        .map_err(convert)?;
+        stacked_tables.extend(stacked_borrows);
+
+        Ok((stacked_tables, self.final_accs, self.all_ks_co))
+    }
 }
 
 /// Prove `K >= 1` general-LUT TFHE PBS gates in ONE **Protocol-18 Hypercube-Stacked** proof
 /// (`CONSTANT` 19 Role-0 witness tables / 60 physical rows, automatic `28.9%` `mult_gkr` zero-tail
-/// skip, and optional VEIL + HyperPlonk `--zk`)!
+/// skip, and optional VEIL + HyperPlonk `--zk`) from a zero-copy `StreamingV18Witness`!
 #[allow(clippy::too_many_arguments)]
-pub(super) fn prove_hypercube_v18_prepared<F, EF, H, P, R>(
+pub(super) fn prove_hypercube_v18_streamed<F, EF, H, P, R>(
     pp: &Parameters<'_, P>,
     setup: &canonical_setup::ProverSetup<F, H, P>,
     statements: &[GeneralPbsStatement<F>],
-    prepared_gates: Vec<PreparedPrefixWitness<F>>,
+    streamed: StreamingV18Witness<F>,
     rng: &mut R,
     stats: &mut ProverStatistics,
     transcript: Option<Transcript<F>>,
@@ -6603,7 +6688,7 @@ where
 
     let timer = Instant::now();
     let num_gates = statements.len();
-    if num_gates == 0 || prepared_gates.len() != num_gates {
+    if num_gates == 0 || streamed.num_gates != num_gates {
         return Err(error("v18 PBS empty or statement/trace count mismatch"));
     }
     let expected = setup.verifier();
@@ -6668,46 +6753,15 @@ where
     }
 
     let t_prep = Instant::now();
-    let mut all_co_tables: Vec<Vec<PackedTable<F>>> = Vec::with_capacity(num_gates);
-    let mut final_accs: Vec<Vec<F>> = Vec::with_capacity(num_gates);
-    let mut all_ks_co: Vec<Vec<PackedTable<F>>> = Vec::with_capacity(num_gates);
-    for gate in prepared_gates {
-        if gate.co_tables.len() != 2 * d + 1 {
-            return Err(error("v18 gate Role-0 coefficient table count mismatch"));
-        }
-        all_co_tables.push(gate.co_tables);
-        final_accs.push(pp.coefficients.normalize_values(gate.final_acc));
-        all_ks_co.push(gate.ks_coefficients);
-    }
-
-    let borrow_num_vars = pp.borrows.num_vars();
-    let borrows_per_gate: Vec<Vec<PackedTable<F>>> = all_co_tables
-        .par_iter()
-        .map(|co| {
-            decomp::canonical::gkr::precompute_pair_borrow_tables_from_digits::<F>(
-                &decomp_cfg,
-                borrow_num_vars,
-                width,
-                [&co[..d], &co[d..2 * d]],
-            )
-            .map_err(convert)
-        })
-        .collect::<Result<Vec<_>, _>>()?;
-    let borrow_len = borrows_per_gate[0].len();
-    let gate_witness_len = 2 * d + 1 + borrow_len;
-
-    // Pack ALL `K` gates into CONSTANT `19` stacked `[half | round | gate | poly]` tables (`60` rows)!
-    let stacked_tables = stack_role0_witness_round_outer(
-        all_co_tables,
-        borrows_per_gate,
-        d,
-        borrow_len,
-        cfg.n,
-        padded_rounds,
-        cfg.lwe,
-        pp.coefficients.num_vars(),
-        width,
-    )?;
+    let (stacked_tables, raw_final_accs, all_ks_co) = streamed.finalize()?;
+    let final_accs: Vec<Vec<F>> = raw_final_accs
+        .into_iter()
+        .map(|acc| pp.coefficients.normalize_values(acc))
+        .collect();
+    let gate_witness_len = stacked_tables.len();
+    let borrow_len = gate_witness_len
+        .checked_sub(2 * d + 1)
+        .ok_or_else(|| error("v18 stacked witness table count mismatch"))?;
 
     let (stacked_commits, stacked_states) =
         if let Some((full_padded, half_dup)) = &stacked_layout_pair {

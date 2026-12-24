@@ -1327,28 +1327,34 @@ fn run_benchmark_v18_with_hash<Ext, H>(
     let mut xs = Vec::with_capacity(batch_gates);
     let mut ys = Vec::with_capacity(batch_gates);
     let mut outs = Vec::with_capacity(batch_gates);
-    let mut traces = Vec::with_capacity(batch_gates);
-    let t_fhe = Instant::now();
+    let mut builder = classical::new_v18_streaming_builder(&bundle, &setup, batch_gates).unwrap();
+    let mut fhe_dur = std::time::Duration::ZERO;
+    let mut ingest_dur = std::time::Duration::ZERO;
     for g in 0..batch_gates {
         let lb = g & 1;
         let rb = (g >> 1) & 1;
         let x = encryptor.encrypt(lb.as_into());
         let y = encryptor.encrypt(rb.as_into());
+        let t0 = Instant::now();
         let (out, trace) = evaluator.nand(&x, &y);
+        fhe_dur += t0.elapsed();
         let value: <F as Field>::Value = (1usize - lb * rb).as_into();
         assert_eq!(decryptor.decrypt_with_noise(&out).0, value);
+        let t1 = Instant::now();
+        builder.push_trace(trace).unwrap();
+        ingest_dur += t1.elapsed();
         xs.push(x);
         ys.push(y);
         outs.push(out);
-        traces.push(trace);
     }
-    let fhe_ms = t_fhe.elapsed().as_secs_f64() * 1e3;
+    let fhe_ms = fhe_dur.as_secs_f64() * 1e3;
     println!(
-        "[Native WHIR v18 Batch-{} PBS] {}x TFHE NAND traces={:.1}ms ({:.1}ms/gate)",
+        "[Native WHIR v18 Batch-{} PBS] {}x TFHE NAND traces={:.1}ms ({:.1}ms/gate), stream_ingest={:.2}s",
         batch_gates,
         batch_gates,
         fhe_ms,
-        fhe_ms / (batch_gates as f64)
+        fhe_ms / (batch_gates as f64),
+        ingest_dur.as_secs_f64(),
     );
     let statements: Vec<pbs::Statement<'_, F>> = (0..batch_gates)
         .map(|g| pbs::Statement {
@@ -1361,17 +1367,18 @@ fn run_benchmark_v18_with_hash<Ext, H>(
         })
         .collect();
     let mut stats = pbs::ProverStatistics::default();
+    stats.preparation += ingest_dur;
     let t_prove = Instant::now();
-    let proof = classical::prove_v18_with_hash_consuming::<F, Ext, H, _, _>(
+    let proof = classical::prove_v18_from_streamed::<F, Ext, H, _, _>(
         &bundle,
         &setup,
         &statements,
-        traces,
+        builder,
         &mut StdRng::seed_from_u64(981),
         &mut stats,
     )
     .unwrap();
-    let prove_s = t_prove.elapsed().as_secs_f64();
+    let prove_s = (ingest_dur + t_prove.elapsed()).as_secs_f64();
     let bytes = bincode::serde::encode_to_vec(&proof, bincode::config::standard()).unwrap();
     let (decoded, used): (
         classical::HypercubeVirtualGkrProof<
@@ -1702,10 +1709,11 @@ fn main() {
     let use_wired = args.iter().any(|a| a == "--wired");
     let use_pq128 = args.iter().any(|a| a == "--pq128");
     let use_beep = args.iter().any(|a| a == "--beep");
+    let use_pow16 = args.iter().any(|a| a == "--pow16");
     // Protocol 13 only. See FormalProof4FHETest/HasteBootsNoPow.lean.
     let pow17 = args.iter().any(|a| a == "--pow17");
     assert!(
-        !pow17 || !(use_johnson || no_pow || use_zk || use_v12 || use_pq128 || use_beep),
+        !pow17 || !(use_johnson || no_pow || use_zk || use_v12 || use_pq128 || use_beep || use_pow16),
         "--pow17 requires the classical Protocol 13 profile"
     );
     assert!(
@@ -1723,7 +1731,15 @@ fn main() {
             !matches!(hash_name.as_str(), "shake256-256" | "blake3-256"),
             "--pq128 QROM 128-bit security requires a 512-bit hash (SHAKE256-512 or BLAKE3-512) against quantum BHT collision search"
         );
-        let (pq_queries, pq_pow) = if no_pow {
+        let (pq_queries, pq_pow) = if use_pow16 {
+            let t0 = match blowup {
+                2 => 540usize,
+                4 => 238usize,
+                8 => 157usize,
+                _ => unreachable!(),
+            };
+            (t0, 16usize)
+        } else if no_pow {
             let t0 = match blowup {
                 2 => 576usize,
                 4 => 254usize,
@@ -1776,10 +1792,20 @@ fn main() {
     } else {
         let (queries, pow_bits) = if use_johnson {
             (146usize, 0usize)
+        } else if use_pow16 {
+            let t0 = match (use_v18, blowup) {
+                (_, 2) => 246usize,
+                (true, 4) => 109usize,
+                (false, 4) => 108usize,
+                (true, 8) => 74usize,
+                (false, 8) => 73usize,
+                _ => unreachable!(),
+            };
+            (t0, 16usize)
         } else if no_pow {
             // Protocol 18 opens preprocessed `br_key` separately from the stacked witness
-            // (3 WHIR openings total), so Lean `protocol18_classical_rbr_129` calibrates
-            // `t_0 = 123` (`B=4`) and `t_0 = 83` (`B=8`) for strict `≤ 2^(-129)` RBR error.
+            // (3 WHIR openings total), so Lean `protocol18_classical_rbr_129` / `protocol19_beep_v18_k32_k64_and_pow16_sound`
+            // calibrates `t_0 = 123` (`B=4`) and `t_0 = 83` (`B=8`) for `K <= 64`.
             let t0 = match (use_v18, blowup) {
                 (_, 2) => 278usize,
                 (true, 4) => 123usize,

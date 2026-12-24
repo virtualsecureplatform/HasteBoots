@@ -408,6 +408,335 @@ impl<F: Field + BinomialExtensionParameters<D> + Packable, const D: usize> Field
         }
         (s0, s2)
     }
+
+    #[inline]
+    fn logup_gkr_leaf_round0_chunk(tail_eq: &[Self], qn: &[Self]) -> (Self, Self, Self) {
+        if let Some((sp0, sq0, sqinf)) = F::specialized_logup_gkr_leaf_round0_chunk(
+            Self::peel_slice(tail_eq),
+            Self::peel_slice(qn),
+        ) {
+            return (
+                Self { value: sp0 },
+                Self { value: sq0 },
+                Self { value: sqinf },
+            );
+        }
+        let n = tail_eq.len().min(qn.len() / 4);
+        let mut sp0 = Self::zero();
+        let mut sq0 = Self::zero();
+        let mut sqinf = Self::zero();
+        for b in 0..n {
+            let w = tail_eq[b];
+            let base = 4 * b;
+            let q0_0 = qn[base];
+            let q1_0 = qn[base + 1];
+            let dq0 = qn[base + 2] - q0_0;
+            let dq1 = qn[base + 3] - q1_0;
+            sp0 += w * (q1_0 + q0_0);
+            sq0 += w * (q0_0 * q1_0);
+            sqinf += w * (dq0 * dq1);
+        }
+        (sp0, sq0, sqinf)
+    }
+
+    #[inline]
+    fn logup_gkr_internal_round0_chunk(
+        tail_eq: &[Self],
+        pc: &[Self],
+        qc: &[Self],
+        batch_alpha: Self,
+    ) -> (Self, Self) {
+        if let Some((s0, sinf)) = F::specialized_logup_gkr_internal_round0_chunk(
+            Self::peel_slice(tail_eq),
+            Self::peel_slice(pc),
+            Self::peel_slice(qc),
+            &batch_alpha.value,
+        ) {
+            return (Self { value: s0 }, Self { value: sinf });
+        }
+        let n = tail_eq.len().min(pc.len() / 4).min(qc.len() / 4);
+        let mut s0 = Self::zero();
+        let mut sinf = Self::zero();
+        for b in 0..n {
+            let w = tail_eq[b];
+            let base = 4 * b;
+            let p0_0 = pc[base];
+            let p1_0 = pc[base + 1];
+            let dp0 = pc[base + 2] - p0_0;
+            let dp1 = pc[base + 3] - p1_0;
+            let q0_0 = qc[base];
+            let q1_0 = qc[base + 1];
+            let dq0 = qc[base + 2] - q0_0;
+            let dq1 = qc[base + 3] - q1_0;
+            let t0 = p0_0 * q1_0 + q0_0 * (p1_0 + batch_alpha * q1_0);
+            let tinf = dp0 * dq1 + dq0 * (dp1 + batch_alpha * dq1);
+            s0 += w * t0;
+            sinf += w * tinf;
+        }
+        (s0, sinf)
+    }
+
+    #[inline]
+    fn logup_gkr_leaf_projective_chunk(
+        tail_eq: &[Self],
+        q0: &[Self],
+        q1: &[Self],
+    ) -> (Self, Self, Self) {
+        if let Some((sp0, sq0, sqinf)) = F::specialized_logup_gkr_leaf_projective_chunk(
+            Self::peel_slice(tail_eq),
+            Self::peel_slice(q0),
+            Self::peel_slice(q1),
+        ) {
+            return (
+                Self { value: sp0 },
+                Self { value: sq0 },
+                Self { value: sqinf },
+            );
+        }
+        let n = tail_eq.len().min(q0.len() / 2).min(q1.len() / 2);
+        let mut sp0 = Self::zero();
+        let mut sq0 = Self::zero();
+        let mut sqinf = Self::zero();
+        for b in 0..n {
+            let w = tail_eq[b];
+            let q0_0 = q0[2 * b];
+            let dq0 = q0[2 * b + 1];
+            let q1_0 = q1[2 * b];
+            let dq1 = q1[2 * b + 1];
+            sp0 += w * (q1_0 + q0_0);
+            sq0 += w * (q0_0 * q1_0);
+            sqinf += w * (dq0 * dq1);
+        }
+        (sp0, sq0, sqinf)
+    }
+
+    #[inline]
+    fn logup_gkr_projective_chunk(
+        tail_eq: &[Self],
+        p0: &[Self],
+        p1: &[Self],
+        q0: &[Self],
+        q1: &[Self],
+        batch_alpha: Self,
+    ) -> (Self, Self) {
+        if let Some((s0, sinf)) = F::specialized_logup_gkr_projective_chunk(
+            Self::peel_slice(tail_eq),
+            Self::peel_slice(p0),
+            Self::peel_slice(p1),
+            Self::peel_slice(q0),
+            Self::peel_slice(q1),
+            &batch_alpha.value,
+        ) {
+            return (Self { value: s0 }, Self { value: sinf });
+        }
+        let n = tail_eq
+            .len()
+            .min(p0.len() / 2)
+            .min(p1.len() / 2)
+            .min(q0.len() / 2)
+            .min(q1.len() / 2);
+        let mut s0 = Self::zero();
+        let mut sinf = Self::zero();
+        for b in 0..n {
+            let w = tail_eq[b];
+            let p0_0 = p0[2 * b];
+            let dp0 = p0[2 * b + 1];
+            let p1_0 = p1[2 * b];
+            let dp1 = p1[2 * b + 1];
+            let q0_0 = q0[2 * b];
+            let dq0 = q0[2 * b + 1];
+            let q1_0 = q1[2 * b];
+            let dq1 = q1[2 * b + 1];
+            let t0 = p0_0 * q1_0 + q0_0 * (p1_0 + batch_alpha * q1_0);
+            let tinf = dp0 * dq1 + dq0 * (dp1 + batch_alpha * dq1);
+            s0 += w * t0;
+            sinf += w * tinf;
+        }
+        (s0, sinf)
+    }
+
+    #[inline]
+    fn fold_pairs_linear(dst: &mut [Self], src: &[Self], alpha: Self) {
+        if F::specialized_fold_pairs_linear(
+            Self::peel_slice_mut(dst),
+            Self::peel_slice(src),
+            &alpha.value,
+        ) {
+            return;
+        }
+        let n = dst.len().min(src.len() / 2);
+        for i in 0..n {
+            let a = src[2 * i];
+            dst[i] = a + alpha * (src[2 * i + 1] - a);
+        }
+    }
+
+    #[inline]
+    fn fold_pairs_linear_inplace(buf: &mut [Self], len: usize, alpha: Self) {
+        if F::specialized_fold_pairs_linear_inplace(Self::peel_slice_mut(buf), len, &alpha.value) {
+            return;
+        }
+        let n = len.min(buf.len() / 2);
+        for i in 0..n {
+            let a = buf[2 * i];
+            buf[i] = a + alpha * (buf[2 * i + 1] - a);
+        }
+    }
+
+    #[inline]
+    fn logup_gkr_internal_round0_with_parent_chunk(
+        tail_eq: &[Self],
+        pp_v: &[Self],
+        pq_v: &[Self],
+        pc: &[Self],
+        qc: &[Self],
+        batch_alpha: Self,
+    ) -> (Self, Self, Self) {
+        if let Some((sp0, sq0, sinf)) = F::specialized_logup_gkr_internal_round0_with_parent_chunk(
+            Self::peel_slice(tail_eq),
+            Self::peel_slice(pp_v),
+            Self::peel_slice(pq_v),
+            Self::peel_slice(pc),
+            Self::peel_slice(qc),
+            &batch_alpha.value,
+        ) {
+            return (
+                Self { value: sp0 },
+                Self { value: sq0 },
+                Self { value: sinf },
+            );
+        }
+        let n = tail_eq
+            .len()
+            .min(pp_v.len() / 2)
+            .min(pq_v.len() / 2)
+            .min(pc.len() / 4)
+            .min(qc.len() / 4);
+        let mut sp0 = Self::zero();
+        let mut sq0 = Self::zero();
+        let mut sinf = Self::zero();
+        for b in 0..n {
+            let w = tail_eq[b];
+            let base = 4 * b;
+            sp0 += w * pp_v[2 * b];
+            sq0 += w * pq_v[2 * b];
+            let dp0 = pc[base + 2] - pc[base];
+            let dp1 = pc[base + 3] - pc[base + 1];
+            let dq0 = qc[base + 2] - qc[base];
+            let dq1 = qc[base + 3] - qc[base + 1];
+            sinf += w * (dp0 * dq1 + dq0 * (dp1 + batch_alpha * dq1));
+        }
+        (sp0, sq0, sinf)
+    }
+
+    #[inline]
+    fn logup_gkr_scaled_leaf_tile(
+        tail_eq: &[Self],
+        alpha_p: &[Self],
+        u0_vecs: &[&[Self]],
+        q1_vecs: &[&[Self]],
+    ) -> (Self, Self, Self) {
+        let u0_raw: Vec<&[[F; D]]> = u0_vecs.iter().map(|s| Self::peel_slice(s)).collect();
+        let q1_raw: Vec<&[[F; D]]> = q1_vecs.iter().map(|s| Self::peel_slice(s)).collect();
+        if let Some((s0_u, s0, sinf)) = F::specialized_logup_gkr_scaled_leaf_tile(
+            Self::peel_slice(tail_eq),
+            Self::peel_slice(alpha_p),
+            &u0_raw,
+            &q1_raw,
+        ) {
+            return (
+                Self { value: s0_u },
+                Self { value: s0 },
+                Self { value: sinf },
+            );
+        }
+        let count = alpha_p.len().min(u0_vecs.len()).min(q1_vecs.len());
+        let mut n = tail_eq.len();
+        for ci in 0..count {
+            n = n.min(u0_vecs[ci].len() / 2).min(q1_vecs[ci].len() / 2);
+        }
+        let mut s0_u = Self::zero();
+        let mut s0 = Self::zero();
+        let mut sinf = Self::zero();
+        for b in 0..n {
+            let w = tail_eq[b];
+            let mut acc_u0 = Self::zero();
+            let mut acc0 = Self::zero();
+            let mut accinf = Self::zero();
+            for ci in 0..count {
+                let ap = alpha_p[ci];
+                let u0_0 = u0_vecs[ci][2 * b];
+                let u0_1 = u0_vecs[ci][2 * b + 1];
+                let q1_0 = q1_vecs[ci][2 * b];
+                let q1_1 = q1_vecs[ci][2 * b + 1];
+                acc_u0 += u0_0;
+                acc0 += (ap + u0_0) * q1_0;
+                accinf += (u0_1 - u0_0) * (q1_1 - q1_0);
+            }
+            s0_u += w * acc_u0;
+            s0 += w * acc0;
+            sinf += w * accinf;
+        }
+        (s0_u, s0, sinf)
+    }
+
+    #[inline]
+    fn logup_gkr_scaled_interior_tile(
+        tail_eq: &[Self],
+        p0_vecs: &[&[Self]],
+        p1_vecs: &[&[Self]],
+        q0_vecs: &[&[Self]],
+        q1_vecs: &[&[Self]],
+    ) -> (Self, Self) {
+        let p0_raw: Vec<&[[F; D]]> = p0_vecs.iter().map(|s| Self::peel_slice(s)).collect();
+        let p1_raw: Vec<&[[F; D]]> = p1_vecs.iter().map(|s| Self::peel_slice(s)).collect();
+        let q0_raw: Vec<&[[F; D]]> = q0_vecs.iter().map(|s| Self::peel_slice(s)).collect();
+        let q1_raw: Vec<&[[F; D]]> = q1_vecs.iter().map(|s| Self::peel_slice(s)).collect();
+        if let Some((s0, sinf)) = F::specialized_logup_gkr_scaled_interior_tile(
+            Self::peel_slice(tail_eq),
+            &p0_raw,
+            &p1_raw,
+            &q0_raw,
+            &q1_raw,
+        ) {
+            return (Self { value: s0 }, Self { value: sinf });
+        }
+        let count = p0_vecs
+            .len()
+            .min(p1_vecs.len())
+            .min(q0_vecs.len())
+            .min(q1_vecs.len());
+        let mut n = tail_eq.len();
+        for ci in 0..count {
+            n = n
+                .min(p0_vecs[ci].len() / 2)
+                .min(p1_vecs[ci].len() / 2)
+                .min(q0_vecs[ci].len() / 2)
+                .min(q1_vecs[ci].len() / 2);
+        }
+        let mut s0 = Self::zero();
+        let mut sinf = Self::zero();
+        for b in 0..n {
+            let w = tail_eq[b];
+            let mut acc0 = Self::zero();
+            let mut accinf = Self::zero();
+            for ci in 0..count {
+                let p0_0 = p0_vecs[ci][2 * b];
+                let p0_1 = p0_vecs[ci][2 * b + 1];
+                let p1_0 = p1_vecs[ci][2 * b];
+                let p1_1 = p1_vecs[ci][2 * b + 1];
+                let q0_0 = q0_vecs[ci][2 * b];
+                let q0_1 = q0_vecs[ci][2 * b + 1];
+                let q1_0 = q1_vecs[ci][2 * b];
+                let q1_1 = q1_vecs[ci][2 * b + 1];
+                acc0 += p0_0 * q1_0 + q0_0 * p1_0;
+                accinf += (p0_1 - p0_0) * (q1_1 - q1_0) + (q0_1 - q0_0) * (p1_1 - p1_0);
+            }
+            s0 += w * acc0;
+            sinf += w * accinf;
+        }
+        (s0, sinf)
+    }
 }
 
 impl<F: Field + BinomialExtensionParameters<D> + Packable, const D: usize> Display
