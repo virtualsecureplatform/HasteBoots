@@ -1731,17 +1731,14 @@ fn main() {
             !matches!(hash_name.as_str(), "shake256-256" | "blake3-256"),
             "--pq128 QROM 128-bit security requires a 512-bit hash (SHAKE256-512 or BLAKE3-512) against quantum BHT collision search"
         );
-        // Protocol-19 BEEP always enforces `pow_bits = 0` (zero grinding / no adversary query-budget
-        // assumption for PoW). Tight zero-PoW schedules verified in `Protocol19BeepSecurity.lean`.
+        // Protocol-19 Wave-6 (4C) BEEP enforces `pow_bits = 0` (zero grinding, zero MCA, pure
+        // first-order list-decoding certificates in `protocol19_beep_4c_tight_nopow_sound`).
         let (pq_queries, pq_pow) = if use_beep || no_pow {
             let t0 = match (use_v18, blowup) {
                 (_, 2) => 576usize,
-                (true, 4) => 251usize,
-                (false, 4) => 250usize,
-                (true, 8) => 169usize,
-                (false, 8) => 168usize,
-                (true, 16) => 125usize,
-                (false, 16) => 124usize,
+                (_, 4) => 247usize,
+                (_, 8) => 164usize,
+                (_, 16) => 123usize,
                 _ => unreachable!(),
             };
             (t0, 0usize)
@@ -1792,16 +1789,17 @@ fn main() {
         let (queries, pow_bits) = if use_johnson {
             (146usize, 0usize)
         } else if use_beep || no_pow {
-            // Protocol-19 BEEP strictly enforces `pow_bits = 0` (zero grinding / query-independent RBR).
-            // Matches Lean `protocol19_beep_e3_classical_rbr_129` and
-            // `protocol19_beep_v18_k32_k64_and_b16_nopow_sound`.
+            // Protocol-19 Wave-6 (4C) BEEP strictly enforces `pow_bits = 0` (zero grinding,
+            // zero MCA, zero legacy `WhirCandidateLedger.extra` slack).
+            // Matches Lean `protocol19_beep_4c_tight_nopow_sound` &
+            // `protocol19_beep_4c_ledger_free_rom_and_qrom_128`.
             let t0 = match (use_v18, blowup) {
                 (_, 2) => 278usize,
-                (true, 4) => 123usize,
-                (false, 4) => 122usize,
-                (true, 8) => 83usize,
-                (false, 8) => 82usize,
-                (_, 16) => 61usize,
+                (_, 4) => 121usize,
+                (true, 8) => 81usize,
+                (false, 8) => 80usize,
+                (true, 16) => 61usize,
+                (false, 16) => 60usize,
                 _ => unreachable!(),
             };
             (t0, 0usize)
