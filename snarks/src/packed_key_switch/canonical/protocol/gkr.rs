@@ -327,6 +327,100 @@ where
 pub type BatchedVirtualFusedProof<F, EF, O, M> =
     super::BatchedVirtualFusedBackendProof<F, EF, O, M>;
 
+/// Constant-size-in-`K` Hypercube-Stacked Zero-Acc Role-2 key-switch proof (`Protocol-18` Wave 7).
+pub type HypercubeKeySwitchProof<F, EF, O, M> = super::HypercubeKeySwitchProof<F, EF, O, M>;
+
+/// Committed state for Phase 1 of Hypercube-Stacked Zero-Acc Role-2 key-switching.
+pub type HypercubeKsCommitted<F, H, P> = super::HypercubeKsCommitted<F, H, P>;
+
+pub fn commit_hypercube_ks_stacked<F, H, P, R>(
+    pp: &Parameters<'_, P>,
+    cfg: &Config,
+    coefficients_per_gate: &[Vec<PackedTable<F>>],
+    rng: &mut R,
+) -> Result<HypercubeKsCommitted<F, H, P>, Error>
+where
+    F: NTTField + Serialize,
+    H: Hash + Send + Sync,
+    P: CanonicalPcs<F, H>,
+    R: Rng + CryptoRng,
+{
+    super::commit_hypercube_ks_stacked_inner::<F, H, P, R>(pp, cfg, coefficients_per_gate, rng)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn prove_hypercube_ks_zero_acc_committed<F, EF, H, P, R>(
+    trans: &mut Transcript<F>,
+    pp: &Parameters<'_, P>,
+    key: &ProverKey<F, H, P>,
+    committed: HypercubeKsCommitted<F, H, P>,
+    out_as: &[&[F]],
+    out_bs: &[F],
+    final_acc_b0s: &[F],
+    q_fin_poly: &[algebra::matrix_weighted::MatrixPair<F>],
+    q_fin_gate: &[algebra::matrix_weighted::MatrixPair<F>],
+    q_fin_half: &algebra::matrix_weighted::MatrixPair<F>,
+    a_final_at_q: &[F],
+    rng: &mut R,
+) -> Result<HypercubeKeySwitchProof<F, EF, H::Output, P::MultiRootProof>, Error>
+where
+    F: NTTField + Serialize,
+    EF: AbstractExtensionField<F> + Serialize,
+    H: Hash + Send + Sync,
+    P: CanonicalPcs<F, H>,
+    R: Rng + CryptoRng,
+{
+    super::prove_hypercube_ks_zero_acc_committed_inner::<F, EF, H, P, R>(
+        trans,
+        pp,
+        key,
+        committed,
+        out_as,
+        out_bs,
+        final_acc_b0s,
+        q_fin_poly,
+        q_fin_gate,
+        q_fin_half,
+        a_final_at_q,
+        rng,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn verify_hypercube_ks_zero_acc<F, EF, H, P>(
+    trans: &mut Transcript<F>,
+    pp: &Parameters<'_, P>,
+    key: &ExpectedKey<H::Output>,
+    out_as: &[&[F]],
+    out_bs: &[F],
+    final_acc_b0s: &[F],
+    q_fin_poly: &[algebra::matrix_weighted::MatrixPair<F>],
+    q_fin_gate: &[algebra::matrix_weighted::MatrixPair<F>],
+    q_fin_half: &algebra::matrix_weighted::MatrixPair<F>,
+    a_final_at_q: &[F],
+    proof: &HypercubeKeySwitchProof<F, EF, H::Output, P::MultiRootProof>,
+) -> Result<(), Error>
+where
+    F: NTTField + Serialize,
+    EF: AbstractExtensionField<F> + Serialize,
+    H: Hash + Send + Sync,
+    P: CanonicalPcs<F, H>,
+{
+    super::verify_hypercube_ks_zero_acc_inner::<F, EF, H, P>(
+        trans,
+        pp,
+        key,
+        out_as,
+        out_bs,
+        final_acc_b0s,
+        q_fin_poly,
+        q_fin_gate,
+        q_fin_half,
+        a_final_at_q,
+        proof,
+    )
+}
+
 /// Prove `K` key-switch instances with Virtual-Input, 3-Challenge Folded Shared-Key Product,
 /// Cross-Gate Fused Multiplicative-GKR, and ONE `role2_opening` (`Protocol-16`).
 #[allow(clippy::too_many_arguments)]

@@ -2490,6 +2490,88 @@ where
     .map_err(convert)
 }
 
+/// Prove Protocol-18 Hypercube-Stacked single-input Role-2 Key-Switch radix decomposition
+/// (`num_vars = ks_vars + g_bits`) directly on the CONSTANT `d + borrow_len` stacked KS oracles!
+pub fn prove_hypercube_stacked_single_virtual_deferred<F, EF, H, P, R>(
+    trans: &mut Transcript<F>,
+    config: &Config,
+    stacked_helper: &P,
+    registry: &[&CanonicalProverOracle<'_, F, H, P>],
+    statistics: &mut crate::packed_extension_lookup::ProverStatistics,
+    rng: &mut R,
+) -> Result<
+    (
+        mult_gkr::Proof<F, EF, ()>,
+        comparisons::DeferredClaims<F>,
+    ),
+    Error,
+>
+where
+    F: PrimeField + Serialize,
+    EF: AbstractExtensionField<F> + Serialize,
+    H: Hash + Send + Sync,
+    P: CanonicalPcs<F, H>,
+    R: Rng + CryptoRng,
+{
+    let goldilocks_1bit = is_goldilocks_radix8::<F>(config);
+    let stacked_cfg = Config::new::<F>(
+        config.basis_bits,
+        1usize << stacked_helper.num_vars(),
+        config.repetitions,
+    )?;
+    let (reqs, vls) = if goldilocks_1bit {
+        comparison_requests_goldilocks_1bit_single::<F>(&stacked_cfg)?
+    } else {
+        (comparison_requests_interior::<F>(&stacked_cfg)?, Vec::new())
+    };
+    mult_gkr::prove_deferred_with_virtual_statistics::<F, EF, H, P, R>(
+        trans,
+        stacked_helper,
+        registry,
+        &reqs,
+        &vls,
+        statistics,
+        rng,
+    )
+    .map_err(convert)
+}
+
+/// Verify Protocol-18 Hypercube-Stacked single-input Role-2 Key-Switch radix decomposition.
+pub fn verify_hypercube_stacked_single_virtual_deferred<F, EF, H, P>(
+    trans: &mut Transcript<F>,
+    config: &Config,
+    stacked_helper: &P,
+    registry: &[CanonicalVerifierOracle<'_, H::Output, P>],
+    proof: &mult_gkr::Proof<F, EF, ()>,
+) -> Result<comparisons::DeferredClaims<F>, Error>
+where
+    F: PrimeField + Serialize,
+    EF: AbstractExtensionField<F> + Serialize,
+    H: Hash + Send + Sync,
+    P: CanonicalPcs<F, H>,
+{
+    let goldilocks_1bit = is_goldilocks_radix8::<F>(config);
+    let stacked_cfg = Config::new::<F>(
+        config.basis_bits,
+        1usize << stacked_helper.num_vars(),
+        config.repetitions,
+    )?;
+    let (reqs, vls) = if goldilocks_1bit {
+        comparison_requests_goldilocks_1bit_single::<F>(&stacked_cfg)?
+    } else {
+        (comparison_requests_interior::<F>(&stacked_cfg)?, Vec::new())
+    };
+    mult_gkr::verify_deferred_with_virtual::<F, EF, H, P>(
+        trans,
+        stacked_helper,
+        registry,
+        &reqs,
+        &vls,
+        proof,
+    )
+    .map_err(convert)
+}
+
 /// Protocol-18 Zero-Knowledge (`--v18 --zk`) HyperPlonk-masked Multiplicative-GKR directly on
 /// the `18` stacked Role-0 witness oracles (`CONSTANT` size in `K` + Strong Fiat-Shamir!).
 #[allow(clippy::too_many_arguments)]

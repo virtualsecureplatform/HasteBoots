@@ -238,7 +238,7 @@ where
             .checked_add(lane_vars)
             .ok_or(Error("variable count overflow"))?
             .max(1);
-        let inner = if logical_vars >= LIFT_MIN_LOGICAL_VARS {
+        let inner = if lift_vars > 0 && logical_vars >= LIFT_MIN_LOGICAL_VARS {
             InnerParams::Lifted(whir::LiftParameters::<F, E>::new(
                 total_vars,
                 lift_vars,
@@ -443,9 +443,16 @@ where
         // (`4` at K=32, `5` at K=64) instead of creating L3-thrashing 2^27-2^28 Merkle trees
         // (cuts K=64 Merkle RAM by 4x and unlocks B=16 inside 62 GiB RAM!).
         const MAX_STACKED_INNER_VARS: usize = 22;
-        let lift_vars = new_total
-            .saturating_sub(MAX_STACKED_INNER_VARS)
-            .max(DEFAULT_LIFT_VARS);
+        let lift_vars =
+            if matches!(self.inner, InnerParams::Plain(_)) && !self.zk_blinding && new_total <= 20 {
+                // Keep stacked small-table roles (e.g. v18 Role-2 KS `num_vars = 11..18`) in
+                // Plain WHIR (`1` row/table instead of `8` LiftWHIR rows/table -> 8x smaller Round 0).
+                0
+            } else {
+                new_total
+                    .saturating_sub(MAX_STACKED_INNER_VARS)
+                    .max(DEFAULT_LIFT_VARS)
+            };
         let mut out =
             Self::new_with_lift_vars(new_logical, self.width, lift_vars, blowup, initial_queries)?;
         if pow_bits > 0 {

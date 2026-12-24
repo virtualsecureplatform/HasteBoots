@@ -2099,6 +2099,7 @@ pub fn fft_bit_reversed_base<F: Field>(coeffs: &[F], domain_len: usize, omega: F
             }
         }
     });
+    algebra::canonicalize_chunk(&mut a);
     a
 }
 
@@ -2252,6 +2253,58 @@ pub(crate) fn monomial_coeffs_to_evals_serial<F: Field>(values: &mut [F]) {
 /// from the bit-reversed RS codeword of `src[..active_len]` on `domain_len`, skipping all
 /// unqueried DIF subtrees and eliminating >75% of lower butterfly stages + 8 MiB per-row allocs!
 #[allow(clippy::too_many_arguments)]
+#[inline]
+fn eval_poly_horner_8x<F: Field>(coeffs: &[F], x: F) -> F {
+    let n = coeffs.len();
+    if n == 0 {
+        return F::zero();
+    }
+    if n < 16 {
+        let mut acc = F::zero();
+        for &c in coeffs.iter().rev() {
+            acc = acc * x + c;
+        }
+        return acc.canonicalized();
+    }
+    let x2 = x * x;
+    let x4 = x2 * x2;
+    let x8 = x4 * x4;
+    let rem = n % 8;
+    let mut a0 = F::zero();
+    let mut a1 = F::zero();
+    let mut a2 = F::zero();
+    let mut a3 = F::zero();
+    let mut a4 = F::zero();
+    let mut a5 = F::zero();
+    let mut a6 = F::zero();
+    let mut a7 = F::zero();
+    let chunks = n / 8;
+    if rem > 0 {
+        let base = chunks * 8;
+        if rem > 0 { a0 = coeffs[base]; }
+        if rem > 1 { a1 = coeffs[base + 1]; }
+        if rem > 2 { a2 = coeffs[base + 2]; }
+        if rem > 3 { a3 = coeffs[base + 3]; }
+        if rem > 4 { a4 = coeffs[base + 4]; }
+        if rem > 5 { a5 = coeffs[base + 5]; }
+        if rem > 6 { a6 = coeffs[base + 6]; }
+    }
+    for ci in (0..chunks).rev() {
+        let b = ci * 8;
+        a0 = a0 * x8 + coeffs[b];
+        a1 = a1 * x8 + coeffs[b + 1];
+        a2 = a2 * x8 + coeffs[b + 2];
+        a3 = a3 * x8 + coeffs[b + 3];
+        a4 = a4 * x8 + coeffs[b + 4];
+        a5 = a5 * x8 + coeffs[b + 5];
+        a6 = a6 * x8 + coeffs[b + 6];
+        a7 = a7 * x8 + coeffs[b + 7];
+    }
+    let lo = (a0 + x * a1) + x2 * (a2 + x * a3);
+    let hi = (a4 + x * a5) + x2 * (a6 + x * a7);
+    (lo + x4 * hi).canonicalized()
+}
+
 fn fft_bit_reversed_pruned_rec<F: Field>(
     src: &[F],
     len: usize,
@@ -2259,6 +2312,7 @@ fn fft_bit_reversed_pruned_rec<F: Field>(
     out_lo: usize,
     want_blocks: &[usize],
     block_size: usize,
+    omega: F,
     twiddles: &[F],
     scratch: &mut [F],
     out: &mut Vec<F>,
@@ -2267,6 +2321,18 @@ fn fft_bit_reversed_pruned_rec<F: Field>(
         return;
     }
     let active = src.len();
+    // Single/pair-point leaf for `block_size == 1` (`unit_cols = true`): stops recursion the instant
+    // a subtree isolates 1–2 query points, avoiding all remaining butterfly copies & twiddle gathers!
+    if block_size == 1 && (want_blocks.len() == 1 || (want_blocks.len() == 2 && len <= 16384)) {
+        let log_len = len.ilog2() as usize;
+        for &target in want_blocks {
+            let local_idx = target - out_lo;
+            let exp = (stride as u64) * (bit_reverse_index(local_idx, log_len) as u64);
+            let x = pow_u64(omega, exp);
+            out.push(eval_poly_horner_8x(src, x));
+        }
+        return;
+    }
     if len == block_size {
         debug_assert_eq!(want_blocks.len(), 1);
         debug_assert_eq!(want_blocks[0] * block_size, out_lo);
@@ -2290,6 +2356,7 @@ fn fft_bit_reversed_pruned_rec<F: Field>(
             sub_len = half;
             sub_stride <<= 1;
         }
+        algebra::canonicalize_chunk(blk);
         return;
     }
     let half = len >> 1;
@@ -2308,6 +2375,7 @@ fn fft_bit_reversed_pruned_rec<F: Field>(
                 out_lo,
                 want_lo,
                 block_size,
+                omega,
                 twiddles,
                 scratch,
                 out,
@@ -2323,6 +2391,7 @@ fn fft_bit_reversed_pruned_rec<F: Field>(
                 mid,
                 want_hi,
                 block_size,
+                omega,
                 twiddles,
                 rest,
                 out,
@@ -2343,6 +2412,7 @@ fn fft_bit_reversed_pruned_rec<F: Field>(
                 out_lo,
                 want_lo,
                 block_size,
+                omega,
                 twiddles,
                 rest,
                 out,
@@ -2372,6 +2442,7 @@ fn fft_bit_reversed_pruned_rec<F: Field>(
                 mid,
                 want_hi,
                 block_size,
+                omega,
                 twiddles,
                 rest,
                 out,
@@ -7760,8 +7831,11 @@ where
         }
     }
     let need_recompute = states.iter().any(|st| st.row_codewords.is_empty());
-    let use_pruned = need_recompute && unique_indices.len() <= 8;
     let blowup = (row_domain_len / row_len).max(1);
+    let blowup_bits = blowup.ilog2() as usize;
+    let use_pruned = need_recompute
+        && (unique_indices.len() <= 8
+            || (block_size == 1 && unique_indices.len() <= 512 && row_domain_len >= 65536));
     let use_coset_extract = need_recompute
         && !use_pruned
         && blowup >= 2
@@ -7790,7 +7864,7 @@ where
         Vec::new()
     };
     let scratch_len = if use_pruned {
-        row_domain_len + (row_len + q) + 64
+        (blowup_bits + 3) * (row_len + q) + 64
     } else if use_coset_extract {
         row_len
     } else {
@@ -7831,6 +7905,7 @@ where
                         0,
                         unique_indices,
                         block_size,
+                        row_root,
                         &twiddles,
                         scratch,
                         &mut out,
@@ -12774,5 +12849,70 @@ mod tests {
 
         check_for_ext::<E3>();
         check_for_ext::<E5>();
+    }
+
+    #[test]
+    fn pruned_dif_fft_horner_matches_full_fft() {
+        use algebra::{Field, Goldilocks as F, NTTField};
+        for row_vars in [12usize, 18] {
+            let row_len = 1usize << row_vars;
+            for blowup in [4usize, 8] {
+                let domain_len = row_len * blowup;
+                let domain_bits = domain_len.ilog2();
+                let root = F::get_ntt_root(domain_bits.max(5)).unwrap();
+                let root = whir_checked_root(root, domain_bits as usize, &|x| x * x, &|x| x == -F::one()).unwrap();
+                let twiddles = precompute_dif_twiddles(domain_len, root);
+                for q in [0usize, 19] {
+                    // Test BOTH pseudo-random AND sparse binary polynomials (which hit `0 mod P`
+                    // as `y + (P - y) = P` in lazy Goldilocks add_reduce unless canonicalized!).
+                    for sparse_binary in [false, true] {
+                        let coeffs: Vec<F> = if sparse_binary {
+                            (0..row_len + q)
+                                .map(|i| if i < 2 { F::one() } else { F::zero() })
+                                .collect()
+                        } else {
+                            (0..row_len + q)
+                                .map(|i| F::new((i as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ 0x12345))
+                                .collect()
+                        };
+                        let mut full = vec![F::zero(); domain_len];
+                        fft_bit_reversed_ntt_serial_from_coeffs_into(&coeffs, &mut full, root);
+                        let mut want: Vec<usize> = (0..123usize)
+                            .map(|i| (i * 9973 + 13) % domain_len)
+                            .chain([0usize, 1, domain_len / 2])
+                            .collect();
+                        want.sort_unstable();
+                        want.dedup();
+                        let blowup_bits = blowup.ilog2() as usize;
+                        let mut scratch = vec![F::zero(); (blowup_bits + 3) * (row_len + q) + 64];
+                        let mut pruned = Vec::with_capacity(want.len());
+                        fft_bit_reversed_pruned_rec(
+                            &coeffs,
+                            domain_len,
+                            1,
+                            0,
+                            &want,
+                            1,
+                            root,
+                            &twiddles,
+                            &mut scratch,
+                            &mut pruned,
+                        );
+                        assert_eq!(pruned.len(), want.len());
+                        for (got, &idx) in pruned.iter().zip(&want) {
+                            assert_eq!(
+                                *got, full[idx],
+                                "val mismatch at row_vars={row_vars}, blowup={blowup}, q={q}, sparse={sparse_binary}, idx={idx}"
+                            );
+                            assert_eq!(
+                                bincode::serde::encode_to_vec(got, bincode::config::standard()).unwrap(),
+                                bincode::serde::encode_to_vec(&full[idx], bincode::config::standard()).unwrap(),
+                                "wire byte mismatch at row_vars={row_vars}, blowup={blowup}, q={q}, sparse={sparse_binary}, idx={idx}"
+                            );
+                        }
+                    }
+                }
+            }
+        }
     }
 }

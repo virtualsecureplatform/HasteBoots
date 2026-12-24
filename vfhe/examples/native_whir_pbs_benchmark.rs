@@ -1731,14 +1731,17 @@ fn main() {
             !matches!(hash_name.as_str(), "shake256-256" | "blake3-256"),
             "--pq128 QROM 128-bit security requires a 512-bit hash (SHAKE256-512 or BLAKE3-512) against quantum BHT collision search"
         );
-        // Protocol-19 Wave-6 (4C) BEEP enforces `pow_bits = 0` (zero grinding, zero MCA, pure
-        // first-order list-decoding certificates in `protocol19_beep_4c_tight_nopow_sound`).
+        // Protocol-19 Wave-7 BEEP enforces `pow_bits = 0` (zero grinding, zero MCA, pure
+        // first-order list-decoding certificates in `protocol19_beep_wave7_v18_ks_zero_acc_sound`).
         let (pq_queries, pq_pow) = if use_beep || no_pow {
             let t0 = match (use_v18, blowup) {
                 (_, 2) => 576usize,
-                (_, 4) => 247usize,
-                (_, 8) => 164usize,
-                (_, 16) => 123usize,
+                (true, 4) => 248usize,
+                (false, 4) => 247usize,
+                (true, 8) => 165usize,
+                (false, 8) => 164usize,
+                (true, 16) => 124usize,
+                (false, 16) => 123usize,
                 _ => unreachable!(),
             };
             (t0, 0usize)
@@ -1789,13 +1792,14 @@ fn main() {
         let (queries, pow_bits) = if use_johnson {
             (146usize, 0usize)
         } else if use_beep || no_pow {
-            // Protocol-19 Wave-6 (4C) BEEP strictly enforces `pow_bits = 0` (zero grinding,
+            // Protocol-19 Wave-7 BEEP strictly enforces `pow_bits = 0` (zero grinding,
             // zero MCA, zero legacy `WhirCandidateLedger.extra` slack).
-            // Matches Lean `protocol19_beep_4c_tight_nopow_sound` &
-            // `protocol19_beep_4c_ledger_free_rom_and_qrom_128`.
+            // Matches Lean `protocol19_beep_4c_tight_nopow_sound` (v17) &
+            // `protocol19_beep_wave7_v18_ks_zero_acc_sound` (v18 4-opening Hypercube-KS).
             let t0 = match (use_v18, blowup) {
                 (_, 2) => 278usize,
-                (_, 4) => 121usize,
+                (true, 4) => 122usize,
+                (false, 4) => 121usize,
                 (true, 8) => 81usize,
                 (false, 8) => 80usize,
                 (true, 16) => 61usize,

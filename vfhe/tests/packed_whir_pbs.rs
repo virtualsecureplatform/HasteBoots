@@ -2022,6 +2022,35 @@ fn protocol19_beep_e3_and_e5_roundtrip() {
             &bundle, &expected, &stmts, &d18,
         )
         .expect("honest Protocol-19 BEEP(5) E3 v18 must verify");
+
+        // Wave-7 zero-acc & hypercube-KS tamper rejection checks!
+        let mut bad_b0 = d18.clone();
+        bad_b0.payload.final_acc_b0s[0] += F::from(1usize);
+        assert!(
+            classical::verify_v18_with_hash::<F, E, Blake3_256Hash, _>(
+                &bundle, &expected, &stmts, &bad_b0
+            )
+            .is_err(),
+            "tampered final_acc_b0s must be rejected"
+        );
+        let mut bad_af = d18.clone();
+        bad_af.payload.a_final_sum_eval[0] += F::from(1usize);
+        assert!(
+            classical::verify_v18_with_hash::<F, E, Blake3_256Hash, _>(
+                &bundle, &expected, &stmts, &bad_af
+            )
+            .is_err(),
+            "tampered a_final_sum_eval must be rejected"
+        );
+        let mut bad_ks_dig = d18.clone();
+        bad_ks_dig.payload.key_switches.input_digit_evals[0][0] += F::from(1usize);
+        assert!(
+            classical::verify_v18_with_hash::<F, E, Blake3_256Hash, _>(
+                &bundle, &expected, &stmts, &bad_ks_dig
+            )
+            .is_err(),
+            "tampered hypercube-KS input_digit_evals must be rejected"
+        );
     }
 
     // Part B: Post-Quantum QROM PQ-128 BEEP m=5 over GoldilocksExtension5 (`E5`, width=8, SHAKE256-512)
@@ -2310,9 +2339,60 @@ fn protocol19_rust_lean_descriptor_lockstep() {
     assert_eq!(bundle_e5_b16.roles()[0].whir().pow_bits, 0);
     assert_eq!(bundle_e5_b16.roles()[0].whir().queries, vec![123, 123, 91, 68]);
     assert_eq!(bundle_e5_b16.roles()[2].whir().queries, vec![123, 123, 91]);
-    let stacked_e5_b16 = bundle_e5_b16.roles()[0].with_extra_logical_vars(6).unwrap();
-    assert_eq!(stacked_e5_b16.whir().num_vars, 22);
-    assert_eq!(stacked_e5_b16.whir().queries, vec![123, 123, 91, 68, 55]);
+    // 4. Wave-7 Hypercube-Stacked KS Role-2 (`Plain` WHIR, `lift_vars = 0`, 1 row/table!)
+    //    and 4-opening `v18` tight zero-PoW schedules (`E3 B=4 t0=122`, `E5 B=8 t0=165`, `E5 B=16 t0=124`).
+    let bundle_e3_b4_v18 = ClassicalProfile::new_atomic_columns::<F, E3>(make_bundle(4, [19, 21, 9, 11], 4, 122))
+        .unwrap()
+        .whir_parameters::<F, E3>()
+        .unwrap()
+        .with_batchfold()
+        .unwrap()
+        .with_unit_columns()
+        .unwrap()
+        .with_beep(5)
+        .unwrap();
+    let ks_stacked_e3_k64 = bundle_e3_b4_v18.roles()[2].with_extra_logical_vars(6).unwrap();
+    assert_eq!(ks_stacked_e3_k64.whir().num_vars, 17);
+    assert_eq!(ks_stacked_e3_k64.whir().pow_bits, 0);
+    assert_eq!(ks_stacked_e3_k64.whir().beep_samples, 5);
+    assert_eq!(
+        <MwWhirParams<F, E3> as pcs::matrix_weighted::backend::CanonicalPcs<
+            F,
+            pcs::utils::hash::Shake256_256Hash,
+        >>::lift_logical_rows(&ks_stacked_e3_k64),
+        None
+    );
+
+    let bundle_e5_b8_v18 = ClassicalProfile::new_atomic_columns::<F, E5>(make_bundle(8, [18, 21, 8, 11], 8, 165))
+        .unwrap()
+        .whir_parameters::<F, E5>()
+        .unwrap()
+        .with_batchfold()
+        .unwrap()
+        .with_unit_columns()
+        .unwrap()
+        .with_beep(5)
+        .unwrap();
+    let ks_stacked_e5_k64 = bundle_e5_b8_v18.roles()[2].with_extra_logical_vars(6).unwrap();
+    assert_eq!(ks_stacked_e5_k64.whir().num_vars, 17);
+    assert_eq!(
+        <MwWhirParams<F, E5> as pcs::matrix_weighted::backend::CanonicalPcs<
+            F,
+            pcs::utils::hash::Shake256Hash,
+        >>::lift_logical_rows(&ks_stacked_e5_k64),
+        None
+    );
+    let bundle_e5_b16_v18 = ClassicalProfile::new_atomic_columns::<F, E5>(make_bundle(8, [18, 21, 8, 11], 16, 124))
+        .unwrap()
+        .whir_parameters::<F, E5>()
+        .unwrap()
+        .with_batchfold()
+        .unwrap()
+        .with_unit_columns()
+        .unwrap()
+        .with_beep(5)
+        .unwrap();
+    assert_eq!(bundle_e5_b16_v18.roles()[0].with_extra_logical_vars(6).unwrap().whir().queries, vec![124, 124, 91, 69, 55]);
 }
 
 /// End-to-end **BEEP (`m=5`) + VEIL Full-Transcript HVZK (`--zk --beep`)** over BOTH `E3` and `E5`,

@@ -4957,6 +4957,853 @@ where
     Ok(())
 }
 
+/// Constant-size-in-`K` **Protocol-18 Wave-7 Hypercube-Stacked Zero-Acc Role-2 Key-Switch Proof**:
+/// Stacks all `K` gates' key-switch witness tables along `[half (1) | gate (g_bits) | poly (N)]`
+/// into CONSTANT `d + 1 + borrow_len` (`26`) tables instead of `26 * K` separate tables, and
+/// eliminates `final_accumulators_per_gate` (`-16.0 KiB/gate`) by binding directly to the
+/// Blind-Rotation `a_final(q_poly, q_gate)` wire evaluation!
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct HypercubeKeySwitchProof<F: Field, EF: Field, O, M> {
+    pub ks_stacked_coefficients: Vec<Commitment<O>>,
+    pub ks_stacked_borrows: Vec<Commitment<O>>,
+    pub input_digit_evals: Vec<Vec<F>>,
+    pub product_checks: Vec<sumcheck::packed_zero::ZeroProof<F>>,
+    pub product_key_values: Vec<Vec<Vec<F>>>,
+    pub product_stacked_co_ntt_values: Vec<Vec<Vec<F>>>,
+    pub decomposition: crate::packed_extension_lookup::canonical::mult_gkr::Proof<F, EF, ()>,
+    pub extraction_zero: sumcheck::packed_zero::ZeroProof<F>,
+    pub extraction_value: Vec<F>,
+    pub ks_witness_opening: M,
+    pub ks_key_opening: M,
+}
+
+/// Committed prover state for Phase 1 of Hypercube-Stacked Zero-Acc Role-2 Key-Switching
+/// (committed BEFORE squeezing the cross-role zero-acc handoff challenge `(q_poly, q_gate, q_half)`).
+pub struct HypercubeKsCommitted<F, H, P>
+where
+    F: NTTField,
+    H: Hash + Send + Sync,
+    P: CanonicalPcs<F, H>,
+{
+    pub stacked_pp: P,
+    pub stacked_helper: P,
+    pub commits: Vec<Commitment<H::Output>>,
+    pub states: Vec<P::State>,
+    pub d: usize,
+    pub borrow_len: usize,
+    pub num_gates: usize,
+    pub g_bits: usize,
+    _marker: std::marker::PhantomData<F>,
+}
+
+fn expand_ks_query_with_tau<F: algebra::PrimeField>(
+    base_q: &[algebra::matrix_weighted::MatrixPair<F>],
+    c_vars: usize,
+    g_bits: usize,
+    width: usize,
+    tau: F,
+) -> Result<Vec<algebra::matrix_weighted::MatrixPair<F>>, Error> {
+    use algebra::matrix_weighted::{Matrix, MatrixPair};
+    if g_bits == 0 {
+        return Ok(base_q.to_vec());
+    }
+    let id = Matrix::identity(width).map_err(convert)?;
+    let mut out = Vec::with_capacity(base_q.len() + g_bits);
+    out.extend_from_slice(&base_q[..c_vars]);
+    let mut cur = tau;
+    for _ in 0..g_bits {
+        let scaled = Matrix::new(
+            width,
+            id.values().iter().map(|&v| cur * v).collect(),
+        )
+        .map_err(convert)?;
+        out.push(MatrixPair {
+            zero: id.clone(),
+            one: scaled,
+        });
+        cur *= cur;
+    }
+    out.extend_from_slice(&base_q[c_vars..]);
+    Ok(out)
+}
+
+fn build_hypercube_ks_extraction_tables<F: NTTField>(
+    stacked_vars: usize,
+    width: usize,
+    cfg: &Config,
+    num_gates: usize,
+    out_as: &[&[F]],
+    out_bs: &[F],
+    final_acc_b0s: &[F],
+) -> Result<(PackedTable<F>, PackedTable<F>), Error> {
+    let k_pad = num_gates.next_power_of_two();
+    let n = cfg.n;
+    let half_len = k_pad * n;
+    let total_len = 2 * half_len;
+    let bias = packed_monomial::nand_lut::<F>(n, 1).map_err(convert)?[0];
+    let mut mask = vec![F::zero(); total_len];
+    let mut target = vec![F::zero(); total_len];
+    for g in 0..num_gates {
+        if out_as[g].len() != cfg.lwe {
+            return Err(error("hypercube KS extraction out_a length mismatch"));
+        }
+        let lo_off = g * n;
+        let hi_off = half_len + g * n;
+        mask[lo_off] = F::one();
+        target[lo_off] = out_as[g][0];
+        for i in 1..cfg.lwe {
+            mask[lo_off + n - i] = F::one();
+            target[lo_off + n - i] = -out_as[g][i];
+        }
+        mask[hi_off] = F::one();
+        target[hi_off] = out_bs[g] - final_acc_b0s[g] - bias;
+    }
+    Ok((
+        PackedTable::new(stacked_vars, width, mask).map_err(convert)?,
+        PackedTable::new(stacked_vars, width, target).map_err(convert)?,
+    ))
+}
+
+/// Phase 1: Stack `K` gates' KS witness tables along `[half | gate | poly]`, compute stacked
+/// borrows, and commit all CONSTANT `d + 1 + borrow_len` (`26`) tables in ONE joint tree!
+pub(crate) fn commit_hypercube_ks_stacked_inner<F, H, P, R>(
+    pp: &Parameters<'_, P>,
+    cfg: &Config,
+    coefficients_per_gate: &[Vec<PackedTable<F>>],
+    rng: &mut R,
+) -> Result<HypercubeKsCommitted<F, H, P>, Error>
+where
+    F: NTTField + Serialize,
+    H: Hash + Send + Sync,
+    P: CanonicalPcs<F, H>,
+    R: Rng + CryptoRng,
+{
+    let num_gates = coefficients_per_gate.len();
+    if num_gates == 0 {
+        return Err(error("hypercube KS requires num_gates >= 1"));
+    }
+    check_uniform_role2_context::<F, H, P>(pp)?;
+    let d = cfg.digits::<F>()?;
+    let decomp_cfg = cfg.decomposition::<F>()?;
+    let width = pp.coefficients.width();
+    let base_vars = pp.coefficients.num_vars();
+    let k_pad = num_gates.next_power_of_two();
+    let g_bits = k_pad.ilog2() as usize;
+    let stacked_vars = base_vars + g_bits;
+    let n = cfg.n;
+    let half_len = k_pad * n;
+    let total_len = 2 * half_len;
+
+    let stacked_pp = pp
+        .coefficients
+        .clone_with_extra_logical_vars(g_bits)
+        .ok_or_else(|| error("backend does not support hypercube KS stacking"))?
+        .map_err(convert)?;
+    let stacked_helper = pp
+        .helper
+        .clone_with_extra_logical_vars(g_bits)
+        .ok_or_else(|| error("helper backend does not support hypercube KS stacking"))?
+        .map_err(convert)?;
+
+    for coeffs in coefficients_per_gate {
+        if coeffs.len() != d + 1
+            || coeffs
+                .iter()
+                .any(|t| t.num_vars() != base_vars || t.width() != width)
+        {
+            return Err(error("hypercube KS private coefficient source shape mismatch"));
+        }
+    }
+
+    let mut stacked_tables: Vec<PackedTable<F>> = (0..d + 1)
+        .into_par_iter()
+        .map(|slot| -> Result<PackedTable<F>, Error> {
+            let mut vals = vec![F::zero(); total_len];
+            let (lo, hi) = vals.split_at_mut(half_len);
+            for g in 0..num_gates {
+                let src = coefficients_per_gate[g][slot].values();
+                lo[g * n..(g + 1) * n].copy_from_slice(&src[..n]);
+                hi[g * n..(g + 1) * n].copy_from_slice(&src[n..2 * n]);
+            }
+            PackedTable::new(stacked_vars, width, vals).map_err(convert)
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+
+    let stacked_decomp_cfg = packed_decomposition::Config::new::<F>(
+        decomp_cfg.radix().map_err(convert)?.ilog2(),
+        total_len,
+        decomp_cfg.repetitions(),
+    )
+    .map_err(convert)?;
+    let pre_borrows =
+        packed_decomposition::canonical::gkr::precompute_single_borrow_tables_from_digits::<F>(
+            &stacked_decomp_cfg,
+            stacked_vars,
+            width,
+            &stacked_tables[..d],
+        )
+        .map_err(convert)?;
+    let borrow_len = pre_borrows.len();
+    stacked_tables.extend(pre_borrows);
+
+    let (commits, states) = stacked_pp.commit_group(&stacked_tables, rng).map_err(convert)?;
+    Ok(HypercubeKsCommitted {
+        stacked_pp,
+        stacked_helper,
+        commits,
+        states,
+        d,
+        borrow_len,
+        num_gates,
+        g_bits,
+        _marker: std::marker::PhantomData,
+    })
+}
+
+/// Phase 2: Prove Hypercube-Stacked Zero-Acc Role-2 Key-Switching directly against the committed
+/// `26` stacked tables and the Blind-Rotation `a_final(q_poly, q_gate)` wire evaluation!
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn prove_hypercube_ks_zero_acc_committed_inner<F, EF, H, P, R>(
+    trans: &mut Transcript<F>,
+    pp: &Parameters<'_, P>,
+    key: &ProverKey<F, H, P>,
+    committed: HypercubeKsCommitted<F, H, P>,
+    out_as: &[&[F]],
+    out_bs: &[F],
+    final_acc_b0s: &[F],
+    q_fin_poly: &[algebra::matrix_weighted::MatrixPair<F>],
+    q_fin_gate: &[algebra::matrix_weighted::MatrixPair<F>],
+    q_fin_half: &algebra::matrix_weighted::MatrixPair<F>,
+    a_final_at_q: &[F],
+    rng: &mut R,
+) -> Result<HypercubeKeySwitchProof<F, EF, H::Output, P::MultiRootProof>, Error>
+where
+    F: NTTField + Serialize,
+    EF: AbstractExtensionField<F> + Serialize,
+    H: Hash + Send + Sync,
+    P: CanonicalPcs<F, H>,
+    R: Rng + CryptoRng,
+{
+    use crate::packed_monomial::canonical::VirtualNttQueryPlan;
+    let HypercubeKsCommitted {
+        stacked_pp,
+        stacked_helper,
+        commits,
+        states,
+        d,
+        borrow_len,
+        num_gates,
+        g_bits,
+        ..
+    } = committed;
+    let cfg = &key.expected.config;
+    let decomp_cfg = cfg.decomposition::<F>()?;
+    let radix = usize_to_field_ks::<F>(decomp_cfg.radix().map_err(convert)?);
+    let width = pp.coefficients.width();
+    let base_vars = pp.coefficients.num_vars();
+    let stacked_vars = base_vars + g_bits;
+    let c_vars = (cfg.n / width).ilog2() as usize;
+    let k_pad = num_gates.next_power_of_two();
+    let n = cfg.n;
+    let half_len = k_pad * n;
+
+    let norm_as: Vec<Vec<F>> = out_as
+        .iter()
+        .map(|a| pp.coefficients.normalize_values(a.to_vec()))
+        .collect();
+    let norm_bs: Vec<F> = out_bs
+        .iter()
+        .map(|&b| pp.coefficients.normalize_values(vec![b])[0])
+        .collect();
+    let norm_b0s: Vec<F> = final_acc_b0s
+        .iter()
+        .map(|&b0| pp.coefficients.normalize_values(vec![b0])[0])
+        .collect();
+    let norm_a_refs: Vec<&[F]> = norm_as.iter().map(Vec::as_slice).collect();
+
+    let ks_stacked_coefficients = commits[..d + 1].to_vec();
+    let ks_stacked_borrows = commits[d + 1..].to_vec();
+
+    let contexts = [
+        pp.coefficients,
+        pp.evaluations,
+        pp.key,
+        pp.input,
+        pp.borrows,
+        pp.helper,
+    ]
+    .iter()
+    .map(|p| p.context().map_err(convert))
+    .collect::<Result<Vec<_>, _>>()?;
+    trans.append_message(
+        b"HasteBoots Hypercube Stacked Zero-Acc Role-2 KS v18",
+        &(
+            num_gates as u64,
+            key.expected(),
+            EF::D as u64,
+            contexts,
+            stacked_pp.context().map_err(convert)?,
+            &norm_as,
+            &norm_bs,
+            &norm_b0s,
+            &ks_stacked_coefficients,
+            &ks_stacked_borrows,
+        ),
+    );
+
+    // 1. Zero-Acc Virtual-Input Check at `q_ks_in = [q_fin_poly | q_fin_gate | q_fin_half]`!
+    let mut q_ks_in = Vec::with_capacity(c_vars + g_bits + 1);
+    q_ks_in.extend_from_slice(q_fin_poly);
+    q_ks_in.extend_from_slice(q_fin_gate);
+    q_ks_in.push(q_fin_half.clone());
+
+    let co_tables: Vec<&PackedTable<F>> = (0..d + 1).map(|i| P::table(&states[i])).collect();
+    let input_digit_evals: Vec<Vec<F>> = (0..d)
+        .into_par_iter()
+        .map(|j| co_tables[j].evaluate(&q_ks_in).map_err(convert))
+        .collect::<Result<Vec<_>, _>>()?
+        .into_iter()
+        .map(|v| stacked_pp.normalize_values(v))
+        .collect();
+    trans.append_message(
+        b"HasteBoots Hypercube KS virtual input digit evals v18",
+        &input_digit_evals,
+    );
+    // Sanity-check exact radix identity against `-(q_fin_half.0 + q_fin_half.1) * a_final_at_q`!
+    {
+        let neg_a: Vec<F> = a_final_at_q.iter().map(|&v| -v).collect();
+        let mut expected_iv = vec![F::zero(); width];
+        q_fin_half.zero.add_mul(&neg_a, &mut expected_iv);
+        q_fin_half.one.add_mul(&neg_a, &mut expected_iv);
+        let mut recon = vec![F::zero(); width];
+        let mut power = F::one();
+        for dv in &input_digit_evals {
+            for lane in 0..width {
+                recon[lane] += power * dv[lane];
+            }
+            power *= radix;
+        }
+        if stacked_pp.normalize_values(recon) != stacked_pp.normalize_values(expected_iv) {
+            return Err(error("hypercube KS zero-acc input reconstruction mismatch"));
+        }
+    }
+
+    // 2. Shared-Key Folded Product (`3` folds for `E3`, `5` for `E5`, CONSTANT `d + 1` stacked tables!)
+    let ko = key.oracles(pp.key)?;
+    let log_n = n.ilog2();
+    F::init_ntt_table(log_n).map_err(convert)?;
+    let tau_powers = build_fold_tau_powers(trans, num_gates, EF::D);
+    let num_folds = tau_powers.len();
+    let prod_shape = product_shape_dimensions(pp.evaluations.num_vars(), width, d);
+    let base_table_len = 2 * n;
+
+    let mut product_checks = Vec::with_capacity(num_folds);
+    let mut prod_queries = Vec::with_capacity(num_folds);
+    let mut prod_queries_stacked = Vec::with_capacity(num_folds);
+    let mut product_key_values: Vec<Vec<Vec<F>>> = vec![Vec::with_capacity(num_folds); d];
+
+    for c in 0..num_folds {
+        let tp = &tau_powers[c];
+        let tau = if num_gates > 1 { tp[1] } else { F::one() };
+        let folded_ev: Vec<PackedTable<F>> = (0..d + 1)
+            .into_par_iter()
+            .map(|i| {
+                let src = co_tables[i].values();
+                let mut v = vec![F::zero(); base_table_len];
+                let (v_lo, v_hi) = v.split_at_mut(n);
+                for g in 0..num_gates {
+                    let sc = tp[g];
+                    F::add_scaled_slice(v_lo, &src[g * n..(g + 1) * n], sc);
+                    F::add_scaled_slice(v_hi, &src[half_len + g * n..half_len + (g + 1) * n], sc);
+                }
+                let native = F::get_ntt_table(log_n).map_err(convert)?;
+                native.transform_slice(v_lo);
+                native.transform_slice(v_hi);
+                PackedTable::new(base_vars, width, v).map_err(convert)
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        let eval_factors: Vec<&PackedTable<F>> = (0..d)
+            .flat_map(|i| [&folded_ev[i], ko[i].table()])
+            .chain(std::iter::once(&folded_ev[d]))
+            .collect();
+        let (zero, subclaim, terminals) =
+            packed_zero::prove_with_borrowed_terminal_values(trans, &prod_shape, &eval_factors)
+                .map_err(convert)?;
+        for i in 0..d {
+            product_key_values[i].push(pp.key.normalize_values(terminals[2 * i + 1].clone()));
+        }
+        let q_stacked = expand_ks_query_with_tau(&subclaim.query, c_vars, g_bits, width, tau)?;
+        product_checks.push(zero);
+        prod_queries.push(subclaim.query);
+        prod_queries_stacked.push(q_stacked);
+    }
+
+    let prod_plans: Vec<VirtualNttQueryPlan<F>> = prod_queries_stacked
+        .iter()
+        .map(|q| VirtualNttQueryPlan::new(n, width, q).map_err(convert))
+        .collect::<Result<Vec<_>, _>>()?;
+    let product_stacked_co_ntt_values: Vec<Vec<Vec<F>>> = co_tables
+        .par_iter()
+        .map(|&t| {
+            prod_plans
+                .iter()
+                .map(|pl| pl.evaluate(t).map_err(convert))
+                .collect::<Result<Vec<_>, _>>()
+        })
+        .collect::<Result<Vec<_>, _>>()?
+        .into_iter()
+        .map(|per_fold| {
+            per_fold
+                .into_iter()
+                .map(|v| stacked_pp.normalize_values(v))
+                .collect()
+        })
+        .collect();
+    trans.append_message(
+        b"HasteBoots Hypercube KS shared-key product evals v18",
+        &(&product_key_values, &product_stacked_co_ntt_values),
+    );
+
+    // 3. ONE Stacked Multiplicative-GKR directly on the CONSTANT `d + borrow_len` (`25`) tables!
+    let gkr_oracles_owned: Vec<CanonicalProverOracle<'_, F, H, P>> = (0..d)
+        .chain(d + 1..d + 1 + borrow_len)
+        .map(|slot| CanonicalProverOracle {
+            parameters: &stacked_pp,
+            commitment: &commits[slot],
+            state: &states[slot],
+        })
+        .collect();
+    let gkr_refs: Vec<&CanonicalProverOracle<'_, F, H, P>> = gkr_oracles_owned.iter().collect();
+    let (decomposition, gkr_claims) =
+        packed_decomposition::canonical::gkr::prove_hypercube_stacked_single_virtual_deferred::<
+            F,
+            EF,
+            H,
+            P,
+            R,
+        >(
+            trans,
+            &decomp_cfg,
+            &stacked_helper,
+            &gkr_refs,
+            &mut crate::packed_extension_lookup::ProverStatistics::default(),
+            rng,
+        )
+        .map_err(convert)?;
+    drop(gkr_refs);
+    drop(gkr_oracles_owned);
+
+    // 4. ONE Hypercube-Stacked Extraction ZeroCheck across all `K` gates!
+    let ext_shape = extraction_shape_dimensions(stacked_vars, width);
+    let (stacked_mask, stacked_target) = build_hypercube_ks_extraction_tables(
+        stacked_vars,
+        width,
+        cfg,
+        num_gates,
+        &norm_a_refs,
+        &norm_bs,
+        &norm_b0s,
+    )?;
+    let (extraction_zero, ext_subclaim, ext_terminals) =
+        packed_zero::prove_with_borrowed_terminal_values(
+            trans,
+            &ext_shape,
+            &[co_tables[d], &stacked_mask, &stacked_target],
+        )
+        .map_err(convert)?;
+    let extraction_value = stacked_pp.normalize_values(ext_terminals[0].clone());
+    ext_subclaim
+        .check(
+            &ext_shape,
+            &[
+                extraction_value.clone(),
+                stacked_mask.evaluate(&ext_subclaim.query).map_err(convert)?,
+                stacked_target
+                    .evaluate(&ext_subclaim.query)
+                    .map_err(convert)?,
+            ],
+        )
+        .map_err(convert)?;
+
+    // 5. Execute ONE opening of the CONSTANT `d + 1 + borrow_len` (`26`) stacked KS witness tables
+    //    + ONE tiny opening of the `d` (`13`) preprocessed `ks_key` tables!
+    let (gkr_reps, gkr_queries, gkr_vals) = gkr_claims;
+    let gkr_indices: Vec<usize> = gkr_reps
+        .into_iter()
+        .map(|reg_idx| {
+            if reg_idx < d {
+                Ok(reg_idx)
+            } else if reg_idx - d < borrow_len {
+                Ok(d + 1 + (reg_idx - d))
+            } else {
+                Err(error("hypercube KS GKR registry index out of range"))
+            }
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+
+    let wit_stages = vec![
+        DeferredStageClaim {
+            table_indices: (0..d).collect(),
+            queries: vec![q_ks_in],
+            values_per_table: input_digit_evals.iter().cloned().map(|v| vec![v]).collect(),
+            ntt_poly_size: None,
+        },
+        DeferredStageClaim {
+            table_indices: (0..d + 1).collect(),
+            queries: prod_queries_stacked,
+            values_per_table: product_stacked_co_ntt_values.clone(),
+            ntt_poly_size: Some(n),
+        },
+        DeferredStageClaim {
+            table_indices: gkr_indices,
+            queries: gkr_queries,
+            values_per_table: gkr_vals,
+            ntt_poly_size: None,
+        },
+        DeferredStageClaim {
+            table_indices: vec![d],
+            queries: vec![ext_subclaim.query],
+            values_per_table: vec![vec![extraction_value.clone()]],
+            ntt_poly_size: None,
+        },
+    ];
+    let wit_roots: Vec<&Commitment<H::Output>> = commits.iter().collect();
+    let wit_states: Vec<&P::State> = states.iter().collect();
+    let ks_witness_opening = stacked_pp
+        .open_deferred_multi_root(trans, &wit_roots, &wit_states, &wit_stages)
+        .map_err(convert)?;
+    P::drop_states(states);
+
+    let key_roots: Vec<&Commitment<H::Output>> = ko.iter().map(|k| k.commitment).collect();
+    let key_states: Vec<&P::State> = ko.iter().map(|k| k.state).collect();
+    let key_stages = vec![DeferredStageClaim {
+        table_indices: (0..d).collect(),
+        queries: prod_queries,
+        values_per_table: product_key_values.clone(),
+        ntt_poly_size: None,
+    }];
+    let ks_key_opening = pp
+        .key
+        .open_deferred_multi_root(trans, &key_roots, &key_states, &key_stages)
+        .map_err(convert)?;
+
+    Ok(HypercubeKeySwitchProof {
+        ks_stacked_coefficients,
+        ks_stacked_borrows,
+        input_digit_evals,
+        product_checks,
+        product_key_values,
+        product_stacked_co_ntt_values,
+        decomposition,
+        extraction_zero,
+        extraction_value,
+        ks_witness_opening,
+        ks_key_opening,
+    })
+}
+
+/// Verify a Wave-7 Hypercube-Stacked Zero-Acc Role-2 Key-Switch proof!
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn verify_hypercube_ks_zero_acc_inner<F, EF, H, P>(
+    trans: &mut Transcript<F>,
+    pp: &Parameters<'_, P>,
+    key: &ExpectedKey<H::Output>,
+    out_as: &[&[F]],
+    out_bs: &[F],
+    final_acc_b0s: &[F],
+    q_fin_poly: &[algebra::matrix_weighted::MatrixPair<F>],
+    q_fin_gate: &[algebra::matrix_weighted::MatrixPair<F>],
+    q_fin_half: &algebra::matrix_weighted::MatrixPair<F>,
+    a_final_at_q: &[F],
+    proof: &HypercubeKeySwitchProof<F, EF, H::Output, P::MultiRootProof>,
+) -> Result<(), Error>
+where
+    F: NTTField + Serialize,
+    EF: AbstractExtensionField<F> + Serialize,
+    H: Hash + Send + Sync,
+    P: CanonicalPcs<F, H>,
+{
+    let num_gates = out_as.len();
+    if num_gates == 0 || out_bs.len() != num_gates || final_acc_b0s.len() != num_gates {
+        return Err(error("hypercube KS verify gate count mismatch"));
+    }
+    check_uniform_role2_context::<F, H, P>(pp)?;
+    let cfg = &key.config;
+    let d = cfg.digits::<F>()?;
+    let decomp_cfg = cfg.decomposition::<F>()?;
+    let radix = usize_to_field_ks::<F>(decomp_cfg.radix().map_err(convert)?);
+    let goldilocks_1bit = packed_decomposition::canonical::gkr::is_goldilocks_radix8::<F>(&decomp_cfg);
+    let borrow_len = if goldilocks_1bit { 1 } else { d.saturating_sub(1) };
+    let width = pp.coefficients.width();
+    let base_vars = pp.coefficients.num_vars();
+    let k_pad = num_gates.next_power_of_two();
+    let g_bits = k_pad.ilog2() as usize;
+    let stacked_vars = base_vars + g_bits;
+    let c_vars = (cfg.n / width).ilog2() as usize;
+    let n = cfg.n;
+
+    if proof.ks_stacked_coefficients.len() != d + 1
+        || proof.ks_stacked_borrows.len() != borrow_len
+        || proof.input_digit_evals.len() != d
+    {
+        return Err(error("hypercube KS proof shape mismatch"));
+    }
+
+    let stacked_pp = pp
+        .coefficients
+        .clone_with_extra_logical_vars(g_bits)
+        .ok_or_else(|| error("backend does not support hypercube KS stacking"))?
+        .map_err(convert)?;
+    let stacked_helper = pp
+        .helper
+        .clone_with_extra_logical_vars(g_bits)
+        .ok_or_else(|| error("helper backend does not support hypercube KS stacking"))?
+        .map_err(convert)?;
+
+    let norm_as: Vec<Vec<F>> = out_as
+        .iter()
+        .map(|a| pp.coefficients.normalize_values(a.to_vec()))
+        .collect();
+    let norm_bs: Vec<F> = out_bs
+        .iter()
+        .map(|&b| pp.coefficients.normalize_values(vec![b])[0])
+        .collect();
+    let norm_b0s: Vec<F> = final_acc_b0s
+        .iter()
+        .map(|&b0| pp.coefficients.normalize_values(vec![b0])[0])
+        .collect();
+    let norm_a_refs: Vec<&[F]> = norm_as.iter().map(Vec::as_slice).collect();
+
+    let contexts = [
+        pp.coefficients,
+        pp.evaluations,
+        pp.key,
+        pp.input,
+        pp.borrows,
+        pp.helper,
+    ]
+    .iter()
+    .map(|p| p.context().map_err(convert))
+    .collect::<Result<Vec<_>, _>>()?;
+    trans.append_message(
+        b"HasteBoots Hypercube Stacked Zero-Acc Role-2 KS v18",
+        &(
+            num_gates as u64,
+            key,
+            EF::D as u64,
+            contexts,
+            stacked_pp.context().map_err(convert)?,
+            &norm_as,
+            &norm_bs,
+            &norm_b0s,
+            &proof.ks_stacked_coefficients,
+            &proof.ks_stacked_borrows,
+        ),
+    );
+
+    // 1. Verify Zero-Acc Virtual-Input radix identity against `a_final_at_q`!
+    let mut q_ks_in = Vec::with_capacity(c_vars + g_bits + 1);
+    q_ks_in.extend_from_slice(q_fin_poly);
+    q_ks_in.extend_from_slice(q_fin_gate);
+    q_ks_in.push(q_fin_half.clone());
+
+    for dv in &proof.input_digit_evals {
+        stacked_pp.validate_values(dv).map_err(convert)?;
+    }
+    trans.append_message(
+        b"HasteBoots Hypercube KS virtual input digit evals v18",
+        &proof.input_digit_evals,
+    );
+    {
+        let neg_a: Vec<F> = a_final_at_q.iter().map(|&v| -v).collect();
+        let mut expected_iv = vec![F::zero(); width];
+        q_fin_half.zero.add_mul(&neg_a, &mut expected_iv);
+        q_fin_half.one.add_mul(&neg_a, &mut expected_iv);
+        let mut recon = vec![F::zero(); width];
+        let mut power = F::one();
+        for dv in &proof.input_digit_evals {
+            for lane in 0..width {
+                recon[lane] += power * dv[lane];
+            }
+            power *= radix;
+        }
+        if stacked_pp.normalize_values(recon) != stacked_pp.normalize_values(expected_iv) {
+            return Err(error("hypercube KS zero-acc input reconstruction mismatch"));
+        }
+    }
+
+    // 2. Verify Shared-Key Folded Product ZeroChecks!
+    let ko = public_oracles::<F, H, P>(pp.key, key)?;
+    let tau_powers = build_fold_tau_powers(trans, num_gates, EF::D);
+    let num_folds = tau_powers.len();
+    let prod_shape = product_shape_dimensions(pp.evaluations.num_vars(), width, d);
+    if proof.product_checks.len() != num_folds
+        || proof.product_key_values.len() != d
+        || proof.product_stacked_co_ntt_values.len() != d + 1
+    {
+        return Err(error("hypercube KS product proof shape mismatch"));
+    }
+    for kv in &proof.product_key_values {
+        if kv.len() != num_folds {
+            return Err(error("hypercube KS key_values fold count mismatch"));
+        }
+        for v in kv {
+            pp.key.validate_values(v).map_err(convert)?;
+        }
+    }
+    for cv in &proof.product_stacked_co_ntt_values {
+        if cv.len() != num_folds {
+            return Err(error("hypercube KS stacked_co_ntt fold count mismatch"));
+        }
+        for v in cv {
+            stacked_pp.validate_values(v).map_err(convert)?;
+        }
+    }
+    let mut prod_queries = Vec::with_capacity(num_folds);
+    let mut prod_queries_stacked = Vec::with_capacity(num_folds);
+    for c in 0..num_folds {
+        let tau = if num_gates > 1 { tau_powers[c][1] } else { F::one() };
+        let subclaim = packed_zero::verify(trans, &prod_shape, &proof.product_checks[c])
+            .map_err(convert)?;
+        let mut terms = Vec::with_capacity(2 * d + 1);
+        for i in 0..d {
+            terms.push(proof.product_stacked_co_ntt_values[i][c].clone());
+            terms.push(proof.product_key_values[i][c].clone());
+        }
+        terms.push(proof.product_stacked_co_ntt_values[d][c].clone());
+        subclaim.check(&prod_shape, &terms).map_err(convert)?;
+        let q_stacked = expand_ks_query_with_tau(&subclaim.query, c_vars, g_bits, width, tau)?;
+        prod_queries.push(subclaim.query);
+        prod_queries_stacked.push(q_stacked);
+    }
+    trans.append_message(
+        b"HasteBoots Hypercube KS shared-key product evals v18",
+        &(&proof.product_key_values, &proof.product_stacked_co_ntt_values),
+    );
+
+    // 3. Verify Stacked Multiplicative-GKR!
+    let gkr_oracles: Vec<CanonicalVerifierOracle<'_, H::Output, P>> = proof
+        .ks_stacked_coefficients[..d]
+        .iter()
+        .chain(proof.ks_stacked_borrows.iter())
+        .map(|commitment| CanonicalVerifierOracle {
+            parameters: &stacked_pp,
+            commitment,
+        })
+        .collect();
+    let gkr_claims =
+        packed_decomposition::canonical::gkr::verify_hypercube_stacked_single_virtual_deferred::<
+            F,
+            EF,
+            H,
+            P,
+        >(
+            trans,
+            &decomp_cfg,
+            &stacked_helper,
+            &gkr_oracles,
+            &proof.decomposition,
+        )
+        .map_err(convert)?;
+
+    // 4. Verify Stacked Extraction ZeroCheck!
+    let ext_shape = extraction_shape_dimensions(stacked_vars, width);
+    let (stacked_mask, stacked_target) = build_hypercube_ks_extraction_tables(
+        stacked_vars,
+        width,
+        cfg,
+        num_gates,
+        &norm_a_refs,
+        &norm_bs,
+        &norm_b0s,
+    )?;
+    let ext_subclaim =
+        packed_zero::verify(trans, &ext_shape, &proof.extraction_zero).map_err(convert)?;
+    stacked_pp
+        .validate_values(&proof.extraction_value)
+        .map_err(convert)?;
+    ext_subclaim
+        .check(
+            &ext_shape,
+            &[
+                proof.extraction_value.clone(),
+                stacked_mask.evaluate(&ext_subclaim.query).map_err(convert)?,
+                stacked_target
+                    .evaluate(&ext_subclaim.query)
+                    .map_err(convert)?,
+            ],
+        )
+        .map_err(convert)?;
+
+    // 5. Verify both deferred multi-root openings (`26` stacked witness tables + `13` key tables)!
+    let (gkr_reps, gkr_queries, gkr_vals) = gkr_claims;
+    let gkr_indices: Vec<usize> = gkr_reps
+        .into_iter()
+        .map(|reg_idx| {
+            if reg_idx < d {
+                Ok(reg_idx)
+            } else if reg_idx - d < borrow_len {
+                Ok(d + 1 + (reg_idx - d))
+            } else {
+                Err(error("hypercube KS GKR registry index out of range"))
+            }
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+
+    let wit_stages = vec![
+        DeferredStageClaim {
+            table_indices: (0..d).collect(),
+            queries: vec![q_ks_in],
+            values_per_table: proof
+                .input_digit_evals
+                .iter()
+                .cloned()
+                .map(|v| vec![v])
+                .collect(),
+            ntt_poly_size: None,
+        },
+        DeferredStageClaim {
+            table_indices: (0..d + 1).collect(),
+            queries: prod_queries_stacked,
+            values_per_table: proof.product_stacked_co_ntt_values.clone(),
+            ntt_poly_size: Some(n),
+        },
+        DeferredStageClaim {
+            table_indices: gkr_indices,
+            queries: gkr_queries,
+            values_per_table: gkr_vals,
+            ntt_poly_size: None,
+        },
+        DeferredStageClaim {
+            table_indices: vec![d],
+            queries: vec![ext_subclaim.query],
+            values_per_table: vec![vec![proof.extraction_value.clone()]],
+            ntt_poly_size: None,
+        },
+    ];
+    let wit_roots: Vec<&Commitment<H::Output>> = proof
+        .ks_stacked_coefficients
+        .iter()
+        .chain(proof.ks_stacked_borrows.iter())
+        .collect();
+    stacked_pp
+        .verify_deferred_multi_root(trans, &wit_roots, &wit_stages, &proof.ks_witness_opening)
+        .map_err(convert)?;
+
+    let key_roots: Vec<&Commitment<H::Output>> = ko.iter().map(|k| k.commitment).collect();
+    let key_stages = vec![DeferredStageClaim {
+        table_indices: (0..d).collect(),
+        queries: prod_queries,
+        values_per_table: proof.product_key_values.clone(),
+        ntt_poly_size: None,
+    }];
+    pp.key
+        .verify_deferred_multi_root(trans, &key_roots, &key_stages, &proof.ks_key_opening)
+        .map_err(convert)?;
+
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests;
 

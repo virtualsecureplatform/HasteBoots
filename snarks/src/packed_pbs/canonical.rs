@@ -6444,22 +6444,24 @@ pub struct HypercubeFoldedHadamardProof<F> {
     pub stacked_coeff_ntt_values: Vec<Vec<Vec<F>>>,
 }
 
-/// Complete `Protocol-18` Hypercube-Stacked `K`-gate TFHE PBS payload:
+/// Complete `Protocol-18` Wave-7 Hypercube-Stacked `K`-gate TFHE PBS payload:
 /// CONSTANT `19` Role-0 witness commitments (`60` physical rows), CONSTANT `6` witness `BatchFold`
-/// stages, ONE tiny preprocessed `br_key` opening (independent of `K`), and ONE fused Role-2 KS!
+/// stages, ONE tiny preprocessed `br_key` opening, ZERO `final_accumulators_per_gate` (`-16 KiB/g`),
+/// and CONSTANT `26` hypercube-stacked Role-2 KS witness tables (`+13` preprocessed `ks_key` tables)!
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct HypercubeVirtualGkrPayload<F: Field, EF: Field, O, M> {
     pub protocol_version: u32,
     pub num_gates: u32,
     pub stacked_coefficients: Vec<Commitment<O>>,
     pub stacked_borrows: Vec<Commitment<O>>,
-    pub final_accumulators_per_gate: Vec<Vec<F>>,
+    pub final_acc_b0s: Vec<F>,
+    pub a_final_sum_eval: Vec<F>,
     pub hadamard: HypercubeFoldedHadamardProof<F>,
     pub decomposition: HypercubeDecompProof<F, EF, O>,
     pub monomial: mono::canonical::HypercubePrefixMonomialProof<F>,
     pub role0_witness_opening: M,
     pub role0_key_opening: M,
-    pub key_switches: final_stage::BatchedVirtualFusedBackendProof<F, EF, O, M>,
+    pub key_switches: final_stage::HypercubeKeySwitchProof<F, EF, O, M>,
 }
 
 /// Insert `g_bits` rank-1 scalar-identity pairs `[(I, tau^(2^b) * I)]` at `c_vars .. c_vars + g_bits`
@@ -6784,14 +6786,27 @@ where
                 .map_err(convert)?
         };
     stacked_pp.suspend_lift_evals(&mut stacked_states);
+
+    // Phase 1 of Hypercube-Stacked Role-2 KS: commit CONSTANT `26` stacked KS tables BEFORE
+    // squeezing the zero-acc wire handoff challenge `(q_fin_poly, q_fin_gate, q_fin_half)`.
+    let ks_committed = final_stage::gkr::commit_hypercube_ks_stacked::<F, H, P, R>(
+        &pp.final_stage,
+        expected.ks.config(),
+        &all_ks_co,
+        rng,
+    )
+    .map_err(convert)?;
+    drop(all_ks_co);
+    let final_acc_b0s: Vec<F> = final_accs.iter().map(|acc| acc[cfg.n]).collect();
     stats.preparation += t_prep.elapsed();
 
     let stacked_coefficients = stacked_commits[..2 * d + 1].to_vec();
     let stacked_borrows = stacked_commits[2 * d + 1..].to_vec();
+    let ks_d = ks_committed.d;
 
     let mut trans = transcript.unwrap_or_else(Transcript::new);
     trans.append_message(
-        b"HasteBoots v18 hypercube-stacked multi-pbs v1",
+        b"HasteBoots v18 hypercube-stacked multi-pbs v2",
         &(
             PROTOCOL_VERSION_GKR_HYPERCUBE,
             num_gates as u32,
@@ -6801,9 +6816,11 @@ where
             contexts::<F, H, P>(pp)?,
             stacked_pp.context().map_err(convert)?,
             &normalized_stmts,
-            &stacked_coefficients,
-            &stacked_borrows,
-            &final_accs,
+            stacked_coefficients.as_slice(),
+            stacked_borrows.as_slice(),
+            &ks_committed.commits[..ks_d + 1],
+            &ks_committed.commits[ks_d + 1..],
+            final_acc_b0s.as_slice(),
         ),
     );
 
@@ -7049,7 +7066,9 @@ where
     drop(co_stacked_refs);
     stacked_pp.release_tables_for_batchfold_open(&mut stacked_states, stacked_layouts.as_deref());
 
-    // 4. Shared Zero-Proof-Byte Final-Acc Sum Check on the SINGLE stacked `co_stacked[2d]`!
+    // 4. Wave-7 Zero-Acc Wire Elimination on the SINGLE stacked `co_stacked[2d]`:
+    //    Replaces `final_accumulators_per_gate` (`16.0 KiB/gate`) with `final_acc_b0s` (`8 B/gate`)
+    //    + `a_final_sum_eval` (`width * 8 B` total), bound via two Stage-6 queries!
     let q_fin_poly: Vec<MatrixPair<F>> = (0..c_vars)
         .map(|_| {
             challenge_pair(&trans.get_vec_challenge(b"HasteBoots v18 final_acc poly q", width))
@@ -7065,32 +7084,95 @@ where
     let q_fin_half =
         challenge_pair(&trans.get_vec_challenge(b"HasteBoots v18 final_acc half q", width))
             .map_err(convert)?;
-    let q_fin_sum = mono::canonical::hypercube_sum_all_rounds_query(
+
+    let id = Matrix::identity(width).map_err(convert)?;
+    let zero_mat = Matrix::new(width, vec![F::zero(); width * width]).map_err(convert)?;
+    let mut p0_vals = vec![F::zero(); width * width];
+    p0_vals[0] = F::one();
+    let p0_mat = Matrix::new(width, p0_vals).map_err(convert)?;
+    let e0_half = MatrixPair {
+        zero: id.clone(),
+        one: zero_mat.clone(),
+    };
+    let e1_half = MatrixPair {
+        zero: zero_mat.clone(),
+        one: id.clone(),
+    };
+    let mut e0_poly_lane0 = Vec::with_capacity(c_vars);
+    e0_poly_lane0.push(MatrixPair {
+        zero: p0_mat,
+        one: zero_mat.clone(),
+    });
+    for _ in 1..c_vars {
+        e0_poly_lane0.push(MatrixPair {
+            zero: id.clone(),
+            one: zero_mat.clone(),
+        });
+    }
+    let q_fin_a = mono::canonical::hypercube_sum_all_rounds_query(
         cfg.n,
         padded_rounds,
         g_bits,
         width,
         &q_fin_poly,
         &q_fin_gate,
-        &q_fin_half,
+        &e0_half,
     )
     .map_err(convert)?;
-    let fin_expected = {
-        let mut diff_stacked = vec![F::zero(); 2 * k_pad * cfg.n];
+    let q_fin_b0 = mono::canonical::hypercube_sum_all_rounds_query(
+        cfg.n,
+        padded_rounds,
+        g_bits,
+        width,
+        &e0_poly_lane0,
+        &q_fin_gate,
+        &e1_half,
+    )
+    .map_err(convert)?;
+
+    let mut q_poly_gate = Vec::with_capacity(c_vars + g_bits);
+    q_poly_gate.extend_from_slice(&q_fin_poly);
+    q_poly_gate.extend_from_slice(&q_fin_gate);
+
+    let a_final_sum_eval = {
+        let mut diff_lo = vec![F::zero(); k_pad * cfg.n];
         for g in 0..num_gates {
             for k in 0..cfg.n {
-                diff_stacked[g * cfg.n + k] = final_accs[g][k] - initials[g][k];
-                diff_stacked[k_pad * cfg.n + g * cfg.n + k] =
-                    final_accs[g][cfg.n + k] - initials[g][cfg.n + k];
+                diff_lo[g * cfg.n + k] = final_accs[g][k] - initials[g][k];
             }
         }
-        let mut fin_q = Vec::with_capacity(c_vars + g_bits + 1);
-        fin_q.extend_from_slice(&q_fin_poly);
-        fin_q.extend_from_slice(&q_fin_gate);
-        fin_q.push(q_fin_half);
-        let v = PackedTable::new(c_vars + g_bits + 1, width, diff_stacked)
+        let v = PackedTable::new(c_vars + g_bits, width, diff_lo)
             .map_err(convert)?
-            .evaluate(&fin_q)
+            .evaluate(&q_poly_gate)
+            .map_err(convert)?;
+        stacked_pp.normalize_values(v)
+    };
+    trans.append_message(b"HasteBoots v18 a_final_sum_eval", &a_final_sum_eval);
+
+    let init_a = {
+        let mut init_lo = vec![F::zero(); k_pad * cfg.n];
+        for g in 0..num_gates {
+            init_lo[g * cfg.n..(g + 1) * cfg.n].copy_from_slice(&initials[g][..cfg.n]);
+        }
+        PackedTable::new(c_vars + g_bits, width, init_lo)
+            .map_err(convert)?
+            .evaluate(&q_poly_gate)
+            .map_err(convert)?
+    };
+    let a_final_at_q: Vec<F> = init_a
+        .iter()
+        .zip(&a_final_sum_eval)
+        .map(|(&i, &s)| i + s)
+        .collect();
+
+    let b0_expected = {
+        let mut b0_diff = vec![F::zero(); k_pad * width];
+        for g in 0..num_gates {
+            b0_diff[g * width] = final_acc_b0s[g] - initials[g][cfg.n];
+        }
+        let v = PackedTable::new(g_bits, width, b0_diff)
+            .map_err(convert)?
+            .evaluate(&q_fin_gate)
             .map_err(convert)?;
         stacked_pp.normalize_values(v)
     };
@@ -7150,11 +7232,11 @@ where
             .collect(),
         ntt_poly_size: Some(cfg.n),
     });
-    // Stage 6: Zero-proof-byte Final-Acc sum check on `co_stacked[2d]`
+    // Stage 6: Wave-7 Zero-Acc wire handoff (`a_final` + `b_final[0]`) on `co_stacked[2d]`
     witness_stages.push(DeferredStageClaim {
         table_indices: vec![2 * d],
-        queries: vec![q_fin_sum],
-        values_per_table: vec![vec![fin_expected]],
+        queries: vec![q_fin_a, q_fin_b0],
+        values_per_table: vec![vec![a_final_sum_eval.clone(), b0_expected]],
         ntt_poly_size: None,
     });
     if !has_lift {
@@ -7234,22 +7316,25 @@ where
     };
     stats.role0_opening += t_open.elapsed();
 
-    // 6. Fused `K`-Gate Virtual-Input Role-2 Key-Switch!
+    // 6. Wave-7 Hypercube-Stacked Zero-Acc Role-2 Key-Switch (CONSTANT `26` stacked tables!)
     let t_ks = Instant::now();
-    let acc_refs: Vec<&[F]> = final_accs.iter().map(Vec::as_slice).collect();
     let out_as: Vec<&[F]> = normalized_stmts
         .iter()
         .map(|ns| ns.output_a.as_slice())
         .collect();
     let out_bs: Vec<F> = normalized_stmts.iter().map(|ns| ns.output_b).collect();
-    let key_switches = final_stage::gkr::prove_batch_virtual_fused::<F, EF, H, P, R>(
+    let key_switches = final_stage::gkr::prove_hypercube_ks_zero_acc_committed::<F, EF, H, P, R>(
         &mut trans,
         &pp.final_stage,
         setup.switching_key(),
-        &acc_refs,
+        ks_committed,
         &out_as,
         &out_bs,
-        &all_ks_co,
+        &final_acc_b0s,
+        &q_fin_poly,
+        &q_fin_gate,
+        &q_fin_half,
+        &a_final_at_q,
         rng,
     )
     .map_err(convert)?;
@@ -7261,7 +7346,8 @@ where
         num_gates: num_gates as u32,
         stacked_coefficients,
         stacked_borrows,
-        final_accumulators_per_gate: final_accs,
+        final_acc_b0s,
+        a_final_sum_eval,
         hadamard,
         decomposition,
         monomial,
@@ -7315,7 +7401,8 @@ where
 
     if proof.stacked_coefficients.len() != 2 * d + 1
         || proof.stacked_borrows.len() != borrow_len
-        || proof.final_accumulators_per_gate.len() != num_gates
+        || proof.final_acc_b0s.len() != num_gates
+        || proof.a_final_sum_eval.len() != width
     {
         return Err(error("v18 proof commitment or accumulator count mismatch"));
     }
@@ -7337,21 +7424,21 @@ where
         .collect();
     let mut plans = Vec::with_capacity(num_gates);
     let mut initials = Vec::with_capacity(num_gates);
-    for (g, ns) in normalized_stmts.iter().enumerate() {
+    for ns in &normalized_stmts {
         let (plan, initial) = public_inputs_general(cfg, ns)?;
         plans.push(plan);
         initials.push(initial);
-        if proof.final_accumulators_per_gate[g].len() != 2 * cfg.n {
-            return Err(error("v18 final_accumulator length mismatch"));
-        }
-        pp.coefficients
-            .validate_values(&proof.final_accumulators_per_gate[g])
-            .map_err(convert)?;
     }
+    pp.coefficients
+        .validate_values(&proof.final_acc_b0s)
+        .map_err(convert)?;
+    stacked_pp
+        .validate_values(&proof.a_final_sum_eval)
+        .map_err(convert)?;
 
     let mut trans = transcript.unwrap_or_else(Transcript::new);
     trans.append_message(
-        b"HasteBoots v18 hypercube-stacked multi-pbs v1",
+        b"HasteBoots v18 hypercube-stacked multi-pbs v2",
         &(
             PROTOCOL_VERSION_GKR_HYPERCUBE,
             num_gates as u32,
@@ -7361,9 +7448,11 @@ where
             contexts::<F, H, P>(pp)?,
             stacked_pp.context().map_err(convert)?,
             &normalized_stmts,
-            &proof.stacked_coefficients,
-            &proof.stacked_borrows,
-            &proof.final_accumulators_per_gate,
+            proof.stacked_coefficients.as_slice(),
+            proof.stacked_borrows.as_slice(),
+            proof.key_switches.ks_stacked_coefficients.as_slice(),
+            proof.key_switches.ks_stacked_borrows.as_slice(),
+            proof.final_acc_b0s.as_slice(),
         ),
     );
 
@@ -7477,7 +7566,7 @@ where
     )
     .map_err(convert)?;
 
-    // 4. Shared Zero-Proof-Byte Final-Acc Sum Check target
+    // 4. Wave-7 Zero-Acc Wire Elimination targets on `co_stacked[2d]`
     let q_fin_poly: Vec<MatrixPair<F>> = (0..c_vars)
         .map(|_| {
             challenge_pair(&trans.get_vec_challenge(b"HasteBoots v18 final_acc poly q", width))
@@ -7493,33 +7582,82 @@ where
     let q_fin_half =
         challenge_pair(&trans.get_vec_challenge(b"HasteBoots v18 final_acc half q", width))
             .map_err(convert)?;
-    let q_fin_sum = mono::canonical::hypercube_sum_all_rounds_query(
+
+    let id = Matrix::identity(width).map_err(convert)?;
+    let zero_mat = Matrix::new(width, vec![F::zero(); width * width]).map_err(convert)?;
+    let mut p0_vals = vec![F::zero(); width * width];
+    p0_vals[0] = F::one();
+    let p0_mat = Matrix::new(width, p0_vals).map_err(convert)?;
+    let e0_half = MatrixPair {
+        zero: id.clone(),
+        one: zero_mat.clone(),
+    };
+    let e1_half = MatrixPair {
+        zero: zero_mat.clone(),
+        one: id.clone(),
+    };
+    let mut e0_poly_lane0 = Vec::with_capacity(c_vars);
+    e0_poly_lane0.push(MatrixPair {
+        zero: p0_mat,
+        one: zero_mat.clone(),
+    });
+    for _ in 1..c_vars {
+        e0_poly_lane0.push(MatrixPair {
+            zero: id.clone(),
+            one: zero_mat.clone(),
+        });
+    }
+    let q_fin_a = mono::canonical::hypercube_sum_all_rounds_query(
         cfg.n,
         padded_rounds,
         g_bits,
         width,
         &q_fin_poly,
         &q_fin_gate,
-        &q_fin_half,
+        &e0_half,
     )
     .map_err(convert)?;
-    let fin_expected = {
-        let mut diff_stacked = vec![F::zero(); 2 * k_pad * cfg.n];
+    let q_fin_b0 = mono::canonical::hypercube_sum_all_rounds_query(
+        cfg.n,
+        padded_rounds,
+        g_bits,
+        width,
+        &e0_poly_lane0,
+        &q_fin_gate,
+        &e1_half,
+    )
+    .map_err(convert)?;
+
+    let mut q_poly_gate = Vec::with_capacity(c_vars + g_bits);
+    q_poly_gate.extend_from_slice(&q_fin_poly);
+    q_poly_gate.extend_from_slice(&q_fin_gate);
+
+    trans.append_message(b"HasteBoots v18 a_final_sum_eval", &proof.a_final_sum_eval);
+
+    let init_a = {
+        let mut init_lo = vec![F::zero(); k_pad * cfg.n];
         for g in 0..num_gates {
-            for k in 0..cfg.n {
-                diff_stacked[g * cfg.n + k] =
-                    proof.final_accumulators_per_gate[g][k] - initials[g][k];
-                diff_stacked[k_pad * cfg.n + g * cfg.n + k] =
-                    proof.final_accumulators_per_gate[g][cfg.n + k] - initials[g][cfg.n + k];
-            }
+            init_lo[g * cfg.n..(g + 1) * cfg.n].copy_from_slice(&initials[g][..cfg.n]);
         }
-        let mut fin_q = Vec::with_capacity(c_vars + g_bits + 1);
-        fin_q.extend_from_slice(&q_fin_poly);
-        fin_q.extend_from_slice(&q_fin_gate);
-        fin_q.push(q_fin_half);
-        let v = PackedTable::new(c_vars + g_bits + 1, width, diff_stacked)
+        PackedTable::new(c_vars + g_bits, width, init_lo)
             .map_err(convert)?
-            .evaluate(&fin_q)
+            .evaluate(&q_poly_gate)
+            .map_err(convert)?
+    };
+    let a_final_at_q: Vec<F> = init_a
+        .iter()
+        .zip(&proof.a_final_sum_eval)
+        .map(|(&i, &s)| i + s)
+        .collect();
+
+    let b0_expected = {
+        let mut b0_diff = vec![F::zero(); k_pad * width];
+        for g in 0..num_gates {
+            b0_diff[g * width] = proof.final_acc_b0s[g] - initials[g][cfg.n];
+        }
+        let v = PackedTable::new(g_bits, width, b0_diff)
+            .map_err(convert)?
+            .evaluate(&q_fin_gate)
             .map_err(convert)?;
         stacked_pp.normalize_values(v)
     };
@@ -7574,8 +7712,8 @@ where
     });
     witness_stages.push(DeferredStageClaim {
         table_indices: vec![2 * d],
-        queries: vec![q_fin_sum],
-        values_per_table: vec![vec![fin_expected]],
+        queries: vec![q_fin_a, q_fin_b0],
+        values_per_table: vec![vec![proof.a_final_sum_eval.clone(), b0_expected]],
         ntt_poly_size: None,
     });
     if !has_lift {
@@ -7652,24 +7790,23 @@ where
             .map_err(convert)?;
     }
 
-    // 6. Verify Fused `K`-Gate Virtual-Input Role-2 Key-Switch!
-    let acc_refs: Vec<&[F]> = proof
-        .final_accumulators_per_gate
-        .iter()
-        .map(Vec::as_slice)
-        .collect();
+    // 6. Verify Wave-7 Hypercube-Stacked Zero-Acc Role-2 Key-Switch!
     let out_as: Vec<&[F]> = normalized_stmts
         .iter()
         .map(|ns| ns.output_a.as_slice())
         .collect();
     let out_bs: Vec<F> = normalized_stmts.iter().map(|ns| ns.output_b).collect();
-    final_stage::gkr::verify_batch_virtual_fused::<F, EF, H, P>(
+    final_stage::gkr::verify_hypercube_ks_zero_acc::<F, EF, H, P>(
         &mut trans,
         &pp.final_stage,
         &setup.ks,
-        &acc_refs,
         &out_as,
         &out_bs,
+        &proof.final_acc_b0s,
+        &q_fin_poly,
+        &q_fin_gate,
+        &q_fin_half,
+        &a_final_at_q,
         &proof.key_switches,
     )
     .map_err(convert)
