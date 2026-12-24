@@ -1065,7 +1065,7 @@ fn run_benchmark_v18_with_hash<Ext, H>(
     let dims = cfg.variables(width).unwrap();
     let batchfold = !use_zk && std::env::args().any(|arg| arg == "--batchfold");
     let unit_cols = !use_zk && !std::env::args().any(|arg| arg == "--no-unit-cols");
-    let use_beep = !use_zk && std::env::args().any(|arg| arg == "--beep");
+    let use_beep = std::env::args().any(|arg| arg == "--beep");
     println!(
         "=== Native 128-bit Goldilocks TFHE PBS v18 (HypercubeStack, {}, hash={}, N=1024, lwe=728, width={}, dims={:?}, B={}, t0={}, pow_bits={}, zk={}, batchfold={}, unit_cols={}, beep={}, wired={}, gates={}) ===",
         ext_label,
@@ -1100,7 +1100,12 @@ fn run_benchmark_v18_with_hash<Ext, H>(
         .unwrap()
         .with_hash_suite(hash_suite);
     let bundle = if use_zk {
-        profile.whir_parameters_zk::<F, Ext>(pow_bits).unwrap()
+        let zk_b = profile.whir_parameters_zk::<F, Ext>(pow_bits).unwrap();
+        if use_beep {
+            zk_b.with_beep(5).unwrap()
+        } else {
+            zk_b
+        }
     } else {
         let base = if pow_bits > 0 {
             profile
@@ -1715,10 +1720,6 @@ fn main() {
         !pow17 || !(use_johnson || no_pow || use_zk || use_v12 || use_pq128 || use_beep),
         "--pow17 requires the classical Protocol 13 profile"
     );
-    assert!(
-        !use_beep || !use_zk,
-        "--beep requires non-hiding v17/v18 profiles"
-    );
     let hash_name: String = args
         .windows(2)
         .find(|w| w[0] == "--hash")
@@ -1731,13 +1732,16 @@ fn main() {
             "--pq128 QROM 128-bit security requires a 512-bit hash (SHAKE256-512 or BLAKE3-512) against quantum BHT collision search"
         );
         // Protocol-19 BEEP always enforces `pow_bits = 0` (zero grinding / no adversary query-budget
-        // assumption for PoW). Legacy non-BEEP keeps `--no-pow` vs `pow_bits = 20`.
+        // assumption for PoW). Tight zero-PoW schedules verified in `Protocol19BeepSecurity.lean`.
         let (pq_queries, pq_pow) = if use_beep || no_pow {
-            let t0 = match blowup {
-                2 => 576usize,
-                4 => 254usize,
-                8 => 168usize,
-                16 => 126usize,
+            let t0 = match (use_v18, blowup) {
+                (_, 2) => 576usize,
+                (true, 4) => 251usize,
+                (false, 4) => 250usize,
+                (true, 8) => 169usize,
+                (false, 8) => 168usize,
+                (true, 16) => 125usize,
+                (false, 16) => 124usize,
                 _ => unreachable!(),
             };
             (t0, 0usize)
@@ -1746,7 +1750,7 @@ fn main() {
                 2 => 520usize,
                 4 => 244usize,
                 8 => 152usize,
-                16 => 126usize,
+                16 => 124usize,
                 _ => unreachable!(),
             };
             (t0, if blowup == 16 { 0usize } else { 20usize })
@@ -1797,7 +1801,7 @@ fn main() {
                 (false, 4) => 122usize,
                 (true, 8) => 83usize,
                 (false, 8) => 82usize,
-                (_, 16) => 62usize,
+                (_, 16) => 61usize,
                 _ => unreachable!(),
             };
             (t0, 0usize)

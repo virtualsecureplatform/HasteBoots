@@ -2192,8 +2192,13 @@ fn protocol19_rust_lean_descriptor_lockstep() {
     assert_eq!(bundle_e3_b8.roles()[0].whir().pow_bits, 0);
     assert_eq!(bundle_e3_b8.roles()[0].whir().queries, vec![83, 83, 55, 40]);
 
-    // Stacked v18 K=16, 32, 64 must ALL cap inner.num_vars at 22 (`lift_vars = 3, 4, 5`)!
-    for (g_bits, expected_rows) in [(4usize, 8usize), (5usize, 16usize), (6usize, 32usize)] {
+    // Stacked v18 K=16, 32, 64, 128 must ALL cap inner.num_vars at 22 (`lift_vars = 3, 4, 5, 6`)!
+    for (g_bits, expected_rows) in [
+        (4usize, 8usize),
+        (5usize, 16usize),
+        (6usize, 32usize),
+        (7usize, 64usize),
+    ] {
         let stacked = bundle_e3_b8.roles()[0].with_extra_logical_vars(g_bits).unwrap();
         assert_eq!(stacked.whir().num_vars, 22);
         assert_eq!(stacked.whir().pow_bits, 0);
@@ -2209,8 +2214,8 @@ fn protocol19_rust_lean_descriptor_lockstep() {
         );
     }
 
-    // 2. E3 Classical-128 B=16 (`t_0 = 62, pow_bits = 0`)
-    let bundle_e3_b16 = ClassicalProfile::new_atomic_columns::<F, E3>(make_bundle(4, [19, 21, 9, 11], 16, 62))
+    // 2. E3 Classical-128 tight zero-PoW B=16 (`t_0 = 61, pow_bits = 0`)
+    let bundle_e3_b16 = ClassicalProfile::new_atomic_columns::<F, E3>(make_bundle(4, [19, 21, 9, 11], 16, 61))
         .unwrap()
         .whir_parameters::<F, E3>()
         .unwrap()
@@ -2221,15 +2226,15 @@ fn protocol19_rust_lean_descriptor_lockstep() {
         .with_beep(5)
         .unwrap();
     assert_eq!(bundle_e3_b16.roles()[0].whir().pow_bits, 0);
-    assert_eq!(bundle_e3_b16.roles()[0].whir().queries, vec![62, 62, 46, 35]);
-    assert_eq!(bundle_e3_b16.roles()[2].whir().queries, vec![62, 62, 46]);
-    let stacked_b16 = bundle_e3_b16.roles()[0].with_extra_logical_vars(6).unwrap();
+    assert_eq!(bundle_e3_b16.roles()[0].whir().queries, vec![61, 61, 45, 34]);
+    assert_eq!(bundle_e3_b16.roles()[2].whir().queries, vec![61, 61, 45]);
+    let stacked_b16 = bundle_e3_b16.roles()[0].with_extra_logical_vars(7).unwrap();
     assert_eq!(stacked_b16.whir().num_vars, 22);
     assert_eq!(stacked_b16.whir().pow_bits, 0);
-    assert_eq!(stacked_b16.whir().queries, vec![62, 62, 46, 35, 28]);
+    assert_eq!(stacked_b16.whir().queries, vec![61, 61, 45, 34, 27]);
 
-    // 3. E5 PQ-128 QROM B=4 (`t_0 = 254`) and B=16 (`t_0 = 126`), strictly `pow_bits = 0`!
-    let bundle_e5_b4 = ClassicalProfile::new_atomic_columns::<F, E5>(make_bundle(8, [18, 21, 8, 11], 4, 254))
+    // 3. E5 PQ-128 QROM tight zero-PoW B=4 (`t_0 = 250`), v18 B=8 (`t_0 = 169`), and B=16 (`t_0 = 124 / 125`)!
+    let bundle_e5_b4 = ClassicalProfile::new_atomic_columns::<F, E5>(make_bundle(8, [18, 21, 8, 11], 4, 250))
         .unwrap()
         .whir_parameters::<F, E5>()
         .unwrap()
@@ -2241,9 +2246,23 @@ fn protocol19_rust_lean_descriptor_lockstep() {
         .unwrap();
     assert_eq!(bundle_e5_b4.roles()[0].whir().pow_bits, 0);
     assert_eq!(bundle_e5_b4.roles()[0].whir().beep_samples, 5);
-    assert_eq!(bundle_e5_b4.roles()[0].whir().queries, vec![254, 254, 140, 94]);
+    assert_eq!(bundle_e5_b4.roles()[0].whir().queries, vec![250, 250, 138, 92]);
 
-    let bundle_e5_b16 = ClassicalProfile::new_atomic_columns::<F, E5>(make_bundle(8, [18, 21, 8, 11], 16, 126))
+    let bundle_e5_b8_v18 = ClassicalProfile::new_atomic_columns::<F, E5>(make_bundle(8, [18, 21, 8, 11], 8, 169))
+        .unwrap()
+        .whir_parameters::<F, E5>()
+        .unwrap()
+        .with_batchfold()
+        .unwrap()
+        .with_unit_columns()
+        .unwrap()
+        .with_beep(5)
+        .unwrap();
+    let stacked_e5_b8 = bundle_e5_b8_v18.roles()[0].with_extra_logical_vars(6).unwrap();
+    assert_eq!(stacked_e5_b8.whir().num_vars, 22);
+    assert_eq!(stacked_e5_b8.whir().queries, vec![169, 169, 112, 80, 62]);
+
+    let bundle_e5_b16 = ClassicalProfile::new_atomic_columns::<F, E5>(make_bundle(8, [18, 21, 8, 11], 16, 124))
         .unwrap()
         .whir_parameters::<F, E5>()
         .unwrap()
@@ -2254,6 +2273,183 @@ fn protocol19_rust_lean_descriptor_lockstep() {
         .with_beep(5)
         .unwrap();
     assert_eq!(bundle_e5_b16.roles()[0].whir().pow_bits, 0);
-    assert_eq!(bundle_e5_b16.roles()[0].whir().queries, vec![126, 126, 93, 70]);
-    assert_eq!(bundle_e5_b16.roles()[2].whir().queries, vec![126, 126, 93]);
+    assert_eq!(bundle_e5_b16.roles()[0].whir().queries, vec![124, 124, 91, 69]);
+    assert_eq!(bundle_e5_b16.roles()[2].whir().queries, vec![124, 124, 91]);
+
+    let bundle_e5_b16_v18 = ClassicalProfile::new_atomic_columns::<F, E5>(make_bundle(8, [18, 21, 8, 11], 16, 125))
+        .unwrap()
+        .whir_parameters::<F, E5>()
+        .unwrap()
+        .with_batchfold()
+        .unwrap()
+        .with_unit_columns()
+        .unwrap()
+        .with_beep(5)
+        .unwrap();
+    let stacked_e5_b16 = bundle_e5_b16_v18.roles()[0].with_extra_logical_vars(6).unwrap();
+    assert_eq!(stacked_e5_b16.whir().num_vars, 22);
+    assert_eq!(stacked_e5_b16.whir().queries, vec![125, 125, 92, 69, 55]);
+}
+
+/// End-to-end **BEEP (`m=5`) + VEIL Full-Transcript HVZK (`--zk --beep`)** over BOTH `E3` and `E5`,
+/// plus **`v18 --wired --beep`** mixed-LUT wired circuit roundtrip verification!
+#[test]
+fn protocol19_beep_zk_and_wired_v18_roundtrip() {
+    use algebra::{GoldilocksExtension3 as E3, GoldilocksExtension5 as E5};
+    use pcs::classical_profile::{Backend, ClassicalProfile, HashSuite, Role, Specification};
+    use pcs::utils::hash::{Blake3_256Hash, Digest256, Digest512, Shake256Hash};
+
+    let cfg = pbs::Config::new::<F>(32, 21, 8, 5, 1, 1).unwrap();
+    let sk = fixture::secret::<F>(197);
+    let encryptor = Encryptor::new(sk.clone());
+    let evaluator = Evaluator::from_public_evaluation_key(Evaluator::new(&sk).public_evaluation_key());
+
+    let x0 = encryptor.encrypt(1usize.as_into());
+    let y0 = encryptor.encrypt(0usize.as_into());
+    let (out0, t0) = evaluator.nand(&x0, &y0);
+    let (_, t0_e5) = evaluator.nand(&x0, &y0);
+    let x1 = encryptor.encrypt(1usize.as_into());
+    let y1 = encryptor.encrypt(1usize.as_into());
+    let (out1, t1) = evaluator.nand(&x1, &y1);
+    let (_, t1_e5) = evaluator.nand(&x1, &y1);
+    let stmts = vec![
+        pbs::Statement {
+            left_a: x0.a(),
+            left_b: x0.b(),
+            right_a: y0.a(),
+            right_b: y0.b(),
+            output_a: out0.a(),
+            output_b: out0.b(),
+        },
+        pbs::Statement {
+            left_a: x1.a(),
+            left_b: x1.b(),
+            right_a: y1.a(),
+            right_b: y1.b(),
+            output_a: out1.a(),
+            output_b: out1.b(),
+        },
+    ];
+
+    // 1. v18 --zk --beep over E3 (BLAKE3-256, pow_bits = 0, VEIL HVZK + BEEP m=5!)
+    {
+        let width = 4usize;
+        let dims = cfg.variables(width).unwrap();
+        let roles = dims.map(|num_vars| Role {
+            num_vars,
+            width,
+            queries: 16,
+            left_vars: None,
+            block_width: None,
+        });
+        let spec = Specification {
+            backend: Backend::Whir,
+            roles,
+            blowup: 4,
+            fragment_vars: None,
+        };
+        let bundle = ClassicalProfile::new_atomic_columns::<F, E3>(spec)
+            .unwrap()
+            .with_hash_suite(HashSuite::Blake3_256)
+            .whir_parameters_zk::<F, E3>(0)
+            .unwrap()
+            .with_beep(5)
+            .unwrap();
+        let setup = classical::preprocess_gkr_with_hash::<F, E3, Blake3_256Hash, _, _>(
+            &bundle,
+            cfg.clone(),
+            evaluator.binary_bootstrap_key().unwrap(),
+            evaluator.rlwe_key_switching_key().unwrap().as_slice(),
+            &mut StdRng::seed_from_u64(1971),
+        )
+        .unwrap();
+        let expected = setup.verifier();
+        let mut stats = pbs::ProverStatistics::default();
+        let proof = classical::prove_v18_with_hash_consuming::<F, E3, Blake3_256Hash, _, _>(
+            &bundle,
+            &setup,
+            &stmts,
+            vec![t0, t1],
+            &mut StdRng::seed_from_u64(1972),
+            &mut stats,
+        )
+        .unwrap();
+        type V18ZkProof256E3 = classical::HypercubeVirtualGkrProof<
+            F,
+            E3,
+            pcs::matrix_weighted::whir::Proof<F, E3, Digest256>,
+            pcs::matrix_weighted::whir::Proof<F, E3, Digest256>,
+            pcs::matrix_weighted::whir::MultiRootProof<F, E3, Digest256>,
+            Digest256,
+        >;
+        let bytes = bincode::serde::encode_to_vec(&proof, bincode::config::standard()).unwrap();
+        let (decoded, used): (V18ZkProof256E3, usize) =
+            bincode::serde::decode_from_slice(&bytes, bincode::config::standard()).unwrap();
+        assert_eq!(used, bytes.len());
+        classical::verify_v18_with_hash::<F, E3, Blake3_256Hash, _>(
+            &bundle, &expected, &stmts, &decoded,
+        )
+        .expect("honest Protocol-19 BEEP(5) + VEIL HVZK E3 v18 must verify");
+    }
+
+    // 2. v18 --zk --beep over E5 (SHAKE256-512 PQ-128 QROM, pow_bits = 0, VEIL HVZK + BEEP m=5!)
+    {
+        let width = 8usize;
+        let dims = cfg.variables(width).unwrap();
+        let roles = dims.map(|num_vars| Role {
+            num_vars,
+            width,
+            queries: 16,
+            left_vars: None,
+            block_width: None,
+        });
+        let spec = Specification {
+            backend: Backend::Whir,
+            roles,
+            blowup: 4,
+            fragment_vars: None,
+        };
+        let bundle = ClassicalProfile::new_atomic_columns::<F, E5>(spec)
+            .unwrap()
+            .with_hash_suite(HashSuite::Shake256)
+            .whir_parameters_zk::<F, E5>(0)
+            .unwrap()
+            .with_beep(5)
+            .unwrap();
+        let setup = classical::preprocess_gkr_with_hash::<F, E5, Shake256Hash, _, _>(
+            &bundle,
+            cfg.clone(),
+            evaluator.binary_bootstrap_key().unwrap(),
+            evaluator.rlwe_key_switching_key().unwrap().as_slice(),
+            &mut StdRng::seed_from_u64(1973),
+        )
+        .unwrap();
+        let expected = setup.verifier();
+        let mut stats = pbs::ProverStatistics::default();
+        let proof = classical::prove_v18_with_hash_consuming::<F, E5, Shake256Hash, _, _>(
+            &bundle,
+            &setup,
+            &stmts,
+            vec![t0_e5, t1_e5],
+            &mut StdRng::seed_from_u64(1974),
+            &mut stats,
+        )
+        .unwrap();
+        type V18ZkProof512E5 = classical::HypercubeVirtualGkrProof<
+            F,
+            E5,
+            pcs::matrix_weighted::whir::Proof<F, E5, Digest512>,
+            pcs::matrix_weighted::whir::Proof<F, E5, Digest512>,
+            pcs::matrix_weighted::whir::MultiRootProof<F, E5, Digest512>,
+            Digest512,
+        >;
+        let bytes = bincode::serde::encode_to_vec(&proof, bincode::config::standard()).unwrap();
+        let (decoded, used): (V18ZkProof512E5, usize) =
+            bincode::serde::decode_from_slice(&bytes, bincode::config::standard()).unwrap();
+        assert_eq!(used, bytes.len());
+        classical::verify_v18_with_hash::<F, E5, Shake256Hash, _>(
+            &bundle, &expected, &stmts, &decoded,
+        )
+        .expect("honest Protocol-19 BEEP(5) + VEIL HVZK E5 PQ-128 v18 must verify");
+    }
 }

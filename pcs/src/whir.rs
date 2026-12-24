@@ -2234,6 +2234,20 @@ pub(crate) fn evals_to_monomial_coeffs_serial<F: Field>(values: &mut [F]) {
     });
 }
 
+/// Exact inverse of `evals_to_monomial_coeffs_serial` (Boolean Möbius inverse: `hi += lo`).
+pub(crate) fn monomial_coeffs_to_evals_serial<F: Field>(values: &mut [F]) {
+    let n = values.len();
+    debug_assert!(n.is_power_of_two());
+    visit_monomial_stages(n, &mut |stride, step| {
+        for chunk in values.chunks_exact_mut(step) {
+            let (lo, hi) = chunk.split_at_mut(stride);
+            for (h, &l) in hi.iter_mut().zip(lo.iter()) {
+                *h += l;
+            }
+        }
+    });
+}
+
 /// Pruned radix-2 DIF FFT: extracts ONLY the sorted `want_blocks` (each of size `block_size`)
 /// from the bit-reversed RS codeword of `src[..active_len]` on `domain_len`, skipping all
 /// unqueried DIF subtrees and eliminating >75% of lower butterfly stages + 8 MiB per-row allocs!
@@ -2607,7 +2621,12 @@ fn choose_lift_coset_count(
     elem_bytes: usize,
 ) -> Option<usize> {
     const STREAM_THRESHOLD_BYTES: usize = 512 * 1024 * 1024;
-    const TARGET_COSET_BYTES: usize = 1024 * 1024 * 1024;
+    let witness_bytes = total_rows.saturating_mul(row_len).saturating_mul(elem_bytes);
+    let target_coset_bytes: usize = if witness_bytes >= 8 * 1024 * 1024 * 1024 {
+        512 * 1024 * 1024
+    } else {
+        1024 * 1024 * 1024
+    };
     let total_lde_bytes = total_rows.checked_mul(row_domain_len)?.checked_mul(elem_bytes)?;
     if total_lde_bytes <= STREAM_THRESHOLD_BYTES {
         return None;
@@ -2621,11 +2640,11 @@ fn choose_lift_coset_count(
     if max_cosets < 2 {
         return None;
     }
-    let mut c = (total_lde_bytes.div_ceil(TARGET_COSET_BYTES)).next_power_of_two().max(2);
+    let mut c = (total_lde_bytes.div_ceil(target_coset_bytes)).next_power_of_two().max(2);
     let blowup = (row_domain_len / row_len).max(1);
     if blowup.is_power_of_two() && blowup >= c && blowup <= max_cosets {
         let blowup_bytes = total_lde_bytes / blowup;
-        if blowup_bytes <= TARGET_COSET_BYTES {
+        if blowup_bytes <= target_coset_bytes {
             c = blowup;
         }
     }
@@ -6236,8 +6255,8 @@ where
             return Err(Error("LiftWHIR zk_tail_len exceeds RS domain"));
         }
         if zk_tail_len > 0 {
-            let min_q = self.inner.queries[0] * (1usize << self.inner.folding_factors[0])
-                + (2 * E::D).max(16);
+            let ood_dof = (self.inner.beep_samples.max(2) * E::D).max(16);
+            let min_q = self.inner.queries[0] * (1usize << self.inner.folding_factors[0]) + ood_dof;
             if zk_tail_len < min_q {
                 return Err(Error("LiftWHIR zk_tail_len below Shamir q-query hiding threshold"));
             }
@@ -6271,12 +6290,18 @@ where
     }
 
     /// Enable BEEP (`refs/2026-2930.pdf`) `m`-sample unbatched DEEP folding (`0` disables,
-    /// `>= 2` enables `m` sequential DEEP samples per LiftWHIR round, e.g. `m = 5` for `E_3`/`E_5`).
+    /// `>= 2` enables `m` simultaneous DEEP samples per LiftWHIR round, e.g. `m = 5` for `E_3`/`E_5`).
+    /// Compatible with VEIL/CFW26 `zk_tail_len > 0`: automatically ensures `zk_tail_len` covers
+    /// all `m * E::D` OOD degrees of freedom for exact `z_IP = 0` HVZK!
     pub fn with_beep_samples(mut self, beep_samples: usize) -> Result<Self, Error> {
-        if beep_samples > 0 && self.zk_tail_len > 0 {
-            return Err(Error("LiftWHIR BEEP mode is for non-hiding profiles"));
-        }
         self.inner = self.inner.with_beep_samples(beep_samples)?;
+        if self.zk_tail_len > 0 {
+            let ood_dof = (beep_samples.max(2) * E::D).max(16);
+            let min_q = self.inner.queries[0] * (1usize << self.inner.folding_factors[0]) + ood_dof;
+            if self.zk_tail_len < min_q {
+                self = self.with_zk_tail(min_q)?;
+            }
+        }
         Ok(self)
     }
 
@@ -7325,9 +7350,9 @@ where
 
 /// Keep each owner attached to its evaluation buffer across parallel encoding,
 /// tree construction and the final move into the prover state.
-pub(crate) fn lift_commit_group_retaining<F, E, H, R, T: Sync>(
+pub(crate) fn lift_commit_group_retaining<F, E, H, R, T: Sync + Send>(
     params: &LiftParameters<F, E>,
-    evals_list: Vec<(T, Vec<F>)>,
+    mut evals_list: Vec<(T, Vec<F>)>,
     rng: Option<&mut R>,
 ) -> Result<(Vec<Commitment<H::Output>>, Vec<(T, LiftState<F, E, H>)>), Error>
 where
@@ -7423,63 +7448,102 @@ where
     let leaves: Vec<H::Output> = if let Some(num_cosets) = coset_stream {
         // Streaming coset-chunked RS LDE + Merkle leaf hashing:
         // Works for EVERY hash suite (BLAKE3, SHAKE256, SHA-512) with ZERO streaming hasher
-        // state vector and <= 1 GiB peak coset buffer (15-30x lower peak LDE RAM at K=32/64)!
+        // state vector and <= 0.5-1 GiB peak coset buffer. When `q == 0`, transforms `evals_list`
+        // IN-PLACE via Möbius + exact inverse Möbius, eliminating the `all_coeffs` copy
+        // (`-7.5 GiB` at K=64, `-15.0 GiB` at K=128!).
         let coset_len = row_domain_len / num_cosets;
         let coset_blocks = num_blocks / num_cosets;
-        let encoded_coeffs: Vec<(Vec<F>, Vec<F>)> = (0..total_rows)
-            .into_par_iter()
-            .map(|idx| {
-                let (g, r) = row_map[idx];
-                let src = &evals_list[g].1[r * row_len..(r + 1) * row_len];
-                let mut coeffs = Vec::with_capacity(row_len + q);
-                coeffs.extend_from_slice(src);
-                evals_to_monomial_coeffs_serial(&mut coeffs);
-                let tail = if let Some(seeds) = &row_seeds {
-                    let mut row_rng = rand::rngs::StdRng::from_seed(seeds[idx]);
-                    draw_lift_tail(&mut coeffs, q, &mut || F::random(&mut row_rng))
-                } else {
-                    Vec::new()
-                };
-                (coeffs, tail)
-            })
-            .collect();
-        let all_coeffs: Vec<Vec<F>> = if q > 0 {
-            place_lift_batch(encoded_coeffs, &mut flat_tails, 0)
-        } else {
-            encoded_coeffs.into_iter().map(|(c, _)| c).collect()
-        };
         let mut coset_bufs: Vec<Vec<F>> = (0..total_rows)
             .into_par_iter()
             .map(|_| vec![F::zero(); coset_len])
             .collect();
         let mut all_leaves = vec![H::Output::default(); num_blocks];
-        for coset_idx in 0..num_cosets {
-            coset_bufs
-                .par_iter_mut()
-                .zip(all_coeffs.par_iter())
-                .for_each(|(buf, coeffs)| {
-                    eval_coset_bit_reversed_ntt_from_coeffs_into(
-                        coeffs,
-                        row_domain_len,
-                        row_root,
-                        coset_idx,
-                        num_cosets,
-                        buf,
-                    );
+        if q == 0 {
+            evals_list.par_iter_mut().for_each(|(_, evals)| {
+                evals.par_chunks_exact_mut(row_len).for_each(|row| {
+                    evals_to_monomial_coeffs_serial(row);
                 });
-            let block_off = coset_idx * coset_blocks;
-            let part = hash_lift_column_leaves_offset_8x::<F, H>(
-                &context,
-                &coset_bufs,
-                block_size,
-                coset_blocks,
-                block_off,
-            );
-            all_leaves[block_off..block_off + coset_blocks].copy_from_slice(&part);
+            });
+            for coset_idx in 0..num_cosets {
+                coset_bufs
+                    .par_iter_mut()
+                    .enumerate()
+                    .for_each(|(idx, buf)| {
+                        let (g, r) = row_map[idx];
+                        let coeffs = &evals_list[g].1[r * row_len..(r + 1) * row_len];
+                        eval_coset_bit_reversed_ntt_from_coeffs_into(
+                            coeffs,
+                            row_domain_len,
+                            row_root,
+                            coset_idx,
+                            num_cosets,
+                            buf,
+                        );
+                    });
+                let block_off = coset_idx * coset_blocks;
+                let part = hash_lift_column_leaves_offset_8x::<F, H>(
+                    &context,
+                    &coset_bufs,
+                    block_size,
+                    coset_blocks,
+                    block_off,
+                );
+                all_leaves[block_off..block_off + coset_blocks].copy_from_slice(&part);
+            }
+            drop(coset_bufs);
+            evals_list.par_iter_mut().for_each(|(_, evals)| {
+                evals.par_chunks_exact_mut(row_len).for_each(|row| {
+                    monomial_coeffs_to_evals_serial(row);
+                });
+            });
+            all_leaves
+        } else {
+            let encoded_coeffs: Vec<(Vec<F>, Vec<F>)> = (0..total_rows)
+                .into_par_iter()
+                .map(|idx| {
+                    let (g, r) = row_map[idx];
+                    let src = &evals_list[g].1[r * row_len..(r + 1) * row_len];
+                    let mut coeffs = Vec::with_capacity(row_len + q);
+                    coeffs.extend_from_slice(src);
+                    evals_to_monomial_coeffs_serial(&mut coeffs);
+                    let tail = if let Some(seeds) = &row_seeds {
+                        let mut row_rng = rand::rngs::StdRng::from_seed(seeds[idx]);
+                        draw_lift_tail(&mut coeffs, q, &mut || F::random(&mut row_rng))
+                    } else {
+                        Vec::new()
+                    };
+                    (coeffs, tail)
+                })
+                .collect();
+            let all_coeffs: Vec<Vec<F>> = place_lift_batch(encoded_coeffs, &mut flat_tails, 0);
+            for coset_idx in 0..num_cosets {
+                coset_bufs
+                    .par_iter_mut()
+                    .zip(all_coeffs.par_iter())
+                    .for_each(|(buf, coeffs)| {
+                        eval_coset_bit_reversed_ntt_from_coeffs_into(
+                            coeffs,
+                            row_domain_len,
+                            row_root,
+                            coset_idx,
+                            num_cosets,
+                            buf,
+                        );
+                    });
+                let block_off = coset_idx * coset_blocks;
+                let part = hash_lift_column_leaves_offset_8x::<F, H>(
+                    &context,
+                    &coset_bufs,
+                    block_size,
+                    coset_blocks,
+                    block_off,
+                );
+                all_leaves[block_off..block_off + coset_blocks].copy_from_slice(&part);
+            }
+            drop(coset_bufs);
+            drop(all_coeffs);
+            all_leaves
         }
-        drop(coset_bufs);
-        drop(all_coeffs);
-        all_leaves
     } else {
         let streamed_leaves: Option<Vec<H::Output>> =
             if let Some(wire_bytes) = F::FIXED_LE_BYTES.filter(|_| {
@@ -8422,6 +8486,8 @@ pub struct LiftZkOpening<F, E, O> {
     pub mask_deep_eval: E,
     /// Blinded Round-2 DEEP evaluation `M_mask(alpha_2) + alpha_2^{row_len} * R_mask(alpha_2)` (`2026-3053`).
     pub mask_deep_eval_2: E,
+    /// Additional blinded BEEP Round-0 DEEP mask evaluations (`m - 2` when `beep_samples > 2`; empty otherwise).
+    pub mask_extra_deep_evals: Vec<E>,
     /// Blinded combined tail `R_mask + sum_{t,i} r_{t,i} * R_{t,i}` (degree `< zk_tail_len`, all `E::D` coords masked).
     pub combined_tail: Vec<E>,
     /// Opened `E::D`-row mask coset blocks at Round-0 `unique_indices` (`E::D * 2^{k_0}` elements each).
@@ -8646,9 +8712,6 @@ where
     );
     let q = params.zk_tail_len;
     let extra_deep_rounds = params.inner.beep_samples.saturating_sub(2);
-    if params.inner.beep_samples >= 2 && q > 0 {
-        return Err(Error("LiftWHIR BEEP mode does not support ZK tail blinding"));
-    }
     let (
         batch_deep_alpha,
         batch_alpha_row_pow,
@@ -8659,6 +8722,7 @@ where
         batch_deep_eq_2,
         batch_deep_evals_2,
         beep_extra_deep_alphas,
+        beep_extra_alpha_row_pows,
         beep_extra_deep_eqs,
         beep_extra_deep_evals,
     ) = if params.inner.beep_samples >= 2 {
@@ -8679,6 +8743,15 @@ where
         all_alphas.push(alpha_1);
         all_alphas.extend_from_slice(&extra_alphas);
 
+        let all_alpha_row_pows: Vec<E> = if q > 0 {
+            all_alphas
+                .iter()
+                .map(|&a| pow_ext::<F, E>(a, row_len))
+                .collect()
+        } else {
+            vec![E::zero(); m_deep]
+        };
+
         let all_eqs: Vec<Vec<E>> = all_alphas
             .par_iter()
             .map(|&a| build_pow_eq_table::<E>(a, params.inner.num_vars))
@@ -8692,6 +8765,12 @@ where
                 let (t, i) = flat_row_map[idx];
                 let row = &states[t].evals[i * row_len..(i + 1) * row_len];
                 let mut res = E::dot_base_multi(&eq_slices, row);
+                if q > 0 {
+                    for s in 0..m_deep {
+                        res[s] += all_alpha_row_pows[s]
+                            * eval_poly_base_at_ext::<F, E>(&states[t].zk_tails[i], all_alphas[s]);
+                    }
+                }
                 for v in &mut res {
                     *v = v.canonicalized();
                 }
@@ -8725,14 +8804,15 @@ where
         );
         (
             alpha_0,
-            E::zero(),
+            all_alpha_row_pows[0],
             eq_0,
             evals_0,
             alpha_1,
-            E::zero(),
+            all_alpha_row_pows[1],
             eq_1,
             evals_1,
             extra_alphas,
+            all_alpha_row_pows[2..].to_vec(),
             extra_eqs,
             extra_evals,
         )
@@ -8801,6 +8881,7 @@ where
             Vec::new(),
             Vec::new(),
             Vec::new(),
+            Vec::new(),
         )
     };
 
@@ -8847,6 +8928,7 @@ where
         let mut mask_eval_claim = E::zero();
         let mut mask_deep_eval = E::zero();
         let mut mask_deep_eval_2 = E::zero();
+        let mut mask_extra_deep_evals = vec![E::zero(); extra_deep_rounds];
         for d in 0..ext_deg {
             let basis = E::monomial(d);
             let eval_d = E::dot_base(&row_weights, &mask_msgs[d]);
@@ -8859,6 +8941,12 @@ where
             mask_eval_claim += basis * eval_d;
             mask_deep_eval += basis * deep_d;
             mask_deep_eval_2 += basis * deep_d_2;
+            for k in 0..extra_deep_rounds {
+                let extra_d = E::dot_base(&beep_extra_deep_eqs[k], &mask_msgs[d])
+                    + beep_extra_alpha_row_pows[k]
+                        * eval_poly_base_at_ext::<F, E>(&mask_tails[d], beep_extra_deep_alphas[k]);
+                mask_extra_deep_evals[k] += basis * extra_d;
+            }
         }
         let wire_mask_eval_claim = match blinded {
             Some((_, _, mask_otp)) => mask_eval_claim + mask_otp,
@@ -8873,6 +8961,12 @@ where
                 mask_deep_eval_2,
             ),
         );
+        if !mask_extra_deep_evals.is_empty() {
+            transcript.append_message(
+                b"LiftWHIR VEIL ZK BEEP extra mask deep evals v1",
+                &mask_extra_deep_evals,
+            );
+        }
         Some((
             mask_msgs,
             mask_tails,
@@ -8881,6 +8975,7 @@ where
             mask_eval_claim,
             mask_deep_eval,
             mask_deep_eval_2,
+            mask_extra_deep_evals,
         ))
     } else {
         None
@@ -8906,7 +9001,7 @@ where
     let ext_basis: Vec<E> = (0..E::D).map(E::monomial).collect();
     // Compute and absorb `combined_tail` BEFORE squeezing `deep_gamma` and `deep_gamma_2`
     // so the VEIL tail terms shifting `y_deep` and `y_deep_2` are strictly Fiat-Shamir bound!
-    let combined_tail: Vec<E> = if let Some((_, mask_tails, _, _, _, _, _)) = &zk_mask_state {
+    let combined_tail: Vec<E> = if let Some((_, mask_tails, _, _, _, _, _, _)) = &zk_mask_state {
         let tail: Vec<E> = (0..q)
             .into_par_iter()
             .map(|k| {
@@ -8943,7 +9038,7 @@ where
         total_phys_rows + zk_mask_state.as_ref().map_or(0, |s| s.0.len());
     let mut all_row_coeffs: Vec<E> = Vec::with_capacity(total_src_rows);
     let mut all_row_slices: Vec<&[F]> = Vec::with_capacity(total_src_rows);
-    if let Some((mask_msgs, _, _, _, _, _, _)) = &zk_mask_state {
+    if let Some((mask_msgs, _, _, _, _, _, _, _)) = &zk_mask_state {
         for (d, m) in mask_msgs.iter().enumerate() {
             all_row_coeffs.push(ext_basis[d]);
             all_row_slices.push(m.as_slice());
@@ -9006,13 +9101,21 @@ where
             * eval_poly_ext_at_ext::<F, E>(&combined_tail, batch_deep_alpha_2);
     }
     let mut sigma = y_eval + deep_gamma * y_deep + deep_gamma_2 * y_deep_2;
-    for (evals_k, &gamma_k) in beep_extra_deep_evals.iter().zip(&beep_extra_deep_gammas) {
-        let mut y_k = E::zero();
+    for (k, (evals_k, &gamma_k)) in beep_extra_deep_evals
+        .iter()
+        .zip(&beep_extra_deep_gammas)
+        .enumerate()
+    {
+        let mut y_k = zk_mask_state.as_ref().map_or(E::zero(), |s| s.7[k]);
         for t in 0..num_tables {
             let base_off = row_offsets[t];
             for i in 0..table_phys_rows[t] {
                 y_k += row_challenges[base_off + i] * evals_k[t][i];
             }
+        }
+        if q > 0 {
+            y_k -= beep_extra_alpha_row_pows[k]
+                * eval_poly_ext_at_ext::<F, E>(&combined_tail, beep_extra_deep_alphas[k]);
         }
         sigma += gamma_k * y_k;
     }
@@ -9103,7 +9206,7 @@ where
                 .par_iter()
                 .map(|(_, members)| states[members[0]].tree.query_multi(&unique_indices))
                 .collect();
-            if let Some((_, _, mask_cws, mask_tree, _, _, _)) = &zk_mask_state {
+            if let Some((_, _, mask_cws, mask_tree, _, _, _, _)) = &zk_mask_state {
                 let ext_deg = E::D;
                 zk_mask_col_values = unique_indices
                     .iter()
@@ -9286,7 +9389,7 @@ where
             .par_iter()
             .map(|(_, members)| states[members[0]].tree.query_multi(&unique_indices))
             .collect();
-        if let Some((_, _, mask_cws, mask_tree, _, _, _)) = &zk_mask_state {
+        if let Some((_, _, mask_cws, mask_tree, _, _, _, _)) = &zk_mask_state {
             let ext_deg = E::D;
             zk_mask_col_values = unique_indices
                 .iter()
@@ -9337,7 +9440,16 @@ where
     }
 
     let zk_opening = zk_mask_state.map(
-        |(_, _, _, mask_tree, mask_eval_claim, mask_deep_eval, mask_deep_eval_2)| LiftZkOpening {
+        |(
+            _,
+            _,
+            _,
+            mask_tree,
+            mask_eval_claim,
+            mask_deep_eval,
+            mask_deep_eval_2,
+            mask_extra_deep_evals,
+        )| LiftZkOpening {
             mask_tree_root: mask_tree.root,
             mask_eval_claim: match blinded {
                 Some((_, _, mask_otp)) => mask_eval_claim + mask_otp,
@@ -9345,6 +9457,7 @@ where
             },
             mask_deep_eval,
             mask_deep_eval_2,
+            mask_extra_deep_evals,
             combined_tail,
             mask_column_values: zk_mask_col_values,
             mask_multiproof: zk_mask_multiproof.unwrap_or(MerkleMultiProof {
@@ -9531,9 +9644,6 @@ where
         ),
     );
     let q = params.zk_tail_len;
-    if inner.beep_samples >= 2 && q > 0 {
-        return Err(Error("LiftWHIR BEEP mode does not support ZK tail blinding"));
-    }
     let (batch_deep_alpha, batch_deep_alpha_2, beep_extra_deep_alphas) =
         if inner.beep_samples >= 2 {
             let alpha_0 = sample_ext_challenge::<F, E>(transcript, b"LiftWHIR batch DEEP alpha");
@@ -9575,6 +9685,9 @@ where
         if zko.combined_tail.len() != q {
             return Err(Error("unexpected LiftWHIR VEIL ZK combined_tail length"));
         }
+        if zko.mask_extra_deep_evals.len() != extra_deep_rounds {
+            return Err(Error("unexpected LiftWHIR VEIL ZK BEEP extra mask deep eval count"));
+        }
         transcript.append_message(
             b"LiftWHIR VEIL ZK mask commit v3",
             &(
@@ -9584,6 +9697,12 @@ where
                 zko.mask_deep_eval_2,
             ),
         );
+        if !zko.mask_extra_deep_evals.is_empty() {
+            transcript.append_message(
+                b"LiftWHIR VEIL ZK BEEP extra mask deep evals v1",
+                &zko.mask_extra_deep_evals,
+            );
+        }
         Some(zko)
     } else {
         if proof.zk_opening.is_some() {
@@ -9631,13 +9750,23 @@ where
             * eval_poly_ext_at_ext::<F, E>(&zko.combined_tail, batch_deep_alpha_2);
     }
     let mut sigma = y_eval + deep_gamma * y_deep + deep_gamma_2 * y_deep_2;
-    for (evals_k, &gamma_k) in proof.beep_extra_deep_evals.iter().zip(&beep_extra_deep_gammas) {
-        let mut y_k = E::zero();
+    for (k, (evals_k, &gamma_k)) in proof
+        .beep_extra_deep_evals
+        .iter()
+        .zip(&beep_extra_deep_gammas)
+        .enumerate()
+    {
+        let mut y_k = zk_opt.map_or(E::zero(), |z| z.mask_extra_deep_evals[k]);
         for t in 0..num_tables {
             let base_off = row_offsets[t];
             for i in 0..table_phys_rows[t] {
                 y_k += row_challenges[base_off + i] * evals_k[t][i];
             }
+        }
+        if let Some(zko) = zk_opt {
+            let alpha_row_pow_k = pow_ext::<F, E>(beep_extra_deep_alphas[k], row_len);
+            y_k -= alpha_row_pow_k
+                * eval_poly_ext_at_ext::<F, E>(&zko.combined_tail, beep_extra_deep_alphas[k]);
         }
         sigma += gamma_k * y_k;
     }

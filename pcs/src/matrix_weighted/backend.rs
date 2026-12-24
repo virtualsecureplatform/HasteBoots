@@ -226,6 +226,18 @@ pub trait CanonicalPcs<F: PrimeField, H: Hash + Send + Sync> {
     fn is_zk_blinding(&self) -> bool {
         false
     }
+    /// Suspend compact `LiftState.evals` during PIOP algebra (`hadamard`, `mult_gkr`, `monomial`)
+    /// when `evals >= 2 GiB`, freeing `-7.5 GiB` at `K=64` / `-14.5 GiB` at `K=128` during GKR!
+    fn suspend_lift_evals(&self, _states: &mut [Self::State]) {}
+    /// Release dense `PackedTable`s inside prover states right before BatchFold opening
+    /// (re-extracting suspended `LiftState.evals` table-by-table while dropping `table`),
+    /// freeing ~19 GiB at K=64 / ~38 GiB at K=128.
+    fn release_tables_for_batchfold_open(
+        &self,
+        _states: &mut [Self::State],
+        _layouts: Option<&[LiftRowLayout]>,
+    ) {
+    }
     /// Authenticate multiple deferred query stages across a deduplicated list of commitments
     /// sharing `self` in ONE single opening proof (folding stage weights via Schwartz-Zippel `beta`).
     fn open_deferred_multi_root(

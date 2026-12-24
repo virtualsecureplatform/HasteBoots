@@ -1150,8 +1150,15 @@ where
         })
         .collect();
 
+    let leaf_small_coeffs: Vec<(EF, EF, EF, EF, EF, EF)> =
+        leaf_oracles.iter().map(|lo| lo.small_coeffs()).collect();
+    let stream_penultimate = n >= 3;
+
     // `tree_v[layer][ci]` holds active prefix `0..active_k` for `layer in 1..n`.
-    // `pad_pows[layer][ci]` holds the constant tail value at `layer` (`layer in 1..=n`).
+    // When `stream_penultimate` (`n >= 3`), `tree_v[n - 1]` is NEVER materialized (`-50%` peak
+    // `mult_gkr` RAM: `-9.6 GiB` at `K=64 E3`, `-16.0 GiB` at `K=64 E5 PQ-128`, `-19.2 GiB` at
+    // `K=128 E3`!); `tree_v[n - 2]` is built directly from 4-element quads of `leaf_oracles` and
+    // `layer == n - 2` streams virtual `tree_v[n - 1]` entries on the fly.
     let mut tree_v: Vec<Vec<Vec<EF>>> = vec![Vec::new(); n];
     let mut pad_pows: Vec<Vec<EF>> = vec![Vec::new(); n + 1];
     pad_pows[n] = leaf_pad_vals;
@@ -1165,40 +1172,80 @@ where
     };
 
     if n >= 2 {
-        // Stream `tree_v[n - 1]` directly from small-value witness slices (ZERO `leaf_v` alloc!).
         let child_pads_n = &pad_pows[n];
         let next_pads_n: Vec<EF> = child_pads_n.iter().map(|&p| p * p).collect();
-        let v_n_minus_1: Vec<Vec<EF>> = (0..count)
-            .into_par_iter()
-            .map(|ci| {
-                let lo = &leaf_oracles[ci];
-                let (r2, rp0, p02, rp1, p0p1, p12) = lo.small_coeffs();
-                let alen = leaf_active_lens[ci];
-                let cpad = child_pads_n[ci];
-                let active_k = alen.div_ceil(2);
-                let full_pairs = alen / 2;
-                let eval_one = |x: usize| -> EF {
-                    if x < full_pairs {
-                        lo.eval_pair_prod(2 * x, 2 * x + 1, r2, rp0, p02, rp1, p0p1, p12)
-                    } else {
-                        lo.eval_at(2 * full_pairs) * cpad
-                    }
-                };
-                if active_k >= 8192 {
-                    (0..active_k)
-                        .into_par_iter()
-                        .with_min_len(4096)
-                        .map(eval_one)
-                        .collect()
-                } else {
-                    (0..active_k).map(eval_one).collect()
-                }
-            })
-            .collect();
         pad_pows[n - 1] = next_pads_n;
-        tree_v[n - 1] = v_n_minus_1;
 
-        for layer in (1..n - 1).rev() {
+        let build_top_from = if stream_penultimate {
+            let child_pads_nm1 = &pad_pows[n - 1];
+            let next_pads_nm2: Vec<EF> = child_pads_nm1.iter().map(|&p| p * p).collect();
+            let v_n_minus_2: Vec<Vec<EF>> = (0..count)
+                .into_par_iter()
+                .map(|ci| {
+                    let lo = &leaf_oracles[ci];
+                    let (r2, rp0, p02, rp1, p0p1, p12) = leaf_small_coeffs[ci];
+                    let alen = leaf_active_lens[ci];
+                    let lpad = pad_pows[n][ci];
+                    let ppad = child_pads_nm1[ci];
+                    let active_nm1 = alen.div_ceil(2);
+                    let active_nm2 = active_nm1.div_ceil(2);
+                    let eval_pair = |p: usize| -> EF {
+                        if 2 * p + 1 < alen {
+                            lo.eval_pair_prod(2 * p, 2 * p + 1, r2, rp0, p02, rp1, p0p1, p12)
+                        } else if 2 * p < alen {
+                            lo.eval_at(2 * p) * lpad
+                        } else {
+                            ppad
+                        }
+                    };
+                    let eval_quad = |x: usize| -> EF { eval_pair(2 * x) * eval_pair(2 * x + 1) };
+                    if active_nm2 >= 8192 {
+                        (0..active_nm2)
+                            .into_par_iter()
+                            .with_min_len(4096)
+                            .map(eval_quad)
+                            .collect()
+                    } else {
+                        (0..active_nm2).map(eval_quad).collect()
+                    }
+                })
+                .collect();
+            pad_pows[n - 2] = next_pads_nm2;
+            tree_v[n - 2] = v_n_minus_2;
+            n - 2
+        } else {
+            let v_n_minus_1: Vec<Vec<EF>> = (0..count)
+                .into_par_iter()
+                .map(|ci| {
+                    let lo = &leaf_oracles[ci];
+                    let (r2, rp0, p02, rp1, p0p1, p12) = leaf_small_coeffs[ci];
+                    let alen = leaf_active_lens[ci];
+                    let cpad = pad_pows[n][ci];
+                    let active_k = alen.div_ceil(2);
+                    let full_pairs = alen / 2;
+                    let eval_one = |x: usize| -> EF {
+                        if x < full_pairs {
+                            lo.eval_pair_prod(2 * x, 2 * x + 1, r2, rp0, p02, rp1, p0p1, p12)
+                        } else {
+                            lo.eval_at(2 * full_pairs) * cpad
+                        }
+                    };
+                    if active_k >= 8192 {
+                        (0..active_k)
+                            .into_par_iter()
+                            .with_min_len(4096)
+                            .map(eval_one)
+                            .collect()
+                    } else {
+                        (0..active_k).map(eval_one).collect()
+                    }
+                })
+                .collect();
+            tree_v[n - 1] = v_n_minus_1;
+            n - 1
+        };
+
+        for layer in (1..build_top_from).rev() {
             let child_pads = &pad_pows[layer + 1];
             let next_pads: Vec<EF> = child_pads.iter().map(|&p| p * p).collect();
             let v_cur: Vec<Vec<EF>> = (0..count)
@@ -1288,8 +1335,9 @@ where
 
     for layer in 1..n {
         let is_leaf_layer = layer + 1 == n;
+        let is_penultimate_stream = stream_penultimate && layer + 2 == n;
         let (tree_up_to_layer, tree_after_layer) = tree_v.split_at_mut(layer + 1);
-        let child_tree_layer: &[Vec<EF>] = if is_leaf_layer {
+        let child_tree_layer: &[Vec<EF>] = if is_leaf_layer || is_penultimate_stream {
             &[]
         } else {
             &tree_after_layer[0]
@@ -1335,9 +1383,23 @@ where
         };
 
         let child_pads = &pad_pows[layer + 1];
+        let leaf_pads = &pad_pows[n];
+        let eval_penult = |ci: usize, idx: usize| -> EF {
+            let l_alen = leaf_active_lens[ci];
+            if 2 * idx + 1 < l_alen {
+                let (r2, rp0, p02, rp1, p0p1, p12) = leaf_small_coeffs[ci];
+                leaf_oracles[ci].eval_pair_prod(2 * idx, 2 * idx + 1, r2, rp0, p02, rp1, p0p1, p12)
+            } else if 2 * idx < l_alen {
+                leaf_oracles[ci].eval_at(2 * idx) * leaf_pads[ci]
+            } else {
+                child_pads[ci]
+            }
+        };
         let child_len = |ci: usize| -> usize {
             if is_leaf_layer {
                 leaf_active_lens[ci]
+            } else if is_penultimate_stream {
+                leaf_active_lens[ci].div_ceil(2)
             } else {
                 child_tree_layer[ci].len()
             }
@@ -1360,6 +1422,8 @@ where
                         if len > 0 { lo.eval_at(0) } else { pad },
                         if len > 1 { lo.eval_at(1) } else { pad },
                     )
+                } else if is_penultimate_stream {
+                    (eval_penult(ci, 0), eval_penult(ci, 1))
                 } else {
                     let cv = &child_tree_layer[ci];
                     (
@@ -1573,12 +1637,79 @@ where
                             }
                         }
                     } else {
+                        let (r2, rp0, p02, rp1, p0p1, p12) = leaf_small_coeffs[ci];
                         for b in start..full_b0 {
                             let w = tail_eq0[b];
+                            let p0 = lo.eval_pair_prod(4 * b, 4 * b + 1, r2, rp0, p02, rp1, p0p1, p12);
                             let v0_0 = lo.eval_at(4 * b);
                             let v1_0 = lo.eval_at(4 * b + 1);
                             let v0_1 = lo.eval_at(4 * b + 2);
                             let v1_1 = lo.eval_at(4 * b + 3);
+                            let dv0 = v0_1 - v0_0;
+                            let dv1 = v1_1 - v1_0;
+                            s0 += w * p0;
+                            sinf += w * (dv0 * dv1);
+                            if need_g1_0 {
+                                s1 += w * lo.eval_pair_prod(
+                                    4 * b + 2,
+                                    4 * b + 3,
+                                    r2,
+                                    rp0,
+                                    p02,
+                                    rp1,
+                                    p0p1,
+                                    p12,
+                                );
+                            }
+                        }
+                    }
+                }
+                for b in start.max(full_b0)..end_clamped {
+                    let w = tail_eq0[b];
+                    let get = |idx: usize| if idx < alen { lo.eval_at(idx) } else { pad };
+                    let v0_0 = get(4 * b);
+                    let v1_0 = get(4 * b + 1);
+                    let v0_1 = get(4 * b + 2);
+                    let v1_1 = get(4 * b + 3);
+                    let dv0 = v0_1 - v0_0;
+                    let dv1 = v1_1 - v1_0;
+                    s0 += w * (v0_0 * v1_0);
+                    sinf += w * (dv0 * dv1);
+                    if need_g1_0 {
+                        s1 += w * (v0_1 * v1_1);
+                    }
+                }
+            } else if is_penultimate_stream {
+                let parent_layer = &tree_up_to_layer[layer];
+                let parent_v = if ci < parent_layer.len() {
+                    Some(parent_layer[ci].as_slice())
+                } else {
+                    None
+                };
+                if start < full_b0 {
+                    if let Some(pv) = parent_v {
+                        let w_slice = &tail_eq0[start..full_b0];
+                        s0 += EF::dot_ext_stride2(w_slice, &pv[2 * start..2 * full_b0]);
+                        if need_g1_0 {
+                            s1 += EF::dot_ext_stride2(w_slice, &pv[2 * start + 1..2 * full_b0]);
+                        }
+                        for b in start..full_b0 {
+                            let w = tail_eq0[b];
+                            let v0_0 = eval_penult(ci, 4 * b);
+                            let v1_0 = eval_penult(ci, 4 * b + 1);
+                            let v0_1 = eval_penult(ci, 4 * b + 2);
+                            let v1_1 = eval_penult(ci, 4 * b + 3);
+                            let dv0 = v0_1 - v0_0;
+                            let dv1 = v1_1 - v1_0;
+                            sinf += w * (dv0 * dv1);
+                        }
+                    } else {
+                        for b in start..full_b0 {
+                            let w = tail_eq0[b];
+                            let v0_0 = eval_penult(ci, 4 * b);
+                            let v1_0 = eval_penult(ci, 4 * b + 1);
+                            let v0_1 = eval_penult(ci, 4 * b + 2);
+                            let v1_1 = eval_penult(ci, 4 * b + 3);
                             let dv0 = v0_1 - v0_0;
                             let dv1 = v1_1 - v1_0;
                             s0 += w * (v0_0 * v1_0);
@@ -1591,11 +1722,10 @@ where
                 }
                 for b in start.max(full_b0)..end_clamped {
                     let w = tail_eq0[b];
-                    let get = |idx: usize| if idx < alen { lo.eval_at(idx) } else { pad };
-                    let v0_0 = get(4 * b);
-                    let v1_0 = get(4 * b + 1);
-                    let v0_1 = get(4 * b + 2);
-                    let v1_1 = get(4 * b + 3);
+                    let v0_0 = eval_penult(ci, 4 * b);
+                    let v1_0 = eval_penult(ci, 4 * b + 1);
+                    let v0_1 = eval_penult(ci, 4 * b + 2);
+                    let v1_1 = eval_penult(ci, 4 * b + 3);
                     let dv0 = v0_1 - v0_0;
                     let dv1 = v1_1 - v1_0;
                     s0 += w * (v0_0 * v1_0);
@@ -2181,6 +2311,18 @@ where
                                 b0 + rho0 * (b1 - b0),
                             ];
                         }
+                    }
+                } else if is_penultimate_stream {
+                    for lb in 0..t_len {
+                        let b = b_start + lb;
+                        let a0 = eval_penult(ci, 4 * b);
+                        let b0 = eval_penult(ci, 4 * b + 1);
+                        let a1 = eval_penult(ci, 4 * b + 2);
+                        let b1 = eval_penult(ci, 4 * b + 3);
+                        dst[lb * stride + col_off] = [
+                            a_scale * (a0 + rho0 * (a1 - a0)),
+                            b0 + rho0 * (b1 - b0),
+                        ];
                     }
                 } else {
                     let cv = &child_tree_layer[ci];

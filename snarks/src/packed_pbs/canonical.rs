@@ -6764,20 +6764,26 @@ where
         .checked_sub(2 * d + 1)
         .ok_or_else(|| error("v18 stacked witness table count mismatch"))?;
 
-    let (stacked_commits, stacked_states) =
-        if let Some((full_padded, half_dup)) = &stacked_layout_pair {
+    let stacked_layouts: Option<Vec<LiftRowLayout>> =
+        stacked_layout_pair.as_ref().map(|(full_padded, half_dup)| {
             let mut layouts = Vec::with_capacity(gate_witness_len);
             layouts.extend((0..2 * d).map(|_| half_dup.clone()));
             layouts.push(full_padded.clone());
             layouts.extend((0..borrow_len).map(|_| half_dup.clone()));
+            layouts
+        });
+
+    let (stacked_commits, mut stacked_states) =
+        if let Some(layouts) = &stacked_layouts {
             stacked_pp
-                .commit_group_with_layouts_owned(stacked_tables, &layouts, rng)
+                .commit_group_with_layouts_owned(stacked_tables, layouts, rng)
                 .map_err(convert)?
         } else {
             stacked_pp
                 .commit_group(&stacked_tables, rng)
                 .map_err(convert)?
         };
+    stacked_pp.suspend_lift_evals(&mut stacked_states);
     stats.preparation += t_prep.elapsed();
 
     let stacked_coefficients = stacked_commits[..2 * d + 1].to_vec();
@@ -7041,6 +7047,7 @@ where
         .map_err(convert)?;
     stats.monomial += t_mono.elapsed();
     drop(co_stacked_refs);
+    stacked_pp.release_tables_for_batchfold_open(&mut stacked_states, stacked_layouts.as_deref());
 
     // 4. Shared Zero-Proof-Byte Final-Acc Sum Check on the SINGLE stacked `co_stacked[2d]`!
     let q_fin_poly: Vec<MatrixPair<F>> = (0..c_vars)

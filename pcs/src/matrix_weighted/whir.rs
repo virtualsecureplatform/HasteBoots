@@ -335,11 +335,9 @@ where
     }
 
     /// Enable BEEP (`refs/2026-2930.pdf`) `m`-sample unbatched DEEP folding on this WHIR / LiftWHIR
-    /// role (`0` disables, `>= 2` enables `m` sequential DEEP samples per round, e.g. `m = 5`).
+    /// role (`0` disables, `>= 2` enables `m` simultaneous DEEP samples per round, e.g. `m = 5`).
+    /// Supported for both non-hiding and VEIL/CFW26 ZK-blinded profiles!
     pub fn enable_beep_samples(&mut self, beep_samples: usize) -> Result<(), Error> {
-        if beep_samples > 0 && self.zk_blinding {
-            return Err(Error("BEEP WHIR requires non-hiding profile"));
-        }
         match &mut self.inner {
             InnerParams::Lifted(lp) => {
                 *lp = lp.clone().with_beep_samples(beep_samples)?;
@@ -455,6 +453,9 @@ where
         }
         if self.zk_blinding {
             out = out.with_zk_blinding(true)?;
+            if beep_samples > 0 {
+                out.enable_beep_samples(beep_samples)?;
+            }
         } else {
             if self.batchfold.is_some() {
                 out.enable_any_batchfold()?;
@@ -5636,6 +5637,88 @@ where
     fn drop_states(states: Vec<Self::State>) {
         use rayon::prelude::*;
         states.into_par_iter().for_each(drop);
+    }
+
+    fn suspend_lift_evals(&self, states: &mut [Self::State]) {
+        if self.batchfold.is_some()
+            && !self.zk_blinding
+            && matches!(self.inner, InnerParams::Lifted(_))
+        {
+            let total_bytes: usize = states
+                .iter()
+                .map(|s| match &s.inner {
+                    InnerState::Lifted(st) => st.evals.len().saturating_mul(std::mem::size_of::<F>()),
+                    InnerState::Plain(_) => 0,
+                })
+                .sum();
+            if total_bytes >= 2 * 1024 * 1024 * 1024 {
+                use rayon::prelude::*;
+                states.par_iter_mut().for_each(|s| {
+                    if let InnerState::Lifted(st) = &mut s.inner {
+                        st.evals = Vec::new();
+                    }
+                });
+            }
+        }
+    }
+
+    fn release_tables_for_batchfold_open(
+        &self,
+        states: &mut [Self::State],
+        layouts: Option<&[whir::LiftRowLayout]>,
+    ) {
+        if self.batchfold.is_some()
+            && !self.zk_blinding
+        {
+            if let InnerParams::Lifted(lp) = &self.inner {
+                let any_suspended = states.iter().any(|s| match &s.inner {
+                    InnerState::Lifted(st) => st.evals.is_empty(),
+                    InnerState::Plain(_) => false,
+                });
+                if any_suspended {
+                    if let Some(layouts) = layouts {
+                        if layouts.len() == states.len() {
+                            let row_len = 1usize << lp.inner.num_vars;
+                            let padded_lanes = 1usize << self.lane_vars;
+                            let cells = 1usize << self.logical_vars;
+                            // Re-extract `evals` table-by-table and IMMEDIATELY drop each dense `table`
+                            // so RAM drops monotonically from `38 GiB -> 14.5 GiB` (`+0.75 GiB` peak).
+                            for (s, layout) in states.iter_mut().zip(layouts.iter()) {
+                                if let InnerState::Lifted(st) = &mut s.inner {
+                                    if st.evals.is_empty() {
+                                        let table = std::mem::replace(
+                                            &mut s.table,
+                                            PackedTable::new(0, 1, vec![F::zero()])
+                                                .expect("empty placeholder table"),
+                                        );
+                                        if let Ok((_, evals)) = prepare_lift_input(
+                                            table,
+                                            layout,
+                                            cells,
+                                            padded_lanes,
+                                            row_len,
+                                            &lift_zero_row,
+                                            &lift_equal_rows,
+                                        ) {
+                                            st.evals = evals;
+                                        }
+                                    } else if let Ok(empty) = PackedTable::new(0, 1, vec![F::zero()]) {
+                                        s.table = empty;
+                                    }
+                                }
+                            }
+                            return;
+                        }
+                    }
+                }
+                use rayon::prelude::*;
+                states.par_iter_mut().for_each(|s| {
+                    if let Ok(empty) = PackedTable::new(0, 1, vec![F::zero()]) {
+                        s.table = empty;
+                    }
+                });
+            }
+        }
     }
 
     fn commit_group_with_layouts<R: Rng + CryptoRng>(

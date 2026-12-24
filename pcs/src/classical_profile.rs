@@ -188,10 +188,11 @@ where
 
     /// Enable BEEP (`refs/2026-2930.pdf`) `m`-sample unbatched DEEP folding across all WHIR /
     /// LiftWHIR roles (`m = 5` enables zero-MCA `GoldilocksExtension3` Classical-128 and
-    /// `GoldilocksExtension5` PQ-128 QROM!). Commutes with `.with_batchfold()` and `.with_unit_columns()`.
+    /// `GoldilocksExtension5` PQ-128 QROM!). Commutes with `.with_batchfold()`, `.with_unit_columns()`,
+    /// and VEIL/CFW26 ZK blinding (`whir_parameters_zk`).
     pub fn with_beep(mut self, beep_samples: usize) -> Result<Self, &'static str> {
-        if self.profile.version != 5 || self.profile.zk_blinding {
-            return Err("BEEP WHIR requires the non-hiding atomic column profile");
+        if self.profile.version != 5 {
+            return Err("BEEP WHIR requires the atomic column v5 profile");
         }
         for role in &mut self.roles {
             role.enable_beep_samples(beep_samples)
