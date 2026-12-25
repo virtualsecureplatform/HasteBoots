@@ -134,6 +134,7 @@ pub trait Hash: Debug + Clone + Default + Sized {
     fn stream_hash_8x_batched<Batch, P, I, F>(
         _num_groups: usize,
         _num_batches: usize,
+        _max_leaf_bytes: usize,
         _prepare_batch: P,
         _init_group: I,
         _feed_batch: F,
@@ -358,6 +359,7 @@ impl Hash for Shake256Hash {
     fn stream_hash_8x_batched<Batch, P, I, F>(
         num_groups: usize,
         num_batches: usize,
+        _max_leaf_bytes: usize,
         mut prepare_batch: P,
         init_group: I,
         feed_batch: F,
@@ -412,6 +414,116 @@ impl Hash for Shake256Hash {
 #[derive(Debug, Clone, Default)]
 pub struct Blake3Hash {
     inner: blake3::Hasher,
+}
+
+#[cfg(all(target_arch = "x86_64", not(feature = "hash-audit")))]
+fn blake3_stream_hash_8x_const<const STACK: usize, Out, Batch, P, I, F, M>(
+    num_groups: usize,
+    num_batches: usize,
+    mut prepare_batch: P,
+    init_group: I,
+    feed_batch: F,
+    map_out: M,
+) -> Vec<Out>
+where
+    Out: Default + Clone + Send,
+    Batch: Sync,
+    P: FnMut(usize) -> Batch,
+    I: Fn(usize, &mut dyn FnMut([&[u8]; 8])) + Sync,
+    F: Fn(&Batch, usize, &mut dyn FnMut([&[u8]; 8])) + Sync,
+    M: Fn([u8; 64]) -> Out + Sync,
+{
+    use rayon::prelude::*;
+    let mut states: Vec<crate::utils::blake3_avx512::Blake3Stream8x<STACK>> = (0..num_groups)
+        .into_par_iter()
+        .map(|g| {
+            let mut st = crate::utils::blake3_avx512::Blake3Stream8x::<STACK>::new();
+            init_group(g, &mut |chunks| unsafe { st.update_8x(chunks) });
+            st
+        })
+        .collect();
+    for batch_idx in 0..num_batches {
+        let batch = prepare_batch(batch_idx);
+        states.par_iter_mut().enumerate().for_each(|(g, st)| {
+            feed_batch(&batch, g, &mut |chunks| unsafe { st.update_8x(chunks) });
+        });
+        drop(batch);
+    }
+    let mut out = vec![Out::default(); num_groups * 8];
+    out.par_chunks_exact_mut(8)
+        .zip(states.into_par_iter())
+        .for_each(|(dst, st)| {
+            let raw = unsafe { st.finalize_8x() };
+            for lane in 0..8 {
+                dst[lane] = map_out(raw[lane]);
+            }
+        });
+    out
+}
+
+fn blake3_stream_hash_8x_dispatch<Out, Batch, P, I, F, M>(
+    num_groups: usize,
+    num_batches: usize,
+    max_leaf_bytes: usize,
+    prepare_batch: P,
+    init_group: I,
+    feed_batch: F,
+    map_out: M,
+) -> Option<Vec<Out>>
+where
+    Out: Default + Clone + Send,
+    Batch: Sync,
+    P: FnMut(usize) -> Batch,
+    I: Fn(usize, &mut dyn FnMut([&[u8]; 8])) + Sync,
+    F: Fn(&Batch, usize, &mut dyn FnMut([&[u8]; 8])) + Sync,
+    M: Fn([u8; 64]) -> Out + Sync,
+{
+    #[cfg(all(target_arch = "x86_64", not(feature = "hash-audit")))]
+    {
+        if std::arch::is_x86_feature_detected!("avx512f")
+            && std::arch::is_x86_feature_detected!("avx512vl")
+            && std::arch::is_x86_feature_detected!("avx2")
+        {
+            if max_leaf_bytes <= 32_768 {
+                return Some(blake3_stream_hash_8x_const::<6, _, _, _, _, _, _>(
+                    num_groups,
+                    num_batches,
+                    prepare_batch,
+                    init_group,
+                    feed_batch,
+                    map_out,
+                ));
+            } else if max_leaf_bytes <= 262_144 {
+                return Some(blake3_stream_hash_8x_const::<9, _, _, _, _, _, _>(
+                    num_groups,
+                    num_batches,
+                    prepare_batch,
+                    init_group,
+                    feed_batch,
+                    map_out,
+                ));
+            } else {
+                return Some(blake3_stream_hash_8x_const::<14, _, _, _, _, _, _>(
+                    num_groups,
+                    num_batches,
+                    prepare_batch,
+                    init_group,
+                    feed_batch,
+                    map_out,
+                ));
+            }
+        }
+    }
+    let _ = (
+        num_groups,
+        num_batches,
+        max_leaf_bytes,
+        prepare_batch,
+        init_group,
+        feed_batch,
+        map_out,
+    );
+    None
 }
 
 impl Hash for Blake3Hash {
@@ -512,6 +624,31 @@ impl Hash for Blake3Hash {
                 &pairs[i].1,
             )
         })
+    }
+
+    fn stream_hash_8x_batched<Batch, P, I, F>(
+        num_groups: usize,
+        num_batches: usize,
+        max_leaf_bytes: usize,
+        prepare_batch: P,
+        init_group: I,
+        feed_batch: F,
+    ) -> Option<Vec<Self::Output>>
+    where
+        Batch: Sync,
+        P: FnMut(usize) -> Batch,
+        I: Fn(usize, &mut dyn FnMut([&[u8]; 8])) + Sync,
+        F: Fn(&Batch, usize, &mut dyn FnMut([&[u8]; 8])) + Sync,
+    {
+        blake3_stream_hash_8x_dispatch(
+            num_groups,
+            num_batches,
+            max_leaf_bytes,
+            prepare_batch,
+            init_group,
+            feed_batch,
+            Digest512,
+        )
     }
 }
 
@@ -628,6 +765,7 @@ impl Hash for Shake256_256Hash {
     fn stream_hash_8x_batched<Batch, P, I, F>(
         num_groups: usize,
         num_batches: usize,
+        _max_leaf_bytes: usize,
         mut prepare_batch: P,
         init_group: I,
         feed_batch: F,
@@ -743,6 +881,35 @@ impl Hash for Blake3_256Hash {
         }
         let refs: [&[u8]; 8] = std::array::from_fn(|i| bufs[i].as_slice());
         Self::hash_8x(refs)
+    }
+
+    fn stream_hash_8x_batched<Batch, P, I, F>(
+        num_groups: usize,
+        num_batches: usize,
+        max_leaf_bytes: usize,
+        prepare_batch: P,
+        init_group: I,
+        feed_batch: F,
+    ) -> Option<Vec<Self::Output>>
+    where
+        Batch: Sync,
+        P: FnMut(usize) -> Batch,
+        I: Fn(usize, &mut dyn FnMut([&[u8]; 8])) + Sync,
+        F: Fn(&Batch, usize, &mut dyn FnMut([&[u8]; 8])) + Sync,
+    {
+        blake3_stream_hash_8x_dispatch(
+            num_groups,
+            num_batches,
+            max_leaf_bytes,
+            prepare_batch,
+            init_group,
+            feed_batch,
+            |raw| {
+                let mut d = [0u8; 32];
+                d.copy_from_slice(&raw[..32]);
+                d
+            },
+        )
     }
 }
 

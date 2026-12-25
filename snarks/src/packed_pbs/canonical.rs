@@ -8960,3 +8960,7 @@ pub mod private_plaintext;
 pub mod zero_wire;
 /// Wave-12 Composed Zero-Wire DAG with Server-Private Primary Inputs & Private Gate Kinds (LUTs).
 pub mod private_circuit;
+/// Wave-13 Zero-Wire DAG with Arbitrary Server-Private LUT Polynomial Entries (`NTT(X^{-rot}) * NTT(LUT)`).
+pub mod private_lut;
+/// Wave-13 Self-Describing Versioned Proof Envelope & Chunked Streaming Trace Helper.
+pub mod envelope;

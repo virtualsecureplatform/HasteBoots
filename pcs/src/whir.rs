@@ -2343,18 +2343,22 @@ fn fft_bit_reversed_pruned_rec<F: Field>(
         return;
     }
     let active = src.len();
-    // Multi-point AVX-512 Horner leaf for `block_size == 1` (`unit_cols = true`): stops recursion
-    // once a subtree has <= 16 queries (1-2 AVX-512 8-lane passes reading `src` ONCE!), or <= 24
-    // queries once `len <= 262144`. Returns strictly canonicalized (`< P`) evaluations.
-    if block_size == 1 && (want_blocks.len() <= 16 || (want_blocks.len() <= 24 && len <= 262144)) {
+    // Multi-point AVX-512 Horner leaf for ANY power-of-two `block_size`: stops recursion once
+    // a subtree has `<= 16` total target points (1-2 AVX-512 8-lane passes reading `src` ONCE!),
+    // or `<= 24` points once `len <= 262144`. Returns strictly canonicalized (`< P`) evaluations.
+    let total_pts = want_blocks.len().saturating_mul(block_size);
+    if total_pts <= 16 || (total_pts <= 24 && len <= 262144) {
         let log_len = len.ilog2() as usize;
-        let k = want_blocks.len();
         let mut xs = [F::zero(); 24];
         let mut vals = [F::zero(); 24];
-        for (i, &target) in want_blocks.iter().enumerate() {
-            let local_idx = target - out_lo;
-            let exp = (stride as u64) * (bit_reverse_index(local_idx, log_len) as u64);
-            xs[i] = pow_u64(omega, exp);
+        let mut k = 0usize;
+        for &target in want_blocks {
+            let base = target * block_size - out_lo;
+            for off in 0..block_size {
+                let exp = (stride as u64) * (bit_reverse_index(base + off, log_len) as u64);
+                xs[k] = pow_u64(omega, exp);
+                k += 1;
+            }
         }
         F::eval_poly_multi_horner(src, &xs[..k], &mut vals[..k]);
         out.extend_from_slice(&vals[..k]);
@@ -8054,7 +8058,11 @@ where
     } else {
         let streamed_leaves: Option<Vec<H::Output>> =
             if let Some(wire_bytes) = F::FIXED_LE_BYTES.filter(|_| {
-                !cache && total_rows > LIFT_ROW_BATCH && num_blocks >= 8 && num_blocks % 8 == 0
+                !cache
+                    && total_rows > LIFT_ROW_BATCH
+                    && num_blocks >= 8
+                    && num_blocks % 8 == 0
+                    && num_blocks <= 8_388_608
             }) {
                 let cfg = bincode::config::standard().with_fixed_int_encoding();
                 let elem_bytes = std::mem::size_of::<F>();
@@ -8066,12 +8074,14 @@ where
                 )
                 .expect("LiftWHIR leaf header serialization");
                 let header_len = header_template.len();
+                let max_leaf_bytes = header_len + total_rows * block_bytes;
                 let num_groups = num_blocks / 8;
                 let num_batches = lift_batch_count(total_rows);
                 let tails_ref = &mut flat_tails;
                 H::stream_hash_8x_batched(
                     num_groups,
                     num_batches,
+                    max_leaf_bytes,
                     |batch_idx| {
                         let (row_start, row_end) = lift_batch_range(total_rows, batch_idx);
                         let enc: Vec<(Vec<F>, Vec<F>)> =
@@ -8272,63 +8282,6 @@ where
         }
     }
 
-    enum CachedRowCoeffs<F> {
-        I32(Vec<i32>),
-        Field(Vec<F>),
-    }
-
-    // Compute Möbius transform EXACTLY ONCE per physical row (`4 bytes/elem` `i32` for all 18
-    // `u8` tables when `row_len <= 2^22`, halving RAM vs `Vec<F>` while avoiding any redundant
-    // per-coset Möbius work!).
-    let cached_coeffs: Vec<CachedRowCoeffs<F>> = (0..total_rows)
-        .into_par_iter()
-        .map(|idx| {
-            let (g, r) = row_map[idx];
-            match &sources[g] {
-                LiftCompactRowRef::Field(s) => {
-                    let mut coeffs = s[r * row_len..(r + 1) * row_len].to_vec();
-                    evals_to_monomial_coeffs_serial(&mut coeffs);
-                    CachedRowCoeffs::Field(coeffs)
-                }
-                LiftCompactRowRef::U8 { data, .. } => {
-                    let start = (r * row_len).min(data.len());
-                    let end = ((r + 1) * row_len).min(data.len());
-                    if row_len <= (1usize << 24) {
-                        CachedRowCoeffs::I32(evals_u8_to_monomial_coeffs_i32(
-                            &data[start..end],
-                            row_len,
-                        ))
-                    } else {
-                        let mut coeffs = vec![F::zero(); row_len];
-                        let mut dummy = Vec::new();
-                        evals_u8_to_monomial_coeffs_fast(&data[start..end], &mut coeffs, &mut dummy);
-                        CachedRowCoeffs::Field(coeffs)
-                    }
-                }
-                LiftCompactRowRef::SplitField {
-                    lo,
-                    hi,
-                    half_phys_rows,
-                } => {
-                    let (src_half, local_r) = if r < *half_phys_rows {
-                        (*lo, r)
-                    } else {
-                        (*hi, r - *half_phys_rows)
-                    };
-                    let start = (local_r * row_len).min(src_half.len());
-                    let end = ((local_r + 1) * row_len).min(src_half.len());
-                    let avail = end - start;
-                    let mut coeffs = vec![F::zero(); row_len];
-                    for (d, &v) in coeffs[..avail].iter_mut().zip(&src_half[start..end]) {
-                        *d = v.canonicalized();
-                    }
-                    evals_to_monomial_coeffs_serial(&mut coeffs);
-                    CachedRowCoeffs::Field(coeffs)
-                }
-            }
-        })
-        .collect();
-
     let elem_bytes = std::mem::size_of::<F>();
     let total_lde_bytes = total_rows
         .saturating_mul(row_domain_len)
@@ -8338,86 +8291,390 @@ where
     } else {
         1
     };
-    let coset_budget_bytes: usize = if total_lde_bytes >= 64 * 1024 * 1024 * 1024 {
-        2 * 1024 * 1024 * 1024
-    } else {
-        4 * 1024 * 1024 * 1024
-    };
-    let target_cosets = total_lde_bytes
-        .div_ceil(coset_budget_bytes)
-        .next_power_of_two()
-        .max(1);
-    let num_cosets = target_cosets.min(max_cosets);
-    let coset_len = row_domain_len / num_cosets;
-    let coset_blocks = num_blocks / num_cosets;
 
-    let mut coset_bufs: Vec<Vec<F>> = (0..total_rows)
-        .into_par_iter()
-        .map(|_| vec![F::zero(); coset_len])
-        .collect();
-    let mut leaves = vec![H::Output::default(); num_blocks];
-    for coset_idx in 0..num_cosets {
-        coset_bufs
-            .par_iter_mut()
-            .enumerate()
-            .for_each(|(idx, buf)| match &cached_coeffs[idx] {
-                CachedRowCoeffs::I32(v) => {
-                    if q > 0 {
-                        eval_coset_bit_reversed_ntt_from_i32_coeffs_with_tail_into(
-                            v,
-                            &flat_tails[idx],
-                            row_domain_len,
-                            row_root,
-                            coset_idx,
-                            num_cosets,
-                            buf,
-                        );
-                    } else {
-                        eval_coset_bit_reversed_ntt_from_i32_coeffs_into(
-                            v,
-                            row_domain_len,
-                            row_root,
-                            coset_idx,
-                            num_cosets,
-                            buf,
-                        );
+    // Wave-13 Zero-Cache Super-Coset Incremental Streaming (BLAKE3-256 / BLAKE3-512 / SHAKE256):
+    // When the hash backend provides `stream_hash_8x_batched` AND holding `cached_coeffs` for all
+    // rows would exceed `24 GiB` (e.g., `K >= 512`, where `cached_coeffs` exceeds the LogUp peak
+    // RSS and would otherwise OOM 62 GiB hosts), stream rows in `16`-row batches across
+    // `super_cosets` (capped at `16M` leaves/pass -> `<= 4.5 GiB` with `Blake3Stream8x<6>`).
+    // For `K <= 256` (`est_cached_bytes <= 24 GiB`), keep the 1-pass `cached_coeffs` path so
+    // `prep` stays at peak `1x`-Möbius speed (`171s` at `K=256`).
+    let est_cached_bytes = total_rows.saturating_mul(row_len).saturating_mul(4);
+    let mut leaves: Option<Vec<H::Output>> = None;
+    if let Some(wire_bytes) = F::FIXED_LE_BYTES.filter(|_| {
+        est_cached_bytes > 24 * 1024 * 1024 * 1024
+            && num_blocks >= 8
+            && num_blocks % 8 == 0
+    }) {
+        // Keep streaming hasher state <= ~4.5 GiB (`<= 16M` leaves per super-coset at `290 B/leaf`),
+        // minimizing redundant Möbius passes (`1` pass for <= 16M leaves, `2` passes for 32M leaves!).
+        const MAX_BLOCKS_PER_SUPER: usize = 16_777_216;
+        let min_super = num_blocks
+            .div_ceil(MAX_BLOCKS_PER_SUPER)
+            .next_power_of_two()
+            .max(1);
+        let super_cosets = min_super.min(max_cosets);
+        let coset_len = row_domain_len / super_cosets;
+        let coset_blocks = num_blocks / super_cosets;
+        let num_groups = coset_blocks / 8;
+        let cfg = bincode::config::standard().with_fixed_int_encoding();
+        let block_bytes = block_size * elem_bytes;
+        let flat_elems = total_rows * block_size;
+        let header_template = bincode::serde::encode_to_vec(
+            &(b"LWH1", &context, 0u64, flat_elems as u64),
+            cfg,
+        )
+        .expect("LiftWHIR leaf header serialization");
+        let header_len = header_template.len();
+        let max_leaf_bytes = header_len + total_rows * block_bytes;
+        let num_batches = lift_batch_count(total_rows);
+
+        let mut all_leaves = vec![H::Output::default(); num_blocks];
+        let mut streamed_ok = true;
+        for sc_idx in 0..super_cosets {
+            let block_off = sc_idx * coset_blocks;
+            let part_opt = H::stream_hash_8x_batched(
+                num_groups,
+                num_batches,
+                max_leaf_bytes,
+                |batch_idx| {
+                    let (row_start, row_end) = lift_batch_range(total_rows, batch_idx);
+                    (row_start..row_end)
+                        .into_par_iter()
+                        .map(|idx| {
+                            let (g, r) = row_map[idx];
+                            let mut out = vec![F::zero(); coset_len];
+                            match &sources[g] {
+                                LiftCompactRowRef::Field(s) => {
+                                    let mut coeffs = s[r * row_len..(r + 1) * row_len].to_vec();
+                                    evals_to_monomial_coeffs_serial(&mut coeffs);
+                                    if q > 0 {
+                                        eval_coset_bit_reversed_ntt_from_coeffs_with_tail_into(
+                                            &coeffs,
+                                            &flat_tails[idx],
+                                            row_domain_len,
+                                            row_root,
+                                            sc_idx,
+                                            super_cosets,
+                                            &mut out,
+                                        );
+                                    } else {
+                                        eval_coset_bit_reversed_ntt_from_coeffs_into(
+                                            &coeffs,
+                                            row_domain_len,
+                                            row_root,
+                                            sc_idx,
+                                            super_cosets,
+                                            &mut out,
+                                        );
+                                    }
+                                }
+                                LiftCompactRowRef::U8 { data, .. } => {
+                                    let start = (r * row_len).min(data.len());
+                                    let end = ((r + 1) * row_len).min(data.len());
+                                    if row_len <= (1usize << 24) {
+                                        let coeffs =
+                                            evals_u8_to_monomial_coeffs_i32(&data[start..end], row_len);
+                                        if q > 0 {
+                                            eval_coset_bit_reversed_ntt_from_i32_coeffs_with_tail_into(
+                                                &coeffs,
+                                                &flat_tails[idx],
+                                                row_domain_len,
+                                                row_root,
+                                                sc_idx,
+                                                super_cosets,
+                                                &mut out,
+                                            );
+                                        } else {
+                                            eval_coset_bit_reversed_ntt_from_i32_coeffs_into(
+                                                &coeffs,
+                                                row_domain_len,
+                                                row_root,
+                                                sc_idx,
+                                                super_cosets,
+                                                &mut out,
+                                            );
+                                        }
+                                    } else {
+                                        let mut coeffs = vec![F::zero(); row_len];
+                                        let mut dummy = Vec::new();
+                                        evals_u8_to_monomial_coeffs_fast(
+                                            &data[start..end],
+                                            &mut coeffs,
+                                            &mut dummy,
+                                        );
+                                        if q > 0 {
+                                            eval_coset_bit_reversed_ntt_from_coeffs_with_tail_into(
+                                                &coeffs,
+                                                &flat_tails[idx],
+                                                row_domain_len,
+                                                row_root,
+                                                sc_idx,
+                                                super_cosets,
+                                                &mut out,
+                                            );
+                                        } else {
+                                            eval_coset_bit_reversed_ntt_from_coeffs_into(
+                                                &coeffs,
+                                                row_domain_len,
+                                                row_root,
+                                                sc_idx,
+                                                super_cosets,
+                                                &mut out,
+                                            );
+                                        }
+                                    }
+                                }
+                                LiftCompactRowRef::SplitField {
+                                    lo,
+                                    hi,
+                                    half_phys_rows,
+                                } => {
+                                    let (src_half, local_r) = if r < *half_phys_rows {
+                                        (*lo, r)
+                                    } else {
+                                        (*hi, r - *half_phys_rows)
+                                    };
+                                    let start = (local_r * row_len).min(src_half.len());
+                                    let end = ((local_r + 1) * row_len).min(src_half.len());
+                                    let avail = end - start;
+                                    let mut coeffs = vec![F::zero(); row_len];
+                                    for (d, &v) in
+                                        coeffs[..avail].iter_mut().zip(&src_half[start..end])
+                                    {
+                                        *d = v.canonicalized();
+                                    }
+                                    evals_to_monomial_coeffs_serial(&mut coeffs);
+                                    if q > 0 {
+                                        eval_coset_bit_reversed_ntt_from_coeffs_with_tail_into(
+                                            &coeffs,
+                                            &flat_tails[idx],
+                                            row_domain_len,
+                                            row_root,
+                                            sc_idx,
+                                            super_cosets,
+                                            &mut out,
+                                        );
+                                    } else {
+                                        eval_coset_bit_reversed_ntt_from_coeffs_into(
+                                            &coeffs,
+                                            row_domain_len,
+                                            row_root,
+                                            sc_idx,
+                                            super_cosets,
+                                            &mut out,
+                                        );
+                                    }
+                                }
+                            }
+                            algebra::canonicalize_chunk(&mut out);
+                            out
+                        })
+                        .collect::<Vec<Vec<F>>>()
+                },
+                |group_idx, update| {
+                    let mut hdrs = [[0u8; 128]; 8];
+                    debug_assert!(header_len <= 128);
+                    for lane in 0..8 {
+                        let block_idx = block_off + group_idx * 8 + lane;
+                        hdrs[lane][..header_len].copy_from_slice(&header_template);
+                        set_lift_index(&mut hdrs[lane], header_len, block_idx);
                     }
-                }
-                CachedRowCoeffs::Field(v) => {
-                    if q > 0 {
-                        eval_coset_bit_reversed_ntt_from_coeffs_with_tail_into(
-                            v,
-                            &flat_tails[idx],
-                            row_domain_len,
-                            row_root,
-                            coset_idx,
-                            num_cosets,
-                            buf,
-                        );
+                    let refs: [&[u8]; 8] =
+                        std::array::from_fn(|lane| &hdrs[lane][..header_len]);
+                    update(refs);
+                },
+                |batch_cws, group_idx, update| {
+                    let batch_bytes = batch_cws.len() * block_bytes;
+                    let mut bufs = [[0u8; 1024]; 8];
+                    if batch_bytes <= 1024 {
+                        let mut pos = 0usize;
+                        for cw in batch_cws {
+                            for lane in 0..8 {
+                                let raw = lift_column_block(
+                                    wire_bytes(cw),
+                                    group_idx * 8 + lane,
+                                    block_bytes,
+                                );
+                                write_lift_bytes(&mut bufs[lane], pos, raw);
+                            }
+                            pos += block_bytes;
+                        }
+                        let refs: [&[u8]; 8] =
+                            std::array::from_fn(|lane| &bufs[lane][..batch_bytes]);
+                        update(refs);
                     } else {
-                        eval_coset_bit_reversed_ntt_from_coeffs_into(
-                            v,
-                            row_domain_len,
-                            row_root,
-                            coset_idx,
-                            num_cosets,
-                            buf,
-                        );
+                        for cw in batch_cws {
+                            let refs: [&[u8]; 8] = std::array::from_fn(|lane| {
+                                lift_column_block(
+                                    wire_bytes(cw),
+                                    group_idx * 8 + lane,
+                                    block_bytes,
+                                )
+                            });
+                            update(refs);
+                        }
                     }
-                }
-            });
-        let block_off = coset_idx * coset_blocks;
-        let part = hash_lift_column_leaves_offset_8x::<F, H>(
-            &context,
-            &coset_bufs,
-            block_size,
-            coset_blocks,
-            block_off,
-        );
-        leaves[block_off..block_off + coset_blocks].copy_from_slice(&part);
+                },
+            );
+            if let Some(part) = part_opt {
+                all_leaves[block_off..block_off + coset_blocks].copy_from_slice(&part);
+            } else {
+                streamed_ok = false;
+                break;
+            }
+        }
+        if streamed_ok {
+            leaves = Some(all_leaves);
+        }
     }
-    drop(coset_bufs);
-    drop(cached_coeffs);
+
+    let leaves = if let Some(l) = leaves {
+        l
+    } else {
+        enum CachedRowCoeffs<F> {
+            I32(Vec<i32>),
+            Field(Vec<F>),
+        }
+
+        // Compute Möbius transform EXACTLY ONCE per physical row (`4 bytes/elem` `i32` for all 18
+        // `u8` tables when `row_len <= 2^24`, halving RAM vs `Vec<F>` while avoiding any redundant
+        // per-coset Möbius work!).
+        let cached_coeffs: Vec<CachedRowCoeffs<F>> = (0..total_rows)
+            .into_par_iter()
+            .map(|idx| {
+                let (g, r) = row_map[idx];
+                match &sources[g] {
+                    LiftCompactRowRef::Field(s) => {
+                        let mut coeffs = s[r * row_len..(r + 1) * row_len].to_vec();
+                        evals_to_monomial_coeffs_serial(&mut coeffs);
+                        CachedRowCoeffs::Field(coeffs)
+                    }
+                    LiftCompactRowRef::U8 { data, .. } => {
+                        let start = (r * row_len).min(data.len());
+                        let end = ((r + 1) * row_len).min(data.len());
+                        if row_len <= (1usize << 24) {
+                            CachedRowCoeffs::I32(evals_u8_to_monomial_coeffs_i32(
+                                &data[start..end],
+                                row_len,
+                            ))
+                        } else {
+                            let mut coeffs = vec![F::zero(); row_len];
+                            let mut dummy = Vec::new();
+                            evals_u8_to_monomial_coeffs_fast(
+                                &data[start..end],
+                                &mut coeffs,
+                                &mut dummy,
+                            );
+                            CachedRowCoeffs::Field(coeffs)
+                        }
+                    }
+                    LiftCompactRowRef::SplitField {
+                        lo,
+                        hi,
+                        half_phys_rows,
+                    } => {
+                        let (src_half, local_r) = if r < *half_phys_rows {
+                            (*lo, r)
+                        } else {
+                            (*hi, r - *half_phys_rows)
+                        };
+                        let start = (local_r * row_len).min(src_half.len());
+                        let end = ((local_r + 1) * row_len).min(src_half.len());
+                        let avail = end - start;
+                        let mut coeffs = vec![F::zero(); row_len];
+                        for (d, &v) in coeffs[..avail].iter_mut().zip(&src_half[start..end]) {
+                            *d = v.canonicalized();
+                        }
+                        evals_to_monomial_coeffs_serial(&mut coeffs);
+                        CachedRowCoeffs::Field(coeffs)
+                    }
+                }
+            })
+            .collect();
+
+        let coset_budget_bytes: usize = if total_lde_bytes >= 64 * 1024 * 1024 * 1024 {
+            2 * 1024 * 1024 * 1024
+        } else {
+            4 * 1024 * 1024 * 1024
+        };
+        let target_cosets = total_lde_bytes
+            .div_ceil(coset_budget_bytes)
+            .next_power_of_two()
+            .max(1);
+        let num_cosets = target_cosets.min(max_cosets);
+        let coset_len = row_domain_len / num_cosets;
+        let coset_blocks = num_blocks / num_cosets;
+
+        let mut coset_bufs: Vec<Vec<F>> = (0..total_rows)
+            .into_par_iter()
+            .map(|_| vec![F::zero(); coset_len])
+            .collect();
+        let mut fallback_leaves = vec![H::Output::default(); num_blocks];
+        for coset_idx in 0..num_cosets {
+            coset_bufs
+                .par_iter_mut()
+                .enumerate()
+                .for_each(|(idx, buf)| match &cached_coeffs[idx] {
+                    CachedRowCoeffs::I32(v) => {
+                        if q > 0 {
+                            eval_coset_bit_reversed_ntt_from_i32_coeffs_with_tail_into(
+                                v,
+                                &flat_tails[idx],
+                                row_domain_len,
+                                row_root,
+                                coset_idx,
+                                num_cosets,
+                                buf,
+                            );
+                        } else {
+                            eval_coset_bit_reversed_ntt_from_i32_coeffs_into(
+                                v,
+                                row_domain_len,
+                                row_root,
+                                coset_idx,
+                                num_cosets,
+                                buf,
+                            );
+                        }
+                    }
+                    CachedRowCoeffs::Field(v) => {
+                        if q > 0 {
+                            eval_coset_bit_reversed_ntt_from_coeffs_with_tail_into(
+                                v,
+                                &flat_tails[idx],
+                                row_domain_len,
+                                row_root,
+                                coset_idx,
+                                num_cosets,
+                                buf,
+                            );
+                        } else {
+                            eval_coset_bit_reversed_ntt_from_coeffs_into(
+                                v,
+                                row_domain_len,
+                                row_root,
+                                coset_idx,
+                                num_cosets,
+                                buf,
+                            );
+                        }
+                    }
+                });
+            let block_off = coset_idx * coset_blocks;
+            let part = hash_lift_column_leaves_offset_8x::<F, H>(
+                &context,
+                &coset_bufs,
+                block_size,
+                coset_blocks,
+                block_off,
+            );
+            fallback_leaves[block_off..block_off + coset_blocks].copy_from_slice(&part);
+        }
+        drop(coset_bufs);
+        drop(cached_coeffs);
+        fallback_leaves
+    };
 
     let mut tree = MerkleTree::<H>::new();
     tree.generate(&leaves);
@@ -8541,7 +8798,8 @@ where
     let blowup_bits = blowup.ilog2() as usize;
     let use_pruned = need_recompute
         && (unique_indices.len() <= 8
-            || (block_size == 1 && unique_indices.len() <= 512 && row_domain_len >= 65536));
+            || (unique_indices.len().saturating_mul(block_size) <= 2048
+                && row_domain_len >= 65536));
     let use_coset_extract = need_recompute
         && !use_pruned
         && blowup >= 2

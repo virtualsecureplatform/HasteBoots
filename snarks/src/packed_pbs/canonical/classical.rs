@@ -2182,6 +2182,21 @@ pub use super::private_circuit::{
     prove_private_circuit_v18_zero_wire_from_streamed, verify_private_circuit_v18_zero_wire_with_hash,
 };
 
+/// Wave-13 Zero-Wire DAG with Arbitrary Server-Private LUT Polynomial Entries.
+pub use super::private_lut::{
+    PrivateLutBilinearProof, PrivateLutGate, PrivateLutZeroWireProgram, PrivateLutZeroWireV18Proof,
+    ServerPrivateLutCommitment, ServerPrivateLutWitness, preprocess_server_private_luts,
+    prove_private_lut_v18_zero_wire_consuming, prove_private_lut_v18_zero_wire_from_streamed,
+    verify_private_lut_v18_zero_wire_with_hash,
+};
+
+/// Wave-13 Self-Describing Versioned Proof Envelope & Chunked Streaming Trace Helper.
+pub use super::envelope::{
+    PROOF_ENVELOPE_MAGIC, PROOF_ENVELOPE_VERSION, ProofEnvelopeHeader, ProofMode,
+    SecurityProfileTag, VersionedProofEnvelope, inspect_envelope_v18, stream_chunked_pbs_traces,
+    verify_envelope_v18_with_hash,
+};
+
 impl<F: Field, EF: Field, S, B, M, O> HypercubeVirtualGkrProof<F, EF, S, B, M, O> {
     pub(super) fn from_parts(
         profile_id: Digest512,

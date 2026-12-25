@@ -347,7 +347,7 @@ fn mat_transpose_mul_base<F: Field>(
     out
 }
 
-fn backward_matrix_pair_weights_base<F: Field>(
+pub(super) fn backward_matrix_pair_weights_base<F: Field>(
     pairs: &[MatrixPair<F>],
     gamma: &[F],
 ) -> Vec<Vec<F>> {
