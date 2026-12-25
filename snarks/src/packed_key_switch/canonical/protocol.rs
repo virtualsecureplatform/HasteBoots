@@ -5030,6 +5030,29 @@ fn expand_ks_query_with_tau<F: algebra::PrimeField>(
     Ok(out)
 }
 
+fn build_hypercube_ks_extraction_mask<F: NTTField>(
+    stacked_vars: usize,
+    width: usize,
+    cfg: &Config,
+    num_gates: usize,
+) -> Result<PackedTable<F>, Error> {
+    let k_pad = num_gates.next_power_of_two();
+    let n = cfg.n;
+    let half_len = k_pad * n;
+    let total_len = 2 * half_len;
+    let mut mask = vec![F::zero(); total_len];
+    for g in 0..num_gates {
+        let lo_off = g * n;
+        let hi_off = half_len + g * n;
+        mask[lo_off] = F::one();
+        for i in 1..cfg.lwe {
+            mask[lo_off + n - i] = F::one();
+        }
+        mask[hi_off] = F::one();
+    }
+    PackedTable::new(stacked_vars, width, mask).map_err(convert)
+}
+
 fn build_hypercube_ks_extraction_tables<F: NTTField>(
     stacked_vars: usize,
     width: usize,
@@ -5179,11 +5202,14 @@ pub(crate) fn prove_hypercube_ks_zero_acc_committed_inner<F, EF, H, P, R>(
     q_fin_half: &algebra::matrix_weighted::MatrixPair<F>,
     a_final_at_q: &[F],
     defer_ks_key_opening: bool,
+    zero_wire_mode: bool,
     rng: &mut R,
 ) -> Result<
     (
         HypercubeKeySwitchProof<F, EF, H::Output, P::MultiRootProof>,
         Option<Vec<Vec<algebra::matrix_weighted::MatrixPair<F>>>>,
+        Vec<algebra::matrix_weighted::MatrixPair<F>>,
+        Vec<F>,
     ),
     Error,
 >
@@ -5245,21 +5271,37 @@ where
     .iter()
     .map(|p| p.context().map_err(convert))
     .collect::<Result<Vec<_>, _>>()?;
-    trans.append_message(
-        b"HasteBoots Hypercube Stacked Zero-Acc Role-2 KS v18",
-        &(
-            num_gates as u64,
-            key.expected(),
-            EF::D as u64,
-            contexts,
-            stacked_pp.context().map_err(convert)?,
-            &norm_as,
-            &norm_bs,
-            &norm_b0s,
-            &ks_stacked_coefficients,
-            &ks_stacked_borrows,
-        ),
-    );
+    if zero_wire_mode {
+        trans.append_message(
+            b"HasteBoots Hypercube Stacked Zero-Acc Role-2 KS zero-wire v18",
+            &(
+                num_gates as u64,
+                key.expected(),
+                EF::D as u64,
+                contexts,
+                stacked_pp.context().map_err(convert)?,
+                &norm_b0s,
+                &ks_stacked_coefficients,
+                &ks_stacked_borrows,
+            ),
+        );
+    } else {
+        trans.append_message(
+            b"HasteBoots Hypercube Stacked Zero-Acc Role-2 KS v18",
+            &(
+                num_gates as u64,
+                key.expected(),
+                EF::D as u64,
+                contexts,
+                stacked_pp.context().map_err(convert)?,
+                &norm_as,
+                &norm_bs,
+                &norm_b0s,
+                &ks_stacked_coefficients,
+                &ks_stacked_borrows,
+            ),
+        );
+    }
 
     // 1. Zero-Acc Virtual-Input Check at `q_ks_in = [q_fin_poly | q_fin_gate | q_fin_half]`!
     let mut q_ks_in = Vec::with_capacity(c_vars + g_bits + 1);
@@ -5422,18 +5464,22 @@ where
         )
         .map_err(convert)?;
     let extraction_value = stacked_pp.normalize_values(ext_terminals[0].clone());
+    let target_at_ext_q = stacked_pp.normalize_values(
+        stacked_target
+            .evaluate(&ext_subclaim.query)
+            .map_err(convert)?,
+    );
     ext_subclaim
         .check(
             &ext_shape,
             &[
                 extraction_value.clone(),
                 stacked_mask.evaluate(&ext_subclaim.query).map_err(convert)?,
-                stacked_target
-                    .evaluate(&ext_subclaim.query)
-                    .map_err(convert)?,
+                target_at_ext_q.clone(),
             ],
         )
         .map_err(convert)?;
+    let ext_query_out = ext_subclaim.query.clone();
 
     // 5. Execute ONE opening of the CONSTANT `d + 1 + borrow_len` (`26`) stacked KS witness tables
     //    + ONE tiny opening of the `d` (`13`) preprocessed `ks_key` tables!
@@ -5517,6 +5563,8 @@ where
             ks_key_opening,
         },
         deferred_prod_queries,
+        ext_query_out,
+        target_at_ext_q,
     ))
 }
 
@@ -5526,8 +5574,9 @@ pub(crate) fn verify_hypercube_ks_zero_acc_inner<F, EF, H, P>(
     trans: &mut Transcript<F>,
     pp: &Parameters<'_, P>,
     key: &ExpectedKey<H::Output>,
-    out_as: &[&[F]],
-    out_bs: &[F],
+    out_as: Option<&[&[F]]>,
+    out_bs: Option<&[F]>,
+    target_eval_override: Option<&[F]>,
     final_acc_b0s: &[F],
     q_fin_poly: &[algebra::matrix_weighted::MatrixPair<F>],
     q_fin_gate: &[algebra::matrix_weighted::MatrixPair<F>],
@@ -5535,15 +5584,31 @@ pub(crate) fn verify_hypercube_ks_zero_acc_inner<F, EF, H, P>(
     a_final_at_q: &[F],
     proof: &HypercubeKeySwitchProof<F, EF, H::Output, P::MultiRootProof>,
     defer_ks_key_opening: bool,
-) -> Result<Option<Vec<Vec<algebra::matrix_weighted::MatrixPair<F>>>>, Error>
+) -> Result<
+    (
+        Option<Vec<Vec<algebra::matrix_weighted::MatrixPair<F>>>>,
+        Vec<algebra::matrix_weighted::MatrixPair<F>>,
+    ),
+    Error,
+>
 where
     F: NTTField + Serialize,
     EF: AbstractExtensionField<F> + Serialize,
     H: Hash + Send + Sync,
     P: CanonicalPcs<F, H>,
 {
-    let num_gates = out_as.len();
-    if num_gates == 0 || out_bs.len() != num_gates || final_acc_b0s.len() != num_gates {
+    let num_gates = final_acc_b0s.len();
+    let zero_wire_mode = target_eval_override.is_some();
+    if num_gates == 0 {
+        return Err(error("hypercube KS verify gate count mismatch"));
+    }
+    if zero_wire_mode {
+        if out_as.is_some() || out_bs.is_some() {
+            return Err(error("hypercube KS zero-wire mode does not accept public outputs"));
+        }
+    } else if out_as.map_or(true, |v| v.len() != num_gates)
+        || out_bs.map_or(true, |v| v.len() != num_gates)
+    {
         return Err(error("hypercube KS verify gate count mismatch"));
     }
     check_uniform_role2_context::<F, H, P>(pp)?;
@@ -5579,19 +5644,23 @@ where
         .ok_or_else(|| error("helper backend does not support hypercube KS stacking"))?
         .map_err(convert)?;
 
-    let norm_as: Vec<Vec<F>> = out_as
-        .iter()
-        .map(|a| pp.coefficients.normalize_values(a.to_vec()))
-        .collect();
-    let norm_bs: Vec<F> = out_bs
-        .iter()
-        .map(|&b| pp.coefficients.normalize_values(vec![b])[0])
-        .collect();
     let norm_b0s: Vec<F> = final_acc_b0s
         .iter()
         .map(|&b0| pp.coefficients.normalize_values(vec![b0])[0])
         .collect();
-    let norm_a_refs: Vec<&[F]> = norm_as.iter().map(Vec::as_slice).collect();
+    let (norm_as_opt, norm_bs_opt) = if let (Some(oa), Some(ob)) = (out_as, out_bs) {
+        let norm_as: Vec<Vec<F>> = oa
+            .iter()
+            .map(|a| pp.coefficients.normalize_values(a.to_vec()))
+            .collect();
+        let norm_bs: Vec<F> = ob
+            .iter()
+            .map(|&b| pp.coefficients.normalize_values(vec![b])[0])
+            .collect();
+        (Some(norm_as), Some(norm_bs))
+    } else {
+        (None, None)
+    };
 
     let contexts = [
         pp.coefficients,
@@ -5604,21 +5673,37 @@ where
     .iter()
     .map(|p| p.context().map_err(convert))
     .collect::<Result<Vec<_>, _>>()?;
-    trans.append_message(
-        b"HasteBoots Hypercube Stacked Zero-Acc Role-2 KS v18",
-        &(
-            num_gates as u64,
-            key,
-            EF::D as u64,
-            contexts,
-            stacked_pp.context().map_err(convert)?,
-            &norm_as,
-            &norm_bs,
-            &norm_b0s,
-            &proof.ks_stacked_coefficients,
-            &proof.ks_stacked_borrows,
-        ),
-    );
+    if zero_wire_mode {
+        trans.append_message(
+            b"HasteBoots Hypercube Stacked Zero-Acc Role-2 KS zero-wire v18",
+            &(
+                num_gates as u64,
+                key,
+                EF::D as u64,
+                contexts,
+                stacked_pp.context().map_err(convert)?,
+                &norm_b0s,
+                &proof.ks_stacked_coefficients,
+                &proof.ks_stacked_borrows,
+            ),
+        );
+    } else {
+        trans.append_message(
+            b"HasteBoots Hypercube Stacked Zero-Acc Role-2 KS v18",
+            &(
+                num_gates as u64,
+                key,
+                EF::D as u64,
+                contexts,
+                stacked_pp.context().map_err(convert)?,
+                norm_as_opt.as_ref().unwrap(),
+                norm_bs_opt.as_ref().unwrap(),
+                &norm_b0s,
+                &proof.ks_stacked_coefficients,
+                &proof.ks_stacked_borrows,
+            ),
+        );
+    }
 
     // 1. Verify Zero-Acc Virtual-Input radix identity against `a_final_at_q`!
     let mut q_ks_in = Vec::with_capacity(c_vars + g_bits + 1);
@@ -5727,32 +5812,48 @@ where
 
     // 4. Verify Stacked Extraction ZeroCheck!
     let ext_shape = extraction_shape_dimensions(stacked_vars, width);
-    let (stacked_mask, stacked_target) = build_hypercube_ks_extraction_tables(
-        stacked_vars,
-        width,
-        cfg,
-        num_gates,
-        &norm_a_refs,
-        &norm_bs,
-        &norm_b0s,
-    )?;
     let ext_subclaim =
         packed_zero::verify(trans, &ext_shape, &proof.extraction_zero).map_err(convert)?;
     stacked_pp
         .validate_values(&proof.extraction_value)
         .map_err(convert)?;
+    let (mask_eval, target_eval) = if let Some(target_ov) = target_eval_override {
+        if target_ov.len() != width {
+            return Err(error("hypercube KS zero-wire target_eval_override width mismatch"));
+        }
+        stacked_pp.validate_values(target_ov).map_err(convert)?;
+        let stacked_mask = build_hypercube_ks_extraction_mask(stacked_vars, width, cfg, num_gates)?;
+        (
+            stacked_mask.evaluate(&ext_subclaim.query).map_err(convert)?,
+            stacked_pp.normalize_values(target_ov.to_vec()),
+        )
+    } else {
+        let norm_as = norm_as_opt.as_ref().unwrap();
+        let norm_bs = norm_bs_opt.as_ref().unwrap();
+        let norm_a_refs: Vec<&[F]> = norm_as.iter().map(Vec::as_slice).collect();
+        let (stacked_mask, stacked_target) = build_hypercube_ks_extraction_tables(
+            stacked_vars,
+            width,
+            cfg,
+            num_gates,
+            &norm_a_refs,
+            norm_bs,
+            &norm_b0s,
+        )?;
+        (
+            stacked_mask.evaluate(&ext_subclaim.query).map_err(convert)?,
+            stacked_target
+                .evaluate(&ext_subclaim.query)
+                .map_err(convert)?,
+        )
+    };
     ext_subclaim
         .check(
             &ext_shape,
-            &[
-                proof.extraction_value.clone(),
-                stacked_mask.evaluate(&ext_subclaim.query).map_err(convert)?,
-                stacked_target
-                    .evaluate(&ext_subclaim.query)
-                    .map_err(convert)?,
-            ],
+            &[proof.extraction_value.clone(), mask_eval, target_eval],
         )
         .map_err(convert)?;
+    let ext_query_out = ext_subclaim.query.clone();
 
     // 5. Verify both deferred multi-root openings (`26` stacked witness tables + `13` key tables)!
     let (gkr_reps, gkr_queries, gkr_vals) = gkr_claims;
@@ -5815,7 +5916,7 @@ where
                 "unexpected standalone ks_key_opening when ks_key is batched into br_key",
             ));
         }
-        return Ok(Some(prod_queries));
+        return Ok((Some(prod_queries), ext_query_out));
     }
 
     let ks_key_opening = proof
@@ -5833,7 +5934,7 @@ where
         .verify_deferred_multi_root(trans, &key_roots, &key_stages, ks_key_opening)
         .map_err(convert)?;
 
-    Ok(None)
+    Ok((None, ext_query_out))
 }
 
 #[cfg(test)]

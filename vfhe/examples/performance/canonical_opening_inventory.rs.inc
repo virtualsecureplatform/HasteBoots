@@ -85,6 +85,7 @@ impl<F: PrimeField, H: Hash + Send + Sync, P: CanonicalPcs<F, H>> CanonicalPcs<F
     type State = P::State;
     type SingleProof = P::SingleProof;
     type BatchProof = P::BatchProof;
+    type MultiRootProof = P::MultiRootProof;
     type Error = P::Error;
     const LINEAR_DOMAIN: &'static [u8] = P::LINEAR_DOMAIN;
     const NTT_DOMAIN: &'static [u8] = P::NTT_DOMAIN;
@@ -173,6 +174,30 @@ impl<F: PrimeField, H: Hash + Send + Sync, P: CanonicalPcs<F, H>> CanonicalPcs<F
     ) -> Result<(), Self::Error> {
         <P as CanonicalPcs<F, H>>::verify_many(&self.inner, t, root, q, v, proof)?;
         self.record::<H>(root, "batch", q.len());
+        Ok(())
+    }
+    fn open_multi_root(
+        &self,
+        t: &mut Transcript<F>,
+        roots: &[&Commitment<H::Output>],
+        states: &[&Self::State],
+        q: &[Vec<MatrixPair<F>>],
+        v: &[Vec<Vec<F>>],
+    ) -> Result<Self::MultiRootProof, Self::Error> {
+        <P as CanonicalPcs<F, H>>::open_multi_root(&self.inner, t, roots, states, q, v)
+    }
+    fn verify_multi_root(
+        &self,
+        t: &mut Transcript<F>,
+        roots: &[&Commitment<H::Output>],
+        q: &[Vec<MatrixPair<F>>],
+        v: &[Vec<Vec<F>>],
+        proof: &Self::MultiRootProof,
+    ) -> Result<(), Self::Error> {
+        <P as CanonicalPcs<F, H>>::verify_multi_root(&self.inner, t, roots, q, v, proof)?;
+        for root in roots {
+            self.record::<H>(root, "multi_root", q.len());
+        }
         Ok(())
     }
 }

@@ -2235,6 +2235,100 @@ pub(crate) fn evals_to_monomial_coeffs_serial<F: Field>(values: &mut [F]) {
     });
 }
 
+/// Zero-overflow integer Möbius transform for `u8`-valued (`0..255`) Boolean hypercube tables:
+/// For `n <= 2^{22}`, max intermediate magnitude is `255 * 2^{22} < 2^{30} < i32::MAX`, so ALL
+/// 22 Möbius butterfly layers run in packed AVX-512 signed `i32` with ZERO modular reductions,
+/// followed by a single linear conversion to `F`!
+#[inline]
+pub(crate) fn evals_u8_to_monomial_coeffs_i32(src_u8: &[u8], n: usize) -> Vec<i32> {
+    debug_assert!(n.is_power_of_two() && n <= (1usize << 22));
+    let active = src_u8.len().min(n);
+    let mut buf = vec![0i32; n];
+    for (d, &b) in buf[..active].iter_mut().zip(&src_u8[..active]) {
+        *d = b as i32;
+    }
+    visit_monomial_stages(n, &mut |stride, step| {
+        for chunk in buf.chunks_exact_mut(step) {
+            let (lo, hi) = chunk.split_at_mut(stride);
+            for (h, &l) in hi.iter_mut().zip(lo.iter()) {
+                *h -= l;
+            }
+        }
+    });
+    buf
+}
+
+#[inline]
+pub(crate) fn i32_coeffs_to_field_slice<F: Field>(src: &[i32], dst: &mut [F]) {
+    use algebra::AsInto;
+    debug_assert_eq!(src.len(), dst.len());
+    for (d, &v) in dst.iter_mut().zip(src.iter()) {
+        *d = if v >= 0 {
+            F::new((v as u64).as_into())
+        } else {
+            -F::new((v.unsigned_abs() as u64).as_into())
+        };
+    }
+}
+
+pub(crate) fn evals_u8_to_monomial_coeffs_fast<F: Field>(
+    src_u8: &[u8],
+    dst: &mut [F],
+    i32_buf: &mut Vec<i32>,
+) {
+    let n = dst.len();
+    debug_assert!(n.is_power_of_two());
+    let active = src_u8.len().min(n);
+    if n <= (1usize << 22) {
+        if i32_buf.len() != n {
+            i32_buf.resize(n, 0);
+        }
+        for (d, &b) in i32_buf[..active].iter_mut().zip(&src_u8[..active]) {
+            *d = b as i32;
+        }
+        if active < n {
+            i32_buf[active..n].fill(0);
+        }
+        visit_monomial_stages(n, &mut |stride, step| {
+            for chunk in i32_buf.chunks_exact_mut(step) {
+                let (lo, hi) = chunk.split_at_mut(stride);
+                for (h, &l) in hi.iter_mut().zip(lo.iter()) {
+                    *h -= l;
+                }
+            }
+        });
+        for (d, &v) in dst.iter_mut().zip(i32_buf.iter()) {
+            use algebra::AsInto;
+            *d = if v >= 0 {
+                F::new((v as u64).as_into())
+            } else {
+                -F::new((v.unsigned_abs() as u64).as_into())
+            };
+        }
+    } else {
+        let mut buf = vec![0i64; n];
+        for (d, &b) in buf[..active].iter_mut().zip(&src_u8[..active]) {
+            *d = b as i64;
+        }
+        visit_monomial_stages(n, &mut |stride, step| {
+            for chunk in buf.chunks_exact_mut(step) {
+                let (lo, hi) = chunk.split_at_mut(stride);
+                for (h, &l) in hi.iter_mut().zip(lo.iter()) {
+                    *h -= l;
+                }
+            }
+        });
+        for (d, &v) in dst.iter_mut().zip(buf.iter()) {
+            use algebra::AsInto;
+            *d = if v >= 0 {
+                F::new((v as u64).as_into())
+            } else {
+                -F::new(v.unsigned_abs().as_into())
+            };
+        }
+    }
+}
+
 /// Exact inverse of `evals_to_monomial_coeffs_serial` (Boolean Möbius inverse: `hi += lo`).
 pub(crate) fn monomial_coeffs_to_evals_serial<F: Field>(values: &mut [F]) {
     let n = values.len();
@@ -6703,12 +6797,58 @@ impl LiftRowLayout {
     }
 }
 
+/// Borrowed compact physical-row input for zero-expansion LiftWHIR group commit.
+pub enum LiftCompactRowRef<'a, F> {
+    /// Dense physical rows (`len == phys_rows * row_len`).
+    Field(&'a [F]),
+    /// Compact `u8` active prefix (`data.len() <= phys_rows * row_len`; trailing zeros implicit).
+    U8 {
+        /// Packed active `u8` (`0..255`) evaluations.
+        data: &'a [u8],
+        /// Number of physical rows in this LiftWHIR table.
+        phys_rows: usize,
+    },
+    /// Split two-half field table (`lo` in rows `0..half_phys_rows`, `hi` in `half_phys_rows..2*half_phys_rows`).
+    SplitField {
+        /// Active prefix of the lower half (`0..half_phys_rows * row_len`).
+        lo: &'a [F],
+        /// Active prefix of the upper half (`0..half_phys_rows * row_len`).
+        hi: &'a [F],
+        /// Number of physical rows per half.
+        half_phys_rows: usize,
+    },
+}
+
+/// Owned compact restoration buffer moved into a suspended `LiftState` before opening.
+pub enum LiftCompactRestore<F> {
+    /// Dense physical-row base-field evaluations (`phys_rows * row_len`).
+    Field(Vec<F>),
+    /// Compact `u8` active prefix (`len <= phys_rows * row_len`, zero-padded implicitly).
+    U8(Vec<u8>),
+}
+
+/// Build the 256-entry `u8 -> F` lookup table for compact LiftWHIR storage.
+#[inline]
+pub(crate) fn make_u8_lut<F: Field>() -> [F; 256] {
+    let mut lut = [F::zero(); 256];
+    let mut cur = F::zero();
+    for slot in &mut lut {
+        *slot = cur;
+        cur += F::one();
+    }
+    lut
+}
+
 /// Prover-side retained state for a LiftWHIR-committed polynomial.
 pub struct LiftState<F, E, H: Hash + Send + Sync> {
     /// Number of unique physical rows stored (`1 <= phys_rows <= params.num_rows`).
     pub phys_rows: usize,
     /// Compact physical Boolean hypercube evaluations (`phys_rows * 2^{row_vars}`).
     pub evals: Vec<F>,
+    /// Optional compact `u8` (`0..255`) storage for active prefix of physical rows
+    /// (`evals_u8.len() <= phys_rows * row_len`, trailing zeros implicit). When non-empty
+    /// and `evals.is_empty()`, eliminates 8x `Vec<F>` expansion (`-24 GiB` at K=256, `-48 GiB` at K=512!).
+    pub evals_u8: Vec<u8>,
     /// Per-row bit-reversed RS codewords (`phys_rows` vectors of length `N_row = 2^{row_vars} * blowup`).
     pub row_codewords: Vec<Vec<F>>,
     /// Single column-major Merkle tree over `N_row / 2^{k_0}` interleaved coset leaves
@@ -6734,6 +6874,145 @@ impl<F, E, H: Hash + Send + Sync> LiftState<F, E, H> {
         Commitment {
             root: self.bound_root,
         }
+    }
+}
+
+impl<F: Field, E: AbstractExtensionField<F>, H: Hash + Send + Sync> LiftState<F, E, H> {
+    #[inline]
+    pub(crate) fn is_u8(&self) -> bool {
+        self.evals.is_empty() && !self.evals_u8.is_empty()
+    }
+
+    #[inline]
+    pub(crate) fn has_evals(&self, row_len: usize) -> bool {
+        self.evals.len() == self.phys_rows * row_len
+            || (!self.evals_u8.is_empty() && self.evals_u8.len() <= self.phys_rows * row_len)
+    }
+
+    #[inline]
+    pub(crate) fn row_u8_slice(&self, r: usize, row_len: usize) -> &[u8] {
+        let start = (r * row_len).min(self.evals_u8.len());
+        let end = ((r + 1) * row_len).min(self.evals_u8.len());
+        &self.evals_u8[start..end]
+    }
+
+    #[inline]
+    pub(crate) fn copy_tile_to_field(
+        &self,
+        r: usize,
+        row_len: usize,
+        start: usize,
+        dst: &mut [F],
+        u8_lut: &[F; 256],
+    ) {
+        if !self.is_u8() {
+            let base = r * row_len + start;
+            dst.copy_from_slice(&self.evals[base..base + dst.len()]);
+            return;
+        }
+        let g_start = r * row_len + start;
+        let len = dst.len();
+        if g_start >= self.evals_u8.len() {
+            dst.fill(F::zero());
+            return;
+        }
+        let avail = (self.evals_u8.len() - g_start).min(len);
+        let src = &self.evals_u8[g_start..g_start + avail];
+        for (d, &b) in dst[..avail].iter_mut().zip(src.iter()) {
+            *d = u8_lut[b as usize];
+        }
+        if avail < len {
+            dst[avail..len].fill(F::zero());
+        }
+    }
+
+    pub(crate) fn row_as_cow<'a>(
+        &'a self,
+        r: usize,
+        row_len: usize,
+        u8_lut: &[F; 256],
+    ) -> std::borrow::Cow<'a, [F]> {
+        if !self.is_u8() {
+            std::borrow::Cow::Borrowed(&self.evals[r * row_len..(r + 1) * row_len])
+        } else {
+            let mut out = vec![F::zero(); row_len];
+            let src = self.row_u8_slice(r, row_len);
+            for (d, &b) in out[..src.len()].iter_mut().zip(src.iter()) {
+                *d = u8_lut[b as usize];
+            }
+            std::borrow::Cow::Owned(out)
+        }
+    }
+
+    pub(crate) fn dot_base_f_row(&self, r: usize, row_len: usize, w: &[F], u8_lut: &[F; 256]) -> F {
+        if !self.is_u8() {
+            return F::wide_dot_slice(&self.evals[r * row_len..(r + 1) * row_len], w);
+        }
+        let src = self.row_u8_slice(r, row_len);
+        let mut acc = F::zero();
+        let mut buf = [F::zero(); 1024];
+        let mut off = 0usize;
+        while off < src.len() {
+            let chunk = (src.len() - off).min(1024);
+            for (d, &b) in buf[..chunk].iter_mut().zip(&src[off..off + chunk]) {
+                *d = u8_lut[b as usize];
+            }
+            acc += F::wide_dot_slice(&buf[..chunk], &w[off..off + chunk]);
+            off += chunk;
+        }
+        acc
+    }
+
+    pub(crate) fn dot_base_row(&self, r: usize, row_len: usize, eq: &[E], u8_lut: &[F; 256]) -> E {
+        if !self.is_u8() {
+            return E::dot_base(eq, &self.evals[r * row_len..(r + 1) * row_len]);
+        }
+        let src = self.row_u8_slice(r, row_len);
+        let mut acc = E::zero();
+        let mut buf = [F::zero(); 1024];
+        let mut off = 0usize;
+        while off < src.len() {
+            let chunk = (src.len() - off).min(1024);
+            for (d, &b) in buf[..chunk].iter_mut().zip(&src[off..off + chunk]) {
+                *d = u8_lut[b as usize];
+            }
+            acc += E::dot_base(&eq[off..off + chunk], &buf[..chunk]);
+            off += chunk;
+        }
+        acc
+    }
+
+    pub(crate) fn dot_base_multi_row(
+        &self,
+        r: usize,
+        row_len: usize,
+        eqs: &[&[E]],
+        u8_lut: &[F; 256],
+    ) -> Vec<E> {
+        if !self.is_u8() {
+            return E::dot_base_multi(eqs, &self.evals[r * row_len..(r + 1) * row_len]);
+        }
+        let src = self.row_u8_slice(r, row_len);
+        let mut acc = vec![E::zero(); eqs.len()];
+        let mut buf = [F::zero(); 1024];
+        let mut sub_eqs: Vec<&[E]> = Vec::with_capacity(eqs.len());
+        let mut off = 0usize;
+        while off < src.len() {
+            let chunk = (src.len() - off).min(1024);
+            for (d, &b) in buf[..chunk].iter_mut().zip(&src[off..off + chunk]) {
+                *d = u8_lut[b as usize];
+            }
+            sub_eqs.clear();
+            for &eq in eqs {
+                sub_eqs.push(&eq[off..off + chunk]);
+            }
+            let part = E::dot_base_multi(&sub_eqs, &buf[..chunk]);
+            for (a, p) in acc.iter_mut().zip(part) {
+                *a += p;
+            }
+            off += chunk;
+        }
+        acc
     }
 }
 
@@ -7138,6 +7417,7 @@ fn finish_lift_slot<F, E, H: Hash + Send + Sync, T, B: Fn(u32, u32) -> H::Output
     let state = LiftState {
         phys_rows,
         evals,
+        evals_u8: Vec::new(),
         row_codewords: Vec::new(),
         tree,
         group_index,
@@ -7827,6 +8107,252 @@ where
     Ok((comms, states))
 }
 
+/// Zero-expansion Wave-11 compact LiftWHIR group commit (`keep_evals = false`):
+/// borrows `u8` digit/borrow buffers and split `sum_prod` buffers directly, computes `i32`
+/// integer Möbius per row, and streams cosets through 8-way AVX-512 hashers (`~2 GiB` transient
+/// working RAM even at `K = 256 / 512`, eliminating the `30–60 GiB` `evals_per_table` spike!).
+pub(crate) fn lift_commit_group_compact_suspended<F, E, H, R, T: Sync + Send>(
+    params: &LiftParameters<F, E>,
+    owners: Vec<T>,
+    sources: &[LiftCompactRowRef<'_, F>],
+    rng: Option<&mut R>,
+) -> Result<(Vec<Commitment<H::Output>>, Vec<(T, LiftState<F, E, H>)>), Error>
+where
+    F: NTTField + Serialize,
+    E: AbstractExtensionField<F> + Serialize,
+    H: Hash + Send + Sync,
+    R: Rng + CryptoRng,
+{
+    let group_size = sources.len();
+    if group_size == 0 || owners.len() != group_size {
+        return Err(Error("compact LiftWHIR group input mismatch"));
+    }
+    if group_size > u32::MAX as usize {
+        return Err(Error("LiftWHIR group size exceeds commitment format"));
+    }
+    let context = params.context::<H>();
+    let row_len = 1usize << params.inner.num_vars;
+    let row_domain_len = params.inner.domain_len(0);
+    let row_root = params.inner.domain_root;
+
+    let mut table_ranges = Vec::with_capacity(group_size);
+    let mut row_map: Vec<(usize, usize)> = Vec::new();
+    for (g, src) in sources.iter().enumerate() {
+        let pr = match src {
+            LiftCompactRowRef::Field(s) => {
+                if s.is_empty() || s.len() % row_len != 0 {
+                    return Err(Error("compact LiftWHIR field length mismatch"));
+                }
+                s.len() / row_len
+            }
+            LiftCompactRowRef::U8 { data, phys_rows } => {
+                if *phys_rows == 0 || data.len() > (*phys_rows).saturating_mul(row_len) {
+                    return Err(Error("compact LiftWHIR u8 row count mismatch"));
+                }
+                *phys_rows
+            }
+            LiftCompactRowRef::SplitField {
+                lo,
+                hi,
+                half_phys_rows,
+            } => {
+                let half_cap = (*half_phys_rows).saturating_mul(row_len);
+                if *half_phys_rows == 0 || lo.len() > half_cap || hi.len() > half_cap {
+                    return Err(Error("compact LiftWHIR split field length mismatch"));
+                }
+                2 * (*half_phys_rows)
+            }
+        };
+        if pr == 0 || pr > params.num_rows {
+            return Err(Error("compact LiftWHIR physical row count out of range"));
+        }
+        table_ranges.push(append_lift_rows(&mut row_map, g, pr));
+    }
+    let total_rows = row_map.len();
+    let q = params.zk_tail_len;
+    let flat_tails: Vec<Vec<F>> = if q > 0 {
+        let rng = rng.ok_or(Error("LiftWHIR group zk_tail_len > 0 requires cryptographic RNG"))?;
+        let seeds = mask_row_seeds(rng, total_rows);
+        (0..total_rows)
+            .into_par_iter()
+            .map(|idx| {
+                let mut row_rng = rand::rngs::StdRng::from_seed(seeds[idx]);
+                (0..q).map(|_| F::random(&mut row_rng)).collect()
+            })
+            .collect()
+    } else {
+        Vec::new()
+    };
+
+    let k0 = params.inner.folding_factors[0];
+    let block_size = 1usize << k0;
+    let num_blocks = row_domain_len / block_size;
+    if row_domain_len >= 64 {
+        let max_log = row_domain_len.ilog2().min(28);
+        for log in 5..max_log {
+            let _ = F::init_ntt_table(log);
+        }
+    }
+
+    enum CachedRowCoeffs<F> {
+        I32(Vec<i32>),
+        Field(Vec<F>),
+    }
+
+    // Compute Möbius transform EXACTLY ONCE per physical row (`4 bytes/elem` `i32` for all 18
+    // `u8` tables when `row_len <= 2^22`, halving RAM vs `Vec<F>` while avoiding any redundant
+    // per-coset Möbius work!).
+    let cached_coeffs: Vec<CachedRowCoeffs<F>> = (0..total_rows)
+        .into_par_iter()
+        .map(|idx| {
+            let (g, r) = row_map[idx];
+            match &sources[g] {
+                LiftCompactRowRef::Field(s) => {
+                    let mut coeffs = s[r * row_len..(r + 1) * row_len].to_vec();
+                    evals_to_monomial_coeffs_serial(&mut coeffs);
+                    CachedRowCoeffs::Field(coeffs)
+                }
+                LiftCompactRowRef::U8 { data, .. } => {
+                    let start = (r * row_len).min(data.len());
+                    let end = ((r + 1) * row_len).min(data.len());
+                    if row_len <= (1usize << 22) {
+                        CachedRowCoeffs::I32(evals_u8_to_monomial_coeffs_i32(
+                            &data[start..end],
+                            row_len,
+                        ))
+                    } else {
+                        let mut coeffs = vec![F::zero(); row_len];
+                        let mut dummy = Vec::new();
+                        evals_u8_to_monomial_coeffs_fast(&data[start..end], &mut coeffs, &mut dummy);
+                        CachedRowCoeffs::Field(coeffs)
+                    }
+                }
+                LiftCompactRowRef::SplitField {
+                    lo,
+                    hi,
+                    half_phys_rows,
+                } => {
+                    let (src_half, local_r) = if r < *half_phys_rows {
+                        (*lo, r)
+                    } else {
+                        (*hi, r - *half_phys_rows)
+                    };
+                    let start = (local_r * row_len).min(src_half.len());
+                    let end = ((local_r + 1) * row_len).min(src_half.len());
+                    let avail = end - start;
+                    let mut coeffs = vec![F::zero(); row_len];
+                    for (d, &v) in coeffs[..avail].iter_mut().zip(&src_half[start..end]) {
+                        *d = v.canonicalized();
+                    }
+                    evals_to_monomial_coeffs_serial(&mut coeffs);
+                    CachedRowCoeffs::Field(coeffs)
+                }
+            }
+        })
+        .collect();
+
+    let elem_bytes = std::mem::size_of::<F>();
+    let total_lde_bytes = total_rows
+        .saturating_mul(row_domain_len)
+        .saturating_mul(elem_bytes);
+    let max_cosets = if num_blocks >= 8 && num_blocks % 8 == 0 {
+        1usize << (num_blocks / 8).ilog2()
+    } else {
+        1
+    };
+    let target_cosets = total_lde_bytes
+        .div_ceil(4 * 1024 * 1024 * 1024)
+        .next_power_of_two()
+        .max(1);
+    let num_cosets = target_cosets.min(max_cosets);
+    let coset_len = row_domain_len / num_cosets;
+    let coset_blocks = num_blocks / num_cosets;
+
+    let mut coset_bufs: Vec<Vec<F>> = (0..total_rows)
+        .into_par_iter()
+        .map(|_| vec![F::zero(); coset_len])
+        .collect();
+    let mut leaves = vec![H::Output::default(); num_blocks];
+    for coset_idx in 0..num_cosets {
+        coset_bufs
+            .par_iter_mut()
+            .enumerate()
+            .for_each_init(
+                || vec![F::zero(); row_len],
+                |scratch_f, (idx, buf)| {
+                    let coeffs_slice: &[F] = match &cached_coeffs[idx] {
+                        CachedRowCoeffs::I32(v) => {
+                            i32_coeffs_to_field_slice(v, scratch_f);
+                            scratch_f.as_slice()
+                        }
+                        CachedRowCoeffs::Field(v) => v.as_slice(),
+                    };
+                    if q > 0 {
+                        eval_coset_bit_reversed_ntt_from_coeffs_with_tail_into(
+                            coeffs_slice,
+                            &flat_tails[idx],
+                            row_domain_len,
+                            row_root,
+                            coset_idx,
+                            num_cosets,
+                            buf,
+                        );
+                    } else {
+                        eval_coset_bit_reversed_ntt_from_coeffs_into(
+                            coeffs_slice,
+                            row_domain_len,
+                            row_root,
+                            coset_idx,
+                            num_cosets,
+                            buf,
+                        );
+                    }
+                },
+            );
+        let block_off = coset_idx * coset_blocks;
+        let part = hash_lift_column_leaves_offset_8x::<F, H>(
+            &context,
+            &coset_bufs,
+            block_size,
+            coset_blocks,
+            block_off,
+        );
+        leaves[block_off..block_off + coset_blocks].copy_from_slice(&part);
+    }
+    drop(coset_bufs);
+    drop(cached_coeffs);
+
+    let mut tree = MerkleTree::<H>::new();
+    tree.generate(&leaves);
+    drop(leaves);
+    let tree_root = tree.root;
+    let shared_tree = Arc::new(tree);
+
+    let empty_evals: Vec<(T, Vec<F>)> = owners.into_iter().map(|o| (o, Vec::new())).collect();
+    let (comms, states) = assemble_lift_group(
+        empty_evals,
+        &table_ranges,
+        flat_tails,
+        q,
+        |input, pr, g, size, tails| {
+            finish_lift_slot::<F, E, H, _, _>(
+                input,
+                (pr, row_len),
+                (g, size),
+                Arc::clone(&shared_tree),
+                context,
+                tails,
+                |index, size| compute_lift_bound_root_for::<H>(&context, &tree_root, index, size),
+            )
+        },
+    )
+    .map_err(|e| match e {
+        LiftAssemblyError::Masks => Error("invalid LiftWHIR group masking tails"),
+        LiftAssemblyError::Slot => Error("invalid LiftWHIR group slot"),
+    })?;
+    Ok((comms, states))
+}
+
 /// Extract coset blocks at `indices` across all physical rows of a single `LiftState`,
 /// recomputing each row's RS codeword in a transient worker buffer when `row_codewords` was dropped.
 fn extract_single_lift_columns<F, E, H>(
@@ -7958,12 +8484,16 @@ where
         .map_init(
             || {
                 if need_recompute {
-                    (vec![F::zero(); row_len + q], vec![F::zero(); scratch_len])
+                    (
+                        vec![F::zero(); row_len + q],
+                        vec![F::zero(); scratch_len],
+                        Vec::<i32>::new(),
+                    )
                 } else {
-                    (Vec::new(), Vec::new())
+                    (Vec::new(), Vec::new(), Vec::new())
                 }
             },
-            |(coeffs_buf, scratch), &(t, r)| {
+            |(coeffs_buf, scratch, i32_buf), &(t, r)| {
                 let st = states[t];
                 if !st.row_codewords.is_empty() {
                     let cw = &st.row_codewords[r];
@@ -7974,8 +8504,16 @@ where
                     }
                     return out;
                 }
-                coeffs_buf[..row_len].copy_from_slice(&st.evals[r * row_len..(r + 1) * row_len]);
-                evals_to_monomial_coeffs_serial(&mut coeffs_buf[..row_len]);
+                if st.is_u8() {
+                    evals_u8_to_monomial_coeffs_fast(
+                        st.row_u8_slice(r, row_len),
+                        &mut coeffs_buf[..row_len],
+                        i32_buf,
+                    );
+                } else {
+                    coeffs_buf[..row_len].copy_from_slice(&st.evals[r * row_len..(r + 1) * row_len]);
+                    evals_to_monomial_coeffs_serial(&mut coeffs_buf[..row_len]);
+                }
                 if q > 0 {
                     coeffs_buf[row_len..row_len + q].copy_from_slice(&st.zk_tails[r]);
                 }
@@ -8837,7 +9375,7 @@ where
         if pr == 0
             || pr > params.num_rows
             || row_eval_claims[t].len() != pr
-            || st.evals.len() != pr * row_len
+            || !st.has_evals(row_len)
             || (!st.row_codewords.is_empty() && st.row_codewords.len() != pr)
         {
             return Err(Error("LiftWHIR multi-root physical row count mismatch"));
@@ -8916,13 +9454,13 @@ where
             .collect();
         let eq_slices: Vec<&[E]> = all_eqs.iter().map(Vec::as_slice).collect();
 
+        let u8_lut = make_u8_lut::<F>();
         // ONE single cache-hot RAM scan over all physical rows for all `m` DEEP samples!
         let flat_all: Vec<Vec<E>> = (0..total_phys_rows)
             .into_par_iter()
             .map(|idx| {
                 let (t, i) = flat_row_map[idx];
-                let row = &states[t].evals[i * row_len..(i + 1) * row_len];
-                let mut res = E::dot_base_multi(&eq_slices, row);
+                let mut res = states[t].dot_base_multi_row(i, row_len, &eq_slices, &u8_lut);
                 if q > 0 {
                     for s in 0..m_deep {
                         res[s] += all_alpha_row_pows[s]
@@ -8984,12 +9522,12 @@ where
             E::zero()
         };
         let batch_deep_eq = build_pow_eq_table::<E>(batch_deep_alpha, params.inner.num_vars);
+        let u8_lut = make_u8_lut::<F>();
         let flat_deep: Vec<E> = (0..total_phys_rows)
             .into_par_iter()
             .map(|idx| {
                 let (t, i) = flat_row_map[idx];
-                let row = &states[t].evals[i * row_len..(i + 1) * row_len];
-                let mut v = E::dot_base(&batch_deep_eq, row);
+                let mut v = states[t].dot_base_row(i, row_len, &batch_deep_eq, &u8_lut);
                 if q > 0 {
                     v += batch_alpha_row_pow
                         * eval_poly_base_at_ext::<F, E>(&states[t].zk_tails[i], batch_deep_alpha);
@@ -9014,8 +9552,7 @@ where
             .into_par_iter()
             .map(|idx| {
                 let (t, i) = flat_row_map[idx];
-                let row = &states[t].evals[i * row_len..(i + 1) * row_len];
-                let mut v = E::dot_base(&batch_deep_eq_2, row);
+                let mut v = states[t].dot_base_row(i, row_len, &batch_deep_eq_2, &u8_lut);
                 if q > 0 {
                     v += batch_alpha_row_pow_2
                         * eval_poly_base_at_ext::<F, E>(&states[t].zk_tails[i], batch_deep_alpha_2);
@@ -9189,41 +9726,104 @@ where
         .collect();
     let _ = &beep_extra_deep_alphas;
 
-    // Cache-friendly lazy-160-bit tiled folding of all physical base-field rows (+ full-`E` VEIL mask rows).
+    // Cache-friendly lazy-160-bit tiled folding of all physical base-field rows (+ full-`E` VEIL mask rows),
+    // expanding compact `u8` rows on the fly in L1-resident tiles (`0` full-table expansion!).
     let mut f_evals = vec![E::zero(); row_len];
     let tile = 256usize.min(row_len).max(1);
+    let any_u8 = states.iter().any(|st| st.is_u8());
     let total_src_rows =
         total_phys_rows + zk_mask_state.as_ref().map_or(0, |s| s.0.len());
     let mut all_row_coeffs: Vec<E> = Vec::with_capacity(total_src_rows);
-    let mut all_row_slices: Vec<&[F]> = Vec::with_capacity(total_src_rows);
-    if let Some((mask_msgs, _, _, _, _, _, _, _)) = &zk_mask_state {
-        for (d, m) in mask_msgs.iter().enumerate() {
-            all_row_coeffs.push(ext_basis[d]);
-            all_row_slices.push(m.as_slice());
+    if !any_u8 {
+        let mut all_row_slices: Vec<&[F]> = Vec::with_capacity(total_src_rows);
+        if let Some((mask_msgs, _, _, _, _, _, _, _)) = &zk_mask_state {
+            for (d, m) in mask_msgs.iter().enumerate() {
+                all_row_coeffs.push(ext_basis[d]);
+                all_row_slices.push(m.as_slice());
+            }
         }
-    }
-    for (t, st) in states.iter().enumerate() {
-        let base_off = row_offsets[t];
-        for i in 0..table_phys_rows[t] {
-            all_row_coeffs.push(row_challenges[base_off + i]);
-            all_row_slices.push(&st.evals[i * row_len..(i + 1) * row_len]);
+        for (t, st) in states.iter().enumerate() {
+            let base_off = row_offsets[t];
+            for i in 0..table_phys_rows[t] {
+                all_row_coeffs.push(row_challenges[base_off + i]);
+                all_row_slices.push(&st.evals[i * row_len..(i + 1) * row_len]);
+            }
         }
-    }
-    f_evals
-        .par_chunks_mut(tile)
-        .enumerate()
-        .for_each_init(
-            || Vec::<&[F]>::with_capacity(total_src_rows),
-            |tile_rows, (tile_idx, out)| {
-                let j_start = tile_idx * tile;
-                let j_end = j_start + out.len();
-                tile_rows.clear();
-                for &r in &all_row_slices {
-                    tile_rows.push(&r[j_start..j_end]);
+        f_evals
+            .par_chunks_mut(tile)
+            .enumerate()
+            .for_each_init(
+                || Vec::<&[F]>::with_capacity(total_src_rows),
+                |tile_rows, (tile_idx, out)| {
+                    let j_start = tile_idx * tile;
+                    let j_end = j_start + out.len();
+                    tile_rows.clear();
+                    for &r in &all_row_slices {
+                        tile_rows.push(&r[j_start..j_end]);
+                    }
+                    E::combine_base_rows(out, &all_row_coeffs, tile_rows);
+                },
+            );
+    } else {
+        let u8_lut = make_u8_lut::<F>();
+        enum RowSrc<'a, F> {
+            Field(&'a [F]),
+            U8(&'a [u8]),
+        }
+        let mut all_srcs: Vec<RowSrc<'_, F>> = Vec::with_capacity(total_src_rows);
+        if let Some((mask_msgs, _, _, _, _, _, _, _)) = &zk_mask_state {
+            for (d, m) in mask_msgs.iter().enumerate() {
+                all_row_coeffs.push(ext_basis[d]);
+                all_srcs.push(RowSrc::Field(m.as_slice()));
+            }
+        }
+        for (t, st) in states.iter().enumerate() {
+            let base_off = row_offsets[t];
+            for i in 0..table_phys_rows[t] {
+                all_row_coeffs.push(row_challenges[base_off + i]);
+                if st.is_u8() {
+                    all_srcs.push(RowSrc::U8(st.row_u8_slice(i, row_len)));
+                } else {
+                    all_srcs.push(RowSrc::Field(&st.evals[i * row_len..(i + 1) * row_len]));
                 }
-                E::combine_base_rows(out, &all_row_coeffs, tile_rows);
-            },
-        );
+            }
+        }
+        f_evals
+            .par_chunks_mut(tile)
+            .enumerate()
+            .for_each_init(
+                || vec![F::zero(); total_src_rows * tile],
+                |scratch, (tile_idx, out)| {
+                    let j_start = tile_idx * tile;
+                    let tlen = out.len();
+                    let j_end = j_start + tlen;
+                    for (idx, src) in all_srcs.iter().enumerate() {
+                        if let RowSrc::U8(u8_row) = src {
+                            let dst = &mut scratch[idx * tile..idx * tile + tlen];
+                            if j_start >= u8_row.len() {
+                                dst.fill(F::zero());
+                            } else {
+                                let avail = (u8_row.len() - j_start).min(tlen);
+                                for (d, &b) in dst[..avail].iter_mut().zip(&u8_row[j_start..j_start + avail]) {
+                                    *d = u8_lut[b as usize];
+                                }
+                                if avail < tlen {
+                                    dst[avail..tlen].fill(F::zero());
+                                }
+                            }
+                        }
+                    }
+                    let mut tile_rows: Vec<&[F]> = Vec::with_capacity(total_src_rows);
+                    for (idx, src) in all_srcs.iter().enumerate() {
+                        match src {
+                            RowSrc::Field(f_row) => tile_rows.push(&f_row[j_start..j_end]),
+                            RowSrc::U8(_) => tile_rows.push(&scratch[idx * tile..idx * tile + tlen]),
+                        }
+                    }
+                    E::combine_base_rows(out, &all_row_coeffs, &tile_rows);
+                },
+            );
+    }
 
     row_weights
         .par_iter_mut()

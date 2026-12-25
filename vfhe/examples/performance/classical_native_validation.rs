@@ -608,6 +608,11 @@ where
             native,
             options,
         ),
+        Backend::Whir => run::<F, E, _>(
+            profile.whir_parameters::<F, E>().unwrap(),
+            native,
+            options,
+        ),
     }
 }
 fn main() {

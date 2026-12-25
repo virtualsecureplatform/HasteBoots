@@ -377,6 +377,57 @@ where
     P: CanonicalPcs<F, H>,
     R: Rng + CryptoRng,
 {
+    let (proof, deferred, _, _) =
+        super::prove_hypercube_ks_zero_acc_committed_inner::<F, EF, H, P, R>(
+            trans,
+            pp,
+            key,
+            committed,
+            out_as,
+            out_bs,
+            final_acc_b0s,
+            q_fin_poly,
+            q_fin_gate,
+            q_fin_half,
+            a_final_at_q,
+            defer_ks_key_opening,
+            false,
+            rng,
+        )?;
+    Ok((proof, deferred))
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn prove_hypercube_ks_zero_acc_committed_zero_wire<F, EF, H, P, R>(
+    trans: &mut Transcript<F>,
+    pp: &Parameters<'_, P>,
+    key: &ProverKey<F, H, P>,
+    committed: HypercubeKsCommitted<F, H, P>,
+    out_as: &[&[F]],
+    out_bs: &[F],
+    final_acc_b0s: &[F],
+    q_fin_poly: &[algebra::matrix_weighted::MatrixPair<F>],
+    q_fin_gate: &[algebra::matrix_weighted::MatrixPair<F>],
+    q_fin_half: &algebra::matrix_weighted::MatrixPair<F>,
+    a_final_at_q: &[F],
+    defer_ks_key_opening: bool,
+    rng: &mut R,
+) -> Result<
+    (
+        HypercubeKeySwitchProof<F, EF, H::Output, P::MultiRootProof>,
+        Option<Vec<Vec<algebra::matrix_weighted::MatrixPair<F>>>>,
+        Vec<algebra::matrix_weighted::MatrixPair<F>>,
+        Vec<F>,
+    ),
+    Error,
+>
+where
+    F: NTTField + Serialize,
+    EF: AbstractExtensionField<F> + Serialize,
+    H: Hash + Send + Sync,
+    P: CanonicalPcs<F, H>,
+    R: Rng + CryptoRng,
+{
     super::prove_hypercube_ks_zero_acc_committed_inner::<F, EF, H, P, R>(
         trans,
         pp,
@@ -390,6 +441,7 @@ where
         q_fin_half,
         a_final_at_q,
         defer_ks_key_opening,
+        true,
         rng,
     )
 }
@@ -415,12 +467,57 @@ where
     H: Hash + Send + Sync,
     P: CanonicalPcs<F, H>,
 {
+    let (deferred, _) = super::verify_hypercube_ks_zero_acc_inner::<F, EF, H, P>(
+        trans,
+        pp,
+        key,
+        Some(out_as),
+        Some(out_bs),
+        None,
+        final_acc_b0s,
+        q_fin_poly,
+        q_fin_gate,
+        q_fin_half,
+        a_final_at_q,
+        proof,
+        defer_ks_key_opening,
+    )?;
+    Ok(deferred)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn verify_hypercube_ks_zero_acc_zero_wire<F, EF, H, P>(
+    trans: &mut Transcript<F>,
+    pp: &Parameters<'_, P>,
+    key: &ExpectedKey<H::Output>,
+    target_eval_override: &[F],
+    final_acc_b0s: &[F],
+    q_fin_poly: &[algebra::matrix_weighted::MatrixPair<F>],
+    q_fin_gate: &[algebra::matrix_weighted::MatrixPair<F>],
+    q_fin_half: &algebra::matrix_weighted::MatrixPair<F>,
+    a_final_at_q: &[F],
+    proof: &HypercubeKeySwitchProof<F, EF, H::Output, P::MultiRootProof>,
+    defer_ks_key_opening: bool,
+) -> Result<
+    (
+        Option<Vec<Vec<algebra::matrix_weighted::MatrixPair<F>>>>,
+        Vec<algebra::matrix_weighted::MatrixPair<F>>,
+    ),
+    Error,
+>
+where
+    F: NTTField + Serialize,
+    EF: AbstractExtensionField<F> + Serialize,
+    H: Hash + Send + Sync,
+    P: CanonicalPcs<F, H>,
+{
     super::verify_hypercube_ks_zero_acc_inner::<F, EF, H, P>(
         trans,
         pp,
         key,
-        out_as,
-        out_bs,
+        None,
+        None,
+        Some(target_eval_override),
         final_acc_b0s,
         q_fin_poly,
         q_fin_gate,

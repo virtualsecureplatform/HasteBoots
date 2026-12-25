@@ -6527,149 +6527,6 @@ pub(super) struct CompactV18Witness<F: Field> {
     pub sum_prod_hi: Vec<F>,
 }
 
-/// Consuming variant of `extract_compact_v18_lift_evals`: converts and IMMEDIATELY drops
-/// `sum_prod_lo/hi` (`-3.05 GiB` at `K=256`, `-6.1 GiB` at `K=512`) before converting each
-/// `u8` table and dropping its source buffer immediately, eliminating the `6.1..12.2 GiB`
-/// overlap spike during Role-0 witness opening restore!
-fn extract_compact_v18_lift_evals_consuming<F: NTTField>(
-    compact: CompactV18Witness<F>,
-    row_len: usize,
-    full_padded: &LiftRowLayout,
-    half_dup: &LiftRowLayout,
-) -> Result<Vec<Vec<F>>, Error> {
-    let active_half = half_dup.phys_rows;
-    if full_padded.phys_rows != 2 * active_half {
-        return Err(error("compact v18 LiftRowLayout phys_rows mismatch"));
-    }
-    let half_eval_len = active_half * row_len;
-    let active_total = compact.sum_prod_lo.len();
-    if active_total > half_eval_len {
-        return Err(error("compact v18 active slice exceeds physical row capacity"));
-    }
-    let mut u8_lut = [F::zero(); 256];
-    let mut cur = F::zero();
-    for slot in &mut u8_lut {
-        *slot = cur;
-        cur += F::one();
-    }
-    let CompactV18Witness {
-        digits_u8,
-        borrows_u8,
-        sum_prod_lo,
-        sum_prod_hi,
-    } = compact;
-    let d2 = digits_u8.len();
-    let b_len = borrows_u8.len();
-
-    // 1. Convert and immediately free `sum_prod_lo` + `sum_prod_hi` FIRST (largest single buffers).
-    let mut sum_prod_evals = vec![F::zero(); 2 * half_eval_len];
-    {
-        let (lo_dst, hi_dst) = sum_prod_evals.split_at_mut(half_eval_len);
-        rayon::join(
-            || {
-                lo_dst[..active_total]
-                    .par_iter_mut()
-                    .zip(sum_prod_lo.par_iter())
-                    .for_each(|(dst, &v)| *dst = v.canonicalized());
-            },
-            || {
-                hi_dst[..active_total]
-                    .par_iter_mut()
-                    .zip(sum_prod_hi.par_iter())
-                    .for_each(|(dst, &v)| *dst = v.canonicalized());
-            },
-        );
-    }
-    drop(sum_prod_lo);
-    drop(sum_prod_hi);
-
-    // 2. Convert each `u8` digit/borrow table in parallel and drop its `Vec<u8>` immediately.
-    let mut u8_tables: Vec<Vec<u8>> = Vec::with_capacity(d2 + b_len);
-    u8_tables.extend(digits_u8);
-    u8_tables.extend(borrows_u8);
-    let mut u8_evals: Vec<Vec<F>> = u8_tables
-        .into_par_iter()
-        .map(|src| {
-            let mut evals = vec![F::zero(); half_eval_len];
-            for (dst, &b) in evals[..active_total].iter_mut().zip(src.iter()) {
-                *dst = u8_lut[b as usize];
-            }
-            drop(src);
-            evals
-        })
-        .collect();
-
-    let mut out = Vec::with_capacity(d2 + 1 + b_len);
-    let borrow_evals = u8_evals.split_off(d2);
-    out.extend(u8_evals);
-    out.push(sum_prod_evals);
-    out.extend(borrow_evals);
-    Ok(out)
-}
-
-fn extract_compact_v18_lift_evals<F: NTTField>(
-    compact: &CompactV18Witness<F>,
-    row_len: usize,
-    full_padded: &LiftRowLayout,
-    half_dup: &LiftRowLayout,
-) -> Result<Vec<Vec<F>>, Error> {
-    let active_half = half_dup.phys_rows;
-    if full_padded.phys_rows != 2 * active_half {
-        return Err(error("compact v18 LiftRowLayout phys_rows mismatch"));
-    }
-    let half_eval_len = active_half * row_len;
-    let active_total = compact.sum_prod_lo.len();
-    if active_total > half_eval_len {
-        return Err(error("compact v18 active slice exceeds physical row capacity"));
-    }
-    let mut u8_lut = [F::zero(); 256];
-    let mut cur = F::zero();
-    for slot in &mut u8_lut {
-        *slot = cur;
-        cur += F::one();
-    }
-    let d2 = compact.digits_u8.len();
-    let b_len = compact.borrows_u8.len();
-    let total_tables = d2 + 1 + b_len;
-
-    (0..total_tables)
-        .into_par_iter()
-        .map(|slot| -> Result<Vec<F>, Error> {
-            if slot < d2 {
-                let src = &compact.digits_u8[slot];
-                let mut evals = vec![F::zero(); half_eval_len];
-                for (dst, &b) in evals[..active_total].iter_mut().zip(src.iter()) {
-                    *dst = u8_lut[b as usize];
-                }
-                Ok(evals)
-            } else if slot == d2 {
-                let mut evals = vec![F::zero(); 2 * half_eval_len];
-                let (lo_dst, hi_dst) = evals.split_at_mut(half_eval_len);
-                for (dst, &v) in lo_dst[..active_total]
-                    .iter_mut()
-                    .zip(compact.sum_prod_lo.iter())
-                {
-                    *dst = v.canonicalized();
-                }
-                for (dst, &v) in hi_dst[..active_total]
-                    .iter_mut()
-                    .zip(compact.sum_prod_hi.iter())
-                {
-                    *dst = v.canonicalized();
-                }
-                Ok(evals)
-            } else {
-                let src = &compact.borrows_u8[slot - d2 - 1];
-                let mut evals = vec![F::zero(); half_eval_len];
-                for (dst, &b) in evals[..active_total].iter_mut().zip(src.iter()) {
-                    *dst = u8_lut[b as usize];
-                }
-                Ok(evals)
-            }
-        })
-        .collect()
-}
-
 impl<F: NTTField> StreamingV18Witness<F> {
     pub fn new(cfg: Config, base_vars: usize, width: usize, num_gates: usize) -> Result<Self, Error> {
         if num_gates == 0 {
@@ -6990,6 +6847,16 @@ fn single_first_row_layout(num_rows: usize) -> LiftRowLayout {
     }
 }
 
+pub(super) struct PrivateInitAux<F> {
+    pub mono_query: Vec<algebra::matrix_weighted::MatrixPair<F>>,
+    pub q_fin_gate: Vec<algebra::matrix_weighted::MatrixPair<F>>,
+    pub ks_ext_query: Vec<algebra::matrix_weighted::MatrixPair<F>>,
+    pub init_ntt_at_q: Vec<F>,
+    pub init_b0_at_q: Vec<F>,
+    pub delta_at_q: Vec<F>,
+    pub ks_target_at_q: Vec<F>,
+}
+
 /// Prove `K >= 1` general-LUT TFHE PBS gates in ONE **Protocol-18 Hypercube-Stacked** proof
 /// (`CONSTANT` 19 Role-0 witness tables / 60 physical rows, automatic `28.9%` `mult_gkr` zero-tail
 /// skip, and optional VEIL + HyperPlonk `--zk`) from a zero-copy `StreamingV18Witness`!
@@ -7010,12 +6877,139 @@ where
     P: CanonicalPcs<F, H> + Sized,
     R: Rng + CryptoRng,
 {
+    let (payload, _, _) = prove_hypercube_v18_streamed_core::<F, EF, H, P, R>(
+        pp,
+        setup,
+        Some(statements),
+        None,
+        false,
+        streamed,
+        rng,
+        stats,
+        transcript,
+    )?;
+    Ok(payload)
+}
+
+/// Private-init variant of `prove_hypercube_v18_streamed`: absorbs only public `(input_a, output_a, output_b)`
+/// (never the server's secret `initials`) and returns `(payload, PrivateInitAux, transcript)` so
+/// `private_plaintext.rs` can bind `(init_ntt_at_q, init_b0_at_q)` via ZK-WHIR!
+#[allow(clippy::too_many_arguments)]
+pub(super) fn prove_hypercube_v18_streamed_private_init<F, EF, H, P, R>(
+    pp: &Parameters<'_, P>,
+    setup: &canonical_setup::ProverSetup<F, H, P>,
+    public_input_as: &[&[F]],
+    public_outputs: &[(&[F], F)],
+    secret_initials: &[&[F]],
+    streamed: StreamingV18Witness<F>,
+    rng: &mut R,
+    stats: &mut ProverStatistics,
+    transcript: Option<Transcript<F>>,
+) -> Result<
+    (
+        HypercubeVirtualGkrPayload<F, EF, H::Output, P::MultiRootProof>,
+        PrivateInitAux<F>,
+        Transcript<F>,
+    ),
+    Error,
+>
+where
+    F: NTTField + Serialize,
+    EF: AbstractExtensionField<F> + Serialize,
+    H: Hash + Send + Sync,
+    P: CanonicalPcs<F, H> + Sized,
+    R: Rng + CryptoRng,
+{
+    prove_hypercube_v18_streamed_core::<F, EF, H, P, R>(
+        pp,
+        setup,
+        None,
+        Some((public_input_as, public_outputs, secret_initials)),
+        false,
+        streamed,
+        rng,
+        stats,
+        transcript,
+    )
+}
+
+/// Wave-11 Zero-Wire variant of `prove_hypercube_v18_streamed`: omits ALL internal gate
+/// ciphertexts (`statements`, `plans`, `out_as`, `out_bs`) from the `v18` transcript and returns
+/// `(payload, PrivateInitAux, transcript)` so `zero_wire.rs` binds every internal wire via ONE
+/// Goldilocks mod-switch + LogUp + LiftWHIR proof!
+#[allow(clippy::too_many_arguments)]
+pub(super) fn prove_hypercube_v18_streamed_zero_wire<F, EF, H, P, R>(
+    pp: &Parameters<'_, P>,
+    setup: &canonical_setup::ProverSetup<F, H, P>,
+    statements: &[GeneralPbsStatement<F>],
+    streamed: StreamingV18Witness<F>,
+    rng: &mut R,
+    stats: &mut ProverStatistics,
+    transcript: Option<Transcript<F>>,
+) -> Result<
+    (
+        HypercubeVirtualGkrPayload<F, EF, H::Output, P::MultiRootProof>,
+        PrivateInitAux<F>,
+        Transcript<F>,
+    ),
+    Error,
+>
+where
+    F: NTTField + Serialize,
+    EF: AbstractExtensionField<F> + Serialize,
+    H: Hash + Send + Sync,
+    P: CanonicalPcs<F, H> + Sized,
+    R: Rng + CryptoRng,
+{
+    prove_hypercube_v18_streamed_core::<F, EF, H, P, R>(
+        pp,
+        setup,
+        Some(statements),
+        None,
+        true,
+        streamed,
+        rng,
+        stats,
+        transcript,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn prove_hypercube_v18_streamed_core<F, EF, H, P, R>(
+    pp: &Parameters<'_, P>,
+    setup: &canonical_setup::ProverSetup<F, H, P>,
+    statements_opt: Option<&[GeneralPbsStatement<F>]>,
+    private_inputs_opt: Option<(&[&[F]], &[(&[F], F)], &[&[F]])>,
+    zero_wire_mode: bool,
+    streamed: StreamingV18Witness<F>,
+    rng: &mut R,
+    stats: &mut ProverStatistics,
+    transcript: Option<Transcript<F>>,
+) -> Result<
+    (
+        HypercubeVirtualGkrPayload<F, EF, H::Output, P::MultiRootProof>,
+        PrivateInitAux<F>,
+        Transcript<F>,
+    ),
+    Error,
+>
+where
+    F: NTTField + Serialize,
+    EF: AbstractExtensionField<F> + Serialize,
+    H: Hash + Send + Sync,
+    P: CanonicalPcs<F, H> + Sized,
+    R: Rng + CryptoRng,
+{
     use algebra::matrix_weighted::{Matrix, MatrixPair};
     use sumcheck::packed::challenge_pair;
     use sumcheck::packed_zero;
 
     let timer = Instant::now();
-    let num_gates = statements.len();
+    let num_gates = match (statements_opt, private_inputs_opt) {
+        (Some(s), None) => s.len(),
+        (None, Some((ia, po, si))) if ia.len() == po.len() && ia.len() == si.len() => ia.len(),
+        _ => return Err(error("v18 PBS invalid statement/private_init configuration")),
+    };
     if num_gates == 0 || streamed.num_gates != num_gates {
         return Err(error("v18 PBS empty or statement/trace count mismatch"));
     }
@@ -7068,17 +7062,47 @@ where
         .lift_logical_rows()
         .map(|num_rows| LiftRowLayout::pbs_padded_pair(cfg.lwe, num_rows));
 
-    let normalized_stmts: Vec<GeneralPbsStatement<F>> = statements
-        .iter()
-        .map(|s| normalize_general_statement::<F, H, P>(pp.coefficients, s))
-        .collect();
-    let mut plans = Vec::with_capacity(num_gates);
-    let mut initials = Vec::with_capacity(num_gates);
-    for ns in &normalized_stmts {
-        let (plan, initial) = public_inputs_general(cfg, ns)?;
-        plans.push(plan);
-        initials.push(initial);
-    }
+    let (plans, initials, out_as_owned, out_bs_owned, normalized_stmts_opt, norm_priv_pub_opt) =
+        if let Some(statements) = statements_opt {
+            let normalized_stmts: Vec<GeneralPbsStatement<F>> = statements
+                .iter()
+                .map(|s| normalize_general_statement::<F, H, P>(pp.coefficients, s))
+                .collect();
+            let mut plans = Vec::with_capacity(num_gates);
+            let mut initials = Vec::with_capacity(num_gates);
+            let mut out_as = Vec::with_capacity(num_gates);
+            let mut out_bs = Vec::with_capacity(num_gates);
+            for ns in &normalized_stmts {
+                let (plan, initial) = public_inputs_general(cfg, ns)?;
+                plans.push(plan);
+                initials.push(initial);
+                out_as.push(ns.output_a.clone());
+                out_bs.push(ns.output_b);
+            }
+            (plans, initials, out_as, out_bs, Some(normalized_stmts), None)
+        } else {
+            let (pub_ia, pub_out, sec_inits) = private_inputs_opt.unwrap();
+            let mut plans = Vec::with_capacity(num_gates);
+            let mut initials = Vec::with_capacity(num_gates);
+            let mut norm_ia = Vec::with_capacity(num_gates);
+            let mut out_as = Vec::with_capacity(num_gates);
+            let mut out_bs = Vec::with_capacity(num_gates);
+            for g in 0..num_gates {
+                let ia = pp.coefficients.normalize_values(pub_ia[g].to_vec());
+                let oa = pp.coefficients.normalize_values(pub_out[g].0.to_vec());
+                let ob = pp.coefficients.normalize_values(vec![pub_out[g].1])[0];
+                let init = pp.coefficients.normalize_values(sec_inits[g].to_vec());
+                if ia.len() != cfg.lwe || oa.len() != cfg.lwe || init.len() != 2 * cfg.n {
+                    return Err(error("v18 private_init gate dimensions mismatch"));
+                }
+                plans.push(mono::Plan::from_field_mask(cfg.n, &ia).map_err(convert)?);
+                initials.push(init);
+                norm_ia.push(ia);
+                out_as.push(oa);
+                out_bs.push(ob);
+            }
+            (plans, initials, out_as, out_bs, None, Some(norm_ia))
+        };
 
     let t_prep = Instant::now();
     let use_compact = streamed.is_compact()
@@ -7101,16 +7125,33 @@ where
         let borrow_len = compact.borrows_u8.len();
         let gate_witness_len = 2 * d + 1 + borrow_len;
         let (full_padded, half_dup) = stacked_layout_pair.as_ref().unwrap();
-        let row_len = stacked_pp.lift_row_len().unwrap();
         let mut layouts = Vec::with_capacity(gate_witness_len);
         layouts.extend((0..2 * d).map(|_| half_dup.clone()));
         layouts.push(full_padded.clone());
         layouts.extend((0..borrow_len).map(|_| half_dup.clone()));
-        let evals_per_table =
-            extract_compact_v18_lift_evals(&compact, row_len, full_padded, half_dup)?;
+        let active_half = half_dup.phys_rows;
+        let mut compact_refs: Vec<pcs::matrix_weighted::backend::LiftCompactRowRef<'_, F>> =
+            Vec::with_capacity(gate_witness_len);
+        for d_u8 in &compact.digits_u8 {
+            compact_refs.push(pcs::matrix_weighted::backend::LiftCompactRowRef::U8 {
+                data: d_u8.as_slice(),
+                phys_rows: active_half,
+            });
+        }
+        compact_refs.push(pcs::matrix_weighted::backend::LiftCompactRowRef::SplitField {
+            lo: compact.sum_prod_lo.as_slice(),
+            hi: compact.sum_prod_hi.as_slice(),
+            half_phys_rows: active_half,
+        });
+        for b_u8 in &compact.borrows_u8 {
+            compact_refs.push(pcs::matrix_weighted::backend::LiftCompactRowRef::U8 {
+                data: b_u8.as_slice(),
+                phys_rows: active_half,
+            });
+        }
         let (commits, states) = stacked_pp
-            .commit_lift_evals_suspended(evals_per_table, rng)
-            .ok_or_else(|| error("compact v18 LiftWHIR suspended commit unavailable"))?
+            .commit_lift_compact_suspended(&compact_refs, rng)
+            .ok_or_else(|| error("compact v18 LiftWHIR zero-expansion commit unavailable"))?
             .map_err(convert)?;
         (
             Some(compact),
@@ -7180,24 +7221,66 @@ where
     let ks_d = ks_committed.d;
 
     let mut trans = transcript.unwrap_or_else(Transcript::new);
-    trans.append_message(
-        b"HasteBoots v18 hypercube-stacked multi-pbs v2",
-        &(
-            PROTOCOL_VERSION_GKR_HYPERCUBE,
-            num_gates as u32,
-            EF::D as u64,
-            zk_mode,
-            &expected,
-            contexts::<F, H, P>(pp)?,
-            stacked_pp.context().map_err(convert)?,
-            &normalized_stmts,
-            stacked_coefficients.as_slice(),
-            stacked_borrows.as_slice(),
-            &ks_committed.commits[..ks_d + 1],
-            &ks_committed.commits[ks_d + 1..],
-            final_acc_b0s.as_slice(),
-        ),
-    );
+    if zero_wire_mode {
+        trans.append_message(
+            b"HasteBoots v18 hypercube-stacked zero-wire v1",
+            &(
+                PROTOCOL_VERSION_GKR_HYPERCUBE,
+                num_gates as u32,
+                EF::D as u64,
+                zk_mode,
+                &expected,
+                contexts::<F, H, P>(pp)?,
+                stacked_pp.context().map_err(convert)?,
+                stacked_coefficients.as_slice(),
+                stacked_borrows.as_slice(),
+                &ks_committed.commits[..ks_d + 1],
+                &ks_committed.commits[ks_d + 1..],
+                final_acc_b0s.as_slice(),
+            ),
+        );
+    } else if let Some(normalized_stmts) = &normalized_stmts_opt {
+        trans.append_message(
+            b"HasteBoots v18 hypercube-stacked multi-pbs v2",
+            &(
+                PROTOCOL_VERSION_GKR_HYPERCUBE,
+                num_gates as u32,
+                EF::D as u64,
+                zk_mode,
+                &expected,
+                contexts::<F, H, P>(pp)?,
+                stacked_pp.context().map_err(convert)?,
+                normalized_stmts,
+                stacked_coefficients.as_slice(),
+                stacked_borrows.as_slice(),
+                &ks_committed.commits[..ks_d + 1],
+                &ks_committed.commits[ks_d + 1..],
+                final_acc_b0s.as_slice(),
+            ),
+        );
+    } else {
+        let norm_ia = norm_priv_pub_opt.as_ref().unwrap();
+        trans.append_message(
+            b"HasteBoots v18 hypercube-stacked private-init v1",
+            &(
+                PROTOCOL_VERSION_GKR_HYPERCUBE,
+                num_gates as u32,
+                EF::D as u64,
+                zk_mode,
+                &expected,
+                contexts::<F, H, P>(pp)?,
+                stacked_pp.context().map_err(convert)?,
+                norm_ia,
+                &out_as_owned,
+                &out_bs_owned,
+                stacked_coefficients.as_slice(),
+                stacked_borrows.as_slice(),
+                &ks_committed.commits[..ks_d + 1],
+                &ks_committed.commits[ks_d + 1..],
+                final_acc_b0s.as_slice(),
+            ),
+        );
+    }
 
     let key = setup.br_oracles(pp.key).map_err(convert)?;
 
@@ -7536,39 +7619,78 @@ where
     // 3. ONE Hypercube-Stacked Prefix-Sum Monomial Proof (`CONSTANT` 26 eval vectors in `K`!)
     let t_mono = Instant::now();
     let init_refs: Vec<&[F]> = initials.iter().map(Vec::as_slice).collect();
-    let (monomial, gt_queries, q_h0, q_h1) = if let Some(cw) = &compact_witness {
-        mono::canonical::prove_hypercube_prefix_monomial_compact::<F, H, P>(
-            &mut trans,
-            &plans,
-            &init_refs,
-            &stacked_pp,
-            &cw.digits_u8,
-            &cw.sum_prod_lo,
-            &cw.sum_prod_hi,
-            d,
-            radix,
-        )
-        .map_err(convert)?
-    } else {
-        mono::canonical::prove_hypercube_prefix_monomial::<F, H, P>(
-            &mut trans,
-            &plans,
-            &init_refs,
-            &stacked_pp,
-            &co_stacked_refs,
-            d,
-            radix,
-        )
-        .map_err(convert)?
-    };
+    let (monomial, gt_queries, q_h0, q_h1, mono_query, init_ntt_at_q, delta_at_q) =
+        if let Some(cw) = &compact_witness {
+            mono::canonical::prove_hypercube_prefix_monomial_compact_with_query::<F, H, P>(
+                &mut trans,
+                &plans,
+                &init_refs,
+                &stacked_pp,
+                &cw.digits_u8,
+                &cw.sum_prod_lo,
+                &cw.sum_prod_hi,
+                d,
+                radix,
+                zero_wire_mode,
+            )
+            .map_err(convert)?
+        } else {
+            mono::canonical::prove_hypercube_prefix_monomial_with_query::<F, H, P>(
+                &mut trans,
+                &plans,
+                &init_refs,
+                &stacked_pp,
+                &co_stacked_refs,
+                d,
+                radix,
+                zero_wire_mode,
+            )
+            .map_err(convert)?
+        };
     stats.monomial += t_mono.elapsed();
     drop(co_stacked_refs);
     if let Some(cw) = compact_witness.take() {
-        let (full_padded, half_dup) = stacked_layout_pair.as_ref().unwrap();
+        let (_full_padded, half_dup) = stacked_layout_pair.as_ref().unwrap();
         let row_len = stacked_pp.lift_row_len().unwrap();
-        let evals_per_table =
-            extract_compact_v18_lift_evals_consuming(cw, row_len, full_padded, half_dup)?;
-        stacked_pp.restore_lift_evals(&mut stacked_states, evals_per_table);
+        let half_eval_len = half_dup.phys_rows * row_len;
+        let CompactV18Witness {
+            digits_u8,
+            borrows_u8,
+            sum_prod_lo,
+            sum_prod_hi,
+        } = cw;
+        let active_total = sum_prod_lo.len();
+        let mut sum_prod_evals = vec![F::zero(); 2 * half_eval_len];
+        {
+            let (lo_dst, hi_dst) = sum_prod_evals.split_at_mut(half_eval_len);
+            rayon::join(
+                || {
+                    lo_dst[..active_total]
+                        .par_iter_mut()
+                        .zip(sum_prod_lo.par_iter())
+                        .for_each(|(dst, &v)| *dst = v.canonicalized());
+                },
+                || {
+                    hi_dst[..active_total]
+                        .par_iter_mut()
+                        .zip(sum_prod_hi.par_iter())
+                        .for_each(|(dst, &v)| *dst = v.canonicalized());
+                },
+            );
+        }
+        drop(sum_prod_lo);
+        drop(sum_prod_hi);
+        let mut restores = Vec::with_capacity(digits_u8.len() + 1 + borrows_u8.len());
+        for d_u8 in digits_u8 {
+            restores.push(pcs::matrix_weighted::backend::LiftCompactRestore::U8(d_u8));
+        }
+        restores.push(pcs::matrix_weighted::backend::LiftCompactRestore::Field(
+            sum_prod_evals,
+        ));
+        for b_u8 in borrows_u8 {
+            restores.push(pcs::matrix_weighted::backend::LiftCompactRestore::U8(b_u8));
+        }
+        stacked_pp.restore_lift_evals_compact(&mut stacked_states, restores);
     } else {
         stacked_pp.release_tables_for_batchfold_open(&mut stacked_states, stacked_layouts.as_deref());
     }
@@ -7672,6 +7794,17 @@ where
         .map(|(&i, &s)| i + s)
         .collect();
 
+    let init_b0_at_q = {
+        let mut init_b0s = vec![F::zero(); k_pad * width];
+        for g in 0..num_gates {
+            init_b0s[g * width] = initials[g][cfg.n];
+        }
+        let v = PackedTable::new(g_bits, width, init_b0s)
+            .map_err(convert)?
+            .evaluate(&q_fin_gate)
+            .map_err(convert)?;
+        stacked_pp.normalize_values(v)
+    };
     let b0_expected = {
         let mut b0_diff = vec![F::zero(); k_pad * width];
         for g in 0..num_gates {
@@ -7798,148 +7931,214 @@ where
 
     // Open preprocessed shared `br_key` (and embedded `ks_key` if Wave-10 cross-role static-key
     // batching is active: 3 total WHIR openings instead of 4!).
-    let out_as: Vec<&[F]> = normalized_stmts
-        .iter()
-        .map(|ns| ns.output_a.as_slice())
-        .collect();
-    let out_bs: Vec<F> = normalized_stmts.iter().map(|ns| ns.output_b).collect();
-    let (role0_key_opening, key_switches) = if let Some(ks_emb) = setup.ks_embedded_oracle(pp.key) {
-        stats.role0_opening += t_open.elapsed();
-        // 6a. Wave-7 Hypercube-Stacked Zero-Acc Role-2 Key-Switch (deferring `ks_key` opening!)
-        let t_ks = Instant::now();
-        let (key_switches, deferred_prod_queries) =
-            final_stage::gkr::prove_hypercube_ks_zero_acc_committed::<F, EF, H, P, R>(
-                &mut trans,
-                &pp.final_stage,
-                setup.switching_key(),
-                ks_committed,
-                &out_as,
-                &out_bs,
-                &final_acc_b0s,
-                &q_fin_poly,
-                &q_fin_gate,
-                &q_fin_half,
-                &a_final_at_q,
-                true,
-                rng,
-            )
-            .map_err(convert)?;
-        stats.key_switch += t_ks.elapsed();
+    let out_as: Vec<&[F]> = out_as_owned.iter().map(Vec::as_slice).collect();
+    let out_bs: Vec<F> = out_bs_owned;
+    let (role0_key_opening, key_switches, ks_ext_query, ks_target_at_q) =
+        if let Some(ks_emb) = setup.ks_embedded_oracle(pp.key) {
+            stats.role0_opening += t_open.elapsed();
+            // 6a. Wave-7 Hypercube-Stacked Zero-Acc Role-2 Key-Switch (deferring `ks_key` opening!)
+            let t_ks = Instant::now();
+            let (key_switches, deferred_prod_queries, ks_ext_query, ks_target_at_q) =
+                if zero_wire_mode {
+                    final_stage::gkr::prove_hypercube_ks_zero_acc_committed_zero_wire::<
+                        F,
+                        EF,
+                        H,
+                        P,
+                        R,
+                    >(
+                        &mut trans,
+                        &pp.final_stage,
+                        setup.switching_key(),
+                        ks_committed,
+                        &out_as,
+                        &out_bs,
+                        &final_acc_b0s,
+                        &q_fin_poly,
+                        &q_fin_gate,
+                        &q_fin_half,
+                        &a_final_at_q,
+                        true,
+                        rng,
+                    )
+                    .map_err(convert)?
+                } else {
+                    let (ks, dpq) =
+                        final_stage::gkr::prove_hypercube_ks_zero_acc_committed::<F, EF, H, P, R>(
+                            &mut trans,
+                            &pp.final_stage,
+                            setup.switching_key(),
+                            ks_committed,
+                            &out_as,
+                            &out_bs,
+                            &final_acc_b0s,
+                            &q_fin_poly,
+                            &q_fin_gate,
+                            &q_fin_half,
+                            &a_final_at_q,
+                            true,
+                            rng,
+                        )
+                        .map_err(convert)?;
+                    (ks, dpq, Vec::new(), Vec::new())
+                };
+            stats.key_switch += t_ks.elapsed();
 
-        // 6b. Open `br_key` (`0..2d`) + embedded `ks_key` (`2d`) TOGETHER in ONE WHIR opening!
-        let t_key_open = Instant::now();
-        let prod_queries = deferred_prod_queries
-            .ok_or_else(|| error("missing deferred ks_key queries in batched-key mode"))?;
-        let d_ks = key_switches.product_key_values.len();
-        let lifted_ks_queries =
-            lift_ks_key_queries(&prod_queries, d_ks, pp.key.num_vars(), width)?;
-        let flat_ks_values: Vec<Vec<F>> = key_switches
-            .product_key_values
-            .iter()
-            .flat_map(|per_table| per_table.iter().cloned())
-            .collect();
-        let mut key_roots: Vec<&Commitment<H::Output>> = key.iter().map(|k| k.commitment).collect();
-        let mut key_states: Vec<&P::State> = key.iter().map(|k| k.state).collect();
-        key_roots.push(ks_emb.commitment);
-        key_states.push(ks_emb.state);
-        let key_stages = vec![
-            DeferredStageClaim {
+            // 6b. Open `br_key` (`0..2d`) + embedded `ks_key` (`2d`) TOGETHER in ONE WHIR opening!
+            let t_key_open = Instant::now();
+            let prod_queries = deferred_prod_queries
+                .ok_or_else(|| error("missing deferred ks_key queries in batched-key mode"))?;
+            let d_ks = key_switches.product_key_values.len();
+            let lifted_ks_queries =
+                lift_ks_key_queries(&prod_queries, d_ks, pp.key.num_vars(), width)?;
+            let flat_ks_values: Vec<Vec<F>> = key_switches
+                .product_key_values
+                .iter()
+                .flat_map(|per_table| per_table.iter().cloned())
+                .collect();
+            let mut key_roots: Vec<&Commitment<H::Output>> =
+                key.iter().map(|k| k.commitment).collect();
+            let mut key_states: Vec<&P::State> = key.iter().map(|k| k.state).collect();
+            key_roots.push(ks_emb.commitment);
+            key_states.push(ks_emb.state);
+            let key_stages = vec![
+                DeferredStageClaim {
+                    table_indices: (0..2 * d).collect(),
+                    queries: had_queries,
+                    values_per_table: had_key_values,
+                    ntt_poly_size: None,
+                },
+                DeferredStageClaim {
+                    table_indices: vec![2 * d],
+                    queries: lifted_ks_queries,
+                    values_per_table: vec![flat_ks_values],
+                    ntt_poly_size: None,
+                },
+            ];
+            let role0_key_opening = if let Some((full_padded, _)) = &key_layout_pair {
+                let num_rows = pp.key.lift_logical_rows().unwrap();
+                let mut key_layouts = vec![full_padded.clone(); 2 * d];
+                key_layouts.push(single_first_row_layout(num_rows));
+                pp.key
+                    .open_deferred_multi_root_with_layouts(
+                        &mut trans,
+                        &key_roots,
+                        &key_states,
+                        &key_stages,
+                        &key_layouts,
+                    )
+                    .map_err(convert)?
+            } else {
+                pp.key
+                    .open_deferred_multi_root(&mut trans, &key_roots, &key_states, &key_stages)
+                    .map_err(convert)?
+            };
+            stats.role0_opening += t_key_open.elapsed();
+            (role0_key_opening, key_switches, ks_ext_query, ks_target_at_q)
+        } else {
+            let key_roots: Vec<&Commitment<H::Output>> = key.iter().map(|k| k.commitment).collect();
+            let key_states: Vec<&P::State> = key.iter().map(|k| k.state).collect();
+            let key_stages = vec![DeferredStageClaim {
                 table_indices: (0..2 * d).collect(),
                 queries: had_queries,
                 values_per_table: had_key_values,
                 ntt_poly_size: None,
-            },
-            DeferredStageClaim {
-                table_indices: vec![2 * d],
-                queries: lifted_ks_queries,
-                values_per_table: vec![flat_ks_values],
-                ntt_poly_size: None,
-            },
-        ];
-        let role0_key_opening = if let Some((full_padded, _)) = &key_layout_pair {
-            let num_rows = pp.key.lift_logical_rows().unwrap();
-            let mut key_layouts = vec![full_padded.clone(); 2 * d];
-            key_layouts.push(single_first_row_layout(num_rows));
-            pp.key
-                .open_deferred_multi_root_with_layouts(
-                    &mut trans,
-                    &key_roots,
-                    &key_states,
-                    &key_stages,
-                    &key_layouts,
-                )
-                .map_err(convert)?
-        } else {
-            pp.key
-                .open_deferred_multi_root(&mut trans, &key_roots, &key_states, &key_stages)
-                .map_err(convert)?
-        };
-        stats.role0_opening += t_key_open.elapsed();
-        (role0_key_opening, key_switches)
-    } else {
-        let key_roots: Vec<&Commitment<H::Output>> = key.iter().map(|k| k.commitment).collect();
-        let key_states: Vec<&P::State> = key.iter().map(|k| k.state).collect();
-        let key_stages = vec![DeferredStageClaim {
-            table_indices: (0..2 * d).collect(),
-            queries: had_queries,
-            values_per_table: had_key_values,
-            ntt_poly_size: None,
-        }];
-        let role0_key_opening = if let Some((full_padded, _)) = &key_layout_pair {
-            let key_layouts = vec![full_padded.clone(); 2 * d];
-            pp.key
-                .open_deferred_multi_root_with_layouts(
-                    &mut trans,
-                    &key_roots,
-                    &key_states,
-                    &key_stages,
-                    &key_layouts,
-                )
-                .map_err(convert)?
-        } else {
-            pp.key
-                .open_deferred_multi_root(&mut trans, &key_roots, &key_states, &key_stages)
-                .map_err(convert)?
-        };
-        stats.role0_opening += t_open.elapsed();
+            }];
+            let role0_key_opening = if let Some((full_padded, _)) = &key_layout_pair {
+                let key_layouts = vec![full_padded.clone(); 2 * d];
+                pp.key
+                    .open_deferred_multi_root_with_layouts(
+                        &mut trans,
+                        &key_roots,
+                        &key_states,
+                        &key_stages,
+                        &key_layouts,
+                    )
+                    .map_err(convert)?
+            } else {
+                pp.key
+                    .open_deferred_multi_root(&mut trans, &key_roots, &key_states, &key_stages)
+                    .map_err(convert)?
+            };
+            stats.role0_opening += t_open.elapsed();
 
-        let t_ks = Instant::now();
-        let (key_switches, _) =
-            final_stage::gkr::prove_hypercube_ks_zero_acc_committed::<F, EF, H, P, R>(
-                &mut trans,
-                &pp.final_stage,
-                setup.switching_key(),
-                ks_committed,
-                &out_as,
-                &out_bs,
-                &final_acc_b0s,
-                &q_fin_poly,
-                &q_fin_gate,
-                &q_fin_half,
-                &a_final_at_q,
-                false,
-                rng,
-            )
-            .map_err(convert)?;
-        stats.key_switch += t_ks.elapsed();
-        (role0_key_opening, key_switches)
-    };
+            let t_ks = Instant::now();
+            let (key_switches, ks_ext_query, ks_target_at_q) = if zero_wire_mode {
+                let (ks, _, eq, tv) =
+                    final_stage::gkr::prove_hypercube_ks_zero_acc_committed_zero_wire::<
+                        F,
+                        EF,
+                        H,
+                        P,
+                        R,
+                    >(
+                        &mut trans,
+                        &pp.final_stage,
+                        setup.switching_key(),
+                        ks_committed,
+                        &out_as,
+                        &out_bs,
+                        &final_acc_b0s,
+                        &q_fin_poly,
+                        &q_fin_gate,
+                        &q_fin_half,
+                        &a_final_at_q,
+                        false,
+                        rng,
+                    )
+                    .map_err(convert)?;
+                (ks, eq, tv)
+            } else {
+                let (ks, _) =
+                    final_stage::gkr::prove_hypercube_ks_zero_acc_committed::<F, EF, H, P, R>(
+                        &mut trans,
+                        &pp.final_stage,
+                        setup.switching_key(),
+                        ks_committed,
+                        &out_as,
+                        &out_bs,
+                        &final_acc_b0s,
+                        &q_fin_poly,
+                        &q_fin_gate,
+                        &q_fin_half,
+                        &a_final_at_q,
+                        false,
+                        rng,
+                    )
+                    .map_err(convert)?;
+                (ks, Vec::new(), Vec::new())
+            };
+            stats.key_switch += t_ks.elapsed();
+            (role0_key_opening, key_switches, ks_ext_query, ks_target_at_q)
+        };
     let _ = timer;
 
-    Ok(HypercubeVirtualGkrPayload {
-        protocol_version: PROTOCOL_VERSION_GKR_HYPERCUBE,
-        num_gates: num_gates as u32,
-        stacked_coefficients,
-        stacked_borrows,
-        final_acc_b0s,
-        a_final_sum_eval,
-        hadamard,
-        decomposition,
-        monomial,
-        role0_witness_opening,
-        role0_key_opening,
-        key_switches,
-    })
+    Ok((
+        HypercubeVirtualGkrPayload {
+            protocol_version: PROTOCOL_VERSION_GKR_HYPERCUBE,
+            num_gates: num_gates as u32,
+            stacked_coefficients,
+            stacked_borrows,
+            final_acc_b0s,
+            a_final_sum_eval,
+            hadamard,
+            decomposition,
+            monomial,
+            role0_witness_opening,
+            role0_key_opening,
+            key_switches,
+        },
+        PrivateInitAux {
+            mono_query,
+            q_fin_gate,
+            ks_ext_query,
+            init_ntt_at_q,
+            init_b0_at_q,
+            delta_at_q,
+            ks_target_at_q,
+        },
+        trans,
+    ))
 }
 
 /// Verify a `K >= 1` gate **Protocol-18 Hypercube-Stacked** general-LUT TFHE PBS proof!
@@ -7956,11 +8155,137 @@ where
     H: Hash + Send + Sync,
     P: CanonicalPcs<F, H> + Sized,
 {
+    let _ = verify_hypercube_v18_inner_core::<F, EF, H, P>(
+        pp,
+        setup,
+        Some(statements),
+        None,
+        None,
+        proof,
+        transcript,
+    )?;
+    Ok(())
+}
+
+/// Private-init verifier variant for Wave-11 Server-Private Plaintext-Input ZKP.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn verify_hypercube_v18_private_init<F, EF, H, P>(
+    pp: &Parameters<'_, P>,
+    setup: &VerifierSetup<H::Output>,
+    public_input_as: &[&[F]],
+    public_outputs: &[(&[F], F)],
+    init_ntt_at_q: &[F],
+    init_b0_at_q: &[F],
+    proof: &HypercubeVirtualGkrPayload<F, EF, H::Output, P::MultiRootProof>,
+    transcript: Option<Transcript<F>>,
+) -> Result<
+    (
+        Vec<algebra::matrix_weighted::MatrixPair<F>>,
+        Vec<algebra::matrix_weighted::MatrixPair<F>>,
+        Transcript<F>,
+    ),
+    Error,
+>
+where
+    F: NTTField + Serialize,
+    EF: AbstractExtensionField<F> + Serialize,
+    H: Hash + Send + Sync,
+    P: CanonicalPcs<F, H> + Sized,
+{
+    let (mono_q, q_fin_gate, _, trans) = verify_hypercube_v18_inner_core::<F, EF, H, P>(
+        pp,
+        setup,
+        None,
+        Some((public_input_as, public_outputs, init_ntt_at_q, init_b0_at_q)),
+        None,
+        proof,
+        transcript,
+    )?;
+    Ok((mono_q, q_fin_gate, trans))
+}
+
+/// Zero-wire verifier variant for Wave-11 `ZeroWireWiredV18Proof` (0 internal gate outputs!).
+#[allow(clippy::too_many_arguments)]
+pub(super) fn verify_hypercube_v18_zero_wire<F, EF, H, P>(
+    pp: &Parameters<'_, P>,
+    setup: &VerifierSetup<H::Output>,
+    num_gates: usize,
+    init_ntt_at_q: &[F],
+    init_b0_at_q: &[F],
+    delta_at_q: &[F],
+    ks_target_at_q: &[F],
+    proof: &HypercubeVirtualGkrPayload<F, EF, H::Output, P::MultiRootProof>,
+    transcript: Option<Transcript<F>>,
+) -> Result<
+    (
+        Vec<algebra::matrix_weighted::MatrixPair<F>>,
+        Vec<algebra::matrix_weighted::MatrixPair<F>>,
+        Vec<algebra::matrix_weighted::MatrixPair<F>>,
+        Transcript<F>,
+    ),
+    Error,
+>
+where
+    F: NTTField + Serialize,
+    EF: AbstractExtensionField<F> + Serialize,
+    H: Hash + Send + Sync,
+    P: CanonicalPcs<F, H> + Sized,
+{
+    verify_hypercube_v18_inner_core::<F, EF, H, P>(
+        pp,
+        setup,
+        None,
+        None,
+        Some((
+            num_gates,
+            init_ntt_at_q,
+            init_b0_at_q,
+            delta_at_q,
+            ks_target_at_q,
+        )),
+        proof,
+        transcript,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn verify_hypercube_v18_inner_core<F, EF, H, P>(
+    pp: &Parameters<'_, P>,
+    setup: &VerifierSetup<H::Output>,
+    statements_opt: Option<&[GeneralPbsStatement<F>]>,
+    private_verify_opt: Option<(&[&[F]], &[(&[F], F)], &[F], &[F])>,
+    zero_wire_opt: Option<(usize, &[F], &[F], &[F], &[F])>,
+    proof: &HypercubeVirtualGkrPayload<F, EF, H::Output, P::MultiRootProof>,
+    transcript: Option<Transcript<F>>,
+) -> Result<
+    (
+        Vec<algebra::matrix_weighted::MatrixPair<F>>,
+        Vec<algebra::matrix_weighted::MatrixPair<F>>,
+        Vec<algebra::matrix_weighted::MatrixPair<F>>,
+        Transcript<F>,
+    ),
+    Error,
+>
+where
+    F: NTTField + Serialize,
+    EF: AbstractExtensionField<F> + Serialize,
+    H: Hash + Send + Sync,
+    P: CanonicalPcs<F, H> + Sized,
+{
     use algebra::matrix_weighted::{Matrix, MatrixPair};
     use sumcheck::packed::challenge_pair;
     use sumcheck::packed_zero;
 
-    let num_gates = statements.len();
+    let num_gates = match (statements_opt, private_verify_opt, zero_wire_opt) {
+        (Some(s), None, None) => s.len(),
+        (None, Some((ia, po, _, _)), None) if ia.len() == po.len() => ia.len(),
+        (None, None, Some((ng, _, _, _, _))) => ng,
+        _ => {
+            return Err(error(
+                "v18 PBS verify invalid statement/private_init/zero_wire configuration",
+            ));
+        }
+    };
     if proof.protocol_version != PROTOCOL_VERSION_GKR_HYPERCUBE
         || num_gates == 0
         || proof.num_gates as usize != num_gates
@@ -8003,17 +8328,52 @@ where
         .ok_or_else(|| error("helper backend does not support Protocol-18 hypercube stacking"))?
         .map_err(convert)?;
 
-    let normalized_stmts: Vec<GeneralPbsStatement<F>> = statements
-        .iter()
-        .map(|s| normalize_general_statement::<F, H, P>(pp.coefficients, s))
-        .collect();
-    let mut plans = Vec::with_capacity(num_gates);
-    let mut initials = Vec::with_capacity(num_gates);
-    for ns in &normalized_stmts {
-        let (plan, initial) = public_inputs_general(cfg, ns)?;
-        plans.push(plan);
-        initials.push(initial);
-    }
+    let (plans_opt, initials_opt, out_as_owned, out_bs_owned, normalized_stmts_opt, norm_priv_pub_opt) =
+        if let Some(statements) = statements_opt {
+            let normalized_stmts: Vec<GeneralPbsStatement<F>> = statements
+                .iter()
+                .map(|s| normalize_general_statement::<F, H, P>(pp.coefficients, s))
+                .collect();
+            let mut plans = Vec::with_capacity(num_gates);
+            let mut initials = Vec::with_capacity(num_gates);
+            let mut out_as = Vec::with_capacity(num_gates);
+            let mut out_bs = Vec::with_capacity(num_gates);
+            for ns in &normalized_stmts {
+                let (plan, initial) = public_inputs_general(cfg, ns)?;
+                plans.push(plan);
+                initials.push(initial);
+                out_as.push(ns.output_a.clone());
+                out_bs.push(ns.output_b);
+            }
+            (
+                Some(plans),
+                Some(initials),
+                out_as,
+                out_bs,
+                Some(normalized_stmts),
+                None,
+            )
+        } else if let Some((pub_ia, pub_out, _, _)) = private_verify_opt {
+            let mut plans = Vec::with_capacity(num_gates);
+            let mut norm_ia = Vec::with_capacity(num_gates);
+            let mut out_as = Vec::with_capacity(num_gates);
+            let mut out_bs = Vec::with_capacity(num_gates);
+            for g in 0..num_gates {
+                let ia = pp.coefficients.normalize_values(pub_ia[g].to_vec());
+                let oa = pp.coefficients.normalize_values(pub_out[g].0.to_vec());
+                let ob = pp.coefficients.normalize_values(vec![pub_out[g].1])[0];
+                if ia.len() != cfg.lwe || oa.len() != cfg.lwe {
+                    return Err(error("v18 private_init verify dimensions mismatch"));
+                }
+                plans.push(mono::Plan::from_field_mask(cfg.n, &ia).map_err(convert)?);
+                norm_ia.push(ia);
+                out_as.push(oa);
+                out_bs.push(ob);
+            }
+            (Some(plans), None, out_as, out_bs, None, Some(norm_ia))
+        } else {
+            (None, None, Vec::new(), Vec::new(), None, None)
+        };
     pp.coefficients
         .validate_values(&proof.final_acc_b0s)
         .map_err(convert)?;
@@ -8022,24 +8382,66 @@ where
         .map_err(convert)?;
 
     let mut trans = transcript.unwrap_or_else(Transcript::new);
-    trans.append_message(
-        b"HasteBoots v18 hypercube-stacked multi-pbs v2",
-        &(
-            PROTOCOL_VERSION_GKR_HYPERCUBE,
-            num_gates as u32,
-            EF::D as u64,
-            zk_mode,
-            setup,
-            contexts::<F, H, P>(pp)?,
-            stacked_pp.context().map_err(convert)?,
-            &normalized_stmts,
-            proof.stacked_coefficients.as_slice(),
-            proof.stacked_borrows.as_slice(),
-            proof.key_switches.ks_stacked_coefficients.as_slice(),
-            proof.key_switches.ks_stacked_borrows.as_slice(),
-            proof.final_acc_b0s.as_slice(),
-        ),
-    );
+    if zero_wire_opt.is_some() {
+        trans.append_message(
+            b"HasteBoots v18 hypercube-stacked zero-wire v1",
+            &(
+                PROTOCOL_VERSION_GKR_HYPERCUBE,
+                num_gates as u32,
+                EF::D as u64,
+                zk_mode,
+                setup,
+                contexts::<F, H, P>(pp)?,
+                stacked_pp.context().map_err(convert)?,
+                proof.stacked_coefficients.as_slice(),
+                proof.stacked_borrows.as_slice(),
+                proof.key_switches.ks_stacked_coefficients.as_slice(),
+                proof.key_switches.ks_stacked_borrows.as_slice(),
+                proof.final_acc_b0s.as_slice(),
+            ),
+        );
+    } else if let Some(normalized_stmts) = &normalized_stmts_opt {
+        trans.append_message(
+            b"HasteBoots v18 hypercube-stacked multi-pbs v2",
+            &(
+                PROTOCOL_VERSION_GKR_HYPERCUBE,
+                num_gates as u32,
+                EF::D as u64,
+                zk_mode,
+                setup,
+                contexts::<F, H, P>(pp)?,
+                stacked_pp.context().map_err(convert)?,
+                normalized_stmts,
+                proof.stacked_coefficients.as_slice(),
+                proof.stacked_borrows.as_slice(),
+                proof.key_switches.ks_stacked_coefficients.as_slice(),
+                proof.key_switches.ks_stacked_borrows.as_slice(),
+                proof.final_acc_b0s.as_slice(),
+            ),
+        );
+    } else {
+        let norm_ia = norm_priv_pub_opt.as_ref().unwrap();
+        trans.append_message(
+            b"HasteBoots v18 hypercube-stacked private-init v1",
+            &(
+                PROTOCOL_VERSION_GKR_HYPERCUBE,
+                num_gates as u32,
+                EF::D as u64,
+                zk_mode,
+                setup,
+                contexts::<F, H, P>(pp)?,
+                stacked_pp.context().map_err(convert)?,
+                norm_ia,
+                &out_as_owned,
+                &out_bs_owned,
+                proof.stacked_coefficients.as_slice(),
+                proof.stacked_borrows.as_slice(),
+                proof.key_switches.ks_stacked_coefficients.as_slice(),
+                proof.key_switches.ks_stacked_borrows.as_slice(),
+                proof.final_acc_b0s.as_slice(),
+            ),
+        );
+    }
 
     // 1. Verify Shared-Key Folded Hadamard
     let tau_powers = build_role0_fold_tau_powers(&mut trans, num_gates, EF::D);
@@ -8139,17 +8541,28 @@ where
     };
 
     // 3. Verify Hypercube-Stacked Prefix-Sum Monomial Proof
-    let init_refs: Vec<&[F]> = initials.iter().map(Vec::as_slice).collect();
-    let (gt_queries, q_h0, q_h1) = mono::canonical::verify_hypercube_prefix_monomial::<F, H, P>(
-        &mut trans,
-        &plans,
-        &init_refs,
-        &stacked_pp,
-        d,
-        radix,
-        &proof.monomial,
-    )
-    .map_err(convert)?;
+    let init_refs_opt: Option<Vec<&[F]>> = initials_opt
+        .as_ref()
+        .map(|v| v.iter().map(Vec::as_slice).collect());
+    let init_ntt_ov = private_verify_opt
+        .map(|(_, _, ntt_v, _)| ntt_v)
+        .or_else(|| zero_wire_opt.map(|(_, ntt_v, _, _, _)| ntt_v));
+    let delta_ov = zero_wire_opt.map(|(_, _, _, d_v, _)| d_v);
+    let zw_shape = zero_wire_opt.map(|(ng, _, _, _, _)| (ng, cfg.n, padded_rounds, cfg.lwe));
+    let (gt_queries, q_h0, q_h1, mono_query) =
+        mono::canonical::verify_hypercube_prefix_monomial_with_overrides::<F, H, P>(
+            &mut trans,
+            plans_opt.as_deref(),
+            zw_shape,
+            init_refs_opt.as_deref(),
+            init_ntt_ov,
+            delta_ov,
+            &stacked_pp,
+            d,
+            radix,
+            &proof.monomial,
+        )
+        .map_err(convert)?;
 
     // 4. Wave-7 Zero-Acc Wire Elimination targets on `co_stacked[2d]`
     let q_fin_poly: Vec<MatrixPair<F>> = (0..c_vars)
@@ -8219,7 +8632,7 @@ where
 
     trans.append_message(b"HasteBoots v18 a_final_sum_eval", &proof.a_final_sum_eval);
 
-    let init_a = {
+    let init_a = if let Some(initials) = &initials_opt {
         let mut init_lo = vec![F::zero(); k_pad * cfg.n];
         for g in 0..num_gates {
             init_lo[g * cfg.n..(g + 1) * cfg.n].copy_from_slice(&initials[g][..cfg.n]);
@@ -8228,6 +8641,8 @@ where
             .map_err(convert)?
             .evaluate(&q_poly_gate)
             .map_err(convert)?
+    } else {
+        vec![F::zero(); width]
     };
     let a_final_at_q: Vec<F> = init_a
         .iter()
@@ -8235,7 +8650,7 @@ where
         .map(|(&i, &s)| i + s)
         .collect();
 
-    let b0_expected = {
+    let b0_expected = if let Some(initials) = &initials_opt {
         let mut b0_diff = vec![F::zero(); k_pad * width];
         for g in 0..num_gates {
             b0_diff[g * width] = proof.final_acc_b0s[g] - initials[g][cfg.n];
@@ -8245,6 +8660,29 @@ where
             .evaluate(&q_fin_gate)
             .map_err(convert)?;
         stacked_pp.normalize_values(v)
+    } else {
+        let init_b0_ov = private_verify_opt
+            .map(|(_, _, _, b0_v)| b0_v)
+            .or_else(|| zero_wire_opt.map(|(_, _, b0_v, _, _)| b0_v))
+            .ok_or_else(|| error("v18 missing init_b0 override"))?;
+        if init_b0_ov.len() != width {
+            return Err(error("v18 private_init/zero_wire b0 override width mismatch"));
+        }
+        stacked_pp.validate_values(init_b0_ov).map_err(convert)?;
+        let mut fin_b0s = vec![F::zero(); k_pad * width];
+        for g in 0..num_gates {
+            fin_b0s[g * width] = proof.final_acc_b0s[g];
+        }
+        let fin_eval = PackedTable::new(g_bits, width, fin_b0s)
+            .map_err(convert)?
+            .evaluate(&q_fin_gate)
+            .map_err(convert)?;
+        let diff: Vec<F> = fin_eval
+            .iter()
+            .zip(init_b0_ov.iter())
+            .map(|(&f, &i)| f - i)
+            .collect();
+        stacked_pp.normalize_values(diff)
     };
 
     // 5. Verify Role-0 Witness Opening (`19` tables, `60` physical rows!) + Preprocessed `br_key` Opening
@@ -8350,28 +8788,44 @@ where
     }
 
     let key = bk::canonical::public_oracles::<F, H, P>(pp.key, &setup.br).map_err(convert)?;
-    let out_as: Vec<&[F]> = normalized_stmts
-        .iter()
-        .map(|ns| ns.output_a.as_slice())
-        .collect();
-    let out_bs: Vec<F> = normalized_stmts.iter().map(|ns| ns.output_b).collect();
+    let out_as: Vec<&[F]> = out_as_owned.iter().map(Vec::as_slice).collect();
+    let out_bs: Vec<F> = out_bs_owned;
     if let Some(ks_emb_root) = setup.ks_embedded_in_br() {
         // 6a. Verify Wave-7 Hypercube-Stacked Zero-Acc Role-2 Key-Switch (deferring `ks_key` opening!)
-        let deferred_prod_queries = final_stage::gkr::verify_hypercube_ks_zero_acc::<F, EF, H, P>(
-            &mut trans,
-            &pp.final_stage,
-            &setup.ks,
-            &out_as,
-            &out_bs,
-            &proof.final_acc_b0s,
-            &q_fin_poly,
-            &q_fin_gate,
-            &q_fin_half,
-            &a_final_at_q,
-            &proof.key_switches,
-            true,
-        )
-        .map_err(convert)?;
+        let (deferred_prod_queries, ks_ext_query) = if let Some((_, _, _, _, ks_ov)) = zero_wire_opt
+        {
+            final_stage::gkr::verify_hypercube_ks_zero_acc_zero_wire::<F, EF, H, P>(
+                &mut trans,
+                &pp.final_stage,
+                &setup.ks,
+                ks_ov,
+                &proof.final_acc_b0s,
+                &q_fin_poly,
+                &q_fin_gate,
+                &q_fin_half,
+                &a_final_at_q,
+                &proof.key_switches,
+                true,
+            )
+            .map_err(convert)?
+        } else {
+            let dpq = final_stage::gkr::verify_hypercube_ks_zero_acc::<F, EF, H, P>(
+                &mut trans,
+                &pp.final_stage,
+                &setup.ks,
+                &out_as,
+                &out_bs,
+                &proof.final_acc_b0s,
+                &q_fin_poly,
+                &q_fin_gate,
+                &q_fin_half,
+                &a_final_at_q,
+                &proof.key_switches,
+                true,
+            )
+            .map_err(convert)?;
+            (dpq, Vec::new())
+        };
         let prod_queries = deferred_prod_queries
             .ok_or_else(|| error("missing deferred ks_key queries in batched-key verify"))?;
         let d_ks = proof.key_switches.product_key_values.len();
@@ -8422,7 +8876,7 @@ where
                 )
                 .map_err(convert)?;
         }
-        Ok(())
+        Ok((mono_query, q_fin_gate, ks_ext_query, trans))
     } else {
         let key_roots: Vec<&Commitment<H::Output>> = key.iter().map(|k| k.commitment).collect();
         let key_stages = vec![DeferredStageClaim {
@@ -8455,22 +8909,41 @@ where
         }
 
         // 6. Verify Wave-7 Hypercube-Stacked Zero-Acc Role-2 Key-Switch!
-        final_stage::gkr::verify_hypercube_ks_zero_acc::<F, EF, H, P>(
-            &mut trans,
-            &pp.final_stage,
-            &setup.ks,
-            &out_as,
-            &out_bs,
-            &proof.final_acc_b0s,
-            &q_fin_poly,
-            &q_fin_gate,
-            &q_fin_half,
-            &a_final_at_q,
-            &proof.key_switches,
-            false,
-        )
-        .map_err(convert)?;
-        Ok(())
+        let ks_ext_query = if let Some((_, _, _, _, ks_ov)) = zero_wire_opt {
+            let (_, eq) = final_stage::gkr::verify_hypercube_ks_zero_acc_zero_wire::<F, EF, H, P>(
+                &mut trans,
+                &pp.final_stage,
+                &setup.ks,
+                ks_ov,
+                &proof.final_acc_b0s,
+                &q_fin_poly,
+                &q_fin_gate,
+                &q_fin_half,
+                &a_final_at_q,
+                &proof.key_switches,
+                false,
+            )
+            .map_err(convert)?;
+            eq
+        } else {
+            final_stage::gkr::verify_hypercube_ks_zero_acc::<F, EF, H, P>(
+                &mut trans,
+                &pp.final_stage,
+                &setup.ks,
+                &out_as,
+                &out_bs,
+                &proof.final_acc_b0s,
+                &q_fin_poly,
+                &q_fin_gate,
+                &q_fin_half,
+                &a_final_at_q,
+                &proof.key_switches,
+                false,
+            )
+            .map_err(convert)?;
+            Vec::new()
+        };
+        Ok((mono_query, q_fin_gate, ks_ext_query, trans))
     }
 }
 
@@ -8481,3 +8954,7 @@ mod audit;
 pub mod shared;
 /// Profile-bound SHA-512 / framed-SHAKE256 complete PBS version 12.
 pub mod classical;
+/// Wave-11 Server-Private Plaintext-Input ZKP for Protocol-18/19 (`--zk --batchfold --beep`).
+pub mod private_plaintext;
+/// Wave-11 True Zero-Wire `--wired` DAG proof (`0` internal gate outputs!).
+pub mod zero_wire;

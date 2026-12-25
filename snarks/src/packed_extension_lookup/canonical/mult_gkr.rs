@@ -1043,6 +1043,7 @@ where
             p0: EF,
             r: EF,
             digit_lut: Box<[EF; 256]>,
+            pair_lut: Option<Box<[EF]>>,
             u8_lut: &'a [F; 256],
         },
         Slots2 {
@@ -1052,6 +1053,7 @@ where
             p1: EF,
             r: EF,
             digit_lut: Box<[EF; 256]>,
+            pair_lut: Option<Box<[EF]>>,
             u8_lut: &'a [F; 256],
         },
         Slots3 {
@@ -1126,17 +1128,40 @@ where
                     );
                     r2 + rp0 * (x0 + x1) + p02 * (x0 * x1)
                 }
-                LeafKind::Slots1 { s0, u8_lut, .. } => {
+                LeafKind::Slots1 {
+                    s0,
+                    pair_lut,
+                    u8_lut,
+                    ..
+                } => {
+                    if let (Some(plut), WitnessCol::U8HalfDup(b)) = (pair_lut.as_deref(), *s0) {
+                        let d0 = if j0 < b.len() { b[j0] as usize } else { 0 };
+                        let d1 = if j1 < b.len() { b[j1] as usize } else { 0 };
+                        return plut[(d0 << 8) | d1];
+                    }
                     let x0 = s0.get_f(j0, u8_lut);
                     let x1 = s0.get_f(j1, u8_lut);
                     r2 + rp0 * (x0 + x1) + p02 * (x0 * x1)
                 }
-                LeafKind::Slots2 { s0, s1, u8_lut, .. } => {
-                    let x0 = s0.get_f(j0, u8_lut);
-                    let x1 = s0.get_f(j1, u8_lut);
+                LeafKind::Slots2 {
+                    s0,
+                    s1,
+                    pair_lut,
+                    u8_lut,
+                    ..
+                } => {
+                    let (mut acc, x0, x1) =
+                        if let (Some(plut), WitnessCol::U8HalfDup(b)) = (pair_lut.as_deref(), *s0) {
+                            let d0 = if j0 < b.len() { b[j0] as usize } else { 0 };
+                            let d1 = if j1 < b.len() { b[j1] as usize } else { 0 };
+                            (plut[(d0 << 8) | d1], u8_lut[d0], u8_lut[d1])
+                        } else {
+                            let x0 = s0.get_f(j0, u8_lut);
+                            let x1 = s0.get_f(j1, u8_lut);
+                            (r2 + rp0 * (x0 + x1) + p02 * (x0 * x1), x0, x1)
+                        };
                     let b0 = s1.get_f(j0, u8_lut);
                     let b1 = s1.get_f(j1, u8_lut);
-                    let mut acc = r2 + rp0 * (x0 + x1) + p02 * (x0 * x1);
                     if !b0.is_zero() {
                         let t = rp1 + p0p1 * x1;
                         acc += if b0 == F::one() { t } else { t * b0 };
@@ -1206,7 +1231,7 @@ where
                         *r + *p0 * acc
                     }
                 }
-                LeafKind::Slots1 { s0, p0, r, digit_lut, u8_lut } => {
+                LeafKind::Slots1 { s0, p0, r, digit_lut, u8_lut, .. } => {
                     let d0 = s0.get_u128(j);
                     if d0 < 256 {
                         digit_lut[d0 as usize]
@@ -1214,7 +1239,7 @@ where
                         *r + *p0 * s0.get_f(j, u8_lut)
                     }
                 }
-                LeafKind::Slots2 { s0, s1, p0, p1, r, digit_lut, u8_lut } => {
+                LeafKind::Slots2 { s0, s1, p0, p1, r, digit_lut, u8_lut, .. } => {
                     let d0 = s0.get_u128(j);
                     let b1 = s1.get_u128(j);
                     let mut acc = if d0 < 256 {
@@ -1307,12 +1332,29 @@ where
                     *slot = cur;
                     cur += p0;
                 }
+                let pair_lut: Option<Box<[EF]>> = if slots.len() <= 2
+                    && matches!(slices[0], WitnessCol::U8HalfDup(_))
+                    && leaf_active_lens[ci] >= 65536
+                {
+                    let mut lut = vec![EF::zero(); 65536];
+                    for d0 in 0..256usize {
+                        let v0 = digit_lut[d0];
+                        let row = &mut lut[d0 * 256..(d0 + 1) * 256];
+                        for d1 in 0..256usize {
+                            row[d1] = v0 * digit_lut[d1];
+                        }
+                    }
+                    Some(lut.into_boxed_slice())
+                } else {
+                    None
+                };
                 match slots.len() {
                     1 => LeafKind::Slots1 {
                         s0: slices[0],
                         p0,
                         r,
                         digit_lut,
+                        pair_lut,
                         u8_lut: u8_lut_ref,
                     },
                     2 => LeafKind::Slots2 {
@@ -1322,6 +1364,7 @@ where
                         p1: powers[1],
                         r,
                         digit_lut,
+                        pair_lut,
                         u8_lut: u8_lut_ref,
                     },
                     _ => LeafKind::Slots3 {

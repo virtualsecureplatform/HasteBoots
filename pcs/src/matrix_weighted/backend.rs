@@ -3,7 +3,7 @@
 //! Backend choice and parameters are trusted caller inputs, never proof metadata.
 use super::{BatchOpening, Commitment, Opening, Parameters, State, masked_polyfrim};
 use crate::utils::{code::RowCode, hash::Hash};
-pub use crate::whir::LiftRowLayout;
+pub use crate::whir::{LiftCompactRestore, LiftCompactRowRef, LiftRowLayout};
 use algebra::{
     AbstractExtensionField, NTTField, PrimeField,
     matrix_weighted::{MatrixPair, PackedTable},
@@ -233,6 +233,24 @@ pub trait CanonicalPcs<F: PrimeField, H: Hash + Send + Sync> {
     }
     /// Restore compact physical-row `evals` into suspended LiftWHIR states right before opening.
     fn restore_lift_evals(&self, _states: &mut [Self::State], _evals_per_table: Vec<Vec<F>>) {}
+    /// Zero-expansion Wave-11 compact LiftWHIR commit: borrows `u8` digit/borrow slices and
+    /// split `sum_prod` slices directly (with `i32` integer Möbius + coset-windowed streaming,
+    /// NEVER allocating 30–60 GiB of expanded `Vec<F>` tables!).
+    fn commit_lift_compact_suspended<R: Rng + CryptoRng>(
+        &self,
+        _sources: &[LiftCompactRowRef<'_, F>],
+        _rng: &mut R,
+    ) -> Option<Result<(Vec<Commitment<H::Output>>, Vec<Self::State>), Self::Error>> {
+        None
+    }
+    /// Restore compact `u8` / `Field` physical-row buffers into suspended LiftWHIR states
+    /// (`O(1)` pointer move for `U8` tables — zero expansion!).
+    fn restore_lift_evals_compact(
+        &self,
+        _states: &mut [Self::State],
+        _sources: Vec<LiftCompactRestore<F>>,
+    ) {
+    }
     /// Clone this PCS parameter set with `extra_vars` additional logical Boolean variables
     /// (preserving blowup, query count, PoW bits, unit-columns, BatchFold, and ZK blinding)
     /// for Protocol-18 hypercube gate-stacking. Returns `None` if unsupported by this backend.

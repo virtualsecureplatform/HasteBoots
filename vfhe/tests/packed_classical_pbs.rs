@@ -127,6 +127,7 @@ where
             Backend::FragmentedPipfri => {
                 run::<F, E, _>(profile.fragmented_parameters::<F, E>().unwrap())
             }
+            Backend::Whir => run::<F, E, _>(profile.whir_parameters::<F, E>().unwrap()),
         }
     }
 }

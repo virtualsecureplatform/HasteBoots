@@ -56,6 +56,27 @@ where
             inner: self.inner.verifier(),
         }
     }
+    pub(super) fn inner_ref(&self) -> &canonical_setup::ProverSetup<F, H, P> {
+        &self.inner
+    }
+    pub(super) fn profile_id(&self) -> Digest512 {
+        self.profile_id
+    }
+    pub(super) fn hash_suite(&self) -> &'static str {
+        self.hash_suite
+    }
+}
+
+impl<O> VerifierSetup<O> {
+    pub(super) fn inner_ref(&self) -> &super::super::VerifierSetup<O> {
+        &self.inner
+    }
+    pub(super) fn profile_id(&self) -> Digest512 {
+        self.profile_id
+    }
+    pub(super) fn hash_suite(&self) -> &'static str {
+        self.hash_suite
+    }
 }
 
 pub(super) fn parameters<P>(bundle: &ProfileParameters<P>) -> Parameters<'_, P> {
@@ -2137,6 +2158,39 @@ where
     let stmts =
         validate_and_resolve_general_wired_statements(program, &proof.gate_outputs, cfg.lwe, cfg.n)?;
     verify_v18_general_with_hash::<F, EF, H, P>(bundle, setup, &stmts, &proof.v18_proof)
+}
+
+/// Wave-11 Server-Private Plaintext-Input ZKP exports.
+pub use super::private_plaintext::{
+    PrivatePlaintextGate, PrivatePlaintextSelectorProof, PrivatePlaintextV18Proof,
+    ServerPlaintextCommitment, preprocess_server_plaintexts,
+    prove_v18_private_plaintext_zk_consuming, prove_v18_private_plaintext_zk_from_streamed,
+    verify_v18_private_plaintext_zk,
+};
+
+/// Wave-11 True Zero-Wire `--wired` DAG exports (`0` internal gate outputs!).
+pub use super::zero_wire::{
+    ZeroWireWiredV18Proof, ZeroWireZkMaskProof, prove_general_wired_v18_zero_wire_consuming,
+    prove_general_wired_v18_zero_wire_from_streamed, verify_general_wired_v18_zero_wire_with_hash,
+};
+
+impl<F: Field, EF: Field, S, B, M, O> HypercubeVirtualGkrProof<F, EF, S, B, M, O> {
+    pub(super) fn from_parts(
+        profile_id: Digest512,
+        payload: super::HypercubeVirtualGkrPayload<F, EF, O, M>,
+    ) -> Self {
+        Self {
+            profile_id,
+            payload,
+            _marker: std::marker::PhantomData,
+        }
+    }
+    pub(super) fn inner_ref(&self) -> &super::HypercubeVirtualGkrPayload<F, EF, O, M> {
+        &self.payload
+    }
+    pub(super) fn profile_id(&self) -> Digest512 {
+        self.profile_id
+    }
 }
 
 /// Optional measured verifier oracle interfaces; excluded from default builds.

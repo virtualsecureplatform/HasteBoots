@@ -3070,7 +3070,7 @@ fn protocol19_wave10_compact_wired_batched_keys_zk_and_b32_roundtrip() {
                 }
             };
             cur_bit = nb;
-            assert_eq!(dec.decrypt_with_noise(&out).0, cur_bit.as_into());
+            assert_eq!(dec.decrypt_with_noise(&out).0, cur_bit as u64);
             unbatched_traces.push(tr_copy);
             builder.push_trace(tr).unwrap();
             gates.push(desc);
@@ -3279,5 +3279,476 @@ fn protocol19_wave10_compact_wired_batched_keys_zk_and_b32_roundtrip() {
             &bundle, &expected, &stmts, &proof,
         )
         .unwrap_or_else(|e| panic!("Wave-10 (zk={use_zk}, B={blowup}) roundtrip failed: {e}"));
+    }
+}
+
+#[test]
+fn protocol19_wave11_private_plaintext_zkp_roundtrip() {
+    use algebra::{AbstractExtensionField, Field, Polynomial};
+    use pcs::classical_profile::HashSuite;
+    use pcs::utils::hash::{Blake3_256Hash, Digest256};
+
+    type E3 = E;
+    use algebra::utils::{Block, Prg};
+    use fhe_core::{
+        ConstParameters, LWESecretKeyType, Parameters as FheParameters, RingSecretKeyType,
+        SecretKeyPack,
+    };
+    let lift_fhe_params = FheParameters::<F>::new(ConstParameters {
+        lwe_dimension: 85,
+        lwe_plain_modulus: 4usize.as_into(),
+        lwe_noise_standard_deviation: 1.0,
+        lwe_secret_key_type: LWESecretKeyType::Binary,
+        ring_dimension: 128,
+        ring_modulus: F::MODULUS_VALUE,
+        ring_noise_standard_deviation: 1.0,
+        ring_secret_key_type: RingSecretKeyType::Ternary,
+        blind_rotation_basis_bits: 8,
+        key_switching_basis_bits: 5,
+        key_switching_standard_deviation: 1.0,
+    })
+    .unwrap();
+    let cfg = pbs::Config::new::<F>(128, 85, 8, 5, 1, 1).unwrap();
+    let sk = SecretKeyPack::with_rng(lift_fhe_params, Prg::from_seed(Block::from([111u8; 16])));
+    let enc = Encryptor::new(sk.clone());
+    let dec = Decryptor::new(sk.clone());
+    let ev = Evaluator::from_public_evaluation_key(Evaluator::new(&sk).public_evaluation_key());
+
+    let width = 4usize;
+    let dims = cfg.variables(width).unwrap();
+    let roles = dims.map(|num_vars| Role {
+        num_vars,
+        width,
+        queries: 16,
+        left_vars: None,
+        block_width: None,
+    });
+    let spec = Specification {
+        backend: Backend::Whir,
+        roles,
+        blowup: 8,
+        fragment_vars: None,
+    };
+    let profile = ClassicalProfile::new_atomic_columns::<F, E3>(spec)
+        .unwrap()
+        .with_hash_suite(HashSuite::Blake3_256);
+    let bundle = profile
+        .whir_parameters_zk::<F, E3>(0)
+        .unwrap()
+        .with_batchfold()
+        .unwrap()
+        .with_beep(5)
+        .unwrap();
+    let setup = classical::preprocess_v18_with_hash::<F, E3, Blake3_256Hash, _, _>(
+        &bundle,
+        cfg.clone(),
+        ev.binary_bootstrap_key().unwrap(),
+        ev.rlwe_key_switching_key().unwrap().as_slice(),
+        &mut StdRng::seed_from_u64(1102),
+    )
+    .unwrap();
+    let expected = setup.verifier();
+
+    type PrivProof = classical::PrivatePlaintextV18Proof<
+        F,
+        E3,
+        pcs::matrix_weighted::whir::Proof<F, E3, Digest256>,
+        pcs::matrix_weighted::whir::Proof<F, E3, Digest256>,
+        pcs::matrix_weighted::whir::MultiRootProof<F, E3, Digest256>,
+        Digest256,
+    >;
+
+    // Part A: K = 1 edge case with additive server plaintext m_0 ∈ {0, 1} (`p = 2`),
+    // exercising the `b = 1` blinding half on `S_hat` + offline reusable commitment!
+    {
+        let c_in = enc.encrypt(1usize.as_into());
+        let lut_nand = ev.nand_lut_coeffs();
+        // Public plaintext step `delta = P / 4` (1-bit binary TFHE message scale in HasteBoots)
+        let p_u128: u128 = 0xFFFF_FFFF_0000_0001u128;
+        let delta = F::new((p_u128 / 4) as u64);
+        let secret_m0 = 1usize;
+        // Server adds noiseless plaintext `delta * m_0` to client's `c_in.b()` (same `a`)!
+        let mut shifted_ct = c_in.clone();
+        *shifted_ct.b_mut() += delta * F::from(secret_m0);
+        let (out0, tr0) = ev.bootstrap(shifted_ct, Polynomial::new(lut_nand.clone()));
+
+        let gate0 = classical::PrivatePlaintextGate::from_additive_plaintext(
+            c_in.a().to_vec(),
+            c_in.b(),
+            &lut_nand,
+            delta,
+            2,
+            out0.a().to_vec(),
+            out0.b(),
+        )
+        .unwrap();
+        let gates = vec![gate0];
+
+        // Offline reusable server commitment to `plaintexts = [secret_m0]`
+        let server_comm = classical::preprocess_server_plaintexts::<F, E3, Blake3_256Hash, _>(
+            &bundle,
+            &[secret_m0],
+            2,
+            &mut StdRng::seed_from_u64(1103),
+        )
+        .unwrap();
+        let srv_root = server_comm.root();
+
+        let mut stats = pbs::ProverStatistics::default();
+        let proof = classical::prove_v18_private_plaintext_zk_consuming::<F, E3, Blake3_256Hash, _>(
+            &bundle,
+            &setup,
+            &gates,
+            &server_comm,
+            vec![tr0],
+            &mut StdRng::seed_from_u64(1104),
+            &mut stats,
+        )
+        .unwrap();
+
+        let encoded = bincode::serde::encode_to_vec(&proof, bincode::config::standard()).unwrap();
+        let (decoded, used): (PrivProof, usize) =
+            bincode::serde::decode_from_slice(&encoded, bincode::config::standard()).unwrap();
+        assert_eq!(used, encoded.len());
+
+        classical::verify_v18_private_plaintext_zk::<F, E3, Blake3_256Hash>(
+            &bundle,
+            &expected,
+            &gates,
+            Some(srv_root),
+            &decoded,
+        )
+        .expect("honest K=1 PrivatePlaintextV18Proof must verify");
+
+        // Tamper 1: wrong expected_server_root must fail
+        let mut bad_root = srv_root;
+        bad_root[0] ^= 1;
+        assert!(
+            classical::verify_v18_private_plaintext_zk::<F, E3, Blake3_256Hash>(
+                &bundle,
+                &expected,
+                &gates,
+                Some(bad_root),
+                &decoded,
+            )
+            .is_err(),
+            "wrong expected_server_root must be rejected"
+        );
+
+        // Tamper 2: modified public output_b must fail
+        let mut bad_gates = gates.clone();
+        bad_gates[0].output_b += F::from(1usize);
+        assert!(
+            classical::verify_v18_private_plaintext_zk::<F, E3, Blake3_256Hash>(
+                &bundle,
+                &expected,
+                &bad_gates,
+                Some(srv_root),
+                &decoded,
+            )
+            .is_err(),
+            "tampered output_b must be rejected"
+        );
+
+        // Tamper 3: modified selector evaluation must fail
+        let mut bad_proof = decoded.clone();
+        bad_proof.selector_proof.s_hat_at_rho += E3::from_base(F::from(1usize));
+        assert!(
+            classical::verify_v18_private_plaintext_zk::<F, E3, Blake3_256Hash>(
+                &bundle,
+                &expected,
+                &gates,
+                Some(srv_root),
+                &bad_proof,
+            )
+            .is_err(),
+            "tampered s_hat_at_rho must be rejected"
+        );
+    }
+
+    // Part B: K = 3 gates with server-private LUT selection (`p = 4`: NAND/XOR/OR/AND),
+    // verifying honest prove/verify and tampered `init_ntt_at_q` rejection!
+    {
+        let cand_luts = vec![
+            ev.nand_lut_coeffs(),
+            ev.xor_lut_coeffs(),
+            ev.or_lut_coeffs(),
+            ev.and_majority_lut_coeffs(),
+        ];
+        let secret_choices = [2usize, 0usize, 3usize];
+        let mut gates = Vec::with_capacity(3);
+        let mut traces = Vec::with_capacity(3);
+        for (g, &choice) in secret_choices.iter().enumerate() {
+            let x = enc.encrypt((g % 2).as_into());
+            let y = enc.encrypt(((g + 1) % 2).as_into());
+            let sum_ct = x.add_component_wise_ref(&y);
+            let (out, tr) = ev.bootstrap(sum_ct.clone(), Polynomial::new(cand_luts[choice].clone()));
+            let _ = dec.decrypt_with_noise(&out);
+            gates.push(
+                classical::PrivatePlaintextGate::from_candidate_luts(
+                    sum_ct.a().to_vec(),
+                    sum_ct.b(),
+                    &cand_luts,
+                    out.a().to_vec(),
+                    out.b(),
+                )
+                .unwrap(),
+            );
+            traces.push(tr);
+        }
+        let server_comm = classical::preprocess_server_plaintexts::<F, E3, Blake3_256Hash, _>(
+            &bundle,
+            &secret_choices,
+            4,
+            &mut StdRng::seed_from_u64(1105),
+        )
+        .unwrap();
+        let mut stats = pbs::ProverStatistics::default();
+        let proof = classical::prove_v18_private_plaintext_zk_consuming::<F, E3, Blake3_256Hash, _>(
+            &bundle,
+            &setup,
+            &gates,
+            &server_comm,
+            traces,
+            &mut StdRng::seed_from_u64(1106),
+            &mut stats,
+        )
+        .unwrap();
+        classical::verify_v18_private_plaintext_zk::<F, E3, Blake3_256Hash>(
+            &bundle,
+            &expected,
+            &gates,
+            Some(server_comm.root()),
+            &proof,
+        )
+        .expect("honest K=3 p=4 candidate-LUT PrivatePlaintextV18Proof must verify");
+
+        let mut bad = proof.clone();
+        bad.selector_proof.init_ntt_at_q[0] += F::from(1usize);
+        assert!(
+            classical::verify_v18_private_plaintext_zk::<F, E3, Blake3_256Hash>(
+                &bundle,
+                &expected,
+                &gates,
+                Some(server_comm.root()),
+                &bad,
+            )
+            .is_err(),
+            "tampered init_ntt_at_q must be rejected"
+        );
+    }
+}
+
+#[test]
+fn protocol19_wave11_zero_wire_wired_dag_roundtrip() {
+    use algebra::AbstractExtensionField;
+    use pcs::classical_profile::HashSuite;
+    use pcs::utils::hash::{Blake3_256Hash, Digest256};
+
+    type E3 = E;
+    use algebra::utils::{Block, Prg};
+    use fhe_core::{
+        ConstParameters, LWESecretKeyType, Parameters as FheParameters, RingSecretKeyType,
+        SecretKeyPack,
+    };
+    let lift_fhe_params = FheParameters::<F>::new(ConstParameters {
+        lwe_dimension: 85,
+        lwe_plain_modulus: 4usize.as_into(),
+        lwe_noise_standard_deviation: 1.0,
+        lwe_secret_key_type: LWESecretKeyType::Binary,
+        ring_dimension: 128,
+        ring_modulus: F::MODULUS_VALUE,
+        ring_noise_standard_deviation: 1.0,
+        ring_secret_key_type: RingSecretKeyType::Ternary,
+        blind_rotation_basis_bits: 8,
+        key_switching_basis_bits: 5,
+        key_switching_standard_deviation: 1.0,
+    })
+    .unwrap();
+    let cfg = pbs::Config::new::<F>(128, 85, 8, 5, 1, 1).unwrap();
+    let sk = SecretKeyPack::with_rng(lift_fhe_params, Prg::from_seed(Block::from([121u8; 16])));
+    let enc = Encryptor::new(sk.clone());
+    let dec = Decryptor::new(sk.clone());
+    let ev = Evaluator::from_public_evaluation_key(Evaluator::new(&sk).public_evaluation_key());
+
+    let lut_nand = ev.nand_lut_coeffs();
+    let lut_xor = ev.xor_lut_coeffs();
+    let lut_or = ev.or_lut_coeffs();
+    let lut_and = ev.and_majority_lut_coeffs();
+    let one = F::from(1usize);
+    let two = F::from(2usize);
+    let neg_two = -two;
+
+    for use_zk in [false, true] {
+        let width = 4usize;
+        let dims = cfg.variables(width).unwrap();
+        let roles = dims.map(|num_vars| Role {
+            num_vars,
+            width,
+            queries: 16,
+            left_vars: None,
+            block_width: None,
+        });
+        let spec = Specification {
+            backend: Backend::Whir,
+            roles,
+            blowup: 8,
+            fragment_vars: None,
+        };
+        let profile = ClassicalProfile::new_atomic_columns::<F, E3>(spec)
+            .unwrap()
+            .with_hash_suite(HashSuite::Blake3_256);
+        let bundle = if use_zk {
+            profile
+                .whir_parameters_zk::<F, E3>(0)
+                .unwrap()
+                .with_batchfold()
+                .unwrap()
+                .with_beep(5)
+                .unwrap()
+        } else {
+            profile
+                .whir_parameters::<F, E3>()
+                .unwrap()
+                .with_batchfold()
+                .unwrap()
+                .with_unit_columns()
+                .unwrap()
+                .with_beep(5)
+                .unwrap()
+        };
+        let setup = classical::preprocess_v18_with_hash::<F, E3, Blake3_256Hash, _, _>(
+            &bundle,
+            cfg.clone(),
+            ev.binary_bootstrap_key().unwrap(),
+            ev.rlwe_key_switching_key().unwrap().as_slice(),
+            &mut StdRng::seed_from_u64(1122 + usize::from(use_zk) as u64),
+        )
+        .unwrap();
+        let expected = setup.verifier();
+
+        // Build a 4-gate mixed-LUT causally wired DAG: NAND -> XOR -> OR -> AND!
+        let in0 = enc.encrypt(1usize.as_into());
+        let in1 = enc.encrypt(0usize.as_into());
+        let (o0, t0) = ev.nand(&in0, &in1);
+        let (o1, t1) = ev.xor(&o0, &in0);
+        let (o2, t2) = ev.or(&o1, &in1);
+        let (o3, t3) = ev.and(&o2, &in0);
+        assert_eq!(dec.decrypt_with_noise(&o3).0, 0u64);
+
+        use classical::{GeneralWiredGate, GeneralWiredProgram, WireRef};
+        let program = GeneralWiredProgram {
+            inputs: vec![(in0.a().to_vec(), in0.b()), (in1.a().to_vec(), in1.b())],
+            gates: vec![
+                GeneralWiredGate {
+                    linear_inputs: vec![(one, WireRef::ProgramInput(0)), (one, WireRef::ProgramInput(1))],
+                    offset_b: F::from(0usize),
+                    lut: lut_nand.clone(),
+                },
+                GeneralWiredGate {
+                    linear_inputs: vec![(two, WireRef::GateOutput(0)), (neg_two, WireRef::ProgramInput(0))],
+                    offset_b: F::from(0usize),
+                    lut: lut_xor.clone(),
+                },
+                GeneralWiredGate {
+                    linear_inputs: vec![(one, WireRef::GateOutput(1)), (one, WireRef::ProgramInput(1))],
+                    offset_b: F::from(0usize),
+                    lut: lut_or.clone(),
+                },
+                GeneralWiredGate {
+                    linear_inputs: vec![(one, WireRef::GateOutput(2)), (one, WireRef::ProgramInput(0))],
+                    offset_b: F::from(0usize),
+                    lut: lut_and.clone(),
+                },
+            ],
+            output_gates: vec![3],
+            outputs: vec![(o3.a().to_vec(), o3.b())],
+        };
+        let gate_outputs = vec![
+            (o0.a().to_vec(), o0.b()),
+            (o1.a().to_vec(), o1.b()),
+            (o2.a().to_vec(), o2.b()),
+            (o3.a().to_vec(), o3.b()),
+        ];
+
+        let mut stats = pbs::ProverStatistics::default();
+        let proof = classical::prove_general_wired_v18_zero_wire_consuming::<
+            F,
+            E3,
+            Blake3_256Hash,
+            _,
+        >(
+            &bundle,
+            &setup,
+            &program,
+            gate_outputs,
+            vec![t0, t1, t2, t3],
+            &mut StdRng::seed_from_u64(1125 + usize::from(use_zk) as u64),
+            &mut stats,
+        )
+        .unwrap();
+
+        type ZwProof = classical::ZeroWireWiredV18Proof<
+            F,
+            E3,
+            pcs::matrix_weighted::whir::Proof<F, E3, Digest256>,
+            pcs::matrix_weighted::whir::Proof<F, E3, Digest256>,
+            pcs::matrix_weighted::whir::MultiRootProof<F, E3, Digest256>,
+            Digest256,
+        >;
+        let bytes = bincode::serde::encode_to_vec(&proof, bincode::config::standard()).unwrap();
+        let (decoded, used): (ZwProof, usize) =
+            bincode::serde::decode_from_slice(&bytes, bincode::config::standard()).unwrap();
+        assert_eq!(used, bytes.len());
+        assert_eq!(decoded.zk_mask.is_some(), use_zk);
+
+        classical::verify_general_wired_v18_zero_wire_with_hash::<F, E3, Blake3_256Hash>(
+            &bundle, &expected, &program, &decoded,
+        )
+        .unwrap_or_else(|e| panic!("Wave-11 ZeroWire (zk={use_zk}) verify failed: {e}"));
+
+        // Tamper 1: wrong public output ciphertext must fail
+        let mut bad_prog = program.clone();
+        bad_prog.outputs[0].1 += F::from(1usize);
+        assert!(
+            classical::verify_general_wired_v18_zero_wire_with_hash::<F, E3, Blake3_256Hash>(
+                &bundle, &expected, &bad_prog, &decoded,
+            )
+            .is_err(),
+            "tampered public output must be rejected (zk={use_zk})"
+        );
+
+        // Tamper 2: modified delta_at_q must fail
+        let mut bad_delta = decoded.clone();
+        bad_delta.delta_at_q[0] += F::from(1usize);
+        assert!(
+            classical::verify_general_wired_v18_zero_wire_with_hash::<F, E3, Blake3_256Hash>(
+                &bundle, &expected, &program, &bad_delta,
+            )
+            .is_err(),
+            "tampered delta_at_q must be rejected (zk={use_zk})"
+        );
+
+        // Tamper 3: modified ks_target_at_q must fail
+        let mut bad_ks = decoded.clone();
+        bad_ks.ks_target_at_q[0] += F::from(1usize);
+        assert!(
+            classical::verify_general_wired_v18_zero_wire_with_hash::<F, E3, Blake3_256Hash>(
+                &bundle, &expected, &program, &bad_ks,
+            )
+            .is_err(),
+            "tampered ks_target_at_q must be rejected (zk={use_zk})"
+        );
+
+        // Tamper 4: modified sumcheck round poly must fail
+        let mut bad_sc = decoded.clone();
+        bad_sc.sumcheck_rounds[0][0] += E3::from_base(F::from(1usize));
+        assert!(
+            classical::verify_general_wired_v18_zero_wire_with_hash::<F, E3, Blake3_256Hash>(
+                &bundle, &expected, &program, &bad_sc,
+            )
+            .is_err(),
+            "tampered sumcheck round must be rejected (zk={use_zk})"
+        );
     }
 }

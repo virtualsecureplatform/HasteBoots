@@ -1066,8 +1066,10 @@ fn run_benchmark_v18_with_hash<Ext, H>(
     let batchfold = std::env::args().any(|arg| arg == "--batchfold");
     let unit_cols = !use_zk && !std::env::args().any(|arg| arg == "--no-unit-cols");
     let use_beep = std::env::args().any(|arg| arg == "--beep");
+    let use_zero_wire = std::env::args().any(|arg| arg == "--zero-wire");
+    let use_private_plaintext = std::env::args().any(|arg| arg == "--private-plaintext");
     println!(
-        "=== Native 128-bit Goldilocks TFHE PBS v18 (HypercubeStack, {}, hash={}, N=1024, lwe=728, width={}, dims={:?}, B={}, t0={}, pow_bits={}, zk={}, batchfold={}, unit_cols={}, beep={}, wired={}, gates={}) ===",
+        "=== Native 128-bit Goldilocks TFHE PBS v18 (HypercubeStack, {}, hash={}, N=1024, lwe=728, width={}, dims={:?}, B={}, t0={}, pow_bits={}, zk={}, batchfold={}, unit_cols={}, beep={}, wired={}, zero_wire={}, private_pt={}, gates={}) ===",
         ext_label,
         hash_label,
         width,
@@ -1080,6 +1082,8 @@ fn run_benchmark_v18_with_hash<Ext, H>(
         unit_cols,
         use_beep,
         use_wired,
+        use_zero_wire,
+        use_private_plaintext,
         batch_gates
     );
 
@@ -1175,7 +1179,123 @@ fn run_benchmark_v18_with_hash<Ext, H>(
         (false, false, false, false) => "v18 Hypercube",
     };
 
-    if use_wired {
+    if use_private_plaintext {
+        assert!(use_zk, "--private-plaintext requires --zk");
+        let p_mod = 4usize;
+        let cand_luts = vec![
+            evaluator.nand_lut_coeffs(),
+            evaluator.xor_lut_coeffs(),
+            evaluator.or_lut_coeffs(),
+            evaluator.and_majority_lut_coeffs(),
+        ];
+        let mut gates = Vec::with_capacity(batch_gates);
+        let mut secret_choices = Vec::with_capacity(batch_gates);
+        let mut builder =
+            classical::new_v18_streaming_builder(&bundle, &setup, batch_gates).unwrap();
+        let mut fhe_dur = std::time::Duration::ZERO;
+        let mut ingest_dur = std::time::Duration::ZERO;
+        for g in 0..batch_gates {
+            let x = encryptor.encrypt((g % 2).as_into());
+            let y = encryptor.encrypt(((g + 1) % 2).as_into());
+            let sum_ct = x.add_component_wise_ref(&y);
+            let choice = g % p_mod;
+            let t0 = Instant::now();
+            let (out, trace) = evaluator.bootstrap(
+                sum_ct.clone(),
+                algebra::Polynomial::new(cand_luts[choice].clone()),
+            );
+            fhe_dur += t0.elapsed();
+            let t1 = Instant::now();
+            builder.push_trace(trace).unwrap();
+            ingest_dur += t1.elapsed();
+            gates.push(
+                classical::PrivatePlaintextGate::from_candidate_luts(
+                    sum_ct.a().to_vec(),
+                    sum_ct.b(),
+                    &cand_luts,
+                    out.a().to_vec(),
+                    out.b(),
+                )
+                .unwrap(),
+            );
+            secret_choices.push(choice);
+        }
+        let t_off = Instant::now();
+        let server_comm = classical::preprocess_server_plaintexts::<F, Ext, H, _>(
+            &bundle,
+            &secret_choices,
+            p_mod,
+            &mut StdRng::seed_from_u64(982),
+        )
+        .unwrap();
+        let off_s = t_off.elapsed().as_secs_f64();
+        println!(
+            "[Native WHIR v18 PrivatePlaintext-{} (p={})] fhe={:.1}ms, offline_server_commit={:.3}s, stream_ingest={:.2}s",
+            batch_gates,
+            p_mod,
+            fhe_dur.as_secs_f64() * 1e3,
+            off_s,
+            ingest_dur.as_secs_f64(),
+        );
+        let mut stats = pbs::ProverStatistics::default();
+        stats.preparation += ingest_dur;
+        let t_prove = Instant::now();
+        let proof = classical::prove_v18_private_plaintext_zk_from_streamed::<F, Ext, H, _>(
+            &bundle,
+            &setup,
+            &gates,
+            &server_comm,
+            builder,
+            &mut StdRng::seed_from_u64(983),
+            &mut stats,
+        )
+        .unwrap();
+        let prove_s = (ingest_dur + t_prove.elapsed()).as_secs_f64();
+        let bytes = bincode::serde::encode_to_vec(&proof, bincode::config::standard()).unwrap();
+        let (decoded, used): (
+            classical::PrivatePlaintextV18Proof<
+                F,
+                Ext,
+                pcs::matrix_weighted::whir::Proof<F, Ext, H::Output>,
+                pcs::matrix_weighted::whir::Proof<F, Ext, H::Output>,
+                pcs::matrix_weighted::whir::MultiRootProof<F, Ext, H::Output>,
+                H::Output,
+            >,
+            usize,
+        ) = bincode::serde::decode_from_slice(&bytes, bincode::config::standard()).unwrap();
+        assert_eq!(used, bytes.len());
+        let t_verify = Instant::now();
+        classical::verify_v18_private_plaintext_zk::<F, Ext, H>(
+            &bundle,
+            &expected,
+            &gates,
+            Some(server_comm.root()),
+            &decoded,
+        )
+        .unwrap();
+        let verify_s = t_verify.elapsed().as_secs_f64();
+        println!(
+            "[Native WHIR PrivatePlaintext-{} PBS ({}, {}, {}, B={}, t0={}, pow_bits={})] total: prove={:.2}s, verify={:.2}s, proof_size={} bytes ({:.2} MiB) | per-gate: prove={:.3}s/gate, verify={:.4}s/gate, proof_size={:.1} KiB/gate | peak_rss={:.1} MiB",
+            batch_gates,
+            mode_label,
+            ext_label,
+            hash_label,
+            blowup,
+            queries,
+            pow_bits,
+            prove_s,
+            verify_s,
+            bytes.len(),
+            (bytes.len() as f64) / (1024.0 * 1024.0),
+            prove_s / (batch_gates as f64),
+            verify_s / (batch_gates as f64),
+            (bytes.len() as f64) / (1024.0 * batch_gates as f64),
+            peak_rss_mib(),
+        );
+        return;
+    }
+
+    if use_wired || use_zero_wire {
         use classical::{GeneralWiredGate, GeneralWiredProgram, WireRef};
         let in0 = encryptor.encrypt(1usize.as_into());
         let in1 = encryptor.encrypt(0usize.as_into());
@@ -1246,7 +1366,7 @@ fn run_benchmark_v18_with_hash<Ext, H>(
             };
             fhe_dur += t0.elapsed();
             cur_bit = next_bit;
-            assert_eq!(decryptor.decrypt_with_noise(&out).0, cur_bit.as_into());
+            assert_eq!(decryptor.decrypt_with_noise(&out).0, cur_bit as u64);
             let t1 = Instant::now();
             builder.push_trace(trace).unwrap();
             ingest_dur += t1.elapsed();
@@ -1276,36 +1396,72 @@ fn run_benchmark_v18_with_hash<Ext, H>(
         let mut stats = pbs::ProverStatistics::default();
         stats.preparation += ingest_dur;
         let t_prove = Instant::now();
-        let proof = classical::prove_general_wired_v18_compact_from_streamed::<F, Ext, H, _, _>(
-            &bundle,
-            &setup,
-            &program,
-            gate_outputs,
-            builder,
-            &mut StdRng::seed_from_u64(981),
-            &mut stats,
-        )
-        .unwrap();
-        let prove_s = (ingest_dur + t_prove.elapsed()).as_secs_f64();
-        let bytes = bincode::serde::encode_to_vec(&proof, bincode::config::standard()).unwrap();
-        let (decoded, used): (
-            classical::CompactWiredHypercubeProof<
-                F,
-                Ext,
-                pcs::matrix_weighted::whir::Proof<F, Ext, H::Output>,
-                pcs::matrix_weighted::whir::Proof<F, Ext, H::Output>,
-                pcs::matrix_weighted::whir::MultiRootProof<F, Ext, H::Output>,
-                H::Output,
-            >,
-            usize,
-        ) = bincode::serde::decode_from_slice(&bytes, bincode::config::standard()).unwrap();
-        assert_eq!(used, bytes.len());
-        let t_verify = Instant::now();
-        classical::verify_general_wired_v18_compact_with_hash::<F, Ext, H, _>(
-            &bundle, &expected, &program, &decoded,
-        )
-        .unwrap();
-        let verify_s = t_verify.elapsed().as_secs_f64();
+        let (prove_s, verify_s, wired_bytes_len) = if use_zero_wire {
+            let proof =
+                classical::prove_general_wired_v18_zero_wire_from_streamed::<F, Ext, H, _>(
+                    &bundle,
+                    &setup,
+                    &program,
+                    gate_outputs,
+                    builder,
+                    &mut StdRng::seed_from_u64(981),
+                    &mut stats,
+                )
+                .unwrap();
+            let prove_s = (ingest_dur + t_prove.elapsed()).as_secs_f64();
+            let bytes =
+                bincode::serde::encode_to_vec(&proof, bincode::config::standard()).unwrap();
+            let (decoded, used): (
+                classical::ZeroWireWiredV18Proof<
+                    F,
+                    Ext,
+                    pcs::matrix_weighted::whir::Proof<F, Ext, H::Output>,
+                    pcs::matrix_weighted::whir::Proof<F, Ext, H::Output>,
+                    pcs::matrix_weighted::whir::MultiRootProof<F, Ext, H::Output>,
+                    H::Output,
+                >,
+                usize,
+            ) = bincode::serde::decode_from_slice(&bytes, bincode::config::standard()).unwrap();
+            assert_eq!(used, bytes.len());
+            let t_verify = Instant::now();
+            classical::verify_general_wired_v18_zero_wire_with_hash::<F, Ext, H>(
+                &bundle, &expected, &program, &decoded,
+            )
+            .unwrap();
+            (prove_s, t_verify.elapsed().as_secs_f64(), bytes.len())
+        } else {
+            let proof = classical::prove_general_wired_v18_compact_from_streamed::<F, Ext, H, _, _>(
+                &bundle,
+                &setup,
+                &program,
+                gate_outputs,
+                builder,
+                &mut StdRng::seed_from_u64(981),
+                &mut stats,
+            )
+            .unwrap();
+            let prove_s = (ingest_dur + t_prove.elapsed()).as_secs_f64();
+            let bytes =
+                bincode::serde::encode_to_vec(&proof, bincode::config::standard()).unwrap();
+            let (decoded, used): (
+                classical::CompactWiredHypercubeProof<
+                    F,
+                    Ext,
+                    pcs::matrix_weighted::whir::Proof<F, Ext, H::Output>,
+                    pcs::matrix_weighted::whir::Proof<F, Ext, H::Output>,
+                    pcs::matrix_weighted::whir::MultiRootProof<F, Ext, H::Output>,
+                    H::Output,
+                >,
+                usize,
+            ) = bincode::serde::decode_from_slice(&bytes, bincode::config::standard()).unwrap();
+            assert_eq!(used, bytes.len());
+            let t_verify = Instant::now();
+            classical::verify_general_wired_v18_compact_with_hash::<F, Ext, H, _>(
+                &bundle, &expected, &program, &decoded,
+            )
+            .unwrap();
+            (prove_s, t_verify.elapsed().as_secs_f64(), bytes.len())
+        };
         println!(
             "[Native WHIR GeneralWired-{} PBS breakdown ({}, {})] prep={:.2}s, hadamard={:.2}s, decomp={:.2}s (lookup: prep={:.2}s, sumcheck={:.2}s, term={:.2}s), acc={:.2}s, mono={:.2}s, role0_open={:.2}s, ks={:.2}s",
             batch_gates,
@@ -1333,11 +1489,11 @@ fn run_benchmark_v18_with_hash<Ext, H>(
             pow_bits,
             prove_s,
             verify_s,
-            bytes.len(),
-            bytes.len() as f64 / (1024.0 * 1024.0),
+            wired_bytes_len,
+            wired_bytes_len as f64 / (1024.0 * 1024.0),
             prove_s / (batch_gates as f64),
             verify_s / (batch_gates as f64),
-            (bytes.len() as f64 / 1024.0) / (batch_gates as f64),
+            (wired_bytes_len as f64 / 1024.0) / (batch_gates as f64),
             peak_rss_mib(),
         );
         return;

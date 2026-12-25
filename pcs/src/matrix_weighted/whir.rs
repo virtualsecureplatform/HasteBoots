@@ -365,10 +365,14 @@ where
             .checked_add(self.lane_vars)
             .ok_or(Error("variable count overflow"))?
             .max(1);
+        let existing_lift_vars = match &self.inner {
+            InnerParams::Lifted(lp) => lp.lift_vars,
+            InnerParams::Plain(_) => DEFAULT_LIFT_VARS,
+        };
         let mut inner = if self.logical_vars >= LIFT_MIN_LOGICAL_VARS {
             let mut lp = whir::LiftParameters::<F, E>::new(
                 base_total_vars,
-                DEFAULT_LIFT_VARS,
+                existing_lift_vars,
                 blowup,
                 initial_queries,
             )?;
@@ -2270,16 +2274,20 @@ where
                                 }
                                 q_lane_weights.push(lw);
                             }
+                            let u8_lut = whir::make_u8_lut::<F>();
                             stage_phys_tasks
                                 .par_iter()
                                 .map(|&(_pos, u, pr)| {
-                                    let row_slice = &lift_states[u].evals
-                                        [pr * row_eval_len..(pr + 1) * row_eval_len];
                                     let mut per_q = Vec::with_capacity(q_count);
                                     for lw in &q_lane_weights {
                                         let mut vals = Vec::with_capacity(w);
                                         for w_vec in lw {
-                                            vals.push(F::wide_dot_slice(row_slice, w_vec));
+                                            vals.push(lift_states[u].dot_base_f_row(
+                                                pr,
+                                                row_eval_len,
+                                                w_vec,
+                                                &u8_lut,
+                                            ));
                                         }
                                         per_q.push(vals);
                                     }
@@ -2332,31 +2340,32 @@ where
                                 .collect::<Result<Vec<_>, _>>()?
                         }
                     } else if q_count > 1 && common_low > 0 {
+                        let u8_lut = whir::make_u8_lut::<F>();
                         stage_phys_tasks
                             .par_iter()
                             .map(|&(_pos, u, pr)| {
-                                let row_slice = if padded_lanes == w {
-                                    &lift_states[u].evals
-                                        [pr * row_eval_len..(pr + 1) * row_eval_len]
+                                let row_cow = if padded_lanes == w {
+                                    lift_states[u].row_as_cow(pr, row_eval_len, &u8_lut)
                                 } else {
-                                    lift_source_row(
+                                    std::borrow::Cow::Borrowed(lift_source_row(
                                         states[u].table.values(),
                                         &first_logical_rows[u],
                                         pr,
                                         row_cells,
                                         w,
-                                    )
+                                    ))
                                 };
                                 PackedTable::evaluate_many_slices(
                                     row_logical_vars,
                                     w,
-                                    row_slice,
+                                    &row_cow,
                                     &low_q_refs,
                                 )
                                 .map_err(|_| Error("deferred lift row evaluation"))
                             })
                             .collect::<Result<Vec<_>, _>>()?
                     } else {
+                        let u8_lut = whir::make_u8_lut::<F>();
                         let total_tq = stage_phys_tasks.len() * q_count;
                         let flat_q: Vec<Vec<F>> = (0..total_tq)
                             .into_par_iter()
@@ -2364,22 +2373,21 @@ where
                                 let t_idx = idx / q_count;
                                 let q_idx = idx % q_count;
                                 let (_pos, u, pr) = stage_phys_tasks[t_idx];
-                                let row_slice = if padded_lanes == w {
-                                    &lift_states[u].evals
-                                        [pr * row_eval_len..(pr + 1) * row_eval_len]
+                                let row_cow = if padded_lanes == w {
+                                    lift_states[u].row_as_cow(pr, row_eval_len, &u8_lut)
                                 } else {
-                                    lift_source_row(
+                                    std::borrow::Cow::Borrowed(lift_source_row(
                                         states[u].table.values(),
                                         &first_logical_rows[u],
                                         pr,
                                         row_cells,
                                         w,
-                                    )
+                                    ))
                                 };
                                 PackedTable::evaluate_slice(
                                     row_logical_vars,
                                     w,
-                                    row_slice,
+                                    &row_cow,
                                     low_q_refs[q_idx],
                                 )
                                 .map_err(|_| Error("deferred lift row evaluation"))
@@ -3361,16 +3369,20 @@ where
                                 }
                                 q_lane_weights.push(lw);
                             }
+                            let u8_lut = whir::make_u8_lut::<F>();
                             stage_phys_tasks
                                 .par_iter()
                                 .map(|&(_pos, u, pr)| {
-                                    let row_slice = &lift_states[u].evals
-                                        [pr * row_eval_len..(pr + 1) * row_eval_len];
                                     let mut per_q = Vec::with_capacity(q_count);
                                     for lw in &q_lane_weights {
                                         let mut vals = Vec::with_capacity(w);
                                         for w_vec in lw {
-                                            vals.push(F::wide_dot_slice(row_slice, w_vec));
+                                            vals.push(lift_states[u].dot_base_f_row(
+                                                pr,
+                                                row_eval_len,
+                                                w_vec,
+                                                &u8_lut,
+                                            ));
                                         }
                                         per_q.push(vals);
                                     }
@@ -3423,31 +3435,32 @@ where
                                 .collect::<Result<Vec<_>, _>>()?
                         }
                     } else if q_count > 1 && common_low > 0 {
+                        let u8_lut = whir::make_u8_lut::<F>();
                         stage_phys_tasks
                             .par_iter()
                             .map(|&(_pos, u, pr)| {
-                                let row_slice = if padded_lanes == w {
-                                    &lift_states[u].evals
-                                        [pr * row_eval_len..(pr + 1) * row_eval_len]
+                                let row_cow = if padded_lanes == w {
+                                    lift_states[u].row_as_cow(pr, row_eval_len, &u8_lut)
                                 } else {
-                                    lift_source_row(
+                                    std::borrow::Cow::Borrowed(lift_source_row(
                                         states[u].table.values(),
                                         &first_logical_rows[u],
                                         pr,
                                         row_cells,
                                         w,
-                                    )
+                                    ))
                                 };
                                 PackedTable::evaluate_many_slices(
                                     row_logical_vars,
                                     w,
-                                    row_slice,
+                                    &row_cow,
                                     &low_q_refs,
                                 )
                                 .map_err(|_| Error("deferred lift row evaluation"))
                             })
                             .collect::<Result<Vec<_>, _>>()?
                     } else {
+                        let u8_lut = whir::make_u8_lut::<F>();
                         let total_tq = stage_phys_tasks.len() * q_count;
                         let flat_q: Vec<Vec<F>> = (0..total_tq)
                             .into_par_iter()
@@ -3455,22 +3468,21 @@ where
                                 let t_idx = idx / q_count;
                                 let q_idx = idx % q_count;
                                 let (_pos, u, pr) = stage_phys_tasks[t_idx];
-                                let row_slice = if padded_lanes == w {
-                                    &lift_states[u].evals
-                                        [pr * row_eval_len..(pr + 1) * row_eval_len]
+                                let row_cow = if padded_lanes == w {
+                                    lift_states[u].row_as_cow(pr, row_eval_len, &u8_lut)
                                 } else {
-                                    lift_source_row(
+                                    std::borrow::Cow::Borrowed(lift_source_row(
                                         states[u].table.values(),
                                         &first_logical_rows[u],
                                         pr,
                                         row_cells,
                                         w,
-                                    )
+                                    ))
                                 };
                                 PackedTable::evaluate_slice(
                                     row_logical_vars,
                                     w,
-                                    row_slice,
+                                    &row_cow,
                                     low_q_refs[q_idx],
                                 )
                                 .map_err(|_| Error("deferred lift row evaluation"))
@@ -4764,11 +4776,12 @@ where
 {
     use rayon::prelude::*;
     let weights = block_query(query, poly_size)?;
+    let u8_lut = whir::make_u8_lut::<F>();
     tasks
         .par_iter()
         .map(|&(_, u, pr)| {
-            let row = &states[u].evals[pr * row_len..(pr + 1) * row_len];
-            let folded = fold_block_dots(row, &weights);
+            let row = states[u].row_as_cow(pr, row_len, &u8_lut);
+            let folded = fold_block_dots(&row, &weights);
             PackedTable::evaluate_slice(
                 query.len() - BLOCK_VARS,
                 BLOCK_WIDTH,
@@ -4795,6 +4808,7 @@ where
     H: Hash + Send + Sync,
 {
     use rayon::prelude::*;
+    let u8_lut = whir::make_u8_lut::<F>();
     states
         .par_iter()
         .zip(queried.par_iter())
@@ -4807,10 +4821,9 @@ where
             if missing.is_empty() {
                 return Vec::new();
             }
-            let rows: Vec<_> = state
-                .evals
-                .par_chunks_exact(row_len)
-                .map(|row| E::dot_base_multi(&missing, row))
+            let rows: Vec<_> = (0..state.phys_rows)
+                .into_par_iter()
+                .map(|r| state.dot_base_multi_row(r, row_len, &missing, &u8_lut))
                 .collect();
             (0..missing.len())
                 .map(|stage| rows.iter().map(|values| values[stage]).collect())
@@ -5705,6 +5718,63 @@ where
         for (s, evals) in states.iter_mut().zip(evals_per_table.into_iter()) {
             if let InnerState::Lifted(st) = &mut s.inner {
                 st.evals = evals;
+                st.evals_u8.clear();
+            }
+        }
+    }
+
+    fn commit_lift_compact_suspended<R: Rng + CryptoRng>(
+        &self,
+        sources: &[whir::LiftCompactRowRef<'_, F>],
+        rng: &mut R,
+    ) -> Option<Result<(Vec<Commitment<H::Output>>, Vec<Self::State>), Self::Error>> {
+        let InnerParams::Lifted(lp) = &self.inner else {
+            return None;
+        };
+        if (1usize << self.lane_vars) != self.width {
+            return None;
+        }
+        let owners: Vec<PackedTable<F>> = (0..sources.len())
+            .map(|_| PackedTable::new(0, 1, vec![F::zero()]).expect("empty placeholder table"))
+            .collect();
+        let res = whir::lift_commit_group_compact_suspended::<F, E, H, R, _>(
+            lp,
+            owners,
+            sources,
+            Some(rng),
+        )
+        .map(|(whir_comms, retained)| {
+            let context = self.context_digest::<H>();
+            let comms = whir_comms
+                .into_iter()
+                .map(|c| Commitment { root: c.root })
+                .collect();
+            let states = retained
+                .into_iter()
+                .map(|retained| wrap_lift_slot::<F, E, H>(retained, context))
+                .collect();
+            (comms, states)
+        });
+        Some(res)
+    }
+
+    fn restore_lift_evals_compact(
+        &self,
+        states: &mut [Self::State],
+        sources: Vec<whir::LiftCompactRestore<F>>,
+    ) {
+        for (s, src) in states.iter_mut().zip(sources.into_iter()) {
+            if let InnerState::Lifted(st) = &mut s.inner {
+                match src {
+                    whir::LiftCompactRestore::Field(evals) => {
+                        st.evals = evals;
+                        st.evals_u8.clear();
+                    }
+                    whir::LiftCompactRestore::U8(bytes) => {
+                        st.evals.clear();
+                        st.evals_u8 = bytes;
+                    }
+                }
             }
         }
     }

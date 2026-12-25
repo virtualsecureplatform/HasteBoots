@@ -101,21 +101,55 @@ where
     H: Hash + Send + Sync,
 {
     let scales: Vec<_> = terms.iter().map(|t| t.scale).collect();
-    let rows: Vec<_> = terms
-        .iter()
-        .map(|t| &states[t.table].evals[t.row * len..(t.row + 1) * len])
-        .collect();
+    let any_u8 = terms.iter().any(|t| states[t.table].is_u8());
     let mut out = vec![E::zero(); len];
     const TILE: usize = 512;
-    out.par_chunks_mut(TILE).enumerate().for_each_init(
-        || Vec::with_capacity(rows.len()),
-        |slices, (i, dst)| {
-            let start = i * TILE;
-            slices.clear();
-            slices.extend(rows.iter().map(|row| &row[start..start + dst.len()]));
-            E::combine_base_rows(dst, &scales, slices);
-        },
-    );
+    if !any_u8 {
+        let rows: Vec<_> = terms
+            .iter()
+            .map(|t| &states[t.table].evals[t.row * len..(t.row + 1) * len])
+            .collect();
+        out.par_chunks_mut(TILE).enumerate().for_each_init(
+            || Vec::with_capacity(rows.len()),
+            |slices, (i, dst)| {
+                let start = i * TILE;
+                slices.clear();
+                slices.extend(rows.iter().map(|row| &row[start..start + dst.len()]));
+                E::combine_base_rows(dst, &scales, slices);
+            },
+        );
+    } else {
+        let u8_lut = whir::make_u8_lut::<F>();
+        let nt = terms.len();
+        out.par_chunks_mut(TILE).enumerate().for_each_init(
+            || vec![F::zero(); nt * TILE],
+            |scratch, (i, dst)| {
+                let start = i * TILE;
+                let tlen = dst.len();
+                for (k, t) in terms.iter().enumerate() {
+                    if states[t.table].is_u8() {
+                        states[t.table].copy_tile_to_field(
+                            t.row,
+                            len,
+                            start,
+                            &mut scratch[k * TILE..k * TILE + tlen],
+                            &u8_lut,
+                        );
+                    }
+                }
+                let mut slices: Vec<&[F]> = Vec::with_capacity(nt);
+                for (k, t) in terms.iter().enumerate() {
+                    if states[t.table].is_u8() {
+                        slices.push(&scratch[k * TILE..k * TILE + tlen]);
+                    } else {
+                        let base = t.row * len + start;
+                        slices.push(&states[t.table].evals[base..base + tlen]);
+                    }
+                }
+                E::combine_base_rows(dst, &scales, &slices);
+            },
+        );
+    }
     out
 }
 
@@ -175,31 +209,71 @@ where
     let add = |[a, b]: [E; 2], [x, y]: [E; 2]| [a + x, b + y];
     let zero = || [E::zero(); 2];
     let num_tiles = len / TILE;
+    let u8_lut = whir::make_u8_lut::<F>();
     terms
         .iter()
         .zip(weights.iter())
         .map(|(stage_terms, w)| {
             let scales: Vec<E> = stage_terms.iter().map(|t| t.scale).collect();
-            let rows: Vec<&[F]> = stage_terms
-                .iter()
-                .map(|t| &states[t.table].evals[t.row * len..(t.row + 1) * len])
-                .collect();
-            (0..num_tiles)
-                .into_par_iter()
-                .fold(
-                    || (vec![E::zero(); TILE], Vec::with_capacity(rows.len()), [E::zero(); 2]),
-                    |(mut buf, mut slices, acc), ti| {
-                        let start = ti * TILE;
-                        buf.fill(E::zero());
-                        slices.clear();
-                        slices.extend(rows.iter().map(|row| &row[start..start + TILE]));
-                        E::combine_base_rows(&mut buf, &scales, &slices);
-                        let (s0, s2) = E::sumcheck_quad_pairs(&buf, &w[start..start + TILE]);
-                        (buf, slices, [acc[0] + s0, acc[1] + s2])
-                    },
-                )
-                .map(|(_, _, acc)| acc)
-                .reduce(zero, add)
+            let any_u8 = stage_terms.iter().any(|t| states[t.table].is_u8());
+            if !any_u8 {
+                let rows: Vec<&[F]> = stage_terms
+                    .iter()
+                    .map(|t| &states[t.table].evals[t.row * len..(t.row + 1) * len])
+                    .collect();
+                (0..num_tiles)
+                    .into_par_iter()
+                    .fold(
+                        || (vec![E::zero(); TILE], Vec::with_capacity(rows.len()), [E::zero(); 2]),
+                        |(mut buf, mut slices, acc), ti| {
+                            let start = ti * TILE;
+                            buf.fill(E::zero());
+                            slices.clear();
+                            slices.extend(rows.iter().map(|row| &row[start..start + TILE]));
+                            E::combine_base_rows(&mut buf, &scales, &slices);
+                            let (s0, s2) = E::sumcheck_quad_pairs(&buf, &w[start..start + TILE]);
+                            (buf, slices, [acc[0] + s0, acc[1] + s2])
+                        },
+                    )
+                    .map(|(_, _, acc)| acc)
+                    .reduce(zero, add)
+            } else {
+                let nt = stage_terms.len();
+                (0..num_tiles)
+                    .into_par_iter()
+                    .fold(
+                        || (vec![E::zero(); TILE], vec![F::zero(); nt * TILE], [E::zero(); 2]),
+                        |(mut buf, mut scratch, acc), ti| {
+                            let start = ti * TILE;
+                            buf.fill(E::zero());
+                            for (k, t) in stage_terms.iter().enumerate() {
+                                if states[t.table].is_u8() {
+                                    states[t.table].copy_tile_to_field(
+                                        t.row,
+                                        len,
+                                        start,
+                                        &mut scratch[k * TILE..(k + 1) * TILE],
+                                        &u8_lut,
+                                    );
+                                }
+                            }
+                            let mut slices: Vec<&[F]> = Vec::with_capacity(nt);
+                            for (k, t) in stage_terms.iter().enumerate() {
+                                if states[t.table].is_u8() {
+                                    slices.push(&scratch[k * TILE..(k + 1) * TILE]);
+                                } else {
+                                    let base = t.row * len + start;
+                                    slices.push(&states[t.table].evals[base..base + TILE]);
+                                }
+                            }
+                            E::combine_base_rows(&mut buf, &scales, &slices);
+                            let (s0, s2) = E::sumcheck_quad_pairs(&buf, &w[start..start + TILE]);
+                            (buf, scratch, [acc[0] + s0, acc[1] + s2])
+                        },
+                    )
+                    .map(|(_, _, acc)| acc)
+                    .reduce(zero, add)
+            }
         })
         .fold(zero(), add)
 }
@@ -220,29 +294,71 @@ where
     const TILE: usize = 2 * TILE_HALF;
     let half = len / 2;
     let scales: Vec<E> = terms.iter().map(|t| t.scale).collect();
-    let rows: Vec<&[F]> = terms
-        .iter()
-        .map(|t| &states[t.table].evals[t.row * len..(t.row + 1) * len])
-        .collect();
+    let any_u8 = terms.iter().any(|t| states[t.table].is_u8());
     let mut out = vec![E::zero(); half];
-    out.par_chunks_mut(TILE_HALF)
-        .enumerate()
-        .for_each_init(
-            || (vec![E::zero(); TILE], Vec::with_capacity(rows.len())),
-            |(buf, slices), (ti, dst)| {
-                let src_start = ti * TILE;
-                let src_len = dst.len() * 2;
-                let b = &mut buf[..src_len];
-                b.fill(E::zero());
-                slices.clear();
-                slices.extend(rows.iter().map(|row| &row[src_start..src_start + src_len]));
-                E::combine_base_rows(b, &scales, slices);
-                for (o, pair) in dst.iter_mut().zip(b.chunks_exact(2)) {
-                    let a0 = pair[0];
-                    *o = a0 + x0 * (pair[1] - a0);
-                }
-            },
-        );
+    if !any_u8 {
+        let rows: Vec<&[F]> = terms
+            .iter()
+            .map(|t| &states[t.table].evals[t.row * len..(t.row + 1) * len])
+            .collect();
+        out.par_chunks_mut(TILE_HALF)
+            .enumerate()
+            .for_each_init(
+                || (vec![E::zero(); TILE], Vec::with_capacity(rows.len())),
+                |(buf, slices), (ti, dst)| {
+                    let src_start = ti * TILE;
+                    let src_len = dst.len() * 2;
+                    let b = &mut buf[..src_len];
+                    b.fill(E::zero());
+                    slices.clear();
+                    slices.extend(rows.iter().map(|row| &row[src_start..src_start + src_len]));
+                    E::combine_base_rows(b, &scales, slices);
+                    for (o, pair) in dst.iter_mut().zip(b.chunks_exact(2)) {
+                        let a0 = pair[0];
+                        *o = a0 + x0 * (pair[1] - a0);
+                    }
+                },
+            );
+    } else {
+        let u8_lut = whir::make_u8_lut::<F>();
+        let nt = terms.len();
+        out.par_chunks_mut(TILE_HALF)
+            .enumerate()
+            .for_each_init(
+                || (vec![E::zero(); TILE], vec![F::zero(); nt * TILE]),
+                |(buf, scratch), (ti, dst)| {
+                    let src_start = ti * TILE;
+                    let src_len = dst.len() * 2;
+                    let b = &mut buf[..src_len];
+                    b.fill(E::zero());
+                    for (k, t) in terms.iter().enumerate() {
+                        if states[t.table].is_u8() {
+                            states[t.table].copy_tile_to_field(
+                                t.row,
+                                len,
+                                src_start,
+                                &mut scratch[k * TILE..k * TILE + src_len],
+                                &u8_lut,
+                            );
+                        }
+                    }
+                    let mut slices: Vec<&[F]> = Vec::with_capacity(nt);
+                    for (k, t) in terms.iter().enumerate() {
+                        if states[t.table].is_u8() {
+                            slices.push(&scratch[k * TILE..k * TILE + src_len]);
+                        } else {
+                            let base = t.row * len + src_start;
+                            slices.push(&states[t.table].evals[base..base + src_len]);
+                        }
+                    }
+                    E::combine_base_rows(b, &scales, &slices);
+                    for (o, pair) in dst.iter_mut().zip(b.chunks_exact(2)) {
+                        let a0 = pair[0];
+                        *o = a0 + x0 * (pair[1] - a0);
+                    }
+                },
+            );
+    }
     out
 }
 
@@ -363,24 +479,25 @@ where
     // Build `eq` once and evaluate all physical rows via flat work-stealing `E::dot_base`
     // (`goldilocks_dot_base_160`: 1 reduction per coordinate across the entire row instead of 32).
     let eq = whir::build_eq_table(&point);
+    let u8_lut = whir::make_u8_lut::<F>();
     let mut row_offsets = Vec::with_capacity(states.len());
     let mut flat_tasks: Vec<(usize, usize)> = Vec::new();
     for (t, st) in states.iter().enumerate() {
         row_offsets.push(flat_tasks.len());
-        let pr = st.evals.len() / len;
+        let pr = st.phys_rows;
         for r in 0..pr {
             flat_tasks.push((t, r));
         }
     }
     let flat_openings: Vec<E> = flat_tasks
         .par_iter()
-        .map(|&(t, r)| E::dot_base(&eq, &states[t].evals[r * len..(r + 1) * len]))
+        .map(|&(t, r)| states[t].dot_base_row(r, len, &eq, &u8_lut))
         .collect();
     let openings: Vec<Vec<E>> = states
         .iter()
         .enumerate()
         .map(|(t, st)| {
-            let pr = st.evals.len() / len;
+            let pr = st.phys_rows;
             flat_openings[row_offsets[t]..row_offsets[t] + pr].to_vec()
         })
         .collect();
@@ -687,24 +804,25 @@ where
 
     // 4. Open all physical rows at `eq(point)` via VEIL-blinded `lift_prove_multi_root`!
     let eq = whir::build_eq_table(&point);
+    let u8_lut = whir::make_u8_lut::<F>();
     let mut row_offsets = Vec::with_capacity(states.len());
     let mut flat_tasks: Vec<(usize, usize)> = Vec::new();
     for (t, st) in states.iter().enumerate() {
         row_offsets.push(flat_tasks.len());
-        let pr = st.evals.len() / len;
+        let pr = st.phys_rows;
         for r in 0..pr {
             flat_tasks.push((t, r));
         }
     }
     let flat_openings: Vec<E> = flat_tasks
         .par_iter()
-        .map(|&(t, r)| E::dot_base(&eq, &states[t].evals[r * len..(r + 1) * len]))
+        .map(|&(t, r)| states[t].dot_base_row(r, len, &eq, &u8_lut))
         .collect();
     let openings: Vec<Vec<E>> = states
         .iter()
         .enumerate()
         .map(|(t, st)| {
-            let pr = st.evals.len() / len;
+            let pr = st.phys_rows;
             flat_openings[row_offsets[t]..row_offsets[t] + pr].to_vec()
         })
         .collect();

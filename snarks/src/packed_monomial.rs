@@ -263,6 +263,71 @@ impl Plan {
             });
         Ok(rows)
     }
+}
+
+/// Evaluate `Δ_row(rotation, q_poly) ∈ F^{width}` for EVERY rotation `0..2*polynomial_size`
+/// using the exact same NTT-phase formula as `Plan::evaluate_delta_rows` (used by Wave-11 Zero-Wire).
+pub fn eval_all_delta_rows<F: NTTField>(
+    polynomial_size: usize,
+    width: usize,
+    q_poly: &[MatrixPair<F>],
+) -> Result<Vec<Vec<F>>, Error> {
+    let nbits = polynomial_size.ilog2();
+    let lane_bits = width.ilog2();
+    let coefficient = (nbits - lane_bits) as usize;
+    if q_poly.len() != coefficient {
+        return Err(error("eval_all_delta_rows q_poly variable count"));
+    }
+    for pair in q_poly {
+        pair.validate(width).map_err(convert)?;
+    }
+    let root = ntt_table::<F>(polynomial_size)?.root();
+    let mut one_folded = vec![F::one(); width];
+    for pair in q_poly {
+        let mut next = vec![F::zero(); width];
+        pair.zero.add_mul(&one_folded, &mut next);
+        pair.one.add_mul(&one_folded, &mut next);
+        one_folded = next;
+    }
+    let m = 2 * polynomial_size;
+    let rows: Vec<Vec<F>> = (0..m)
+        .into_par_iter()
+        .map(|rotation| {
+            if rotation == 0 {
+                return vec![F::zero(); width];
+            }
+            let phase = power(root, rotation);
+            let mut value: Vec<F> = (0..width)
+                .map(|lane| {
+                    let reversed = if nbits == 0 {
+                        0
+                    } else {
+                        lane.reverse_bits() >> (usize::BITS - nbits)
+                    };
+                    power(phase, 2 * reversed + 1)
+                })
+                .collect();
+            for (bit, pair) in q_poly.iter().enumerate() {
+                let multiplier = power(phase, 1usize << (nbits - lane_bits - bit as u32));
+                let mut zero = vec![F::zero(); width];
+                let mut one = zero.clone();
+                pair.zero.add_mul(&value, &mut zero);
+                pair.one.add_mul(&value, &mut one);
+                for (a, b) in zero.iter_mut().zip(one) {
+                    *a += multiplier * b;
+                }
+                value = zero;
+            }
+            for (v, &u) in value.iter_mut().zip(&one_folded) {
+                *v -= u;
+            }
+            value
+        })
+        .collect();
+    Ok(rows)
+}
+
+impl Plan {
     /// Evaluate `delta_table` (`NTT_N(X^{rot} - 1)` on active rounds, `0` on padded rounds)
     /// directly at `query` without materializing the full table.
     pub fn evaluate_delta<F: NTTField>(

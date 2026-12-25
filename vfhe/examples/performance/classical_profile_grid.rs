@@ -81,6 +81,7 @@ fn inventory<F, E>(
                             Backend::FragmentedPipfriVirtual => {
                                 profile.fragmented_virtual_parameters::<F, E>().map(|_| ())
                             }
+                            Backend::Whir => profile.whir_parameters::<F, E>().map(|_| ()),
                         }?;
                         let descriptor = if emit_descriptors {
                             let bytes = bincode::serde::encode_to_vec(
