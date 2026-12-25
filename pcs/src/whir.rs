@@ -2236,12 +2236,12 @@ pub(crate) fn evals_to_monomial_coeffs_serial<F: Field>(values: &mut [F]) {
 }
 
 /// Zero-overflow integer Möbius transform for `u8`-valued (`0..255`) Boolean hypercube tables:
-/// For `n <= 2^{22}`, max intermediate magnitude is `255 * 2^{22} < 2^{30} < i32::MAX`, so ALL
-/// 22 Möbius butterfly layers run in packed AVX-512 signed `i32` with ZERO modular reductions,
-/// followed by a single linear conversion to `F`!
+/// For `n <= 2^{24}`, every intermediate and final Möbius coefficient satisfies
+/// `|c_S| <= 255 * 2^{23} = 2,139,095,040 < i32::MAX`, so ALL <= 24 Möbius butterfly layers
+/// run in packed AVX-512 signed `i32` with ZERO modular reductions!
 #[inline]
 pub(crate) fn evals_u8_to_monomial_coeffs_i32(src_u8: &[u8], n: usize) -> Vec<i32> {
-    debug_assert!(n.is_power_of_two() && n <= (1usize << 22));
+    debug_assert!(n.is_power_of_two() && n <= (1usize << 24));
     let active = src_u8.len().min(n);
     let mut buf = vec![0i32; n];
     for (d, &b) in buf[..active].iter_mut().zip(&src_u8[..active]) {
@@ -2258,19 +2258,6 @@ pub(crate) fn evals_u8_to_monomial_coeffs_i32(src_u8: &[u8], n: usize) -> Vec<i3
     buf
 }
 
-#[inline]
-pub(crate) fn i32_coeffs_to_field_slice<F: Field>(src: &[i32], dst: &mut [F]) {
-    use algebra::AsInto;
-    debug_assert_eq!(src.len(), dst.len());
-    for (d, &v) in dst.iter_mut().zip(src.iter()) {
-        *d = if v >= 0 {
-            F::new((v as u64).as_into())
-        } else {
-            -F::new((v.unsigned_abs() as u64).as_into())
-        };
-    }
-}
-
 pub(crate) fn evals_u8_to_monomial_coeffs_fast<F: Field>(
     src_u8: &[u8],
     dst: &mut [F],
@@ -2279,7 +2266,7 @@ pub(crate) fn evals_u8_to_monomial_coeffs_fast<F: Field>(
     let n = dst.len();
     debug_assert!(n.is_power_of_two());
     let active = src_u8.len().min(n);
-    if n <= (1usize << 22) {
+    if n <= (1usize << 24) {
         if i32_buf.len() != n {
             i32_buf.resize(n, 0);
         }
@@ -2297,14 +2284,7 @@ pub(crate) fn evals_u8_to_monomial_coeffs_fast<F: Field>(
                 }
             }
         });
-        for (d, &v) in dst.iter_mut().zip(i32_buf.iter()) {
-            use algebra::AsInto;
-            *d = if v >= 0 {
-                F::new((v as u64).as_into())
-            } else {
-                -F::new((v.unsigned_abs() as u64).as_into())
-            };
-        }
+        F::from_i32_slice(dst, i32_buf);
     } else {
         let mut buf = vec![0i64; n];
         for (d, &b) in buf[..active].iter_mut().zip(&src_u8[..active]) {
@@ -2763,6 +2743,104 @@ fn eval_coset_bit_reversed_ntt_from_coeffs_with_tail_into<F: NTTField>(
         debug_assert!(base_len >= m && base_len % m == 0);
         let s_k = pow_u64(alpha_k, m as u64);
         F::fold_coset_and_twiddle(out, base_coeffs, s_k, alpha_k, false);
+        let mut cur_s = pow_u64(s_k, (base_len / m) as u64);
+        let mut off = 0usize;
+        while off < tail_len {
+            let chunk = &tail_coeffs[off..(off + m).min(tail_len)];
+            F::add_scaled_slice(&mut out[..chunk.len()], chunk, cur_s);
+            cur_s *= s_k;
+            off += m;
+        }
+        if rev_k != 0 {
+            F::mul_geom_slice(out, F::one(), alpha_k);
+        }
+        fft_bit_reversed_ntt_serial_inplace(out, omega_sub);
+    }
+}
+
+/// Zero-scratch fused coset NTT directly from `i32` Möbius coefficients (AVX-512 branchless).
+fn eval_coset_bit_reversed_ntt_from_i32_coeffs_into<F: NTTField>(
+    coeffs: &[i32],
+    domain_len: usize,
+    omega: F,
+    coset_idx: usize,
+    num_cosets: usize,
+    out: &mut [F],
+) {
+    debug_assert!(domain_len.is_power_of_two() && num_cosets.is_power_of_two());
+    debug_assert!(coset_idx < num_cosets);
+    let m = domain_len / num_cosets;
+    debug_assert_eq!(out.len(), m);
+    if num_cosets == 1 {
+        let active = coeffs.len();
+        F::from_i32_slice(&mut out[..active], coeffs);
+        out[active..m].fill(F::zero());
+        fft_bit_reversed_ntt_zero_padded_inplace(out, active, omega);
+        return;
+    }
+    let c_bits = num_cosets.ilog2() as usize;
+    let rev_k = bit_reverse_index(coset_idx, c_bits) as u64;
+    let alpha_k = pow_u64(omega, rev_k);
+    let omega_sub = pow_u64(omega, num_cosets as u64);
+
+    if coeffs.len() <= m {
+        let active = coeffs.len();
+        F::from_i32_slice(&mut out[..active], coeffs);
+        out[active..m].fill(F::zero());
+        if rev_k != 0 {
+            F::mul_geom_slice(&mut out[..active], F::one(), alpha_k);
+        }
+        fft_bit_reversed_ntt_zero_padded_inplace(out, active, omega_sub);
+    } else {
+        let s_k = pow_u64(alpha_k, m as u64);
+        F::fold_coset_and_twiddle_i32(out, coeffs, s_k, alpha_k, rev_k != 0);
+        fft_bit_reversed_ntt_serial_inplace(out, omega_sub);
+    }
+}
+
+/// Zero-scratch ZK variant of `eval_coset_bit_reversed_ntt_from_i32_coeffs_into`.
+fn eval_coset_bit_reversed_ntt_from_i32_coeffs_with_tail_into<F: NTTField>(
+    base_coeffs: &[i32],
+    tail_coeffs: &[F],
+    domain_len: usize,
+    omega: F,
+    coset_idx: usize,
+    num_cosets: usize,
+    out: &mut [F],
+) {
+    debug_assert!(domain_len.is_power_of_two() && num_cosets.is_power_of_two());
+    debug_assert!(base_coeffs.len().is_power_of_two());
+    debug_assert!(coset_idx < num_cosets);
+    let m = domain_len / num_cosets;
+    debug_assert_eq!(out.len(), m);
+    let base_len = base_coeffs.len();
+    let tail_len = tail_coeffs.len();
+    if num_cosets == 1 {
+        debug_assert!(base_len + tail_len <= m);
+        F::from_i32_slice(&mut out[..base_len], base_coeffs);
+        out[base_len..base_len + tail_len].copy_from_slice(tail_coeffs);
+        out[base_len + tail_len..m].fill(F::zero());
+        fft_bit_reversed_ntt_zero_padded_inplace(out, base_len + tail_len, omega);
+        return;
+    }
+    let c_bits = num_cosets.ilog2() as usize;
+    let rev_k = bit_reverse_index(coset_idx, c_bits) as u64;
+    let alpha_k = pow_u64(omega, rev_k);
+    let omega_sub = pow_u64(omega, num_cosets as u64);
+
+    if base_len + tail_len <= m {
+        let active = base_len + tail_len;
+        F::from_i32_slice(&mut out[..base_len], base_coeffs);
+        out[base_len..active].copy_from_slice(tail_coeffs);
+        out[active..m].fill(F::zero());
+        if rev_k != 0 {
+            F::mul_geom_slice(&mut out[..active], F::one(), alpha_k);
+        }
+        fft_bit_reversed_ntt_zero_padded_inplace(out, active, omega_sub);
+    } else {
+        debug_assert!(base_len >= m && base_len % m == 0);
+        let s_k = pow_u64(alpha_k, m as u64);
+        F::fold_coset_and_twiddle_i32(out, base_coeffs, s_k, alpha_k, false);
         let mut cur_s = pow_u64(s_k, (base_len / m) as u64);
         let mut off = 0usize;
         while off < tail_len {
@@ -8215,7 +8293,7 @@ where
                 LiftCompactRowRef::U8 { data, .. } => {
                     let start = (r * row_len).min(data.len());
                     let end = ((r + 1) * row_len).min(data.len());
-                    if row_len <= (1usize << 22) {
+                    if row_len <= (1usize << 24) {
                         CachedRowCoeffs::I32(evals_u8_to_monomial_coeffs_i32(
                             &data[start..end],
                             row_len,
@@ -8260,8 +8338,13 @@ where
     } else {
         1
     };
+    let coset_budget_bytes: usize = if total_lde_bytes >= 64 * 1024 * 1024 * 1024 {
+        2 * 1024 * 1024 * 1024
+    } else {
+        4 * 1024 * 1024 * 1024
+    };
     let target_cosets = total_lde_bytes
-        .div_ceil(4 * 1024 * 1024 * 1024)
+        .div_ceil(coset_budget_bytes)
         .next_power_of_two()
         .max(1);
     let num_cosets = target_cosets.min(max_cosets);
@@ -8277,19 +8360,33 @@ where
         coset_bufs
             .par_iter_mut()
             .enumerate()
-            .for_each_init(
-                || vec![F::zero(); row_len],
-                |scratch_f, (idx, buf)| {
-                    let coeffs_slice: &[F] = match &cached_coeffs[idx] {
-                        CachedRowCoeffs::I32(v) => {
-                            i32_coeffs_to_field_slice(v, scratch_f);
-                            scratch_f.as_slice()
-                        }
-                        CachedRowCoeffs::Field(v) => v.as_slice(),
-                    };
+            .for_each(|(idx, buf)| match &cached_coeffs[idx] {
+                CachedRowCoeffs::I32(v) => {
+                    if q > 0 {
+                        eval_coset_bit_reversed_ntt_from_i32_coeffs_with_tail_into(
+                            v,
+                            &flat_tails[idx],
+                            row_domain_len,
+                            row_root,
+                            coset_idx,
+                            num_cosets,
+                            buf,
+                        );
+                    } else {
+                        eval_coset_bit_reversed_ntt_from_i32_coeffs_into(
+                            v,
+                            row_domain_len,
+                            row_root,
+                            coset_idx,
+                            num_cosets,
+                            buf,
+                        );
+                    }
+                }
+                CachedRowCoeffs::Field(v) => {
                     if q > 0 {
                         eval_coset_bit_reversed_ntt_from_coeffs_with_tail_into(
-                            coeffs_slice,
+                            v,
                             &flat_tails[idx],
                             row_domain_len,
                             row_root,
@@ -8299,7 +8396,7 @@ where
                         );
                     } else {
                         eval_coset_bit_reversed_ntt_from_coeffs_into(
-                            coeffs_slice,
+                            v,
                             row_domain_len,
                             row_root,
                             coset_idx,
@@ -8307,8 +8404,8 @@ where
                             buf,
                         );
                     }
-                },
-            );
+                }
+            });
         let block_off = coset_idx * coset_blocks;
         let part = hash_lift_column_leaves_offset_8x::<F, H>(
             &context,

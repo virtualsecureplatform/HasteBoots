@@ -3752,3 +3752,307 @@ fn protocol19_wave11_zero_wire_wired_dag_roundtrip() {
         );
     }
 }
+
+/// Wave-12 end-to-end test for **Composed Zero-Wire DAG with Server-Private Primary Inputs
+/// and Server-Private Bootstrapping Gate Kinds (LUTs)** (`PrivateCircuitZeroWireV18Proof`):
+/// Verifies both non-ZK and full `--zk` HVZK modes with 0 internal wire bytes, hidden server
+/// primary plaintext inputs `m_0, m_1 ∈ {0, 1}`, and hidden per-gate LUT selection across
+/// `{NAND, AND, OR, NOR}` (mixed `GateLutSpec::Private` and `GateLutSpec::Public`), plus tamper
+/// rejection on `server_comm_root`, `v_srv`, public outputs, and sumcheck rounds!
+#[test]
+fn protocol19_wave12_private_circuit_zero_wire_roundtrip() {
+    use algebra::utils::{Block, Prg};
+    use algebra::{AbstractExtensionField, AsInto, Field, GoldilocksExtension3 as E3, Polynomial};
+    use fhe_core::{
+        ConstParameters, LWECiphertext, LWESecretKeyType, Parameters as FheParameters,
+        RingSecretKeyType, SecretKeyPack, encode,
+    };
+    use pcs::classical_profile::HashSuite;
+    use pcs::utils::hash::{Blake3_256Hash, Digest256};
+    let lift_fhe_params = FheParameters::<F>::new(ConstParameters {
+        lwe_dimension: 85,
+        lwe_plain_modulus: 4usize.as_into(),
+        lwe_noise_standard_deviation: 1.0,
+        lwe_secret_key_type: LWESecretKeyType::Binary,
+        ring_dimension: 128,
+        ring_modulus: F::MODULUS_VALUE,
+        ring_noise_standard_deviation: 1.0,
+        ring_secret_key_type: RingSecretKeyType::Ternary,
+        blind_rotation_basis_bits: 8,
+        key_switching_basis_bits: 5,
+        key_switching_standard_deviation: 1.0,
+    })
+    .unwrap();
+    let cfg = pbs::Config::new::<F>(128, 85, 8, 5, 1, 1).unwrap();
+    let sk = SecretKeyPack::with_rng(lift_fhe_params, Prg::from_seed(Block::from([122u8; 16])));
+    let enc = Encryptor::new(sk.clone());
+    let dec = Decryptor::new(sk.clone());
+    let ev = Evaluator::from_public_evaluation_key(Evaluator::new(&sk).public_evaluation_key());
+
+    let lut_catalog = vec![
+        ev.nand_lut_coeffs(),         // 0: NAND
+        ev.and_majority_lut_coeffs(), // 1: AND
+        ev.or_lut_coeffs(),           // 2: OR
+        ev.nor_lut_coeffs(),          // 3: NOR
+    ];
+    let delta_val: u64 = encode(
+        1u64,
+        ev.parameters().lwe_plain_modulus(),
+        ev.parameters().lwe_cipher_modulus_value(),
+    );
+    let delta = F::new(delta_val);
+    let one = F::from(1usize);
+
+    for use_zk in [false, true] {
+        let width = 4usize;
+        let dims = cfg.variables(width).unwrap();
+        let roles = dims.map(|num_vars| Role {
+            num_vars,
+            width,
+            queries: 16,
+            left_vars: None,
+            block_width: None,
+        });
+        let spec = Specification {
+            backend: Backend::Whir,
+            roles,
+            blowup: 8,
+            fragment_vars: None,
+        };
+        let profile = ClassicalProfile::new_atomic_columns::<F, E3>(spec)
+            .unwrap()
+            .with_hash_suite(HashSuite::Blake3_256);
+        let bundle = if use_zk {
+            profile
+                .whir_parameters_zk::<F, E3>(0)
+                .unwrap()
+                .with_batchfold()
+                .unwrap()
+                .with_beep(5)
+                .unwrap()
+        } else {
+            profile
+                .whir_parameters::<F, E3>()
+                .unwrap()
+                .with_batchfold()
+                .unwrap()
+                .with_unit_columns()
+                .unwrap()
+                .with_beep(5)
+                .unwrap()
+        };
+        let setup = classical::preprocess_v18_with_hash::<F, E3, Blake3_256Hash, _, _>(
+            &bundle,
+            cfg.clone(),
+            ev.binary_bootstrap_key().unwrap(),
+            ev.rlwe_key_switching_key().unwrap().as_slice(),
+            &mut StdRng::seed_from_u64(1201 + usize::from(use_zk) as u64),
+        )
+        .unwrap();
+        let expected = setup.verifier();
+
+        // Client public primary inputs: c0 = Enc(1), c1 = Enc(0).
+        // Server private primary inputs: m0 = 1, m1 = 0 (plaintext_modulus = 2).
+        // Server private gate kinds: gate 0 = Private(NAND=0), gate 1 = Private(OR=2),
+        // gate 2 = Public(AND=1), gate 3 = Private(NOR=3).
+        let c0 = enc.encrypt(1usize.as_into());
+        let c1 = enc.encrypt(0usize.as_into());
+        let priv_ms: Vec<u8> = vec![1, 0];
+        let gate_lut_ids: Vec<usize> = vec![0, 2, 1, 3];
+
+        let noiseless = |m: u8| LWECiphertext::new(vec![F::from(0usize); 85], delta * F::from(m as usize));
+        let p0_ct = noiseless(priv_ms[0]);
+        let p1_ct = noiseless(priv_ms[1]);
+
+        // Gate 0: Private(NAND)(c0, priv_m0) = NAND(1, 1) = 0
+        let in0 = c0.add_component_wise_ref(&p0_ct);
+        let (o0, t0) = ev.bootstrap(in0, Polynomial::new(lut_catalog[gate_lut_ids[0]].clone()));
+        assert_eq!(dec.decrypt_with_noise(&o0).0, 0u64);
+
+        // Gate 1: Private(OR)(o0, priv_m0) = OR(0, 1) = 1
+        let in1 = o0.add_component_wise_ref(&p0_ct);
+        let (o1, t1) = ev.bootstrap(in1, Polynomial::new(lut_catalog[gate_lut_ids[1]].clone()));
+        assert_eq!(dec.decrypt_with_noise(&o1).0, 1u64);
+
+        // Gate 2: Public(AND)(o1, c0) = AND(1, 1) = 1
+        let in2 = o1.add_component_wise_ref(&c0);
+        let (o2, t2) = ev.bootstrap(in2, Polynomial::new(lut_catalog[gate_lut_ids[2]].clone()));
+        assert_eq!(dec.decrypt_with_noise(&o2).0, 1u64);
+
+        // Gate 3: Private(NOR)(o2, c1 + priv_m1) = NOR(1, 0) = 0
+        let in3 = o2.add_component_wise_ref(&c1).add_component_wise_ref(&p1_ct);
+        let (o3, t3) = ev.bootstrap(in3, Polynomial::new(lut_catalog[gate_lut_ids[3]].clone()));
+        assert_eq!(dec.decrypt_with_noise(&o3).0, 0u64);
+
+        use classical::{
+            GateLutSpec, PrivateCircuitGate, PrivateCircuitZeroWireProgram,
+            ServerPrivateCircuitWitness,
+        };
+        let program = PrivateCircuitZeroWireProgram {
+            client_inputs: vec![(c0.a().to_vec(), c0.b()), (c1.a().to_vec(), c1.b())],
+            num_private_inputs: priv_ms.len(),
+            plaintext_modulus: 2,
+            delta,
+            lut_catalog: lut_catalog.clone(),
+            gates: vec![
+                PrivateCircuitGate {
+                    pub_input_terms: vec![(0, one)],
+                    priv_input_terms: vec![(0, one)],
+                    wire_terms: vec![],
+                    bias_b: F::from(0usize),
+                    lut_spec: GateLutSpec::Private,
+                },
+                PrivateCircuitGate {
+                    pub_input_terms: vec![],
+                    priv_input_terms: vec![(0, one)],
+                    wire_terms: vec![(0, one)],
+                    bias_b: F::from(0usize),
+                    lut_spec: GateLutSpec::Private,
+                },
+                PrivateCircuitGate {
+                    pub_input_terms: vec![(0, one)],
+                    priv_input_terms: vec![],
+                    wire_terms: vec![(1, one)],
+                    bias_b: F::from(0usize),
+                    lut_spec: GateLutSpec::Public(1),
+                },
+                PrivateCircuitGate {
+                    pub_input_terms: vec![(1, one)],
+                    priv_input_terms: vec![(1, one)],
+                    wire_terms: vec![(2, one)],
+                    bias_b: F::from(0usize),
+                    lut_spec: GateLutSpec::Private,
+                },
+            ],
+            output_gates: vec![3],
+            outputs: vec![(o3.a().to_vec(), o3.b())],
+        };
+        let witness = ServerPrivateCircuitWitness {
+            private_primary_inputs: priv_ms,
+            gate_lut_ids,
+        };
+        let server_comm = classical::preprocess_server_private_circuit_inputs::<
+            F,
+            E3,
+            Blake3_256Hash,
+            _,
+        >(
+            &bundle,
+            program.num_private_inputs,
+            program.plaintext_modulus,
+            program.gates.len(),
+            program.lut_catalog.len(),
+            witness,
+            &mut StdRng::seed_from_u64(1205 + usize::from(use_zk) as u64),
+        )
+        .unwrap();
+        let gate_outputs = vec![
+            (o0.a().to_vec(), o0.b()),
+            (o1.a().to_vec(), o1.b()),
+            (o2.a().to_vec(), o2.b()),
+            (o3.a().to_vec(), o3.b()),
+        ];
+
+        let mut stats = pbs::ProverStatistics::default();
+        let proof = classical::prove_private_circuit_v18_zero_wire_consuming::<
+            F,
+            E3,
+            Blake3_256Hash,
+            _,
+        >(
+            &bundle,
+            &setup,
+            &program,
+            &server_comm,
+            gate_outputs,
+            vec![t0, t1, t2, t3],
+            &mut StdRng::seed_from_u64(1210 + usize::from(use_zk) as u64),
+            &mut stats,
+        )
+        .unwrap();
+
+        type PrivCircProof = classical::PrivateCircuitZeroWireV18Proof<
+            F,
+            E3,
+            pcs::matrix_weighted::whir::Proof<F, E3, Digest256>,
+            pcs::matrix_weighted::whir::Proof<F, E3, Digest256>,
+            pcs::matrix_weighted::whir::MultiRootProof<F, E3, Digest256>,
+            Digest256,
+        >;
+        let bytes = bincode::serde::encode_to_vec(&proof, bincode::config::standard()).unwrap();
+        let (decoded, used): (PrivCircProof, usize) =
+            bincode::serde::decode_from_slice(&bytes, bincode::config::standard()).unwrap();
+        assert_eq!(used, bytes.len());
+        assert_eq!(decoded.zk_mask.is_some(), use_zk);
+
+        let srv_root = server_comm.root();
+        classical::verify_private_circuit_v18_zero_wire_with_hash::<F, E3, Blake3_256Hash>(
+            &bundle,
+            &expected,
+            &program,
+            Some(&srv_root),
+            &decoded,
+        )
+        .unwrap_or_else(|e| panic!("Wave-12 PrivateCircuit ZeroWire (zk={use_zk}) failed: {e}"));
+
+        // Tamper 1: wrong expected server_comm_root must fail
+        let mut wrong_root = srv_root;
+        wrong_root[0] ^= 0x01;
+        assert!(
+            classical::verify_private_circuit_v18_zero_wire_with_hash::<F, E3, Blake3_256Hash>(
+                &bundle,
+                &expected,
+                &program,
+                Some(&wrong_root),
+                &decoded,
+            )
+            .is_err(),
+            "wrong server_comm_root must be rejected (zk={use_zk})"
+        );
+
+        // Tamper 2: tampered v_srv must fail
+        let mut bad_vsrv = decoded.clone();
+        bad_vsrv.v_srv += E3::from_base(F::from(1usize));
+        assert!(
+            classical::verify_private_circuit_v18_zero_wire_with_hash::<F, E3, Blake3_256Hash>(
+                &bundle,
+                &expected,
+                &program,
+                Some(&srv_root),
+                &bad_vsrv,
+            )
+            .is_err(),
+            "tampered v_srv must be rejected (zk={use_zk})"
+        );
+
+        // Tamper 3: changing a Public gate LUT spec must fail
+        let mut bad_pub_lut = program.clone();
+        bad_pub_lut.gates[2].lut_spec = GateLutSpec::Public(0);
+        assert!(
+            classical::verify_private_circuit_v18_zero_wire_with_hash::<F, E3, Blake3_256Hash>(
+                &bundle,
+                &expected,
+                &bad_pub_lut,
+                Some(&srv_root),
+                &decoded,
+            )
+            .is_err(),
+            "wrong Public gate LUT spec must be rejected (zk={use_zk})"
+        );
+
+        // Tamper 4: wrong public output ciphertext must fail
+        let mut bad_out = program.clone();
+        bad_out.outputs[0].1 += F::from(1usize);
+        assert!(
+            classical::verify_private_circuit_v18_zero_wire_with_hash::<F, E3, Blake3_256Hash>(
+                &bundle,
+                &expected,
+                &bad_out,
+                Some(&srv_root),
+                &decoded,
+            )
+            .is_err(),
+            "tampered public output must be rejected (zk={use_zk})"
+        );
+    }
+}

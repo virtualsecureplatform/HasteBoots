@@ -361,6 +361,85 @@ impl Field for Goldilocks {
     }
 
     #[inline]
+    fn from_i32_slice(dst: &mut [Self], src: &[i32]) {
+        #[cfg(target_arch = "x86_64")]
+        {
+            if dst.len().min(src.len()) >= 16
+                && std::arch::is_x86_feature_detected!("avx512f")
+                && std::arch::is_x86_feature_detected!("avx512dq")
+                && std::arch::is_x86_feature_detected!("avx512vl")
+            {
+                unsafe {
+                    simd_avx512::from_i32_slice_avx512(dst, src);
+                }
+                return;
+            }
+        }
+        let len = dst.len().min(src.len());
+        for (d, &v) in dst[..len].iter_mut().zip(&src[..len]) {
+            let s = v as i64;
+            let adj = if s < 0 {
+                modulus::GOLDILOCKS_P as i64
+            } else {
+                0
+            };
+            *d = Self(s.wrapping_add(adj) as u64);
+        }
+    }
+
+    #[inline]
+    fn fold_coset_and_twiddle_i32(
+        out: &mut [Self],
+        coeffs: &[i32],
+        s_k: Self,
+        alpha_k: Self,
+        apply_twiddle: bool,
+    ) {
+        #[cfg(target_arch = "x86_64")]
+        {
+            if out.len() >= 16
+                && coeffs.len() >= out.len()
+                && std::arch::is_x86_feature_detected!("avx512f")
+                && std::arch::is_x86_feature_detected!("avx512dq")
+                && std::arch::is_x86_feature_detected!("avx512vl")
+            {
+                unsafe {
+                    simd_avx512::fold_coset_and_twiddle_i32_avx512(
+                        out,
+                        coeffs,
+                        s_k,
+                        alpha_k,
+                        apply_twiddle,
+                    );
+                }
+                return;
+            }
+        }
+        let m = out.len();
+        let n = coeffs.len();
+        Self::from_i32_slice(out, &coeffs[..m]);
+        let mut s_pow = s_k;
+        let mut offset = m;
+        while offset < n {
+            let end = (offset + m).min(n);
+            for (d, &v) in out[..end - offset].iter_mut().zip(&coeffs[offset..end]) {
+                let s = v as i64;
+                let adj = if s < 0 {
+                    modulus::GOLDILOCKS_P as i64
+                } else {
+                    0
+                };
+                *d += Self(s.wrapping_add(adj) as u64) * s_pow;
+            }
+            s_pow *= s_k;
+            offset += m;
+        }
+        if apply_twiddle {
+            Self::mul_geom_slice(out, Self::one(), alpha_k);
+        }
+    }
+
+    #[inline]
     fn eval_poly_multi_horner(coeffs: &[Self], xs: &[Self], out: &mut [Self]) {
         let m = xs.len().min(out.len());
         if m == 0 {

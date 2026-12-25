@@ -571,6 +571,322 @@ pub unsafe fn fold_coset_and_twiddle_avx512(
     }
 }
 
+/// Load 8 signed `i32` values and convert branchlessly to 8 canonical Goldilocks `u64` elements:
+/// if `v >= 0` -> `v`, if `v < 0` -> `(v as i64).wrapping_add(P as i64) as u64 = P - |v|`.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx512f,avx512dq,avx512vl")]
+#[inline]
+unsafe fn load_i32_as_goldilocks_8x(
+    ptr: *const i32,
+    v_zero: __m512i,
+    v_p: __m512i,
+) -> __m512i {
+    unsafe {
+        let s64 = _mm512_cvtepi32_epi64(_mm256_loadu_si256(ptr as *const __m256i));
+        let neg = _mm512_cmplt_epi64_mask(s64, v_zero);
+        _mm512_mask_add_epi64(s64, neg, s64, v_p)
+    }
+}
+
+/// Branchless 8-wide AVX-512 conversion `dst[i] = src[i] mod GOLDILOCKS_P` for signed `i32`.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx512f,avx512dq,avx512vl")]
+pub unsafe fn from_i32_slice_avx512(dst: &mut [Goldilocks], src: &[i32]) {
+    unsafe {
+        let len = dst.len().min(src.len());
+        let v_zero = _mm512_setzero_si512();
+        let v_p = _mm512_set1_epi64(GOLDILOCKS_P as i64);
+        let chunks = len / 8;
+        let dp = dst.as_mut_ptr() as *mut __m512i;
+        let sp = src.as_ptr();
+        for c in 0..chunks {
+            let v = load_i32_as_goldilocks_8x(sp.add(c * 8), v_zero, v_p);
+            _mm512_storeu_si512(dp.add(c), v);
+        }
+        for i in chunks * 8..len {
+            let v = src[i] as i64;
+            let adj = if v < 0 { GOLDILOCKS_P as i64 } else { 0 };
+            dst[i] = Goldilocks::new(v.wrapping_add(adj) as u64);
+        }
+    }
+}
+
+/// Fused AVX-512 coset folding + geometric twiddle directly from signed `i32` Möbius coefficients:
+/// eliminates `i32 -> Goldilocks` scratch buffers, branch mispredictions, and halves DRAM read traffic.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx512f,avx512dq,avx512vl")]
+pub unsafe fn fold_coset_and_twiddle_i32_avx512(
+    out: &mut [Goldilocks],
+    coeffs: &[i32],
+    s_k: Goldilocks,
+    alpha_k: Goldilocks,
+    apply_twiddle: bool,
+) {
+    unsafe {
+        let m = out.len();
+        let n = coeffs.len();
+        debug_assert!(m > 0 && n >= m);
+        let v_zero = _mm512_setzero_si512();
+        let v_p = _mm512_set1_epi64(GOLDILOCKS_P as i64);
+        let v_eps = _mm512_set1_epi64(EPSILON as i64);
+        let v_2p32 = _mm512_set1_epi64(1i64 << 32);
+        let v_s = _mm512_set1_epi64(s_k.0 as i64);
+
+        let mut pows = [0u64; 8];
+        let mut cur = Goldilocks::new(1);
+        for slot in &mut pows {
+            *slot = cur.0;
+            cur *= alpha_k;
+        }
+        let step2 = alpha_k * alpha_k;
+        let step4 = step2 * step2;
+        let step8 = step4 * step4;
+        let mut v_pow = _mm512_loadu_si512(pows.as_ptr() as *const __m512i);
+        let v_step8 = _mm512_set1_epi64(step8.0 as i64);
+
+        let k_full = n / m;
+        let rem_len = n - k_full * m;
+        let vec_chunks = m / 8;
+        let op = out.as_mut_ptr() as *mut __m512i;
+        let cp = coeffs.as_ptr();
+
+        if rem_len == 0 && k_full == 2 {
+            let p0 = cp;
+            let p1 = cp.add(m);
+            if apply_twiddle {
+                for c in 0..vec_chunks {
+                    let off = c * 8;
+                    let v0 = load_i32_as_goldilocks_8x(p0.add(off), v_zero, v_p);
+                    let v1 = load_i32_as_goldilocks_8x(p1.add(off), v_zero, v_p);
+                    let acc = add_8x(v0, mul_8x(v1, v_s, v_eps, v_2p32), v_eps);
+                    _mm512_storeu_si512(op.add(c), mul_8x(acc, v_pow, v_eps, v_2p32));
+                    v_pow = mul_8x(v_pow, v_step8, v_eps, v_2p32);
+                }
+            } else {
+                for c in 0..vec_chunks {
+                    let off = c * 8;
+                    let v0 = load_i32_as_goldilocks_8x(p0.add(off), v_zero, v_p);
+                    let v1 = load_i32_as_goldilocks_8x(p1.add(off), v_zero, v_p);
+                    let acc = add_8x(v0, mul_8x(v1, v_s, v_eps, v_2p32), v_eps);
+                    _mm512_storeu_si512(op.add(c), acc);
+                }
+            }
+        } else if rem_len == 0 && k_full == 4 {
+            let p0 = cp;
+            let p1 = cp.add(m);
+            let p2 = cp.add(2 * m);
+            let p3 = cp.add(3 * m);
+            if apply_twiddle {
+                for c in 0..vec_chunks {
+                    let off = c * 8;
+                    let mut acc = load_i32_as_goldilocks_8x(p3.add(off), v_zero, v_p);
+                    acc = add_8x(
+                        load_i32_as_goldilocks_8x(p2.add(off), v_zero, v_p),
+                        mul_8x(acc, v_s, v_eps, v_2p32),
+                        v_eps,
+                    );
+                    acc = add_8x(
+                        load_i32_as_goldilocks_8x(p1.add(off), v_zero, v_p),
+                        mul_8x(acc, v_s, v_eps, v_2p32),
+                        v_eps,
+                    );
+                    acc = add_8x(
+                        load_i32_as_goldilocks_8x(p0.add(off), v_zero, v_p),
+                        mul_8x(acc, v_s, v_eps, v_2p32),
+                        v_eps,
+                    );
+                    _mm512_storeu_si512(op.add(c), mul_8x(acc, v_pow, v_eps, v_2p32));
+                    v_pow = mul_8x(v_pow, v_step8, v_eps, v_2p32);
+                }
+            } else {
+                for c in 0..vec_chunks {
+                    let off = c * 8;
+                    let mut acc = load_i32_as_goldilocks_8x(p3.add(off), v_zero, v_p);
+                    acc = add_8x(
+                        load_i32_as_goldilocks_8x(p2.add(off), v_zero, v_p),
+                        mul_8x(acc, v_s, v_eps, v_2p32),
+                        v_eps,
+                    );
+                    acc = add_8x(
+                        load_i32_as_goldilocks_8x(p1.add(off), v_zero, v_p),
+                        mul_8x(acc, v_s, v_eps, v_2p32),
+                        v_eps,
+                    );
+                    acc = add_8x(
+                        load_i32_as_goldilocks_8x(p0.add(off), v_zero, v_p),
+                        mul_8x(acc, v_s, v_eps, v_2p32),
+                        v_eps,
+                    );
+                    _mm512_storeu_si512(op.add(c), acc);
+                }
+            }
+        } else if rem_len == 0 && k_full == 8 {
+            let p0 = cp;
+            let p1 = cp.add(m);
+            let p2 = cp.add(2 * m);
+            let p3 = cp.add(3 * m);
+            let p4 = cp.add(4 * m);
+            let p5 = cp.add(5 * m);
+            let p6 = cp.add(6 * m);
+            let p7 = cp.add(7 * m);
+            if apply_twiddle {
+                for c in 0..vec_chunks {
+                    let off = c * 8;
+                    let mut acc = load_i32_as_goldilocks_8x(p7.add(off), v_zero, v_p);
+                    acc = add_8x(
+                        load_i32_as_goldilocks_8x(p6.add(off), v_zero, v_p),
+                        mul_8x(acc, v_s, v_eps, v_2p32),
+                        v_eps,
+                    );
+                    acc = add_8x(
+                        load_i32_as_goldilocks_8x(p5.add(off), v_zero, v_p),
+                        mul_8x(acc, v_s, v_eps, v_2p32),
+                        v_eps,
+                    );
+                    acc = add_8x(
+                        load_i32_as_goldilocks_8x(p4.add(off), v_zero, v_p),
+                        mul_8x(acc, v_s, v_eps, v_2p32),
+                        v_eps,
+                    );
+                    acc = add_8x(
+                        load_i32_as_goldilocks_8x(p3.add(off), v_zero, v_p),
+                        mul_8x(acc, v_s, v_eps, v_2p32),
+                        v_eps,
+                    );
+                    acc = add_8x(
+                        load_i32_as_goldilocks_8x(p2.add(off), v_zero, v_p),
+                        mul_8x(acc, v_s, v_eps, v_2p32),
+                        v_eps,
+                    );
+                    acc = add_8x(
+                        load_i32_as_goldilocks_8x(p1.add(off), v_zero, v_p),
+                        mul_8x(acc, v_s, v_eps, v_2p32),
+                        v_eps,
+                    );
+                    acc = add_8x(
+                        load_i32_as_goldilocks_8x(p0.add(off), v_zero, v_p),
+                        mul_8x(acc, v_s, v_eps, v_2p32),
+                        v_eps,
+                    );
+                    _mm512_storeu_si512(op.add(c), mul_8x(acc, v_pow, v_eps, v_2p32));
+                    v_pow = mul_8x(v_pow, v_step8, v_eps, v_2p32);
+                }
+            } else {
+                for c in 0..vec_chunks {
+                    let off = c * 8;
+                    let mut acc = load_i32_as_goldilocks_8x(p7.add(off), v_zero, v_p);
+                    acc = add_8x(
+                        load_i32_as_goldilocks_8x(p6.add(off), v_zero, v_p),
+                        mul_8x(acc, v_s, v_eps, v_2p32),
+                        v_eps,
+                    );
+                    acc = add_8x(
+                        load_i32_as_goldilocks_8x(p5.add(off), v_zero, v_p),
+                        mul_8x(acc, v_s, v_eps, v_2p32),
+                        v_eps,
+                    );
+                    acc = add_8x(
+                        load_i32_as_goldilocks_8x(p4.add(off), v_zero, v_p),
+                        mul_8x(acc, v_s, v_eps, v_2p32),
+                        v_eps,
+                    );
+                    acc = add_8x(
+                        load_i32_as_goldilocks_8x(p3.add(off), v_zero, v_p),
+                        mul_8x(acc, v_s, v_eps, v_2p32),
+                        v_eps,
+                    );
+                    acc = add_8x(
+                        load_i32_as_goldilocks_8x(p2.add(off), v_zero, v_p),
+                        mul_8x(acc, v_s, v_eps, v_2p32),
+                        v_eps,
+                    );
+                    acc = add_8x(
+                        load_i32_as_goldilocks_8x(p1.add(off), v_zero, v_p),
+                        mul_8x(acc, v_s, v_eps, v_2p32),
+                        v_eps,
+                    );
+                    acc = add_8x(
+                        load_i32_as_goldilocks_8x(p0.add(off), v_zero, v_p),
+                        mul_8x(acc, v_s, v_eps, v_2p32),
+                        v_eps,
+                    );
+                    _mm512_storeu_si512(op.add(c), acc);
+                }
+            }
+        } else {
+            let rem_full_vecs = rem_len / 8;
+            for c in 0..vec_chunks {
+                let off = c * 8;
+                let mut acc = if c < rem_full_vecs {
+                    load_i32_as_goldilocks_8x(cp.add(k_full * m + off), v_zero, v_p)
+                } else if off < rem_len {
+                    let mut tbuf = [0i32; 8];
+                    let cnt = rem_len - off;
+                    for lane in 0..cnt {
+                        tbuf[lane] = *cp.add(k_full * m + off + lane);
+                    }
+                    load_i32_as_goldilocks_8x(tbuf.as_ptr(), v_zero, v_p)
+                } else {
+                    _mm512_setzero_si512()
+                };
+                if off < rem_len {
+                    acc = mul_8x(acc, v_s, v_eps, v_2p32);
+                }
+                let mut k = k_full;
+                while k > 0 {
+                    k -= 1;
+                    let vk = load_i32_as_goldilocks_8x(cp.add(k * m + off), v_zero, v_p);
+                    acc = if k + 1 == k_full && off >= rem_len {
+                        vk
+                    } else if k + 1 == k_full {
+                        add_8x(vk, acc, v_eps)
+                    } else {
+                        add_8x(vk, mul_8x(acc, v_s, v_eps, v_2p32), v_eps)
+                    };
+                }
+                if apply_twiddle {
+                    _mm512_storeu_si512(op.add(c), mul_8x(acc, v_pow, v_eps, v_2p32));
+                    v_pow = mul_8x(v_pow, v_step8, v_eps, v_2p32);
+                } else {
+                    _mm512_storeu_si512(op.add(c), acc);
+                }
+            }
+        }
+
+        let tail_start = vec_chunks * 8;
+        if tail_start < m {
+            let mut tail_pows = [0u64; 8];
+            _mm512_storeu_si512(tail_pows.as_mut_ptr() as *mut __m512i, v_pow);
+            let to_g = |v: i32| -> Goldilocks {
+                let s = v as i64;
+                let adj = if s < 0 { GOLDILOCKS_P as i64 } else { 0 };
+                Goldilocks::new(s.wrapping_add(adj) as u64)
+            };
+            for (lane, j) in (tail_start..m).enumerate() {
+                let has_top = k_full * m + j < n;
+                let mut acc = if has_top {
+                    to_g(coeffs[k_full * m + j])
+                } else {
+                    Goldilocks::new(0)
+                };
+                for k in (0..k_full).rev() {
+                    let vk = to_g(coeffs[k * m + j]);
+                    if k + 1 == k_full && !has_top {
+                        acc = vk;
+                    } else {
+                        acc = acc * s_k + vk;
+                    }
+                }
+                out[j] = if apply_twiddle {
+                    acc * Goldilocks::new(tail_pows[lane])
+                } else {
+                    acc
+                };
+            }
+        }
+    }
+}
+
 /// 8-wide AVX-512 `dst[i] = src[i] * twiddles[i * stride]`.
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx512f,avx512dq,avx512vl")]

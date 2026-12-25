@@ -1068,8 +1068,9 @@ fn run_benchmark_v18_with_hash<Ext, H>(
     let use_beep = std::env::args().any(|arg| arg == "--beep");
     let use_zero_wire = std::env::args().any(|arg| arg == "--zero-wire");
     let use_private_plaintext = std::env::args().any(|arg| arg == "--private-plaintext");
+    let use_private_circuit = std::env::args().any(|arg| arg == "--private-circuit");
     println!(
-        "=== Native 128-bit Goldilocks TFHE PBS v18 (HypercubeStack, {}, hash={}, N=1024, lwe=728, width={}, dims={:?}, B={}, t0={}, pow_bits={}, zk={}, batchfold={}, unit_cols={}, beep={}, wired={}, zero_wire={}, private_pt={}, gates={}) ===",
+        "=== Native 128-bit Goldilocks TFHE PBS v18 (HypercubeStack, {}, hash={}, N=1024, lwe=728, width={}, dims={:?}, B={}, t0={}, pow_bits={}, zk={}, batchfold={}, unit_cols={}, beep={}, wired={}, zero_wire={}, private_pt={}, private_circuit={}, gates={}) ===",
         ext_label,
         hash_label,
         width,
@@ -1084,6 +1085,7 @@ fn run_benchmark_v18_with_hash<Ext, H>(
         use_wired,
         use_zero_wire,
         use_private_plaintext,
+        use_private_circuit,
         batch_gates
     );
 
@@ -1178,6 +1180,169 @@ fn run_benchmark_v18_with_hash<Ext, H>(
         (false, false, false, true) => "v18 GeneralWired+Hypercube",
         (false, false, false, false) => "v18 Hypercube",
     };
+
+    if use_private_circuit {
+        use classical::{
+            GateLutSpec, PrivateCircuitGate, PrivateCircuitZeroWireProgram,
+            ServerPrivateCircuitWitness,
+        };
+        let lut_catalog = vec![
+            evaluator.nand_lut_coeffs(),
+            evaluator.and_majority_lut_coeffs(),
+            evaluator.or_lut_coeffs(),
+            evaluator.nor_lut_coeffs(),
+        ];
+        let delta_val: u64 = fhe_core::encode(
+            1u64,
+            evaluator.parameters().lwe_plain_modulus(),
+            evaluator.parameters().lwe_cipher_modulus_value(),
+        );
+        let delta = F::new(delta_val);
+        let one = F::from(1usize);
+        let c0 = encryptor.encrypt(1usize.as_into());
+        let c1 = encryptor.encrypt(0usize.as_into());
+        let num_priv_in = 8usize;
+        let priv_ms: Vec<u8> = (0..num_priv_in).map(|i| (i % 2) as u8).collect();
+        let noiseless_cts: Vec<fhe_core::LWECiphertext<F>> = priv_ms
+            .iter()
+            .map(|&m| fhe_core::LWECiphertext::new(vec![F::from(0usize); 728], delta * F::from(m as usize)))
+            .collect();
+
+        let mut cur_bit = 1usize;
+        let mut cur_ct = c0.clone();
+        let mut gates = Vec::with_capacity(batch_gates);
+        let mut gate_lut_ids = Vec::with_capacity(batch_gates);
+        let mut gate_outputs = Vec::with_capacity(batch_gates);
+        let mut builder =
+            classical::new_v18_streaming_builder(&bundle, &setup, batch_gates).unwrap();
+        let mut fhe_dur = std::time::Duration::ZERO;
+        let mut ingest_dur = std::time::Duration::ZERO;
+        for g in 0..batch_gates {
+            let pi = g % num_priv_in;
+            let rhs_bit = priv_ms[pi] as usize;
+            let in_ct = cur_ct.add_component_wise_ref(&noiseless_cts[pi]);
+            let lut_id = g % lut_catalog.len();
+            let t0 = Instant::now();
+            let (out, trace) = evaluator.bootstrap(
+                in_ct,
+                algebra::Polynomial::new(lut_catalog[lut_id].clone()),
+            );
+            fhe_dur += t0.elapsed();
+            cur_bit = match lut_id {
+                0 => 1 - (cur_bit & rhs_bit),
+                1 => cur_bit & rhs_bit,
+                2 => cur_bit | rhs_bit,
+                _ => 1 - (cur_bit | rhs_bit),
+            };
+            assert_eq!(decryptor.decrypt_with_noise(&out).0, cur_bit as u64);
+            let t1 = Instant::now();
+            builder.push_trace(trace).unwrap();
+            ingest_dur += t1.elapsed();
+            gates.push(PrivateCircuitGate {
+                pub_input_terms: if g == 0 { vec![(0, one)] } else { vec![] },
+                priv_input_terms: vec![(pi, one)],
+                wire_terms: if g == 0 { vec![] } else { vec![(g - 1, one)] },
+                bias_b: F::from(0usize),
+                lut_spec: GateLutSpec::Private,
+            });
+            gate_lut_ids.push(lut_id);
+            gate_outputs.push((out.a().to_vec(), out.b()));
+            cur_ct = out;
+        }
+        let final_out = gate_outputs.last().unwrap().clone();
+        let program = PrivateCircuitZeroWireProgram {
+            client_inputs: vec![(c0.a().to_vec(), c0.b()), (c1.a().to_vec(), c1.b())],
+            num_private_inputs: num_priv_in,
+            plaintext_modulus: 2,
+            delta,
+            lut_catalog,
+            gates,
+            output_gates: vec![batch_gates - 1],
+            outputs: vec![final_out],
+        };
+        let witness = ServerPrivateCircuitWitness {
+            private_primary_inputs: priv_ms,
+            gate_lut_ids,
+        };
+        let t_off = Instant::now();
+        let server_comm = classical::preprocess_server_private_circuit_inputs::<F, Ext, H, _>(
+            &bundle,
+            program.num_private_inputs,
+            program.plaintext_modulus,
+            program.gates.len(),
+            program.lut_catalog.len(),
+            witness,
+            &mut StdRng::seed_from_u64(984),
+        )
+        .unwrap();
+        let off_s = t_off.elapsed().as_secs_f64();
+        println!(
+            "[Native WHIR v18 PrivateCircuitZeroWire-{} (N_priv={}, U=4)] fhe={:.1}ms, offline_server_commit={:.3}s, stream_ingest={:.2}s",
+            batch_gates,
+            num_priv_in,
+            fhe_dur.as_secs_f64() * 1e3,
+            off_s,
+            ingest_dur.as_secs_f64(),
+        );
+        let mut stats = pbs::ProverStatistics::default();
+        stats.preparation += ingest_dur;
+        let t_prove = Instant::now();
+        let proof = classical::prove_private_circuit_v18_zero_wire_from_streamed::<F, Ext, H, _>(
+            &bundle,
+            &setup,
+            &program,
+            &server_comm,
+            gate_outputs,
+            builder,
+            &mut StdRng::seed_from_u64(985),
+            &mut stats,
+        )
+        .unwrap();
+        let prove_s = (ingest_dur + t_prove.elapsed()).as_secs_f64();
+        let bytes = bincode::serde::encode_to_vec(&proof, bincode::config::standard()).unwrap();
+        let (decoded, used): (
+            classical::PrivateCircuitZeroWireV18Proof<
+                F,
+                Ext,
+                pcs::matrix_weighted::whir::Proof<F, Ext, H::Output>,
+                pcs::matrix_weighted::whir::Proof<F, Ext, H::Output>,
+                pcs::matrix_weighted::whir::MultiRootProof<F, Ext, H::Output>,
+                H::Output,
+            >,
+            usize,
+        ) = bincode::serde::decode_from_slice(&bytes, bincode::config::standard()).unwrap();
+        assert_eq!(used, bytes.len());
+        let srv_root = server_comm.root();
+        let t_verify = Instant::now();
+        classical::verify_private_circuit_v18_zero_wire_with_hash::<F, Ext, H>(
+            &bundle,
+            &expected,
+            &program,
+            Some(&srv_root),
+            &decoded,
+        )
+        .unwrap();
+        let verify_s = t_verify.elapsed().as_secs_f64();
+        println!(
+            "[Native WHIR PrivateCircuitZeroWire-{} PBS ({}, {}, {}, B={}, t0={}, pow_bits={})] total: prove={:.2}s, verify={:.2}s, proof_size={} bytes ({:.2} MiB) | per-gate: prove={:.3}s/gate, verify={:.4}s/gate, proof_size={:.1} KiB/gate | peak_rss={:.1} MiB",
+            batch_gates,
+            mode_label,
+            ext_label,
+            hash_label,
+            blowup,
+            queries,
+            pow_bits,
+            prove_s,
+            verify_s,
+            bytes.len(),
+            (bytes.len() as f64) / (1024.0 * 1024.0),
+            prove_s / (batch_gates as f64),
+            verify_s / (batch_gates as f64),
+            (bytes.len() as f64) / (1024.0 * batch_gates as f64),
+            peak_rss_mib(),
+        );
+        return;
+    }
 
     if use_private_plaintext {
         assert!(use_zk, "--private-plaintext requires --zk");

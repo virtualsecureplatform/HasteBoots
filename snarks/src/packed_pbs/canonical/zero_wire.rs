@@ -42,23 +42,23 @@ use rand::{CryptoRng, Rng};
 use serde::{Deserialize, Serialize};
 use trace::pbs_trace::PBSTrace;
 
-const GOLDILOCKS_MODULUS: u128 = 0xFFFF_FFFF_0000_0001u128;
-const WIRE_LIFT_VARS: usize = 4; // 16 rows per LiftWHIR table
-const WIRE_TABLE_ROWS: usize = 1usize << WIRE_LIFT_VARS;
+pub(super) const GOLDILOCKS_MODULUS: u128 = 0xFFFF_FFFF_0000_0001u128;
+pub(super) const WIRE_LIFT_VARS: usize = 4; // 16 rows per LiftWHIR table
+pub(super) const WIRE_TABLE_ROWS: usize = 1usize << WIRE_LIFT_VARS;
 const W1_ACTIVE_COLS: usize = 24;
-const W1_TABLES: usize = (W1_ACTIVE_COLS + WIRE_TABLE_ROWS - 1) / WIRE_TABLE_ROWS; // 2
+pub(super) const W1_TABLES: usize = (W1_ACTIVE_COLS + WIRE_TABLE_ROWS - 1) / WIRE_TABLE_ROWS; // 2
 
 // W_1 row indices (`0..24`):
-const COL_OUT_CT: usize = 0;
-const COL_A_BASE: usize = 1; // 1..9 (8 bytes)
-const COL_R_BASE: usize = 9; // 9..17 (8 bytes)
-const COL_ROT_LO: usize = 17;
-const COL_ROT_HI: usize = 18;
-const COL_C0_LO: usize = 19;
-const COL_C0_HI: usize = 20;
-const COL_IS_WRAP: usize = 21;
-const COL_INV_A: usize = 22;
-const COL_INV_R: usize = 23;
+pub(super) const COL_OUT_CT: usize = 0;
+pub(super) const COL_A_BASE: usize = 1; // 1..9 (8 bytes)
+pub(super) const COL_R_BASE: usize = 9; // 9..17 (8 bytes)
+pub(super) const COL_ROT_LO: usize = 17;
+pub(super) const COL_ROT_HI: usize = 18;
+pub(super) const COL_C0_LO: usize = 19;
+pub(super) const COL_C0_HI: usize = 20;
+pub(super) const COL_IS_WRAP: usize = 21;
+pub(super) const COL_INV_A: usize = 22;
+pub(super) const COL_INV_R: usize = 23;
 
 const NUM_BYTE_PAIRS: usize = 12; // 24 byte-range checks (23 distinct + 1 zero-pad)
 const NUM_LU_EF_COLS: usize = NUM_BYTE_PAIRS + 5; // 12 h_byte + h_bt + h_rot_w + h_rot_t + h_init_w + h_init_t
@@ -100,7 +100,7 @@ pub struct ZeroWireWiredV18Proof<F: Field, EF: Field, S, B, M, O = Digest512> {
 }
 
 #[inline]
-fn check_goldilocks<F: NTTField>() -> Result<(), Error> {
+pub(super) fn check_goldilocks<F: NTTField>() -> Result<(), Error> {
     let p: u128 = F::MODULUS_VALUE.to_string().parse().map_err(convert)?;
     if p != GOLDILOCKS_MODULUS {
         return Err(error("ZeroWireWiredV18Proof requires Goldilocks 64-bit prime"));
@@ -109,27 +109,84 @@ fn check_goldilocks<F: NTTField>() -> Result<(), Error> {
 }
 
 #[inline]
-fn f_to_u64<F: Field>(x: F) -> Result<u64, Error> {
-    x.canonicalized()
-        .value()
-        .to_string()
-        .parse::<u64>()
-        .map_err(convert)
+pub(super) fn f_to_u64<F: Field>(x: F) -> Result<u64, Error> {
+    let c = x.canonicalized();
+    if let Some(to_le) = F::FIXED_LE_BYTES {
+        let slice = [c];
+        let bytes = to_le(&slice);
+        if bytes.len() == 8 {
+            return Ok(u64::from_le_bytes(bytes.try_into().unwrap()));
+        }
+    }
+    c.value().to_string().parse::<u64>().map_err(convert)
 }
 
 #[inline]
-fn u64_to_f<F: Field>(v: u64) -> F {
-    let mut acc = F::zero();
-    let mut base = F::one();
-    let mut rem = v;
-    while rem > 0 {
-        if rem & 1 == 1 {
-            acc += base;
-        }
-        base += base;
-        rem >>= 1;
+pub(super) fn u64_to_f<F: Field>(v: u64) -> F {
+    use algebra::AsInto;
+    F::new(v.as_into())
+}
+
+/// Montgomery batch inversion over `EF` (replaces `N` field inversions with 1 inversion + `3N` muls).
+pub(super) fn batch_invert_ef<EF: Field>(vals: &[EF]) -> Vec<EF> {
+    let n = vals.len();
+    if n == 0 {
+        return Vec::new();
     }
-    acc
+    let mut prefix = Vec::with_capacity(n);
+    let mut acc = EF::one();
+    for &v in vals {
+        prefix.push(acc);
+        if !v.is_zero() {
+            acc *= v;
+        }
+    }
+    let mut inv_acc = acc.inv();
+    let mut out = vec![EF::zero(); n];
+    for i in (0..n).rev() {
+        let v = vals[i];
+        if !v.is_zero() {
+            out[i] = inv_acc * prefix[i];
+            inv_acc *= v;
+        }
+    }
+    out
+}
+
+/// Precomputed extension-field constants for `eval_zero_wire_integrand` (computed ONCE per proof!).
+#[derive(Clone, Copy)]
+pub(super) struct ZeroWireConsts<EF: Field> {
+    pub(super) c256: EF,
+    pub(super) c2_16: EF,
+    pub(super) c2_24: EF,
+    pub(super) c2_32: EF,
+    pub(super) c1020: EF,
+    pub(super) c2_31_plus_32: EF,
+    pub(super) c2_31_minus_2: EF,
+}
+
+impl<EF: Field> ZeroWireConsts<EF> {
+    pub(super) fn new<F: Field>() -> Self
+    where
+        EF: AbstractExtensionField<F>,
+    {
+        let c256 = EF::from_base(u64_to_f::<F>(256));
+        let c2_16 = EF::from_base(u64_to_f::<F>(1u64 << 16));
+        let c2_24 = EF::from_base(u64_to_f::<F>(1u64 << 24));
+        let c2_31 = EF::from_base(u64_to_f::<F>(1u64 << 31));
+        let c2_32 = EF::from_base(u64_to_f::<F>(1u64 << 32));
+        let c1020 = EF::from_base(u64_to_f::<F>(1020));
+        let two = EF::one() + EF::one();
+        Self {
+            c256,
+            c2_16,
+            c2_24,
+            c2_32,
+            c1020,
+            c2_31_plus_32: c2_31 + c2_32,
+            c2_31_minus_2: c2_31 - two,
+        }
+    }
 }
 
 fn wire_domain_vars(k: usize, lwe: usize, n: usize, num_unique_luts: usize, zk_mode: bool) -> (usize, usize) {
@@ -142,7 +199,7 @@ fn wire_domain_vars(k: usize, lwe: usize, n: usize, num_unique_luts: usize, zk_m
     (w_vars, dom_vars)
 }
 
-fn build_wire_lift_params<F, EF>(
+pub(super) fn build_wire_lift_params<F, EF>(
     role0: &MwWhirParams<F, EF>,
     dom_vars: usize,
     zk_mode: bool,
@@ -170,12 +227,12 @@ where
     Ok(lp)
 }
 
-fn mask_logical_vars_deg4(n_vars: usize, ext_deg: usize) -> usize {
+pub(super) fn mask_logical_vars_deg4(n_vars: usize, ext_deg: usize) -> usize {
     let entries = (1 + 4 * n_vars) * ext_deg;
     entries.next_power_of_two().ilog2().max(4) as usize
 }
 
-fn mask_zk_params<F, EF>(
+pub(super) fn mask_zk_params<F, EF>(
     role2: &MwWhirParams<F, EF>,
     logical_vars: usize,
 ) -> Result<WhirParams<F, EF>, Error>
@@ -189,7 +246,7 @@ where
         .map_err(convert)
 }
 
-fn mask_weights_deg4<F: Field, EF: AbstractExtensionField<F>>(
+pub(super) fn mask_weights_deg4<F: Field, EF: AbstractExtensionField<F>>(
     point: &[EF],
     gamma: EF,
     m_vars: usize,
@@ -246,7 +303,7 @@ fn deduplicate_luts<F: Field>(program: &classical::GeneralWiredProgram<F>) -> (V
 
 /// Compute `M^T · v` where `M` is a `width × width` row-major base-field matrix and `v ∈ EF^{width}`.
 #[inline]
-fn mat_transpose_mul_ext<F: Field, EF: AbstractExtensionField<F>>(
+pub(super) fn mat_transpose_mul_ext<F: Field, EF: AbstractExtensionField<F>>(
     m: &algebra::matrix_weighted::Matrix<F>,
     v: &[EF],
 ) -> Vec<EF> {
@@ -308,7 +365,7 @@ fn backward_matrix_pair_weights_base<F: Field>(
 
 /// Propagate `gamma ∈ EF^{width}` backwards through `pairs` so that
 /// `sum_{idx} <out[idx], table_cell[idx]> == <gamma, PackedTable::evaluate(pairs)>`!
-fn backward_matrix_pair_weights<F: Field, EF: AbstractExtensionField<F>>(
+pub(super) fn backward_matrix_pair_weights<F: Field, EF: AbstractExtensionField<F>>(
     pairs: &[MatrixPair<F>],
     gamma: &[EF],
 ) -> Vec<Vec<EF>> {
@@ -343,7 +400,7 @@ fn rotated_lut_half<F: Field>(lut: &[F], switched: usize) -> Vec<F> {
 
 /// Build `Init_ntt_row(u, t)` (`U * 2N` vectors of length `width`) and `Init_b0(u, t)` (`U * 2N` scalars)
 /// using exact NTT evaluation at `q_poly`, matching `hypercube_init_ntt_gate_contribution` bit-for-bit!
-fn build_init_lookup_tables<F: NTTField>(
+pub(super) fn build_init_lookup_tables<F: NTTField>(
     unique_luts: &[Vec<F>],
     n: usize,
     width: usize,
@@ -681,6 +738,7 @@ fn eval_zero_wire_integrand<F: Field, EF: AbstractExtensionField<F>>(
     w_val_v: &[EF],
     w_val_b0_v: EF,
     // Constants / challenges:
+    consts: &ZeroWireConsts<EF>,
     m_ef: EF,
     rot_lo_shift: EF,
     rot_hi_shift: EF,
@@ -694,12 +752,11 @@ fn eval_zero_wire_integrand<F: Field, EF: AbstractExtensionField<F>>(
     gamma_lu: &[EF; 3],
 ) -> EF {
     let width = wval.len() - 1;
-    let c256 = EF::from_base(u64_to_f::<F>(256));
-    let c2_16 = EF::from_base(u64_to_f::<F>(1u64 << 16));
-    let c2_24 = EF::from_base(u64_to_f::<F>(1u64 << 24));
-    let c2_31 = EF::from_base(u64_to_f::<F>(1u64 << 31));
-    let c2_32 = EF::from_base(u64_to_f::<F>(1u64 << 32));
-    let c1020 = EF::from_base(u64_to_f::<F>(1020));
+    let c256 = consts.c256;
+    let c2_16 = consts.c2_16;
+    let c2_24 = consts.c2_24;
+    let c2_32 = consts.c2_32;
+    let c1020 = consts.c1020;
 
     let a_lo = w1[COL_A_BASE]
         + c256 * w1[COL_A_BASE + 1]
@@ -728,9 +785,8 @@ fn eval_zero_wire_integrand<F: Field, EF: AbstractExtensionField<F>>(
     let z_a = c1020 - (w1[COL_A_BASE + 4] + w1[COL_A_BASE + 5] + w1[COL_A_BASE + 6] + w1[COL_A_BASE + 7]);
     let z_r = c1020 - (w1[COL_R_BASE + 4] + w1[COL_R_BASE + 5] + w1[COL_R_BASE + 6] + w1[COL_R_BASE + 7]);
 
-    let two = EF::one() + EF::one();
-    let eq1 = m_ef * a_lo + (c2_31 + c2_32) - q - r_lo - c2_32 * c0_shifted;
-    let eq2 = m_ef * a_hi + (c2_31 - two) + c0_shifted + q - r_hi - c2_32 * q;
+    let eq1 = m_ef * a_lo + consts.c2_31_plus_32 - q - r_lo - c2_32 * c0_shifted;
+    let eq2 = m_ef * a_hi + consts.c2_31_minus_2 + c0_shifted + q - r_hi - c2_32 * q;
     let canon_a = (EF::one() - z_a * inv_a) * a_lo;
     let canon_r = (EF::one() - z_r * inv_r) * r_lo;
     let wrap_bool = is_wrap * (EF::one() - is_wrap);
@@ -817,7 +873,7 @@ fn eval_zero_wire_integrand<F: Field, EF: AbstractExtensionField<F>>(
 }
 
 /// Evaluate a degree-4 univariate polynomial given values at `0, 1, 2, 3, 4` at `r ∈ EF`.
-fn eval_deg4_lagrange<EF: Field>(vals: &[EF; 5], r: EF) -> EF {
+pub(super) fn eval_deg4_lagrange<EF: Field>(vals: &[EF; 5], r: EF) -> EF {
     let pts = [
         EF::zero(),
         EF::one(),
@@ -842,7 +898,7 @@ fn eval_deg4_lagrange<EF: Field>(vals: &[EF; 5], r: EF) -> EF {
 
 /// Pack `num_cols` base-field rows (each of length `dom_len`) into `num_tables` LiftWHIR flat buffers
 /// (each `WIRE_TABLE_ROWS * dom_len`), filling unused rows with zeros (or random on `b = 1` under `zk_mode`).
-fn pack_rows_for_lift<F: Field, R: Rng + CryptoRng>(
+pub(super) fn pack_rows_for_lift<F: Field, R: Rng + CryptoRng>(
     rows: &[Vec<F>],
     dom_len: usize,
     m_pad: usize,
@@ -1186,10 +1242,16 @@ where
     let mut m_rot_col = vec![F::zero(); dom_len];
     let mut m_init_col = vec![F::zero(); dom_len];
 
-    // Precompute `1 / (zeta_b - b)` for `b ∈ 0..256`!
-    let inv_zb: Vec<EF> = (0..256)
-        .map(|b| (zeta_b - EF::from_base(u8_f[b])).inv())
+    // Precompute `1 / (zeta_b - b)`, `1 / (zeta_r - T_rot[t])`, `1 / (zeta_i - T_init[tidx])`
+    // via Montgomery batch inversion (3 field inversions total instead of `~100,000`!).
+    let zb_den: Vec<EF> = (0..256).map(|b| zeta_b - EF::from_base(u8_f[b])).collect();
+    let inv_zb = batch_invert_ef(&zb_den);
+    let zr_den: Vec<EF> = (0..m).map(|t| zeta_r - t_rot_ef[t]).collect();
+    let inv_t_rot = batch_invert_ef(&zr_den);
+    let zi_den: Vec<EF> = (0..num_unique_luts * m)
+        .map(|tidx| zeta_i - t_init_ef[tidx])
         .collect();
+    let inv_t_init = batch_invert_ef(&zi_den);
 
     for idx in 0..m_pad {
         let mut bytes24 = [0usize; 24];
@@ -1223,7 +1285,7 @@ where
         h_bt_ef[b] = EF::from_base(m_byte_col[b]) * inv_zb[b];
     }
 
-    // T_rot & T_init witness & table inverses:
+    // T_rot & T_init witness & table inverses (O(1) table lookup, ZERO per-element `.inv()`!):
     let mut is_a_vec = vec![F::zero(); m_pad];
     let mut is_b_vec = vec![F::zero(); m_pad];
     let mut lut_id_vec = vec![F::zero(); m_pad];
@@ -1234,22 +1296,22 @@ where
             is_a_vec[idx] = F::one();
             let rot = rots_usize[idx];
             m_rot_cnt[rot] += 1;
-            h_rot_w_ef[idx] = (zeta_r - t_rot_ef[rot]).inv();
+            h_rot_w_ef[idx] = inv_t_rot[rot];
         }
         let b_idx = base + lwe;
         is_b_vec[b_idx] = F::one();
         lut_id_vec[b_idx] = u64_to_f::<F>(lut_ids[g] as u64);
         let tidx = lut_ids[g] * m + rots_usize[b_idx];
         m_init_cnt[tidx] += 1;
-        h_init_w_ef[b_idx] = (zeta_i - t_init_ef[tidx]).inv();
+        h_init_w_ef[b_idx] = inv_t_init[tidx];
     }
     for t in 0..m {
         m_rot_col[t] = u64_to_f::<F>(m_rot_cnt[t]);
-        h_rot_t_ef[t] = EF::from_base(m_rot_col[t]) * (zeta_r - t_rot_ef[t]).inv();
+        h_rot_t_ef[t] = EF::from_base(m_rot_col[t]) * inv_t_rot[t];
     }
     for tidx in 0..num_unique_luts * m {
         m_init_col[tidx] = u64_to_f::<F>(m_init_cnt[tidx]);
-        h_init_t_ef[tidx] = EF::from_base(m_init_col[tidx]) * (zeta_i - t_init_ef[tidx]).inv();
+        h_init_t_ef[tidx] = EF::from_base(m_init_col[tidx]) * inv_t_init[tidx];
     }
 
     if zk_mode {
@@ -1480,6 +1542,7 @@ where
     let mut cur_w_val_b0 = vec![EF::zero(); dom_len];
     cur_w_val_b0[..m_pad].copy_from_slice(&w_val_b0_lo);
 
+    let consts = ZeroWireConsts::<EF>::new::<F>();
     let m_ef = EF::from_base(u64_to_f::<F>(m as u64));
     let mut sumcheck_rounds = Vec::with_capacity(dom_vars);
     let mut rho_sc = Vec::with_capacity(dom_vars);
@@ -1504,56 +1567,127 @@ where
         let mut round_evals: [EF; 5] = (0..half)
             .into_par_iter()
             .fold(
-                || [EF::zero(); 5],
-                |mut acc, i| {
+                || {
+                    (
+                        [EF::zero(); 5],
+                        [EF::zero(); W1_ACTIVE_COLS],
+                        [EF::zero(); W1_ACTIVE_COLS],
+                        vec![EF::zero(); width + 1],
+                        vec![EF::zero(); width + 1],
+                        [EF::zero(); NUM_BYTE_PAIRS],
+                        [EF::zero(); NUM_BYTE_PAIRS],
+                        vec![EF::zero(); width],
+                        vec![EF::zero(); width],
+                    )
+                },
+                |(
+                    mut acc,
+                    mut w1_pt,
+                    mut w1_dv,
+                    mut wval_pt,
+                    mut wval_dv,
+                    mut hb_pt,
+                    mut hb_dv,
+                    mut w_val_pt,
+                    mut w_val_dv,
+                ),
+                 i| {
                     let i0 = 2 * i;
                     let i1 = i0 + 1;
-                    let mut w1_pt = [EF::zero(); W1_ACTIVE_COLS];
-                    let mut wval_pt = vec![EF::zero(); width + 1];
-                    let mut hb_pt = [EF::zero(); NUM_BYTE_PAIRS];
-                    let mut w_val_pt = vec![EF::zero(); width];
-                    for (t_idx, &t) in pts5.iter().enumerate() {
-                        for c in 0..W1_ACTIVE_COLS {
-                            w1_pt[c] = cur_w1[c][i0] + t * (cur_w1[c][i1] - cur_w1[c][i0]);
-                        }
-                        for c in 0..width + 1 {
-                            wval_pt[c] = cur_wval[c][i0] + t * (cur_wval[c][i1] - cur_wval[c][i0]);
-                        }
-                        for p in 0..NUM_BYTE_PAIRS {
-                            hb_pt[p] = cur_h_byte[p][i0] + t * (cur_h_byte[p][i1] - cur_h_byte[p][i0]);
-                        }
-                        for l in 0..width {
-                            w_val_pt[l] =
-                                cur_w_val[l][i0] + t * (cur_w_val[l][i1] - cur_w_val[l][i0]);
-                        }
-                        let lerp = |v: &[EF]| v[i0] + t * (v[i1] - v[i0]);
+                    for c in 0..W1_ACTIVE_COLS {
+                        let v0 = cur_w1[c][i0];
+                        w1_pt[c] = v0;
+                        w1_dv[c] = cur_w1[c][i1] - v0;
+                    }
+                    for c in 0..width + 1 {
+                        let v0 = cur_wval[c][i0];
+                        wval_pt[c] = v0;
+                        wval_dv[c] = cur_wval[c][i1] - v0;
+                    }
+                    for p in 0..NUM_BYTE_PAIRS {
+                        let v0 = cur_h_byte[p][i0];
+                        hb_pt[p] = v0;
+                        hb_dv[p] = cur_h_byte[p][i1] - v0;
+                    }
+                    for l in 0..width {
+                        let v0 = cur_w_val[l][i0];
+                        w_val_pt[l] = v0;
+                        w_val_dv[l] = cur_w_val[l][i1] - v0;
+                    }
+                    let mut h_bt_v = cur_h_bt[i0];
+                    let h_bt_d = cur_h_bt[i1] - h_bt_v;
+                    let mut h_rot_w_v = cur_h_rot_w[i0];
+                    let h_rot_w_d = cur_h_rot_w[i1] - h_rot_w_v;
+                    let mut h_rot_t_v = cur_h_rot_t[i0];
+                    let h_rot_t_d = cur_h_rot_t[i1] - h_rot_t_v;
+                    let mut h_init_w_v = cur_h_init_w[i0];
+                    let h_init_w_d = cur_h_init_w[i1] - h_init_w_v;
+                    let mut h_init_t_v = cur_h_init_t[i0];
+                    let h_init_t_d = cur_h_init_t[i1] - h_init_t_v;
+                    let mut m_byte_v = cur_m_byte[i0];
+                    let m_byte_d = cur_m_byte[i1] - m_byte_v;
+                    let mut m_rot_v = cur_m_rot[i0];
+                    let m_rot_d = cur_m_rot[i1] - m_rot_v;
+                    let mut m_init_v = cur_m_init[i0];
+                    let m_init_d = cur_m_init[i1] - m_init_v;
+                    let mut eq_sc_v = cur_eq_sc[i0];
+                    let eq_sc_d = cur_eq_sc[i1] - eq_sc_v;
+                    let mut omb_v = cur_one_minus_b[i0];
+                    let omb_d = cur_one_minus_b[i1] - omb_v;
+                    let mut t_byte_v = cur_t_byte[i0];
+                    let t_byte_d = cur_t_byte[i1] - t_byte_v;
+                    let mut mask_byte_v = cur_mask_byte[i0];
+                    let mask_byte_d = cur_mask_byte[i1] - mask_byte_v;
+                    let mut is_a_v = cur_is_a[i0];
+                    let is_a_d = cur_is_a[i1] - is_a_v;
+                    let mut is_b_v = cur_is_b[i0];
+                    let is_b_d = cur_is_b[i1] - is_b_v;
+                    let mut lut_id_v = cur_lut_id[i0];
+                    let lut_id_d = cur_lut_id[i1] - lut_id_v;
+                    let mut t_rot_v = cur_t_rot[i0];
+                    let t_rot_d = cur_t_rot[i1] - t_rot_v;
+                    let mut mask_rot_v = cur_mask_rot[i0];
+                    let mask_rot_d = cur_mask_rot[i1] - mask_rot_v;
+                    let mut t_init_v = cur_t_init[i0];
+                    let t_init_d = cur_t_init[i1] - t_init_v;
+                    let mut mask_init_v = cur_mask_init[i0];
+                    let mask_init_d = cur_mask_init[i1] - mask_init_v;
+                    let mut w_out_ct_v = cur_w_out_ct[i0];
+                    let w_out_ct_d = cur_w_out_ct[i1] - w_out_ct_v;
+                    let mut w_in_a_v = cur_w_in_a[i0];
+                    let w_in_a_d = cur_w_in_a[i1] - w_in_a_v;
+                    let mut w_val_b0_v = cur_w_val_b0[i0];
+                    let w_val_b0_d = cur_w_val_b0[i1] - w_val_b0_v;
+
+                    for t_idx in 0..5 {
                         acc[t_idx] += eval_zero_wire_integrand::<F, EF>(
                             &w1_pt,
                             &wval_pt,
                             &hb_pt,
-                            lerp(&cur_h_bt),
-                            lerp(&cur_h_rot_w),
-                            lerp(&cur_h_rot_t),
-                            lerp(&cur_h_init_w),
-                            lerp(&cur_h_init_t),
-                            lerp(&cur_m_byte),
-                            lerp(&cur_m_rot),
-                            lerp(&cur_m_init),
-                            lerp(&cur_eq_sc),
-                            lerp(&cur_one_minus_b),
-                            lerp(&cur_t_byte),
-                            lerp(&cur_mask_byte),
-                            lerp(&cur_is_a),
-                            lerp(&cur_is_b),
-                            lerp(&cur_lut_id),
-                            lerp(&cur_t_rot),
-                            lerp(&cur_mask_rot),
-                            lerp(&cur_t_init),
-                            lerp(&cur_mask_init),
-                            lerp(&cur_w_out_ct),
-                            lerp(&cur_w_in_a),
+                            h_bt_v,
+                            h_rot_w_v,
+                            h_rot_t_v,
+                            h_init_w_v,
+                            h_init_t_v,
+                            m_byte_v,
+                            m_rot_v,
+                            m_init_v,
+                            eq_sc_v,
+                            omb_v,
+                            t_byte_v,
+                            mask_byte_v,
+                            is_a_v,
+                            is_b_v,
+                            lut_id_v,
+                            t_rot_v,
+                            mask_rot_v,
+                            t_init_v,
+                            mask_init_v,
+                            w_out_ct_v,
+                            w_in_a_v,
                             &w_val_pt,
-                            lerp(&cur_w_val_b0),
+                            w_val_b0_v,
+                            &consts,
                             m_ef,
                             rot_lo_shift,
                             rot_hi_shift,
@@ -1566,10 +1700,57 @@ where
                             &betas,
                             &gamma_lu,
                         );
+                        if t_idx < 4 {
+                            for c in 0..W1_ACTIVE_COLS {
+                                w1_pt[c] += w1_dv[c];
+                            }
+                            for c in 0..width + 1 {
+                                wval_pt[c] += wval_dv[c];
+                            }
+                            for p in 0..NUM_BYTE_PAIRS {
+                                hb_pt[p] += hb_dv[p];
+                            }
+                            for l in 0..width {
+                                w_val_pt[l] += w_val_dv[l];
+                            }
+                            h_bt_v += h_bt_d;
+                            h_rot_w_v += h_rot_w_d;
+                            h_rot_t_v += h_rot_t_d;
+                            h_init_w_v += h_init_w_d;
+                            h_init_t_v += h_init_t_d;
+                            m_byte_v += m_byte_d;
+                            m_rot_v += m_rot_d;
+                            m_init_v += m_init_d;
+                            eq_sc_v += eq_sc_d;
+                            omb_v += omb_d;
+                            t_byte_v += t_byte_d;
+                            mask_byte_v += mask_byte_d;
+                            is_a_v += is_a_d;
+                            is_b_v += is_b_d;
+                            lut_id_v += lut_id_d;
+                            t_rot_v += t_rot_d;
+                            mask_rot_v += mask_rot_d;
+                            t_init_v += t_init_d;
+                            mask_init_v += mask_init_d;
+                            w_out_ct_v += w_out_ct_d;
+                            w_in_a_v += w_in_a_d;
+                            w_val_b0_v += w_val_b0_d;
+                        }
                     }
-                    acc
+                    (
+                        acc,
+                        w1_pt,
+                        w1_dv,
+                        wval_pt,
+                        wval_dv,
+                        hb_pt,
+                        hb_dv,
+                        w_val_pt,
+                        w_val_dv,
+                    )
                 },
             )
+            .map(|(acc, ..)| acc)
             .reduce(
                 || [EF::zero(); 5],
                 |mut a, b| {
@@ -1622,7 +1803,7 @@ where
             mask_prefix_acc += cs[0] * r + cs[1] * r2 + cs[2] * r3 + cs[3] * r4;
         }
 
-        // Fold ALL vectors along variable `round`!
+        // Fold ALL vectors along variable `round` in parallel!
         let fold_in_place = |v: &mut Vec<EF>| {
             let next: Vec<EF> = (0..half)
                 .map(|i| v[2 * i] + r * (v[2 * i + 1] - v[2 * i]))
@@ -1633,7 +1814,7 @@ where
         cur_wval.par_iter_mut().for_each(fold_in_place);
         cur_h_byte.par_iter_mut().for_each(fold_in_place);
         cur_w_val.par_iter_mut().for_each(fold_in_place);
-        for v in [
+        [
             &mut cur_h_bt,
             &mut cur_h_rot_w,
             &mut cur_h_rot_t,
@@ -1656,9 +1837,9 @@ where
             &mut cur_w_out_ct,
             &mut cur_w_in_a,
             &mut cur_w_val_b0,
-        ] {
-            fold_in_place(v);
-        }
+        ]
+        .into_par_iter()
+        .for_each(fold_in_place);
         cur_len = half;
     }
 
@@ -2135,6 +2316,7 @@ where
     let c0_hi_shift = EF::from_base(u64_to_f::<F>((256 - c0_hi_bound) as u64));
     let m_ef = EF::from_base(u64_to_f::<F>(m as u64));
 
+    let consts = ZeroWireConsts::<EF>::new::<F>();
     let terminal = eval_zero_wire_integrand::<F, EF>(
         &w1_eval,
         &wval_eval,
@@ -2162,6 +2344,7 @@ where
         w_in_a_v,
         &w_val_v,
         w_val_b0_v,
+        &consts,
         m_ef,
         rot_lo_shift,
         rot_hi_shift,

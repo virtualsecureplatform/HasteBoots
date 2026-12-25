@@ -8958,3 +8958,5 @@ pub mod classical;
 pub mod private_plaintext;
 /// Wave-11 True Zero-Wire `--wired` DAG proof (`0` internal gate outputs!).
 pub mod zero_wire;
+/// Wave-12 Composed Zero-Wire DAG with Server-Private Primary Inputs & Private Gate Kinds (LUTs).
+pub mod private_circuit;

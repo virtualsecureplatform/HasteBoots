@@ -2174,6 +2174,14 @@ pub use super::zero_wire::{
     prove_general_wired_v18_zero_wire_from_streamed, verify_general_wired_v18_zero_wire_with_hash,
 };
 
+/// Wave-12 Composed Zero-Wire DAG with Server-Private Primary Inputs & Private Gate Kinds (LUTs).
+pub use super::private_circuit::{
+    GateLutSpec, PrivateCircuitGate, PrivateCircuitZeroWireProgram, PrivateCircuitZeroWireV18Proof,
+    ServerPrivateCircuitCommitment, ServerPrivateCircuitWitness,
+    preprocess_server_private_circuit_inputs, prove_private_circuit_v18_zero_wire_consuming,
+    prove_private_circuit_v18_zero_wire_from_streamed, verify_private_circuit_v18_zero_wire_with_hash,
+};
+
 impl<F: Field, EF: Field, S, B, M, O> HypercubeVirtualGkrProof<F, EF, S, B, M, O> {
     pub(super) fn from_parts(
         profile_id: Digest512,

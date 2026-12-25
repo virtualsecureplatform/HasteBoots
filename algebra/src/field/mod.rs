@@ -239,6 +239,55 @@ pub trait Field:
         }
     }
 
+    /// Convert signed `i32` coefficients into canonical field elements `dst[i] = src[i] mod p`.
+    #[inline]
+    fn from_i32_slice(dst: &mut [Self], src: &[i32]) {
+        use crate::AsInto;
+        let len = dst.len().min(src.len());
+        for (d, &v) in dst[..len].iter_mut().zip(&src[..len]) {
+            *d = if v >= 0 {
+                Self::new((v as u64).as_into())
+            } else {
+                -Self::new((v.unsigned_abs() as u64).as_into())
+            };
+        }
+    }
+
+    /// Fused coset polynomial folding + geometric twiddle directly from signed `i32` coefficients
+    /// (zero intermediate `Vec<Self>` materialization and halved DRAM read bandwidth).
+    #[inline]
+    fn fold_coset_and_twiddle_i32(
+        out: &mut [Self],
+        coeffs: &[i32],
+        s_k: Self,
+        alpha_k: Self,
+        apply_twiddle: bool,
+    ) {
+        use crate::AsInto;
+        let m = out.len();
+        let n = coeffs.len();
+        debug_assert!(m > 0 && n >= m);
+        Self::from_i32_slice(out, &coeffs[..m]);
+        let mut s_pow = s_k;
+        let mut offset = m;
+        while offset < n {
+            let end = (offset + m).min(n);
+            for (d, &v) in out[..end - offset].iter_mut().zip(&coeffs[offset..end]) {
+                let fv = if v >= 0 {
+                    Self::new((v as u64).as_into())
+                } else {
+                    -Self::new((v.unsigned_abs() as u64).as_into())
+                };
+                *d += fv * s_pow;
+            }
+            s_pow *= s_k;
+            offset += m;
+        }
+        if apply_twiddle {
+            Self::mul_geom_slice(out, Self::one(), alpha_k);
+        }
+    }
+
     /// Strided twiddle multiply `dst[i] = src[i] * twiddles[i * stride]`.
     #[inline]
     fn mul_slice_twiddle(dst: &mut [Self], src: &[Self], twiddles: &[Self], stride: usize) {
