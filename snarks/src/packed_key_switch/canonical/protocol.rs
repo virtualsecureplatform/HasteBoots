@@ -4974,7 +4974,10 @@ pub struct HypercubeKeySwitchProof<F: Field, EF: Field, O, M> {
     pub extraction_zero: sumcheck::packed_zero::ZeroProof<F>,
     pub extraction_value: Vec<F>,
     pub ks_witness_opening: M,
-    pub ks_key_opening: M,
+    /// `None` when `ks_key` is embedded in `br_key`'s joint LiftWHIR Merkle tree (Wave-10
+    /// Cross-Role Static-Key Batching: opened together inside `role0_key_opening`, 3 total
+    /// WHIR openings!); `Some(...)` for legacy non-batched `preprocess_gkr_with_hash`.
+    pub ks_key_opening: Option<M>,
 }
 
 /// Committed prover state for Phase 1 of Hypercube-Stacked Zero-Acc Role-2 Key-Switching
@@ -5175,8 +5178,15 @@ pub(crate) fn prove_hypercube_ks_zero_acc_committed_inner<F, EF, H, P, R>(
     q_fin_gate: &[algebra::matrix_weighted::MatrixPair<F>],
     q_fin_half: &algebra::matrix_weighted::MatrixPair<F>,
     a_final_at_q: &[F],
+    defer_ks_key_opening: bool,
     rng: &mut R,
-) -> Result<HypercubeKeySwitchProof<F, EF, H::Output, P::MultiRootProof>, Error>
+) -> Result<
+    (
+        HypercubeKeySwitchProof<F, EF, H::Output, P::MultiRootProof>,
+        Option<Vec<Vec<algebra::matrix_weighted::MatrixPair<F>>>>,
+    ),
+    Error,
+>
 where
     F: NTTField + Serialize,
     EF: AbstractExtensionField<F> + Serialize,
@@ -5474,32 +5484,40 @@ where
         .map_err(convert)?;
     P::drop_states(states);
 
-    let key_roots: Vec<&Commitment<H::Output>> = ko.iter().map(|k| k.commitment).collect();
-    let key_states: Vec<&P::State> = ko.iter().map(|k| k.state).collect();
-    let key_stages = vec![DeferredStageClaim {
-        table_indices: (0..d).collect(),
-        queries: prod_queries,
-        values_per_table: product_key_values.clone(),
-        ntt_poly_size: None,
-    }];
-    let ks_key_opening = pp
-        .key
-        .open_deferred_multi_root(trans, &key_roots, &key_states, &key_stages)
-        .map_err(convert)?;
+    let (ks_key_opening, deferred_prod_queries) = if defer_ks_key_opening {
+        (None, Some(prod_queries))
+    } else {
+        let key_roots: Vec<&Commitment<H::Output>> = ko.iter().map(|k| k.commitment).collect();
+        let key_states: Vec<&P::State> = ko.iter().map(|k| k.state).collect();
+        let key_stages = vec![DeferredStageClaim {
+            table_indices: (0..d).collect(),
+            queries: prod_queries,
+            values_per_table: product_key_values.clone(),
+            ntt_poly_size: None,
+        }];
+        let opening = pp
+            .key
+            .open_deferred_multi_root(trans, &key_roots, &key_states, &key_stages)
+            .map_err(convert)?;
+        (Some(opening), None)
+    };
 
-    Ok(HypercubeKeySwitchProof {
-        ks_stacked_coefficients,
-        ks_stacked_borrows,
-        input_digit_evals,
-        product_checks,
-        product_key_values,
-        product_stacked_co_ntt_values,
-        decomposition,
-        extraction_zero,
-        extraction_value,
-        ks_witness_opening,
-        ks_key_opening,
-    })
+    Ok((
+        HypercubeKeySwitchProof {
+            ks_stacked_coefficients,
+            ks_stacked_borrows,
+            input_digit_evals,
+            product_checks,
+            product_key_values,
+            product_stacked_co_ntt_values,
+            decomposition,
+            extraction_zero,
+            extraction_value,
+            ks_witness_opening,
+            ks_key_opening,
+        },
+        deferred_prod_queries,
+    ))
 }
 
 /// Verify a Wave-7 Hypercube-Stacked Zero-Acc Role-2 Key-Switch proof!
@@ -5516,7 +5534,8 @@ pub(crate) fn verify_hypercube_ks_zero_acc_inner<F, EF, H, P>(
     q_fin_half: &algebra::matrix_weighted::MatrixPair<F>,
     a_final_at_q: &[F],
     proof: &HypercubeKeySwitchProof<F, EF, H::Output, P::MultiRootProof>,
-) -> Result<(), Error>
+    defer_ks_key_opening: bool,
+) -> Result<Option<Vec<Vec<algebra::matrix_weighted::MatrixPair<F>>>>, Error>
 where
     F: NTTField + Serialize,
     EF: AbstractExtensionField<F> + Serialize,
@@ -5790,6 +5809,19 @@ where
         .verify_deferred_multi_root(trans, &wit_roots, &wit_stages, &proof.ks_witness_opening)
         .map_err(convert)?;
 
+    if defer_ks_key_opening {
+        if proof.ks_key_opening.is_some() {
+            return Err(error(
+                "unexpected standalone ks_key_opening when ks_key is batched into br_key",
+            ));
+        }
+        return Ok(Some(prod_queries));
+    }
+
+    let ks_key_opening = proof
+        .ks_key_opening
+        .as_ref()
+        .ok_or_else(|| error("missing standalone ks_key_opening"))?;
     let key_roots: Vec<&Commitment<H::Output>> = ko.iter().map(|k| k.commitment).collect();
     let key_stages = vec![DeferredStageClaim {
         table_indices: (0..d).collect(),
@@ -5798,10 +5830,10 @@ where
         ntt_poly_size: None,
     }];
     pp.key
-        .verify_deferred_multi_root(trans, &key_roots, &key_stages, &proof.ks_key_opening)
+        .verify_deferred_multi_root(trans, &key_roots, &key_stages, ks_key_opening)
         .map_err(convert)?;
 
-    Ok(())
+    Ok(None)
 }
 
 #[cfg(test)]

@@ -166,6 +166,52 @@ where
     })
 }
 
+/// Wave-10 Cross-Role Batched Static-Key preprocessing for Protocol-18/19 (`v18`):
+/// embeds `ks_key` inside `br_key`'s joint LiftWHIR Merkle tree (`96 -> 97` physical rows)
+/// so `v18` proves and verifies with **3 total WHIR openings** instead of 4 (eliminating
+/// `ks_key_opening`: `-210 KiB` on `E_3 B=8`, `-550 KiB` on `E_5 B=8`, `-25%` verify time!).
+pub fn preprocess_v18_with_hash<F, EF, H, P, R>(
+    bundle: &ProfileParameters<P>,
+    config: Config,
+    br: &[NTTRGSW<F>],
+    ks: &[NTTGadgetRLWE<F>],
+    rng: &mut R,
+) -> Result<ProverSetup<F, P, H>, Error>
+where
+    F: NTTField + Serialize,
+    EF: AbstractExtensionField<F> + Serialize,
+    H: Hash + Send + Sync,
+    P: CanonicalPcs<F, H>,
+    R: Rng + CryptoRng,
+{
+    bundle
+        .profile()
+        .validate_field::<F, EF>()
+        .map_err(convert)?;
+    let roles = bundle.roles();
+    let dimensions = config.variables(roles[0].width())?;
+    if roles.iter().zip(dimensions).any(|(p, n)| p.num_vars() != n) {
+        return Err(error("profile differs from native PBS dimensions"));
+    }
+    let inner = canonical_setup::preprocess_grouped_batched_keys::<F, H, P, R>(
+        &canonical_setup::Parameters {
+            source: &roles[0],
+            helper: &roles[1],
+            final_source: &roles[2],
+            final_helper: &roles[3],
+        },
+        config,
+        br,
+        ks,
+        rng,
+    )?;
+    Ok(ProverSetup {
+        profile_id: bundle.profile().id(),
+        hash_suite: H::SUITE_ID,
+        inner,
+    })
+}
+
 /// Preprocess evaluation keys with joint-tree LiftWHIR grouping for Protocol-13/14
 /// using the default post-quantum sponge hash **`SHAKE256-512`** (`refs/2026-128.pdf`).
 pub fn preprocess_gkr<F, EF, P, R>(
@@ -1868,6 +1914,169 @@ fn validate_and_resolve_general_wired_statements<F: Field>(
     Ok(stmts)
 }
 
+/// Compact **Protocol-18** proof for a `GeneralWiredProgram` (arbitrary public LUTs + affine DAG):
+/// omits `program.output_gates` from `internal_gate_outputs` (saving `5.7 KiB` per public output
+/// gate) and supports zero-copy `StreamingV18Witness` proving for `K = 64..256` DAGs!
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct CompactWiredHypercubeProof<F: Field, EF: Field, S, B, M, O = Digest512> {
+    /// Intermediate gate output ciphertexts for non-output gates `g ∉ program.output_gates`,
+    /// in ascending topological gate order.
+    pub internal_gate_outputs: Vec<(Vec<F>, F)>,
+    pub v18_proof: HypercubeVirtualGkrProof<F, EF, S, B, M, O>,
+}
+
+fn reconstruct_full_gate_outputs<F: Field>(
+    program: &GeneralWiredProgram<F>,
+    internal_gate_outputs: &[(Vec<F>, F)],
+) -> Result<Vec<(Vec<F>, F)>, Error> {
+    let k = program.gates.len();
+    if k == 0 || program.output_gates.len() != program.outputs.len() {
+        return Err(error("compact wired program dimension mismatch"));
+    }
+    let mut output_slot: Vec<Option<usize>> = vec![None; k];
+    for (idx, &og) in program.output_gates.iter().enumerate() {
+        if og >= k {
+            return Err(error("compact wired output gate index out of bounds"));
+        }
+        if let Some(prev_idx) = output_slot[og] {
+            if program.outputs[prev_idx] != program.outputs[idx] {
+                return Err(error("compact wired duplicate output gate mismatch"));
+            }
+        } else {
+            output_slot[og] = Some(idx);
+        }
+    }
+    let expected_internal = output_slot.iter().filter(|s| s.is_none()).count();
+    if internal_gate_outputs.len() != expected_internal {
+        return Err(error("compact wired internal_gate_outputs length mismatch"));
+    }
+    let mut full = Vec::with_capacity(k);
+    let mut int_iter = internal_gate_outputs.iter();
+    for slot in output_slot {
+        match slot {
+            Some(out_idx) => full.push(program.outputs[out_idx].clone()),
+            None => full.push(int_iter.next().unwrap().clone()),
+        }
+    }
+    Ok(full)
+}
+
+/// Prove a dependent `GeneralWiredProgram` from a zero-copy `StreamingV18Witness`, avoiding
+/// materializing all `K` `PBSTrace`s in RAM (`K = 64..256` wired DAGs inside 62 GiB RAM!).
+pub fn prove_general_wired_v18_from_streamed<F, EF, H, P, R>(
+    bundle: &ProfileParameters<P>,
+    setup: &ProverSetup<F, P, H>,
+    program: &GeneralWiredProgram<F>,
+    gate_outputs: Vec<(Vec<F>, F)>,
+    streamed: StreamingV18Witness<F>,
+    rng: &mut R,
+    stats: &mut ProverStatistics,
+) -> Result<
+    GeneralWiredHypercubeProof<
+        F,
+        EF,
+        P::SingleProof,
+        P::BatchProof,
+        P::MultiRootProof,
+        H::Output,
+    >,
+    Error,
+>
+where
+    F: NTTField + Serialize,
+    EF: AbstractExtensionField<F> + Serialize,
+    H: Hash + Send + Sync,
+    P: CanonicalPcs<F, H> + Sized,
+    R: Rng + CryptoRng,
+{
+    let cfg = &setup.inner.verifier().config;
+    let stmts =
+        validate_and_resolve_general_wired_statements(program, &gate_outputs, cfg.lwe, cfg.n)?;
+    let v18_proof = prove_v18_general_from_streamed::<F, EF, H, P, R>(
+        bundle, setup, &stmts, streamed, rng, stats,
+    )?;
+    Ok(GeneralWiredHypercubeProof {
+        gate_outputs,
+        v18_proof,
+    })
+}
+
+/// Prove a dependent `GeneralWiredProgram` from a zero-copy `StreamingV18Witness` into a
+/// `CompactWiredHypercubeProof` (deduplicating public `program.outputs` from `gate_outputs`).
+pub fn prove_general_wired_v18_compact_from_streamed<F, EF, H, P, R>(
+    bundle: &ProfileParameters<P>,
+    setup: &ProverSetup<F, P, H>,
+    program: &GeneralWiredProgram<F>,
+    gate_outputs: Vec<(Vec<F>, F)>,
+    streamed: StreamingV18Witness<F>,
+    rng: &mut R,
+    stats: &mut ProverStatistics,
+) -> Result<
+    CompactWiredHypercubeProof<
+        F,
+        EF,
+        P::SingleProof,
+        P::BatchProof,
+        P::MultiRootProof,
+        H::Output,
+    >,
+    Error,
+>
+where
+    F: NTTField + Serialize,
+    EF: AbstractExtensionField<F> + Serialize,
+    H: Hash + Send + Sync,
+    P: CanonicalPcs<F, H> + Sized,
+    R: Rng + CryptoRng,
+{
+    let cfg = &setup.inner.verifier().config;
+    let stmts =
+        validate_and_resolve_general_wired_statements(program, &gate_outputs, cfg.lwe, cfg.n)?;
+    let mut is_public_output = vec![false; program.gates.len()];
+    for &og in &program.output_gates {
+        is_public_output[og] = true;
+    }
+    let internal_gate_outputs: Vec<(Vec<F>, F)> = gate_outputs
+        .into_iter()
+        .enumerate()
+        .filter_map(|(g, ct)| (!is_public_output[g]).then_some(ct))
+        .collect();
+    let v18_proof = prove_v18_general_from_streamed::<F, EF, H, P, R>(
+        bundle, setup, &stmts, streamed, rng, stats,
+    )?;
+    Ok(CompactWiredHypercubeProof {
+        internal_gate_outputs,
+        v18_proof,
+    })
+}
+
+/// Verify a compact `GeneralWiredProgram` proof under **Protocol-18**.
+pub fn verify_general_wired_v18_compact_with_hash<F, EF, H, P>(
+    bundle: &ProfileParameters<P>,
+    setup: &VerifierSetup<H::Output>,
+    program: &GeneralWiredProgram<F>,
+    proof: &CompactWiredHypercubeProof<
+        F,
+        EF,
+        P::SingleProof,
+        P::BatchProof,
+        P::MultiRootProof,
+        H::Output,
+    >,
+) -> Result<(), Error>
+where
+    F: NTTField + Serialize,
+    EF: AbstractExtensionField<F> + Serialize,
+    H: Hash + Send + Sync,
+    P: CanonicalPcs<F, H> + Sized,
+{
+    let cfg = &setup.inner.config;
+    let full_outputs = reconstruct_full_gate_outputs(program, &proof.internal_gate_outputs)?;
+    let stmts =
+        validate_and_resolve_general_wired_statements(program, &full_outputs, cfg.lwe, cfg.n)?;
+    verify_v18_general_with_hash::<F, EF, H, P>(bundle, setup, &stmts, &proof.v18_proof)
+}
+
 /// Prove a dependent `GeneralWiredProgram` (arbitrary public LUTs + affine DAG) under **Protocol-18**.
 pub fn prove_general_wired_v18_with_hash_consuming<F, EF, H, P, R>(
     bundle: &ProfileParameters<P>,
@@ -1895,16 +2104,13 @@ where
     P: CanonicalPcs<F, H> + Sized,
     R: Rng + CryptoRng,
 {
-    let cfg = &setup.inner.verifier().config;
-    let stmts =
-        validate_and_resolve_general_wired_statements(program, &gate_outputs, cfg.lwe, cfg.n)?;
-    let v18_proof = prove_v18_general_with_hash_consuming::<F, EF, H, P, R>(
-        bundle, setup, &stmts, traces, rng, stats,
-    )?;
-    Ok(GeneralWiredHypercubeProof {
-        gate_outputs,
-        v18_proof,
-    })
+    let mut builder = new_v18_streaming_builder(bundle, setup, traces.len())?;
+    for tr in traces {
+        builder.push_trace(tr)?;
+    }
+    prove_general_wired_v18_from_streamed::<F, EF, H, P, R>(
+        bundle, setup, program, gate_outputs, builder, rng, stats,
+    )
 }
 
 /// Verify a dependent `GeneralWiredProgram` proof under **Protocol-18**.

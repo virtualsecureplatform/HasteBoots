@@ -2623,6 +2623,67 @@ fn eval_coset_bit_reversed_ntt_from_coeffs_into<F: NTTField>(
     }
 }
 
+/// Zero-copy ZK variant of `eval_coset_bit_reversed_ntt_from_coeffs_into` for split
+/// `P(X) = base_coeffs(X) + X^{base_coeffs.len()} * tail_coeffs(X)` where `base_coeffs.len()`
+/// is a power of 2: avoids copying `evals_list` into a brand-new `all_coeffs` buffer during
+/// ZK LiftWHIR commit (`-15 GiB` RAM at `K=128` + enables 4 GiB coset budget!).
+fn eval_coset_bit_reversed_ntt_from_coeffs_with_tail_into<F: NTTField>(
+    base_coeffs: &[F],
+    tail_coeffs: &[F],
+    domain_len: usize,
+    omega: F,
+    coset_idx: usize,
+    num_cosets: usize,
+    out: &mut [F],
+) {
+    debug_assert!(domain_len.is_power_of_two() && num_cosets.is_power_of_two());
+    debug_assert!(base_coeffs.len().is_power_of_two());
+    debug_assert!(coset_idx < num_cosets);
+    let m = domain_len / num_cosets;
+    debug_assert_eq!(out.len(), m);
+    let base_len = base_coeffs.len();
+    let tail_len = tail_coeffs.len();
+    if num_cosets == 1 {
+        debug_assert!(base_len + tail_len <= m);
+        out[..base_len].copy_from_slice(base_coeffs);
+        out[base_len..base_len + tail_len].copy_from_slice(tail_coeffs);
+        out[base_len + tail_len..m].fill(F::zero());
+        fft_bit_reversed_ntt_zero_padded_inplace(out, base_len + tail_len, omega);
+        return;
+    }
+    let c_bits = num_cosets.ilog2() as usize;
+    let rev_k = bit_reverse_index(coset_idx, c_bits) as u64;
+    let alpha_k = pow_u64(omega, rev_k);
+    let omega_sub = pow_u64(omega, num_cosets as u64);
+
+    if base_len + tail_len <= m {
+        let active = base_len + tail_len;
+        out[..base_len].copy_from_slice(base_coeffs);
+        out[base_len..active].copy_from_slice(tail_coeffs);
+        out[active..m].fill(F::zero());
+        if rev_k != 0 {
+            F::mul_geom_slice(&mut out[..active], F::one(), alpha_k);
+        }
+        fft_bit_reversed_ntt_zero_padded_inplace(out, active, omega_sub);
+    } else {
+        debug_assert!(base_len >= m && base_len % m == 0);
+        let s_k = pow_u64(alpha_k, m as u64);
+        F::fold_coset_and_twiddle(out, base_coeffs, s_k, alpha_k, false);
+        let mut cur_s = pow_u64(s_k, (base_len / m) as u64);
+        let mut off = 0usize;
+        while off < tail_len {
+            let chunk = &tail_coeffs[off..(off + m).min(tail_len)];
+            F::add_scaled_slice(&mut out[..chunk.len()], chunk, cur_s);
+            cur_s *= s_k;
+            off += m;
+        }
+        if rev_k != 0 {
+            F::mul_geom_slice(out, F::one(), alpha_k);
+        }
+        fft_bit_reversed_ntt_serial_inplace(out, omega_sub);
+    }
+}
+
 /// Choose a power-of-2 coset chunk count `C >= 2` for streaming low-RAM LiftWHIR commit
 /// when total LDE exceeds `512 MiB`. When `allow_large_coset` is true (`!keep_evals && q == 0`),
 /// uses up to `4 GiB` for the transient coset buffer (which is dropped together with `evals`
@@ -7505,7 +7566,7 @@ where
             row_domain_len,
             block_size,
             std::mem::size_of::<F>(),
-            !keep_evals && q == 0,
+            !keep_evals,
         )
     } else {
         None
@@ -7570,31 +7631,37 @@ where
             }
             all_leaves
         } else {
-            let encoded_coeffs: Vec<(Vec<F>, Vec<F>)> = (0..total_rows)
+            // Wave-10 zero-copy ZK LiftWHIR commit: transform `evals_list` IN-PLACE via Möbius,
+            // generate ONLY the tiny `q`-element `flat_tails` (`32 KiB/row`), evaluate each coset
+            // via `eval_coset_bit_reversed_ntt_from_coeffs_with_tail_into` (`-15 GiB` RAM at K=128
+            // + 4 GiB coset budget!), then restore or drop `evals_list` identically to `q == 0`!
+            evals_list.par_iter_mut().for_each(|(_, evals)| {
+                evals.par_chunks_exact_mut(row_len).for_each(|row| {
+                    evals_to_monomial_coeffs_serial(row);
+                });
+            });
+            flat_tails = (0..total_rows)
                 .into_par_iter()
                 .map(|idx| {
-                    let (g, r) = row_map[idx];
-                    let src = &evals_list[g].1[r * row_len..(r + 1) * row_len];
-                    let mut coeffs = Vec::with_capacity(row_len + q);
-                    coeffs.extend_from_slice(src);
-                    evals_to_monomial_coeffs_serial(&mut coeffs);
-                    let tail = if let Some(seeds) = &row_seeds {
+                    if let Some(seeds) = &row_seeds {
                         let mut row_rng = rand::rngs::StdRng::from_seed(seeds[idx]);
-                        draw_lift_tail(&mut coeffs, q, &mut || F::random(&mut row_rng))
+                        (0..q).map(|_| F::random(&mut row_rng)).collect()
                     } else {
                         Vec::new()
-                    };
-                    (coeffs, tail)
+                    }
                 })
                 .collect();
-            let all_coeffs: Vec<Vec<F>> = place_lift_batch(encoded_coeffs, &mut flat_tails, 0);
             for coset_idx in 0..num_cosets {
                 coset_bufs
                     .par_iter_mut()
-                    .zip(all_coeffs.par_iter())
-                    .for_each(|(buf, coeffs)| {
-                        eval_coset_bit_reversed_ntt_from_coeffs_into(
-                            coeffs,
+                    .enumerate()
+                    .for_each(|(idx, buf)| {
+                        let (g, r) = row_map[idx];
+                        let base_coeffs = &evals_list[g].1[r * row_len..(r + 1) * row_len];
+                        let tail_coeffs = &flat_tails[idx];
+                        eval_coset_bit_reversed_ntt_from_coeffs_with_tail_into(
+                            base_coeffs,
+                            tail_coeffs,
                             row_domain_len,
                             row_root,
                             coset_idx,
@@ -7613,7 +7680,17 @@ where
                 all_leaves[block_off..block_off + coset_blocks].copy_from_slice(&part);
             }
             drop(coset_bufs);
-            drop(all_coeffs);
+            if keep_evals {
+                evals_list.par_iter_mut().for_each(|(_, evals)| {
+                    evals.par_chunks_exact_mut(row_len).for_each(|row| {
+                        monomial_coeffs_to_evals_serial(row);
+                    });
+                });
+            } else {
+                for (_, evals) in &mut evals_list {
+                    *evals = Vec::new();
+                }
+            }
             all_leaves
         }
     } else {

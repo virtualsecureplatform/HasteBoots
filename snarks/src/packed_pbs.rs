@@ -164,6 +164,14 @@ pub struct VerifierSetup<O> {
     config: Config,
     br: bk::PublicKey<O>,
     ks: ks::ExpectedKey<O>,
+    /// Optional packed `ks_key` commitment embedded as the `(2d_br)`-th table inside `br`'s
+    /// joint LiftWHIR Merkle tree (Wave-10 Cross-Role Static-Key Batching: 3 WHIR openings total!).
+    ks_embedded_in_br: Option<Commitment<O>>,
+}
+impl<O> VerifierSetup<O> {
+    pub fn ks_embedded_in_br(&self) -> Option<&Commitment<O>> {
+        self.ks_embedded_in_br.as_ref()
+    }
 }
 impl<F, H: Hash + Send + Sync> ProverSetup<F, H> {
     /// Obtain an independent verifier setup without private PCS state.
@@ -201,6 +209,7 @@ where
         config,
         br: br.expected().clone(),
         ks: ks.expected().clone(),
+        ks_embedded_in_br: None,
     };
     Ok(ProverSetup { verifier, br, ks })
 }

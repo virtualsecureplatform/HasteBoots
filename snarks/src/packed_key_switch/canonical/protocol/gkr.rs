@@ -361,8 +361,15 @@ pub fn prove_hypercube_ks_zero_acc_committed<F, EF, H, P, R>(
     q_fin_gate: &[algebra::matrix_weighted::MatrixPair<F>],
     q_fin_half: &algebra::matrix_weighted::MatrixPair<F>,
     a_final_at_q: &[F],
+    defer_ks_key_opening: bool,
     rng: &mut R,
-) -> Result<HypercubeKeySwitchProof<F, EF, H::Output, P::MultiRootProof>, Error>
+) -> Result<
+    (
+        HypercubeKeySwitchProof<F, EF, H::Output, P::MultiRootProof>,
+        Option<Vec<Vec<algebra::matrix_weighted::MatrixPair<F>>>>,
+    ),
+    Error,
+>
 where
     F: NTTField + Serialize,
     EF: AbstractExtensionField<F> + Serialize,
@@ -382,6 +389,7 @@ where
         q_fin_gate,
         q_fin_half,
         a_final_at_q,
+        defer_ks_key_opening,
         rng,
     )
 }
@@ -399,7 +407,8 @@ pub fn verify_hypercube_ks_zero_acc<F, EF, H, P>(
     q_fin_half: &algebra::matrix_weighted::MatrixPair<F>,
     a_final_at_q: &[F],
     proof: &HypercubeKeySwitchProof<F, EF, H::Output, P::MultiRootProof>,
-) -> Result<(), Error>
+    defer_ks_key_opening: bool,
+) -> Result<Option<Vec<Vec<algebra::matrix_weighted::MatrixPair<F>>>>, Error>
 where
     F: NTTField + Serialize,
     EF: AbstractExtensionField<F> + Serialize,
@@ -418,6 +427,7 @@ where
         q_fin_half,
         a_final_at_q,
         proof,
+        defer_ks_key_opening,
     )
 }
 

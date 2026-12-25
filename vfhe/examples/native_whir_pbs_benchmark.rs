@@ -1144,7 +1144,7 @@ fn run_benchmark_v18_with_hash<Ext, H>(
         Evaluator::from_public_evaluation_key(Evaluator::new(&sk).public_evaluation_key());
 
     let t_pre = Instant::now();
-    let setup = classical::preprocess_gkr_with_hash::<F, Ext, H, _, _>(
+    let setup = classical::preprocess_v18_with_hash::<F, Ext, H, _, _>(
         &bundle,
         cfg.clone(),
         evaluator.binary_bootstrap_key().unwrap(),
@@ -1190,8 +1190,9 @@ fn run_benchmark_v18_with_hash<Ext, H>(
         let mut cur_ct = in0.clone();
         let mut gates = Vec::with_capacity(batch_gates);
         let mut gate_outputs = Vec::with_capacity(batch_gates);
-        let mut traces = Vec::with_capacity(batch_gates);
-        let t_fhe = Instant::now();
+        let mut builder = classical::new_v18_streaming_builder(&bundle, &setup, batch_gates).unwrap();
+        let mut fhe_dur = std::time::Duration::ZERO;
+        let mut ingest_dur = std::time::Duration::ZERO;
         for g in 0..batch_gates {
             let lhs_ref = if g == 0 {
                 WireRef::ProgramInput(0)
@@ -1204,6 +1205,7 @@ fn run_benchmark_v18_with_hash<Ext, H>(
                 (WireRef::ProgramInput(0), 1usize, &in0)
             };
             // Cycle across NAND, XOR, OR, AND to benchmark mixed general-LUT circuits!
+            let t0 = Instant::now();
             let (out, trace, gate_desc, next_bit) = match g % 4 {
                 0 => {
                     let (o, tr) = evaluator.nand(&cur_ct, rhs_ct);
@@ -1242,20 +1244,24 @@ fn run_benchmark_v18_with_hash<Ext, H>(
                     (o, tr, desc, cur_bit & rhs_bit)
                 }
             };
+            fhe_dur += t0.elapsed();
             cur_bit = next_bit;
             assert_eq!(decryptor.decrypt_with_noise(&out).0, cur_bit.as_into());
+            let t1 = Instant::now();
+            builder.push_trace(trace).unwrap();
+            ingest_dur += t1.elapsed();
             gates.push(gate_desc);
             gate_outputs.push((out.a().to_vec(), out.b()));
-            traces.push(trace);
             cur_ct = out;
         }
-        let fhe_ms = t_fhe.elapsed().as_secs_f64() * 1e3;
+        let fhe_ms = fhe_dur.as_secs_f64() * 1e3;
         println!(
-            "[Native WHIR v18 GeneralWired-{} PBS] {}x dependent mixed-LUT (NAND/XOR/OR/AND) traces={:.1}ms ({:.1}ms/gate)",
+            "[Native WHIR v18 GeneralWired-{} PBS] {}x dependent mixed-LUT (NAND/XOR/OR/AND) traces={:.1}ms ({:.1}ms/gate), stream_ingest={:.2}s",
             batch_gates,
             batch_gates,
             fhe_ms,
-            fhe_ms / (batch_gates as f64)
+            fhe_ms / (batch_gates as f64),
+            ingest_dur.as_secs_f64(),
         );
         let final_out = gate_outputs.last().unwrap().clone();
         let program = GeneralWiredProgram {
@@ -1268,21 +1274,22 @@ fn run_benchmark_v18_with_hash<Ext, H>(
             outputs: vec![final_out],
         };
         let mut stats = pbs::ProverStatistics::default();
+        stats.preparation += ingest_dur;
         let t_prove = Instant::now();
-        let proof = classical::prove_general_wired_v18_with_hash_consuming::<F, Ext, H, _, _>(
+        let proof = classical::prove_general_wired_v18_compact_from_streamed::<F, Ext, H, _, _>(
             &bundle,
             &setup,
             &program,
             gate_outputs,
-            traces,
+            builder,
             &mut StdRng::seed_from_u64(981),
             &mut stats,
         )
         .unwrap();
-        let prove_s = t_prove.elapsed().as_secs_f64();
+        let prove_s = (ingest_dur + t_prove.elapsed()).as_secs_f64();
         let bytes = bincode::serde::encode_to_vec(&proof, bincode::config::standard()).unwrap();
         let (decoded, used): (
-            classical::GeneralWiredHypercubeProof<
+            classical::CompactWiredHypercubeProof<
                 F,
                 Ext,
                 pcs::matrix_weighted::whir::Proof<F, Ext, H::Output>,
@@ -1294,7 +1301,7 @@ fn run_benchmark_v18_with_hash<Ext, H>(
         ) = bincode::serde::decode_from_slice(&bytes, bincode::config::standard()).unwrap();
         assert_eq!(used, bytes.len());
         let t_verify = Instant::now();
-        classical::verify_general_wired_v18_with_hash::<F, Ext, H, _>(
+        classical::verify_general_wired_v18_compact_with_hash::<F, Ext, H, _>(
             &bundle, &expected, &program, &decoded,
         )
         .unwrap();
@@ -1702,8 +1709,8 @@ fn main() {
         .and_then(|w| w[1].parse::<usize>().ok())
         .unwrap_or(4usize);
     assert!(
-        matches!(blowup, 2 | 4 | 8 | 16),
-        "--blowup must be 2, 4, 8, or 16 for 128-bit calibrated schedules"
+        matches!(blowup, 2 | 4 | 8 | 16 | 32),
+        "--blowup must be 2, 4, 8, 16, or 32 for 128-bit calibrated schedules"
     );
     let batch_gates: usize = args
         .windows(2)
@@ -1749,6 +1756,7 @@ fn main() {
                 (false, 8) => 164usize,
                 (true, 16) => 124usize,
                 (false, 16) => 123usize,
+                (_, 32) => 99usize,
                 _ => unreachable!(),
             };
             (t0, 0usize)
@@ -1758,9 +1766,10 @@ fn main() {
                 4 => 244usize,
                 8 => 152usize,
                 16 => 124usize,
+                32 => 99usize,
                 _ => unreachable!(),
             };
-            (t0, if blowup == 16 { 0usize } else { 20usize })
+            (t0, if blowup >= 16 { 0usize } else { 20usize })
         };
         if use_beep {
             dispatch_hash::<E5>(
@@ -1811,6 +1820,7 @@ fn main() {
                 (false, 8) => 80usize,
                 (true, 16) => 61usize,
                 (false, 16) => 60usize,
+                (_, 32) => 49usize,
                 _ => unreachable!(),
             };
             (t0, 0usize)
@@ -1822,9 +1832,10 @@ fn main() {
                 4 => 106usize,
                 8 => 71usize,
                 16 => 62usize,
+                32 => 49usize,
                 _ => unreachable!(),
             };
-            (t0, if blowup == 16 { 0usize } else { 18usize })
+            (t0, if blowup >= 16 { 0usize } else { 18usize })
         };
         if use_beep {
             dispatch_hash::<E3>(

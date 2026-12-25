@@ -144,3 +144,60 @@ where
         marker: std::marker::PhantomData,
     })
 }
+
+/// Commit all authenticated native bootstrapping-key tables TOGETHER with one extra static
+/// table (e.g., packed `ks_key` tables for cross-role batched static-key WHIR opening in
+/// Protocol-18/19!) into ONE shared LiftWHIR Merkle tree!
+pub fn prepare_grouped_with_extra_table<F, H, P, R>(
+    pp: &P,
+    n: usize,
+    key: &[NTTRGSW<F>],
+    extra_table: PackedTable<F>,
+    extra_layout: Option<pcs::matrix_weighted::backend::LiftRowLayout>,
+    rng: &mut R,
+) -> Result<(ProverKey<F, H, P>, Commitment<H::Output>, P::State), Error>
+where
+    F: NTTField + Serialize,
+    H: Hash + Send + Sync,
+    P: CanonicalPcs<F, H>,
+    R: Rng + CryptoRng,
+{
+    let mut tables = tables(pp.width(), n, key)?;
+    if tables[0].num_vars() != pp.num_vars()
+        || extra_table.num_vars() != pp.num_vars()
+        || extra_table.width() != pp.width()
+    {
+        return Err(Error("public key PCS dimensions".into()));
+    }
+    let br_len = tables.len();
+    tables.push(extra_table);
+    let context = pp.context().map_err(convert)?;
+    let (mut roots, mut states) = if let Some(num_rows) = pp.lift_logical_rows() {
+        let (full_padded, _) =
+            pcs::matrix_weighted::backend::LiftRowLayout::pbs_padded_pair(key.len(), num_rows);
+        let extra = extra_layout.ok_or_else(|| Error("missing LiftRowLayout for extra table".into()))?;
+        let mut layouts = vec![full_padded; br_len];
+        layouts.push(extra);
+        pp.commit_group_with_layouts_owned(tables, &layouts, rng)
+            .map_err(convert)?
+    } else {
+        pp.commit_group(&tables, rng).map_err(convert)?
+    };
+    let extra_root = roots.pop().ok_or_else(|| Error("missing extra key root".into()))?;
+    let extra_state = states.pop().ok_or_else(|| Error("missing extra key state".into()))?;
+    Ok((
+        ProverKey {
+            expected: PublicKey {
+                roots,
+                context,
+                polynomial_size: n,
+                rounds: key.len(),
+                basis_bits: key[0].c_neg_s_m().basis().bits(),
+            },
+            states,
+            marker: std::marker::PhantomData,
+        },
+        extra_root,
+        extra_state,
+    ))
+}

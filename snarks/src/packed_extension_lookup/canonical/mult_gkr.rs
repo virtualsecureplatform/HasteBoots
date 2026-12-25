@@ -1350,12 +1350,15 @@ where
     let leaf_small_coeffs: Vec<(EF, EF, EF, EF, EF, EF)> =
         leaf_oracles.iter().map(|lo| lo.small_coeffs()).collect();
     let stream_penultimate = n >= 3;
+    let est_nm2_elems: usize = leaf_active_lens.iter().map(|&l| l.div_ceil(4)).sum();
+    let est_nm2_bytes = est_nm2_elems.saturating_mul(std::mem::size_of::<EF>());
+    let stream_nm2 = n >= 4 && est_nm2_bytes >= 12 * 1024 * 1024 * 1024;
 
     // `tree_v[layer][ci]` holds active prefix `0..active_k` for `layer in 1..n`.
-    // When `stream_penultimate` (`n >= 3`), `tree_v[n - 1]` is NEVER materialized (`-50%` peak
-    // `mult_gkr` RAM: `-9.6 GiB` at `K=64 E3`, `-16.0 GiB` at `K=64 E5 PQ-128`, `-19.2 GiB` at
-    // `K=128 E3`!); `tree_v[n - 2]` is built directly from 4-element quads of `leaf_oracles` and
-    // `layer == n - 2` streams virtual `tree_v[n - 1]` entries on the fly.
+    // When `stream_penultimate` (`n >= 3`), `tree_v[n - 1]` is NEVER materialized; when
+    // `stream_nm2` (`n >= 4` and `tree_v[n - 2] >= 12 GiB`, e.g., `K=128 E5`, `K=256`, `K=512`),
+    // `tree_v[n - 2]` is ALSO skipped (`-50%` peak `tree_v` RAM: `-17 GiB` at `K=128 E5`,
+    // `-20.6 GiB` at `K=256 E3`, `-34.4 GiB` at `K=256 E5`, `-41.2 GiB` at `K=512 E3`!).
     let mut tree_v: Vec<Vec<Vec<EF>>> = vec![Vec::new(); n];
     let mut pad_pows: Vec<Vec<EF>> = vec![Vec::new(); n + 1];
     pad_pows[n] = leaf_pad_vals;
@@ -1373,7 +1376,55 @@ where
         let next_pads_n: Vec<EF> = child_pads_n.iter().map(|&p| p * p).collect();
         pad_pows[n - 1] = next_pads_n;
 
-        let build_top_from = if stream_penultimate {
+        let build_top_from = if stream_nm2 {
+            let child_pads_nm1 = &pad_pows[n - 1];
+            let next_pads_nm2: Vec<EF> = child_pads_nm1.iter().map(|&p| p * p).collect();
+            let next_pads_nm3: Vec<EF> = next_pads_nm2.iter().map(|&p| p * p).collect();
+            let v_n_minus_3: Vec<Vec<EF>> = (0..count)
+                .into_par_iter()
+                .map(|ci| {
+                    let lo = &leaf_oracles[ci];
+                    let (r2, rp0, p02, rp1, p0p1, p12) = leaf_small_coeffs[ci];
+                    let alen = leaf_active_lens[ci];
+                    let lpad = pad_pows[n][ci];
+                    let ppad = child_pads_nm1[ci];
+                    let qpad = next_pads_nm2[ci];
+                    let active_nm1 = alen.div_ceil(2);
+                    let active_nm2 = active_nm1.div_ceil(2);
+                    let active_nm3 = active_nm2.div_ceil(2);
+                    let eval_pair = |p: usize| -> EF {
+                        if 2 * p + 1 < alen {
+                            lo.eval_pair_prod(2 * p, 2 * p + 1, r2, rp0, p02, rp1, p0p1, p12)
+                        } else if 2 * p < alen {
+                            lo.eval_at(2 * p) * lpad
+                        } else {
+                            ppad
+                        }
+                    };
+                    let eval_quad = |q: usize| -> EF {
+                        if 2 * q >= active_nm1 {
+                            qpad
+                        } else {
+                            eval_pair(2 * q) * eval_pair(2 * q + 1)
+                        }
+                    };
+                    let eval_oct = |x: usize| -> EF { eval_quad(2 * x) * eval_quad(2 * x + 1) };
+                    if active_nm3 >= 8192 {
+                        (0..active_nm3)
+                            .into_par_iter()
+                            .with_min_len(4096)
+                            .map(eval_oct)
+                            .collect()
+                    } else {
+                        (0..active_nm3).map(eval_oct).collect()
+                    }
+                })
+                .collect();
+            pad_pows[n - 2] = next_pads_nm2;
+            pad_pows[n - 3] = next_pads_nm3;
+            tree_v[n - 3] = v_n_minus_3;
+            n - 3
+        } else if stream_penultimate {
             let child_pads_nm1 = &pad_pows[n - 1];
             let next_pads_nm2: Vec<EF> = child_pads_nm1.iter().map(|&p| p * p).collect();
             let v_n_minus_2: Vec<Vec<EF>> = (0..count)
@@ -1533,8 +1584,10 @@ where
     for layer in 1..n {
         let is_leaf_layer = layer + 1 == n;
         let is_penultimate_stream = stream_penultimate && layer + 2 == n;
+        let is_nm2_stream = stream_nm2 && layer + 3 == n;
+        let is_virtual_child = is_penultimate_stream || is_nm2_stream;
         let (tree_up_to_layer, tree_after_layer) = tree_v.split_at_mut(layer + 1);
-        let child_tree_layer: &[Vec<EF>] = if is_leaf_layer || is_penultimate_stream {
+        let child_tree_layer: &[Vec<EF>] = if is_leaf_layer || is_virtual_child {
             &[]
         } else {
             &tree_after_layer[0]
@@ -1581,7 +1634,8 @@ where
 
         let child_pads = &pad_pows[layer + 1];
         let leaf_pads = &pad_pows[n];
-        let eval_penult = |ci: usize, idx: usize| -> EF {
+        let nm1_pads = &pad_pows[n - 1];
+        let eval_penult_at_nm1 = |ci: usize, idx: usize| -> EF {
             let l_alen = leaf_active_lens[ci];
             if 2 * idx + 1 < l_alen {
                 let (r2, rp0, p02, rp1, p0p1, p12) = leaf_small_coeffs[ci];
@@ -1589,7 +1643,19 @@ where
             } else if 2 * idx < l_alen {
                 leaf_oracles[ci].eval_at(2 * idx) * leaf_pads[ci]
             } else {
-                child_pads[ci]
+                nm1_pads[ci]
+            }
+        };
+        let eval_penult = |ci: usize, idx: usize| -> EF {
+            if is_nm2_stream {
+                let active_nm1 = leaf_active_lens[ci].div_ceil(2);
+                if 2 * idx >= active_nm1 {
+                    child_pads[ci]
+                } else {
+                    eval_penult_at_nm1(ci, 2 * idx) * eval_penult_at_nm1(ci, 2 * idx + 1)
+                }
+            } else {
+                eval_penult_at_nm1(ci, idx)
             }
         };
         let child_len = |ci: usize| -> usize {
@@ -1597,6 +1663,8 @@ where
                 leaf_active_lens[ci]
             } else if is_penultimate_stream {
                 leaf_active_lens[ci].div_ceil(2)
+            } else if is_nm2_stream {
+                leaf_active_lens[ci].div_ceil(4)
             } else {
                 child_tree_layer[ci].len()
             }
@@ -1619,7 +1687,7 @@ where
                         if len > 0 { lo.eval_at(0) } else { pad },
                         if len > 1 { lo.eval_at(1) } else { pad },
                     )
-                } else if is_penultimate_stream {
+                } else if is_virtual_child {
                     (eval_penult(ci, 0), eval_penult(ci, 1))
                 } else {
                     let cv = &child_tree_layer[ci];
@@ -1901,7 +1969,7 @@ where
                         s1 += w * (v0_1 * v1_1);
                     }
                 }
-            } else if is_penultimate_stream {
+            } else if is_virtual_child {
                 let parent_layer = &tree_up_to_layer[layer];
                 let parent_v = if ci < parent_layer.len() {
                     Some(parent_layer[ci].as_slice())
@@ -2534,7 +2602,7 @@ where
                             ];
                         }
                     }
-                } else if is_penultimate_stream {
+                } else if is_virtual_child {
                     for lb in 0..t_len {
                         let b = b_start + lb;
                         let a0 = eval_penult(ci, 4 * b);
@@ -2582,13 +2650,20 @@ where
                 acc + alphas[ci] * (child_pads[ci] * child_pads[ci])
             });
 
-            // Leaf-layer Round-1 streaming (`-50%` peak `flat_cur_pairs + flat_next_pairs` RAM:
-            // `-12.2 GiB` on `K=128 E5`, `-7.3 GiB` on `K=128 E3`, `-14.5 GiB` on `K=256 E3`!):
-            // Instead of materializing a `b0_len * count` buffer for Round 1, stream L2-resident
-            // Round-0 tiles straight into Round-1 sumcheck and fold `(rho0, rho1)` directly into
-            // `active_b1 * count`, reusing the exact `layer == n - 2` allocation with ZERO growth!
-            let stream_leaf_r1 = is_leaf_layer && main_rounds >= 2 && b0_len >= 1024;
-            let (mut cur_len, start_round) = if stream_leaf_r1 {
+            // Generalized Round-1 streaming on ALL large layers (`layer == n - 2` too!) AND
+            // 2-round (Round 1 + Round 2) streaming on the leaf layer when `b0_bytes >= 12 GiB`:
+            // keeps `flat_cur_pairs + flat_next_pairs` bounded at `active_b2(leaf) == active_b1(n-2)`
+            // (`-25.8 GiB` at `K=256 E5`, `-30.9 GiB` at `K=512 E3`, ZERO growth on leaf layer!).
+            let b0_bytes = b0_len
+                .saturating_mul(count)
+                .saturating_mul(std::mem::size_of::<[EF; 2]>());
+            let stream_leaf_r2 =
+                is_leaf_layer && main_rounds >= 3 && b0_len >= 4096 && b0_bytes >= 12 * 1024 * 1024 * 1024;
+            let stream_r1 = stream_leaf_r2
+                || (main_rounds >= 2
+                    && b0_len >= 1024
+                    && (is_leaf_layer || b0_bytes >= 4 * 1024 * 1024 * 1024));
+            let (mut cur_len, start_round) = if stream_r1 {
                 let half1 = 1usize << (main_rounds - 2);
                 let tail_eq1 = &eq_tables[main_rounds - 2];
                 let r_j1 = cur_r[1];
@@ -2729,92 +2804,387 @@ where
                 sumcheck.push(emitted1);
                 rhos.push(rho1);
 
-                // Reuse existing `flat_cur_pairs` (already sized for `active_b1 * count` from `layer == n - 2`!).
-                let needed1 = active_b1 * count;
-                if flat_cur_pairs.capacity() < needed1 && flat_next_pairs.capacity() >= needed1 {
-                    std::mem::swap(&mut flat_cur_pairs, &mut flat_next_pairs);
-                }
-                if flat_cur_pairs.capacity() < needed1 {
-                    if flat_cur_pairs.capacity() > flat_next_pairs.capacity() {
-                        std::mem::swap(&mut flat_cur_pairs, &mut flat_next_pairs);
-                    }
-                    drop(std::mem::take(&mut flat_cur_pairs));
-                    flat_cur_pairs = if needed1 >= 4096 {
-                        (0..needed1)
-                            .into_par_iter()
-                            .with_min_len(4096)
-                            .map(|_| [EF::zero(); 2])
-                            .collect()
-                    } else {
-                        vec![[EF::zero(); 2]; needed1]
-                    };
-                } else if flat_cur_pairs.len() < needed1 {
-                    flat_cur_pairs.resize(needed1, [EF::zero(); 2]);
-                }
+                if stream_leaf_r2 {
+                    let half2 = 1usize << (main_rounds - 3);
+                    let tail_eq2 = &eq_tables[main_rounds - 3];
+                    let r_j2 = cur_r[2];
+                    let l0_2 = eq_prefix * (EF::one() - r_j2);
+                    let l1_at_1_2 = eq_prefix * r_j2;
+                    let need_g1_2 = l1_at_1_2.is_zero();
+                    let active_b2 = active_b1.div_ceil(2).min(half2);
+                    let full_b2 = (b0_len / 4).min(active_b2);
 
-                if full_b1 > 0 {
-                    flat_cur_pairs[..full_b1 * count]
-                        .par_chunks_mut(r1_tile_b * count)
-                        .enumerate()
-                        .for_each_init(
-                            || vec![[EF::zero(); 2]; 2 * r1_tile_b * count],
-                            |tmp_r0, (ti, dst_tile)| {
-                                let b_start = ti * r1_tile_b;
-                                let t_len = dst_tile.len() / count;
-                                let tile_slice = &mut tmp_r0[..2 * t_len * count];
-                                for ci in 0..count {
-                                    fill_r0_ci_strided(
-                                        ci,
-                                        2 * b_start,
-                                        2 * t_len,
+                    let r2_tile_b = 32usize;
+                    let num_tiles2 = full_b2.div_ceil(r2_tile_b);
+                    let (mut g0_2, mut g1_fb_2, mut a2_2) = if full_b2 == 0 {
+                        (EF::zero(), EF::zero(), EF::zero())
+                    } else {
+                        (0..num_tiles2)
+                            .into_par_iter()
+                            .map_init(
+                                || {
+                                    (
+                                        vec![[EF::zero(); 2]; 4 * r2_tile_b * count],
+                                        vec![[EF::zero(); 2]; 2 * r2_tile_b * count],
+                                    )
+                                },
+                                |(tmp_r0, tmp_r1), ti| {
+                                    let s = ti * r2_tile_b;
+                                    let e = (s + r2_tile_b).min(full_b2);
+                                    let t_len = e - s;
+                                    let r0_slice = &mut tmp_r0[..4 * t_len * count];
+                                    for ci in 0..count {
+                                        fill_r0_ci_strided(
+                                            ci,
+                                            4 * s,
+                                            4 * t_len,
+                                            count,
+                                            ci,
+                                            r0_slice,
+                                        );
+                                    }
+                                    let r1_slice = &mut tmp_r1[..2 * t_len * count];
+                                    for lb in 0..2 * t_len {
+                                        let a = &r0_slice[2 * lb * count..(2 * lb + 1) * count];
+                                        let b =
+                                            &r0_slice[(2 * lb + 1) * count..(2 * lb + 2) * count];
+                                        let out = &mut r1_slice[lb * count..(lb + 1) * count];
+                                        EF::fold_rows_linear(
+                                            out.as_flattened_mut(),
+                                            a.as_flattened(),
+                                            b.as_flattened(),
+                                            rho1,
+                                        );
+                                    }
+                                    EF::sumcheck_tile_pairs(
+                                        &tail_eq2[s..e],
+                                        r1_slice,
                                         count,
-                                        ci,
-                                        tile_slice,
-                                    );
+                                        need_g1_2,
+                                    )
+                                },
+                            )
+                            .reduce(
+                                || (EF::zero(), EF::zero(), EF::zero()),
+                                |a, b| (a.0 + b.0, a.1 + b.1, a.2 + b.2),
+                            )
+                    };
+                    if full_b2 < active_b2 {
+                        let mut r0_buf = [
+                            vec![[EF::zero(); 2]; count],
+                            vec![[EF::zero(); 2]; count],
+                            vec![[EF::zero(); 2]; count],
+                            vec![[EF::zero(); 2]; count],
+                        ];
+                        let mut r1_0 = vec![[EF::zero(); 2]; count];
+                        let mut r1_1 = vec![[EF::zero(); 2]; count];
+                        for b in full_b2..active_b2 {
+                            for k in 0..4 {
+                                let idx = 4 * b + k;
+                                if idx < b0_len {
+                                    for ci in 0..count {
+                                        fill_r0_ci_strided(ci, idx, 1, count, ci, &mut r0_buf[k]);
+                                    }
+                                } else {
+                                    r0_buf[k].copy_from_slice(&pad_pairs);
                                 }
-                                for lb in 0..t_len {
-                                    let r0 = &tile_slice[2 * lb * count..(2 * lb + 1) * count];
-                                    let r1 = &tile_slice[(2 * lb + 1) * count..(2 * lb + 2) * count];
-                                    let out = &mut dst_tile[lb * count..(lb + 1) * count];
-                                    EF::fold_rows_linear(
-                                        out.as_flattened_mut(),
-                                        r0.as_flattened(),
-                                        r1.as_flattened(),
-                                        rho1,
-                                    );
-                                }
-                            },
-                        );
-                }
-                if full_b1 < active_b1 {
-                    let mut row0_buf = vec![[EF::zero(); 2]; count];
-                    let mut row1_buf = vec![[EF::zero(); 2]; count];
-                    for b in full_b1..active_b1 {
-                        let r0 = if 2 * b < b0_len {
-                            for ci in 0..count {
-                                fill_r0_ci_strided(ci, 2 * b, 1, count, ci, &mut row0_buf);
                             }
-                            &row0_buf[..]
-                        } else {
-                            &pad_pairs[..]
-                        };
-                        let r1 = if 2 * b + 1 < b0_len {
-                            for ci in 0..count {
-                                fill_r0_ci_strided(ci, 2 * b + 1, 1, count, ci, &mut row1_buf);
+                            EF::fold_rows_linear(
+                                r1_0.as_flattened_mut(),
+                                r0_buf[0].as_flattened(),
+                                r0_buf[1].as_flattened(),
+                                rho1,
+                            );
+                            EF::fold_rows_linear(
+                                r1_1.as_flattened_mut(),
+                                r0_buf[2].as_flattened(),
+                                r0_buf[3].as_flattened(),
+                                rho1,
+                            );
+                            let (p0, p1, pinf) =
+                                EF::sum_prod_and_diff_pairs(&r1_0, &r1_1, need_g1_2);
+                            let w = tail_eq2[b];
+                            g0_2 += w * p0;
+                            a2_2 += w * pinf;
+                            if need_g1_2 {
+                                g1_fb_2 += w * p1;
                             }
-                            &row1_buf[..]
-                        } else {
-                            &pad_pairs[..]
-                        };
-                        let out = &mut flat_cur_pairs[b * count..(b + 1) * count];
-                        for ci in 0..count {
-                            let [a0, b0] = r0[ci];
-                            let [a1, b1] = r1[ci];
-                            out[ci] = [a0 + rho1 * (a1 - a0), b0 + rho1 * (b1 - b0)];
                         }
                     }
+                    if active_b2 < half2 {
+                        let eq_sum = if half2 - active_b2 >= 8192 {
+                            tail_eq2[active_b2..half2]
+                                .par_iter()
+                                .copied()
+                                .reduce(EF::zero, |a, b| a + b)
+                        } else {
+                            tail_eq2[active_b2..half2]
+                                .iter()
+                                .copied()
+                                .fold(EF::zero(), |a, b| a + b)
+                        };
+                        let contrib = pad_sq_weighted * eq_sum;
+                        g0_2 += contrib;
+                        if need_g1_2 {
+                            g1_fb_2 += contrib;
+                        }
+                    }
+
+                    let a0_2 = g0_2;
+                    let g1_2 = if need_g1_2 {
+                        g1_fb_2
+                    } else {
+                        (claim - l0_2 * a0_2) * l1_at_1_2.inv()
+                    };
+                    let a1_2 = g1_2 - a0_2 - a2_2;
+                    let l1_2 = l1_at_1_2 - l0_2;
+                    let poly2 = CubicPoly {
+                        c0: l0_2 * a0_2,
+                        c1: l0_2 * a1_2 + l1_2 * a0_2,
+                        c2: l0_2 * a2_2 + l1_2 * a1_2,
+                        c3: l1_2 * a2_2,
+                    };
+                    debug_assert_eq!(poly2.boolean_sum(), claim);
+                    let emitted2 = if let (Some((masks, _, _)), Some(zrho)) = (zk_cfg, zk_rho) {
+                        let mk = &masks[layer - 1];
+                        let [ma, mb, md] = mk.terms[2];
+                        mask_suffix -= ma + mb + md;
+                        let mp = mk.round_poly(2, mask_prefix, mask_suffix);
+                        CubicPoly {
+                            c0: poly2.c0 + zrho * mp.c0,
+                            c1: poly2.c1 + zrho * mp.c1,
+                            c2: poly2.c2 + zrho * mp.c2,
+                            c3: poly2.c3 + zrho * mp.c3,
+                        }
+                    } else {
+                        poly2.clone()
+                    };
+                    debug_assert_eq!(emitted2.boolean_sum(), masked_claim);
+
+                    child.append_message(
+                        b"Mult-GKR sumcheck poly v1",
+                        &(layer as u64, 2u64, &emitted2),
+                    );
+                    let rho2: EF = child.get_challenge(b"Mult-GKR sumcheck rho");
+                    claim = poly2.eval(rho2);
+                    masked_claim = emitted2.eval(rho2);
+                    if let Some((masks, _, _)) = zk_cfg {
+                        let [ma, mb, md] = masks[layer - 1].terms[2];
+                        mask_prefix += rho2 * (ma + rho2 * (mb + rho2 * md));
+                    }
+                    eq_prefix *= eq_scalar(r_j2, rho2);
+                    sumcheck.push(emitted2);
+                    rhos.push(rho2);
+
+                    // Reuse existing `flat_cur_pairs` (exact fit for `active_b2 == active_b1(n - 2)`!).
+                    let needed2 = active_b2 * count;
+                    if flat_cur_pairs.capacity() < needed2 && flat_next_pairs.capacity() >= needed2
+                    {
+                        std::mem::swap(&mut flat_cur_pairs, &mut flat_next_pairs);
+                    }
+                    if flat_cur_pairs.capacity() < needed2 {
+                        if flat_cur_pairs.capacity() > flat_next_pairs.capacity() {
+                            std::mem::swap(&mut flat_cur_pairs, &mut flat_next_pairs);
+                        }
+                        drop(std::mem::take(&mut flat_cur_pairs));
+                        flat_cur_pairs = if needed2 >= 4096 {
+                            (0..needed2)
+                                .into_par_iter()
+                                .with_min_len(4096)
+                                .map(|_| [EF::zero(); 2])
+                                .collect()
+                        } else {
+                            vec![[EF::zero(); 2]; needed2]
+                        };
+                    } else if flat_cur_pairs.len() < needed2 {
+                        flat_cur_pairs.resize(needed2, [EF::zero(); 2]);
+                    }
+
+                    if full_b2 > 0 {
+                        flat_cur_pairs[..full_b2 * count]
+                            .par_chunks_mut(r2_tile_b * count)
+                            .enumerate()
+                            .for_each_init(
+                                || {
+                                    (
+                                        vec![[EF::zero(); 2]; 4 * r2_tile_b * count],
+                                        vec![[EF::zero(); 2]; 2 * r2_tile_b * count],
+                                    )
+                                },
+                                |(tmp_r0, tmp_r1), (ti, dst_tile)| {
+                                    let b_start = ti * r2_tile_b;
+                                    let t_len = dst_tile.len() / count;
+                                    let r0_slice = &mut tmp_r0[..4 * t_len * count];
+                                    for ci in 0..count {
+                                        fill_r0_ci_strided(
+                                            ci,
+                                            4 * b_start,
+                                            4 * t_len,
+                                            count,
+                                            ci,
+                                            r0_slice,
+                                        );
+                                    }
+                                    let r1_slice = &mut tmp_r1[..2 * t_len * count];
+                                    for lb in 0..2 * t_len {
+                                        let a = &r0_slice[2 * lb * count..(2 * lb + 1) * count];
+                                        let b =
+                                            &r0_slice[(2 * lb + 1) * count..(2 * lb + 2) * count];
+                                        let out = &mut r1_slice[lb * count..(lb + 1) * count];
+                                        EF::fold_rows_linear(
+                                            out.as_flattened_mut(),
+                                            a.as_flattened(),
+                                            b.as_flattened(),
+                                            rho1,
+                                        );
+                                    }
+                                    for lb in 0..t_len {
+                                        let a = &r1_slice[2 * lb * count..(2 * lb + 1) * count];
+                                        let b =
+                                            &r1_slice[(2 * lb + 1) * count..(2 * lb + 2) * count];
+                                        let out = &mut dst_tile[lb * count..(lb + 1) * count];
+                                        EF::fold_rows_linear(
+                                            out.as_flattened_mut(),
+                                            a.as_flattened(),
+                                            b.as_flattened(),
+                                            rho2,
+                                        );
+                                    }
+                                },
+                            );
+                    }
+                    if full_b2 < active_b2 {
+                        let mut r0_buf = [
+                            vec![[EF::zero(); 2]; count],
+                            vec![[EF::zero(); 2]; count],
+                            vec![[EF::zero(); 2]; count],
+                            vec![[EF::zero(); 2]; count],
+                        ];
+                        let mut r1_0 = vec![[EF::zero(); 2]; count];
+                        let mut r1_1 = vec![[EF::zero(); 2]; count];
+                        for b in full_b2..active_b2 {
+                            for k in 0..4 {
+                                let idx = 4 * b + k;
+                                if idx < b0_len {
+                                    for ci in 0..count {
+                                        fill_r0_ci_strided(ci, idx, 1, count, ci, &mut r0_buf[k]);
+                                    }
+                                } else {
+                                    r0_buf[k].copy_from_slice(&pad_pairs);
+                                }
+                            }
+                            EF::fold_rows_linear(
+                                r1_0.as_flattened_mut(),
+                                r0_buf[0].as_flattened(),
+                                r0_buf[1].as_flattened(),
+                                rho1,
+                            );
+                            EF::fold_rows_linear(
+                                r1_1.as_flattened_mut(),
+                                r0_buf[2].as_flattened(),
+                                r0_buf[3].as_flattened(),
+                                rho1,
+                            );
+                            let out = &mut flat_cur_pairs[b * count..(b + 1) * count];
+                            EF::fold_rows_linear(
+                                out.as_flattened_mut(),
+                                r1_0.as_flattened(),
+                                r1_1.as_flattened(),
+                                rho2,
+                            );
+                        }
+                    }
+                    (active_b2, 3usize)
+                } else {
+                    // Reuse existing `flat_cur_pairs` (already sized for `active_b1 * count`!).
+                    let needed1 = active_b1 * count;
+                    if flat_cur_pairs.capacity() < needed1 && flat_next_pairs.capacity() >= needed1
+                    {
+                        std::mem::swap(&mut flat_cur_pairs, &mut flat_next_pairs);
+                    }
+                    if flat_cur_pairs.capacity() < needed1 {
+                        if flat_cur_pairs.capacity() > flat_next_pairs.capacity() {
+                            std::mem::swap(&mut flat_cur_pairs, &mut flat_next_pairs);
+                        }
+                        drop(std::mem::take(&mut flat_cur_pairs));
+                        flat_cur_pairs = if needed1 >= 4096 {
+                            (0..needed1)
+                                .into_par_iter()
+                                .with_min_len(4096)
+                                .map(|_| [EF::zero(); 2])
+                                .collect()
+                        } else {
+                            vec![[EF::zero(); 2]; needed1]
+                        };
+                    } else if flat_cur_pairs.len() < needed1 {
+                        flat_cur_pairs.resize(needed1, [EF::zero(); 2]);
+                    }
+
+                    if full_b1 > 0 {
+                        flat_cur_pairs[..full_b1 * count]
+                            .par_chunks_mut(r1_tile_b * count)
+                            .enumerate()
+                            .for_each_init(
+                                || vec![[EF::zero(); 2]; 2 * r1_tile_b * count],
+                                |tmp_r0, (ti, dst_tile)| {
+                                    let b_start = ti * r1_tile_b;
+                                    let t_len = dst_tile.len() / count;
+                                    let tile_slice = &mut tmp_r0[..2 * t_len * count];
+                                    for ci in 0..count {
+                                        fill_r0_ci_strided(
+                                            ci,
+                                            2 * b_start,
+                                            2 * t_len,
+                                            count,
+                                            ci,
+                                            tile_slice,
+                                        );
+                                    }
+                                    for lb in 0..t_len {
+                                        let r0 = &tile_slice[2 * lb * count..(2 * lb + 1) * count];
+                                        let r1 = &tile_slice
+                                            [(2 * lb + 1) * count..(2 * lb + 2) * count];
+                                        let out = &mut dst_tile[lb * count..(lb + 1) * count];
+                                        EF::fold_rows_linear(
+                                            out.as_flattened_mut(),
+                                            r0.as_flattened(),
+                                            r1.as_flattened(),
+                                            rho1,
+                                        );
+                                    }
+                                },
+                            );
+                    }
+                    if full_b1 < active_b1 {
+                        let mut row0_buf = vec![[EF::zero(); 2]; count];
+                        let mut row1_buf = vec![[EF::zero(); 2]; count];
+                        for b in full_b1..active_b1 {
+                            let r0 = if 2 * b < b0_len {
+                                for ci in 0..count {
+                                    fill_r0_ci_strided(ci, 2 * b, 1, count, ci, &mut row0_buf);
+                                }
+                                &row0_buf[..]
+                            } else {
+                                &pad_pairs[..]
+                            };
+                            let r1 = if 2 * b + 1 < b0_len {
+                                for ci in 0..count {
+                                    fill_r0_ci_strided(ci, 2 * b + 1, 1, count, ci, &mut row1_buf);
+                                }
+                                &row1_buf[..]
+                            } else {
+                                &pad_pairs[..]
+                            };
+                            let out = &mut flat_cur_pairs[b * count..(b + 1) * count];
+                            for ci in 0..count {
+                                let [a0, b0] = r0[ci];
+                                let [a1, b1] = r1[ci];
+                                out[ci] = [a0 + rho1 * (a1 - a0), b0 + rho1 * (b1 - b0)];
+                            }
+                        }
+                    }
+                    (active_b1, 2usize)
                 }
-                (active_b1, 2usize)
             } else {
                 // Cache-contiguous `[b][ci]` ping-pong path: L2-resident `r0_tile_b = 128` (`144 KiB`)
                 // Round-0 tiles, capacity-preserving buffer reuse, and 160-bit lazy `sumcheck_tile_pairs`!

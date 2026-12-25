@@ -2434,6 +2434,44 @@ fn protocol19_rust_lean_descriptor_lockstep() {
         >>::has_batchfold(&ks_zk_k128),
         "K=128 stacked Role-2 ZK must activate LiftWHIR + ZkBatchFold"
     );
+
+    // Wave-10 lockstep: formally certified low-rate `B = 32` (`β = 5`, `pow_bits = 0`, `m = 5`):
+    // `E3` (`t_0 = 49`) & `E5` PQ-128 QROM (`t_0 = 99`), strictly dominating Lean
+    // `witW10E3B32Sched` (`[49, 31, 25, 20]`) & `witW10E5B32Sched` (`[99, 63, 50, 40]`)!
+    let bundle_e3_b32 = ClassicalProfile::new_atomic_columns::<F, E3>(make_bundle(4, [19, 21, 9, 11], 32, 49))
+        .unwrap()
+        .whir_parameters::<F, E3>()
+        .unwrap()
+        .with_batchfold()
+        .unwrap()
+        .with_unit_columns()
+        .unwrap()
+        .with_beep(5)
+        .unwrap();
+    assert_eq!(bundle_e3_b32.roles()[0].whir().pow_bits, 0);
+    assert_eq!(bundle_e3_b32.roles()[0].whir().beep_samples, 5);
+    assert_eq!(bundle_e3_b32.roles()[0].whir().queries, vec![49, 49, 39, 30]);
+    assert_eq!(
+        bundle_e3_b32.roles()[0].with_extra_logical_vars(7).unwrap().whir().queries,
+        vec![49, 49, 39, 30, 25]
+    );
+    let bundle_e5_b32 = ClassicalProfile::new_atomic_columns::<F, E5>(make_bundle(8, [18, 21, 8, 11], 32, 99))
+        .unwrap()
+        .whir_parameters::<F, E5>()
+        .unwrap()
+        .with_batchfold()
+        .unwrap()
+        .with_unit_columns()
+        .unwrap()
+        .with_beep(5)
+        .unwrap();
+    assert_eq!(bundle_e5_b32.roles()[0].whir().pow_bits, 0);
+    assert_eq!(bundle_e5_b32.roles()[0].whir().beep_samples, 5);
+    assert_eq!(bundle_e5_b32.roles()[0].whir().queries, vec![99, 99, 78, 61]);
+    assert_eq!(
+        bundle_e5_b32.roles()[0].with_extra_logical_vars(8).unwrap().whir().queries,
+        vec![99, 99, 78, 61, 50]
+    );
 }
 
 /// End-to-end **BEEP (`m=5`) + VEIL Full-Transcript HVZK (`--zk --beep`)** over BOTH `E3` and `E5`,
@@ -2857,5 +2895,389 @@ fn protocol19_beep_zk_and_wired_v18_roundtrip() {
             .is_err(),
             "tampered wire in v18 --wired --zk --batchfold must be rejected"
         );
+    }
+}
+
+/// Wave-10 end-to-end verification of:
+/// 1. Cross-role batched static keys (`preprocess_v18_with_hash`: `br_key` + `ks_key` in ONE
+///    opening -> `ks_key_opening.is_none()`, strictly smaller proof than non-batched!),
+/// 2. Streaming compact `--wired` general-LUT DAG (`prove_general_wired_v18_compact_from_streamed`),
+/// 3. Zero-copy in-place Möbius `--zk --batchfold` with cross-role batched static keys,
+/// 4. Formally certified low-rate `B = 32` (`t_0 = 49`, `E_3`, `pow_bits = 0`) roundtrip!
+#[test]
+fn protocol19_wave10_compact_wired_batched_keys_zk_and_b32_roundtrip() {
+    use algebra::GoldilocksExtension3 as E3;
+    use pcs::classical_profile::{Backend, ClassicalProfile, HashSuite, Role, Specification};
+    use pcs::utils::hash::Blake3_256Hash;
+    use snarks::packed_pbs::canonical::classical::{
+        GeneralWiredGate, GeneralWiredProgram, WireRef,
+    };
+
+    use algebra::utils::{Block, Prg};
+    use fhe_core::{
+        ConstParameters, LWESecretKeyType, Parameters as FheParameters, RingSecretKeyType,
+        SecretKeyPack,
+    };
+    let lift_fhe_params = FheParameters::<F>::new(ConstParameters {
+        lwe_dimension: 85,
+        lwe_plain_modulus: 4usize.as_into(),
+        lwe_noise_standard_deviation: 1.0,
+        lwe_secret_key_type: LWESecretKeyType::Binary,
+        ring_dimension: 128,
+        ring_modulus: F::MODULUS_VALUE,
+        ring_noise_standard_deviation: 1.0,
+        ring_secret_key_type: RingSecretKeyType::Ternary,
+        blind_rotation_basis_bits: 8,
+        key_switching_basis_bits: 5,
+        key_switching_standard_deviation: 1.0,
+    })
+    .unwrap();
+    let cfg = pbs::Config::new::<F>(128, 85, 8, 5, 1, 1).unwrap();
+    let dims = cfg.variables(4).unwrap();
+    let sk = SecretKeyPack::with_rng(lift_fhe_params, Prg::from_seed(Block::from([190u8; 16])));
+    let enc = Encryptor::new(sk.clone());
+    let dec = Decryptor::new(sk.clone());
+    let ev = Evaluator::from_public_evaluation_key(Evaluator::new(&sk).public_evaluation_key());
+
+    // 1. Cross-Role Batched Static Keys (`B = 8`) + Compact Streaming `--wired` mixed-LUT DAG
+    {
+        let roles = dims.map(|num_vars| Role {
+            num_vars,
+            width: 4,
+            queries: 16,
+            left_vars: None,
+            block_width: None,
+        });
+        let spec = Specification {
+            backend: Backend::Whir,
+            roles,
+            blowup: 8,
+            fragment_vars: None,
+        };
+        let profile = ClassicalProfile::new_atomic_columns::<F, E3>(spec)
+            .unwrap()
+            .with_hash_suite(HashSuite::Blake3_256);
+        let bundle = profile
+            .whir_parameters::<F, E3>()
+            .unwrap()
+            .with_batchfold()
+            .unwrap()
+            .with_unit_columns()
+            .unwrap()
+            .with_beep(5)
+            .unwrap();
+        let setup_batched = classical::preprocess_v18_with_hash::<F, E3, Blake3_256Hash, _, _>(
+            &bundle,
+            cfg.clone(),
+            ev.binary_bootstrap_key().unwrap(),
+            ev.rlwe_key_switching_key().unwrap().as_slice(),
+            &mut StdRng::seed_from_u64(1001),
+        )
+        .unwrap();
+        let setup_unbatched = classical::preprocess_gkr_with_hash::<F, E3, Blake3_256Hash, _, _>(
+            &bundle,
+            cfg.clone(),
+            ev.binary_bootstrap_key().unwrap(),
+            ev.rlwe_key_switching_key().unwrap().as_slice(),
+            &mut StdRng::seed_from_u64(1001),
+        )
+        .unwrap();
+        let expected_batched = setup_batched.verifier();
+        let expected_unbatched = setup_unbatched.verifier();
+
+        let in0 = enc.encrypt(1usize.as_into());
+        let in1 = enc.encrypt(0usize.as_into());
+        let mut cur = in0.clone();
+        let mut cur_bit = 1usize;
+        let mut gates = Vec::new();
+        let mut gate_outputs = Vec::new();
+        let mut builder = classical::new_v18_streaming_builder(&bundle, &setup_batched, 4).unwrap();
+        let mut unbatched_traces = Vec::new();
+        let one = F::from(1usize);
+        let two = F::from(2usize);
+        let neg_two = -two;
+        for g in 0..4 {
+            let lhs_ref = if g == 0 {
+                WireRef::ProgramInput(0)
+            } else {
+                WireRef::GateOutput(g - 1)
+            };
+            let (rhs_ref, rhs_bit, rhs_ct) = if g % 2 == 0 {
+                (WireRef::ProgramInput(1), 0usize, &in1)
+            } else {
+                (WireRef::ProgramInput(0), 1usize, &in0)
+            };
+            let (out, tr, tr_copy, desc, nb) = match g % 4 {
+                0 => {
+                    let (o, t) = ev.nand(&cur, rhs_ct);
+                    let (_, t2) = ev.nand(&cur, rhs_ct);
+                    (
+                        o,
+                        t,
+                        t2,
+                        GeneralWiredGate {
+                            linear_inputs: vec![(one, lhs_ref), (one, rhs_ref)],
+                            offset_b: F::from(0usize),
+                            lut: ev.nand_lut_coeffs(),
+                        },
+                        1 - cur_bit * rhs_bit,
+                    )
+                }
+                1 => {
+                    let (o, t) = ev.xor(&cur, rhs_ct);
+                    let (_, t2) = ev.xor(&cur, rhs_ct);
+                    (
+                        o,
+                        t,
+                        t2,
+                        GeneralWiredGate {
+                            linear_inputs: vec![(two, lhs_ref), (neg_two, rhs_ref)],
+                            offset_b: F::from(0usize),
+                            lut: ev.xor_lut_coeffs(),
+                        },
+                        cur_bit ^ rhs_bit,
+                    )
+                }
+                2 => {
+                    let (o, t) = ev.or(&cur, rhs_ct);
+                    let (_, t2) = ev.or(&cur, rhs_ct);
+                    (
+                        o,
+                        t,
+                        t2,
+                        GeneralWiredGate {
+                            linear_inputs: vec![(one, lhs_ref), (one, rhs_ref)],
+                            offset_b: F::from(0usize),
+                            lut: ev.or_lut_coeffs(),
+                        },
+                        cur_bit | rhs_bit,
+                    )
+                }
+                _ => {
+                    let (o, t) = ev.and(&cur, rhs_ct);
+                    let (_, t2) = ev.and(&cur, rhs_ct);
+                    (
+                        o,
+                        t,
+                        t2,
+                        GeneralWiredGate {
+                            linear_inputs: vec![(one, lhs_ref), (one, rhs_ref)],
+                            offset_b: F::from(0usize),
+                            lut: ev.and_majority_lut_coeffs(),
+                        },
+                        cur_bit & rhs_bit,
+                    )
+                }
+            };
+            cur_bit = nb;
+            assert_eq!(dec.decrypt_with_noise(&out).0, cur_bit.as_into());
+            unbatched_traces.push(tr_copy);
+            builder.push_trace(tr).unwrap();
+            gates.push(desc);
+            gate_outputs.push((out.a().to_vec(), out.b()));
+            cur = out;
+        }
+        let program = GeneralWiredProgram {
+            inputs: vec![(in0.a().to_vec(), in0.b()), (in1.a().to_vec(), in1.b())],
+            gates,
+            output_gates: vec![3],
+            outputs: vec![gate_outputs[3].clone()],
+        };
+        let mut stats = pbs::ProverStatistics::default();
+        let compact_proof = classical::prove_general_wired_v18_compact_from_streamed::<
+            F,
+            E3,
+            Blake3_256Hash,
+            _,
+            _,
+        >(
+            &bundle,
+            &setup_batched,
+            &program,
+            gate_outputs.clone(),
+            builder,
+            &mut StdRng::seed_from_u64(1002),
+            &mut stats,
+        )
+        .unwrap();
+        assert_eq!(
+            compact_proof.internal_gate_outputs.len(),
+            3,
+            "compact wired proof must omit public output gate from internal_gate_outputs"
+        );
+        assert!(
+            compact_proof.v18_proof.payload.key_switches.ks_key_opening.is_none(),
+            "preprocess_v18_with_hash must batch ks_key into br_key (3 total WHIR openings)"
+        );
+        classical::verify_general_wired_v18_compact_with_hash::<F, E3, Blake3_256Hash, _>(
+            &bundle,
+            &expected_batched,
+            &program,
+            &compact_proof,
+        )
+        .expect("honest compact streamed wired proof with batched static keys must verify");
+
+        // Compare proof size against unbatched `preprocess_gkr_with_hash`
+        let mut stats_u = pbs::ProverStatistics::default();
+        let unbatched_proof = classical::prove_general_wired_v18_with_hash_consuming::<
+            F,
+            E3,
+            Blake3_256Hash,
+            _,
+            _,
+        >(
+            &bundle,
+            &setup_unbatched,
+            &program,
+            gate_outputs,
+            unbatched_traces,
+            &mut StdRng::seed_from_u64(1002),
+            &mut stats_u,
+        )
+        .unwrap();
+        assert!(unbatched_proof.v18_proof.payload.key_switches.ks_key_opening.is_some());
+        classical::verify_general_wired_v18_with_hash::<F, E3, Blake3_256Hash, _>(
+            &bundle,
+            &expected_unbatched,
+            &program,
+            &unbatched_proof,
+        )
+        .expect("legacy unbatched wired proof must still verify");
+        let batched_bytes =
+            bincode::serde::encode_to_vec(&compact_proof, bincode::config::standard()).unwrap();
+        let unbatched_bytes =
+            bincode::serde::encode_to_vec(&unbatched_proof, bincode::config::standard()).unwrap();
+        assert!(
+            batched_bytes.len() < unbatched_bytes.len(),
+            "batched-key compact proof ({} B) must be strictly smaller than unbatched ({} B)",
+            batched_bytes.len(),
+            unbatched_bytes.len()
+        );
+
+        // Tamper rejection checks: internal wire, public output, and ks_key_value
+        let mut bad_wire = compact_proof.clone();
+        bad_wire.internal_gate_outputs[1].1 += F::from(1usize);
+        assert!(
+            classical::verify_general_wired_v18_compact_with_hash::<F, E3, Blake3_256Hash, _>(
+                &bundle,
+                &expected_batched,
+                &program,
+                &bad_wire
+            )
+            .is_err(),
+            "tampered internal wire in compact wired proof must fail"
+        );
+        let mut bad_prog = program.clone();
+        bad_prog.outputs[0].1 += F::from(1usize);
+        assert!(
+            classical::verify_general_wired_v18_compact_with_hash::<F, E3, Blake3_256Hash, _>(
+                &bundle,
+                &expected_batched,
+                &bad_prog,
+                &compact_proof
+            )
+            .is_err(),
+            "tampered public output in compact wired proof must fail"
+        );
+        let mut bad_ks_val = compact_proof.clone();
+        bad_ks_val.v18_proof.payload.key_switches.product_key_values[0][0][0] += F::from(1usize);
+        assert!(
+            classical::verify_general_wired_v18_compact_with_hash::<F, E3, Blake3_256Hash, _>(
+                &bundle,
+                &expected_batched,
+                &program,
+                &bad_ks_val
+            )
+            .is_err(),
+            "tampered batched ks_key evaluation must fail"
+        );
+    }
+
+    // 2. `--zk --batchfold` + `preprocess_v18_with_hash` (in-place Möbius + tail-aware coset ZK!)
+    //    AND `B = 32` (`t_0 = 16` toy / `pow_bits = 0`) roundtrip!
+    for (use_zk, blowup) in [(true, 8usize), (false, 32usize)] {
+        let roles = dims.map(|num_vars| Role {
+            num_vars,
+            width: 4,
+            queries: 16,
+            left_vars: None,
+            block_width: None,
+        });
+        let spec = Specification {
+            backend: Backend::Whir,
+            roles,
+            blowup,
+            fragment_vars: None,
+        };
+        let profile = ClassicalProfile::new_atomic_columns::<F, E3>(spec)
+            .unwrap()
+            .with_hash_suite(HashSuite::Blake3_256);
+        let bundle = if use_zk {
+            profile
+                .whir_parameters_zk::<F, E3>(0)
+                .unwrap()
+                .with_batchfold()
+                .unwrap()
+                .with_beep(5)
+                .unwrap()
+        } else {
+            profile
+                .whir_parameters::<F, E3>()
+                .unwrap()
+                .with_batchfold()
+                .unwrap()
+                .with_unit_columns()
+                .unwrap()
+                .with_beep(5)
+                .unwrap()
+        };
+        let setup = classical::preprocess_v18_with_hash::<F, E3, Blake3_256Hash, _, _>(
+            &bundle,
+            cfg.clone(),
+            ev.binary_bootstrap_key().unwrap(),
+            ev.rlwe_key_switching_key().unwrap().as_slice(),
+            &mut StdRng::seed_from_u64(1010 + blowup as u64),
+        )
+        .unwrap();
+        let expected = setup.verifier();
+        let x0 = enc.encrypt(1usize.as_into());
+        let y0 = enc.encrypt(1usize.as_into());
+        let (o0, tr0) = ev.nand(&x0, &y0);
+        let x1 = enc.encrypt(1usize.as_into());
+        let y1 = enc.encrypt(0usize.as_into());
+        let (o1, tr1) = ev.nand(&x1, &y1);
+        let stmts = vec![
+            pbs::Statement {
+                left_a: x0.a(),
+                left_b: x0.b(),
+                right_a: y0.a(),
+                right_b: y0.b(),
+                output_a: o0.a(),
+                output_b: o0.b(),
+            },
+            pbs::Statement {
+                left_a: x1.a(),
+                left_b: x1.b(),
+                right_a: y1.a(),
+                right_b: y1.b(),
+                output_a: o1.a(),
+                output_b: o1.b(),
+            },
+        ];
+        let mut stats = pbs::ProverStatistics::default();
+        let proof = classical::prove_v18_with_hash_consuming::<F, E3, Blake3_256Hash, _, _>(
+            &bundle,
+            &setup,
+            &stmts,
+            vec![tr0, tr1],
+            &mut StdRng::seed_from_u64(1020 + blowup as u64),
+            &mut stats,
+        )
+        .unwrap();
+        assert!(proof.payload.key_switches.ks_key_opening.is_none());
+        classical::verify_v18_with_hash::<F, E3, Blake3_256Hash, _>(
+            &bundle, &expected, &stmts, &proof,
+        )
+        .unwrap_or_else(|e| panic!("Wave-10 (zk={use_zk}, B={blowup}) roundtrip failed: {e}"));
     }
 }

@@ -6527,6 +6527,86 @@ pub(super) struct CompactV18Witness<F: Field> {
     pub sum_prod_hi: Vec<F>,
 }
 
+/// Consuming variant of `extract_compact_v18_lift_evals`: converts and IMMEDIATELY drops
+/// `sum_prod_lo/hi` (`-3.05 GiB` at `K=256`, `-6.1 GiB` at `K=512`) before converting each
+/// `u8` table and dropping its source buffer immediately, eliminating the `6.1..12.2 GiB`
+/// overlap spike during Role-0 witness opening restore!
+fn extract_compact_v18_lift_evals_consuming<F: NTTField>(
+    compact: CompactV18Witness<F>,
+    row_len: usize,
+    full_padded: &LiftRowLayout,
+    half_dup: &LiftRowLayout,
+) -> Result<Vec<Vec<F>>, Error> {
+    let active_half = half_dup.phys_rows;
+    if full_padded.phys_rows != 2 * active_half {
+        return Err(error("compact v18 LiftRowLayout phys_rows mismatch"));
+    }
+    let half_eval_len = active_half * row_len;
+    let active_total = compact.sum_prod_lo.len();
+    if active_total > half_eval_len {
+        return Err(error("compact v18 active slice exceeds physical row capacity"));
+    }
+    let mut u8_lut = [F::zero(); 256];
+    let mut cur = F::zero();
+    for slot in &mut u8_lut {
+        *slot = cur;
+        cur += F::one();
+    }
+    let CompactV18Witness {
+        digits_u8,
+        borrows_u8,
+        sum_prod_lo,
+        sum_prod_hi,
+    } = compact;
+    let d2 = digits_u8.len();
+    let b_len = borrows_u8.len();
+
+    // 1. Convert and immediately free `sum_prod_lo` + `sum_prod_hi` FIRST (largest single buffers).
+    let mut sum_prod_evals = vec![F::zero(); 2 * half_eval_len];
+    {
+        let (lo_dst, hi_dst) = sum_prod_evals.split_at_mut(half_eval_len);
+        rayon::join(
+            || {
+                lo_dst[..active_total]
+                    .par_iter_mut()
+                    .zip(sum_prod_lo.par_iter())
+                    .for_each(|(dst, &v)| *dst = v.canonicalized());
+            },
+            || {
+                hi_dst[..active_total]
+                    .par_iter_mut()
+                    .zip(sum_prod_hi.par_iter())
+                    .for_each(|(dst, &v)| *dst = v.canonicalized());
+            },
+        );
+    }
+    drop(sum_prod_lo);
+    drop(sum_prod_hi);
+
+    // 2. Convert each `u8` digit/borrow table in parallel and drop its `Vec<u8>` immediately.
+    let mut u8_tables: Vec<Vec<u8>> = Vec::with_capacity(d2 + b_len);
+    u8_tables.extend(digits_u8);
+    u8_tables.extend(borrows_u8);
+    let mut u8_evals: Vec<Vec<F>> = u8_tables
+        .into_par_iter()
+        .map(|src| {
+            let mut evals = vec![F::zero(); half_eval_len];
+            for (dst, &b) in evals[..active_total].iter_mut().zip(src.iter()) {
+                *dst = u8_lut[b as usize];
+            }
+            drop(src);
+            evals
+        })
+        .collect();
+
+    let mut out = Vec::with_capacity(d2 + 1 + b_len);
+    let borrow_evals = u8_evals.split_off(d2);
+    out.extend(u8_evals);
+    out.push(sum_prod_evals);
+    out.extend(borrow_evals);
+    Ok(out)
+}
+
 fn extract_compact_v18_lift_evals<F: NTTField>(
     compact: &CompactV18Witness<F>,
     row_len: usize,
@@ -6858,6 +6938,55 @@ impl<F: NTTField> StreamingV18Witness<F> {
         stacked_tables.extend(stacked_borrows);
 
         Ok((stacked_tables, self.final_accs, self.all_ks_co))
+    }
+}
+
+fn lift_ks_key_queries<F: NTTField>(
+    prod_queries: &[Vec<algebra::matrix_weighted::MatrixPair<F>>],
+    d_ks: usize,
+    br_vars: usize,
+    width: usize,
+) -> Result<Vec<Vec<algebra::matrix_weighted::MatrixPair<F>>>, Error> {
+    use algebra::matrix_weighted::{Matrix, MatrixPair};
+    let d_ks_pad = d_ks.next_power_of_two();
+    let ks_idx_bits = d_ks_pad.ilog2() as usize;
+    let id = Matrix::identity(width).map_err(convert)?;
+    let zero = Matrix::new(width, vec![F::zero(); width * width]).map_err(convert)?;
+    let e0 = MatrixPair {
+        zero: id.clone(),
+        one: zero.clone(),
+    };
+    let e1 = MatrixPair { zero, one: id };
+    let mut out = Vec::with_capacity(d_ks * prod_queries.len());
+    for j in 0..d_ks {
+        for q in prod_queries {
+            if q.len() + ks_idx_bits > br_vars {
+                return Err(error("embedded ks_key query exceeds br_key num_vars"));
+            }
+            let mut full = Vec::with_capacity(br_vars);
+            full.extend_from_slice(q);
+            for b in 0..ks_idx_bits {
+                if (j >> b) & 1 == 0 {
+                    full.push(e0.clone());
+                } else {
+                    full.push(e1.clone());
+                }
+            }
+            while full.len() < br_vars {
+                full.push(e0.clone());
+            }
+            out.push(full);
+        }
+    }
+    Ok(out)
+}
+
+fn single_first_row_layout(num_rows: usize) -> LiftRowLayout {
+    let mut row_map = vec![None; num_rows];
+    row_map[0] = Some(0);
+    LiftRowLayout {
+        phys_rows: 1,
+        row_map,
     }
 }
 
@@ -7438,8 +7567,7 @@ where
         let (full_padded, half_dup) = stacked_layout_pair.as_ref().unwrap();
         let row_len = stacked_pp.lift_row_len().unwrap();
         let evals_per_table =
-            extract_compact_v18_lift_evals(&cw, row_len, full_padded, half_dup)?;
-        drop(cw);
+            extract_compact_v18_lift_evals_consuming(cw, row_len, full_padded, half_dup)?;
         stacked_pp.restore_lift_evals(&mut stacked_states, evals_per_table);
     } else {
         stacked_pp.release_tables_for_batchfold_open(&mut stacked_states, stacked_layouts.as_deref());
@@ -7668,56 +7796,134 @@ where
     };
     P::drop_states(stacked_states);
 
-    // Open preprocessed shared `br_key` (`16` tables at `num_vars = 19`, 1 stage, independent of `K`!)
-    let key_roots: Vec<&Commitment<H::Output>> = key.iter().map(|k| k.commitment).collect();
-    let key_states: Vec<&P::State> = key.iter().map(|k| k.state).collect();
-    let key_stages = vec![DeferredStageClaim {
-        table_indices: (0..2 * d).collect(),
-        queries: had_queries,
-        values_per_table: had_key_values,
-        ntt_poly_size: None,
-    }];
-    let role0_key_opening = if let Some((full_padded, _)) = &key_layout_pair {
-        let key_layouts = vec![full_padded.clone(); 2 * d];
-        pp.key
-            .open_deferred_multi_root_with_layouts(
-                &mut trans,
-                &key_roots,
-                &key_states,
-                &key_stages,
-                &key_layouts,
-            )
-            .map_err(convert)?
-    } else {
-        pp.key
-            .open_deferred_multi_root(&mut trans, &key_roots, &key_states, &key_stages)
-            .map_err(convert)?
-    };
-    stats.role0_opening += t_open.elapsed();
-
-    // 6. Wave-7 Hypercube-Stacked Zero-Acc Role-2 Key-Switch (CONSTANT `26` stacked tables!)
-    let t_ks = Instant::now();
+    // Open preprocessed shared `br_key` (and embedded `ks_key` if Wave-10 cross-role static-key
+    // batching is active: 3 total WHIR openings instead of 4!).
     let out_as: Vec<&[F]> = normalized_stmts
         .iter()
         .map(|ns| ns.output_a.as_slice())
         .collect();
     let out_bs: Vec<F> = normalized_stmts.iter().map(|ns| ns.output_b).collect();
-    let key_switches = final_stage::gkr::prove_hypercube_ks_zero_acc_committed::<F, EF, H, P, R>(
-        &mut trans,
-        &pp.final_stage,
-        setup.switching_key(),
-        ks_committed,
-        &out_as,
-        &out_bs,
-        &final_acc_b0s,
-        &q_fin_poly,
-        &q_fin_gate,
-        &q_fin_half,
-        &a_final_at_q,
-        rng,
-    )
-    .map_err(convert)?;
-    stats.key_switch += t_ks.elapsed();
+    let (role0_key_opening, key_switches) = if let Some(ks_emb) = setup.ks_embedded_oracle(pp.key) {
+        stats.role0_opening += t_open.elapsed();
+        // 6a. Wave-7 Hypercube-Stacked Zero-Acc Role-2 Key-Switch (deferring `ks_key` opening!)
+        let t_ks = Instant::now();
+        let (key_switches, deferred_prod_queries) =
+            final_stage::gkr::prove_hypercube_ks_zero_acc_committed::<F, EF, H, P, R>(
+                &mut trans,
+                &pp.final_stage,
+                setup.switching_key(),
+                ks_committed,
+                &out_as,
+                &out_bs,
+                &final_acc_b0s,
+                &q_fin_poly,
+                &q_fin_gate,
+                &q_fin_half,
+                &a_final_at_q,
+                true,
+                rng,
+            )
+            .map_err(convert)?;
+        stats.key_switch += t_ks.elapsed();
+
+        // 6b. Open `br_key` (`0..2d`) + embedded `ks_key` (`2d`) TOGETHER in ONE WHIR opening!
+        let t_key_open = Instant::now();
+        let prod_queries = deferred_prod_queries
+            .ok_or_else(|| error("missing deferred ks_key queries in batched-key mode"))?;
+        let d_ks = key_switches.product_key_values.len();
+        let lifted_ks_queries =
+            lift_ks_key_queries(&prod_queries, d_ks, pp.key.num_vars(), width)?;
+        let flat_ks_values: Vec<Vec<F>> = key_switches
+            .product_key_values
+            .iter()
+            .flat_map(|per_table| per_table.iter().cloned())
+            .collect();
+        let mut key_roots: Vec<&Commitment<H::Output>> = key.iter().map(|k| k.commitment).collect();
+        let mut key_states: Vec<&P::State> = key.iter().map(|k| k.state).collect();
+        key_roots.push(ks_emb.commitment);
+        key_states.push(ks_emb.state);
+        let key_stages = vec![
+            DeferredStageClaim {
+                table_indices: (0..2 * d).collect(),
+                queries: had_queries,
+                values_per_table: had_key_values,
+                ntt_poly_size: None,
+            },
+            DeferredStageClaim {
+                table_indices: vec![2 * d],
+                queries: lifted_ks_queries,
+                values_per_table: vec![flat_ks_values],
+                ntt_poly_size: None,
+            },
+        ];
+        let role0_key_opening = if let Some((full_padded, _)) = &key_layout_pair {
+            let num_rows = pp.key.lift_logical_rows().unwrap();
+            let mut key_layouts = vec![full_padded.clone(); 2 * d];
+            key_layouts.push(single_first_row_layout(num_rows));
+            pp.key
+                .open_deferred_multi_root_with_layouts(
+                    &mut trans,
+                    &key_roots,
+                    &key_states,
+                    &key_stages,
+                    &key_layouts,
+                )
+                .map_err(convert)?
+        } else {
+            pp.key
+                .open_deferred_multi_root(&mut trans, &key_roots, &key_states, &key_stages)
+                .map_err(convert)?
+        };
+        stats.role0_opening += t_key_open.elapsed();
+        (role0_key_opening, key_switches)
+    } else {
+        let key_roots: Vec<&Commitment<H::Output>> = key.iter().map(|k| k.commitment).collect();
+        let key_states: Vec<&P::State> = key.iter().map(|k| k.state).collect();
+        let key_stages = vec![DeferredStageClaim {
+            table_indices: (0..2 * d).collect(),
+            queries: had_queries,
+            values_per_table: had_key_values,
+            ntt_poly_size: None,
+        }];
+        let role0_key_opening = if let Some((full_padded, _)) = &key_layout_pair {
+            let key_layouts = vec![full_padded.clone(); 2 * d];
+            pp.key
+                .open_deferred_multi_root_with_layouts(
+                    &mut trans,
+                    &key_roots,
+                    &key_states,
+                    &key_stages,
+                    &key_layouts,
+                )
+                .map_err(convert)?
+        } else {
+            pp.key
+                .open_deferred_multi_root(&mut trans, &key_roots, &key_states, &key_stages)
+                .map_err(convert)?
+        };
+        stats.role0_opening += t_open.elapsed();
+
+        let t_ks = Instant::now();
+        let (key_switches, _) =
+            final_stage::gkr::prove_hypercube_ks_zero_acc_committed::<F, EF, H, P, R>(
+                &mut trans,
+                &pp.final_stage,
+                setup.switching_key(),
+                ks_committed,
+                &out_as,
+                &out_bs,
+                &final_acc_b0s,
+                &q_fin_poly,
+                &q_fin_gate,
+                &q_fin_half,
+                &a_final_at_q,
+                false,
+                rng,
+            )
+            .map_err(convert)?;
+        stats.key_switch += t_ks.elapsed();
+        (role0_key_opening, key_switches)
+    };
     let _ = timer;
 
     Ok(HypercubeVirtualGkrPayload {
@@ -8144,51 +8350,128 @@ where
     }
 
     let key = bk::canonical::public_oracles::<F, H, P>(pp.key, &setup.br).map_err(convert)?;
-    let key_roots: Vec<&Commitment<H::Output>> = key.iter().map(|k| k.commitment).collect();
-    let key_stages = vec![DeferredStageClaim {
-        table_indices: (0..2 * d).collect(),
-        queries: had_queries,
-        values_per_table: proof.hadamard.key_values.clone(),
-        ntt_poly_size: None,
-    }];
-    if let Some(num_rows) = pp.key.lift_logical_rows() {
-        let (full_padded, _) = LiftRowLayout::pbs_padded_pair(cfg.lwe, num_rows);
-        let key_layouts = vec![full_padded; 2 * d];
-        pp.key
-            .verify_deferred_multi_root_with_layouts(
-                &mut trans,
-                &key_roots,
-                &key_stages,
-                &key_layouts,
-                &proof.role0_key_opening,
-            )
-            .map_err(convert)?;
-    } else {
-        pp.key
-            .verify_deferred_multi_root(&mut trans, &key_roots, &key_stages, &proof.role0_key_opening)
-            .map_err(convert)?;
-    }
-
-    // 6. Verify Wave-7 Hypercube-Stacked Zero-Acc Role-2 Key-Switch!
     let out_as: Vec<&[F]> = normalized_stmts
         .iter()
         .map(|ns| ns.output_a.as_slice())
         .collect();
     let out_bs: Vec<F> = normalized_stmts.iter().map(|ns| ns.output_b).collect();
-    final_stage::gkr::verify_hypercube_ks_zero_acc::<F, EF, H, P>(
-        &mut trans,
-        &pp.final_stage,
-        &setup.ks,
-        &out_as,
-        &out_bs,
-        &proof.final_acc_b0s,
-        &q_fin_poly,
-        &q_fin_gate,
-        &q_fin_half,
-        &a_final_at_q,
-        &proof.key_switches,
-    )
-    .map_err(convert)
+    if let Some(ks_emb_root) = setup.ks_embedded_in_br() {
+        // 6a. Verify Wave-7 Hypercube-Stacked Zero-Acc Role-2 Key-Switch (deferring `ks_key` opening!)
+        let deferred_prod_queries = final_stage::gkr::verify_hypercube_ks_zero_acc::<F, EF, H, P>(
+            &mut trans,
+            &pp.final_stage,
+            &setup.ks,
+            &out_as,
+            &out_bs,
+            &proof.final_acc_b0s,
+            &q_fin_poly,
+            &q_fin_gate,
+            &q_fin_half,
+            &a_final_at_q,
+            &proof.key_switches,
+            true,
+        )
+        .map_err(convert)?;
+        let prod_queries = deferred_prod_queries
+            .ok_or_else(|| error("missing deferred ks_key queries in batched-key verify"))?;
+        let d_ks = proof.key_switches.product_key_values.len();
+        let lifted_ks_queries =
+            lift_ks_key_queries(&prod_queries, d_ks, pp.key.num_vars(), width)?;
+        let flat_ks_values: Vec<Vec<F>> = proof
+            .key_switches
+            .product_key_values
+            .iter()
+            .flat_map(|per_table| per_table.iter().cloned())
+            .collect();
+        let mut key_roots: Vec<&Commitment<H::Output>> = key.iter().map(|k| k.commitment).collect();
+        key_roots.push(ks_emb_root);
+        let key_stages = vec![
+            DeferredStageClaim {
+                table_indices: (0..2 * d).collect(),
+                queries: had_queries,
+                values_per_table: proof.hadamard.key_values.clone(),
+                ntt_poly_size: None,
+            },
+            DeferredStageClaim {
+                table_indices: vec![2 * d],
+                queries: lifted_ks_queries,
+                values_per_table: vec![flat_ks_values],
+                ntt_poly_size: None,
+            },
+        ];
+        if let Some(num_rows) = pp.key.lift_logical_rows() {
+            let (full_padded, _) = LiftRowLayout::pbs_padded_pair(cfg.lwe, num_rows);
+            let mut key_layouts = vec![full_padded; 2 * d];
+            key_layouts.push(single_first_row_layout(num_rows));
+            pp.key
+                .verify_deferred_multi_root_with_layouts(
+                    &mut trans,
+                    &key_roots,
+                    &key_stages,
+                    &key_layouts,
+                    &proof.role0_key_opening,
+                )
+                .map_err(convert)?;
+        } else {
+            pp.key
+                .verify_deferred_multi_root(
+                    &mut trans,
+                    &key_roots,
+                    &key_stages,
+                    &proof.role0_key_opening,
+                )
+                .map_err(convert)?;
+        }
+        Ok(())
+    } else {
+        let key_roots: Vec<&Commitment<H::Output>> = key.iter().map(|k| k.commitment).collect();
+        let key_stages = vec![DeferredStageClaim {
+            table_indices: (0..2 * d).collect(),
+            queries: had_queries,
+            values_per_table: proof.hadamard.key_values.clone(),
+            ntt_poly_size: None,
+        }];
+        if let Some(num_rows) = pp.key.lift_logical_rows() {
+            let (full_padded, _) = LiftRowLayout::pbs_padded_pair(cfg.lwe, num_rows);
+            let key_layouts = vec![full_padded; 2 * d];
+            pp.key
+                .verify_deferred_multi_root_with_layouts(
+                    &mut trans,
+                    &key_roots,
+                    &key_stages,
+                    &key_layouts,
+                    &proof.role0_key_opening,
+                )
+                .map_err(convert)?;
+        } else {
+            pp.key
+                .verify_deferred_multi_root(
+                    &mut trans,
+                    &key_roots,
+                    &key_stages,
+                    &proof.role0_key_opening,
+                )
+                .map_err(convert)?;
+        }
+
+        // 6. Verify Wave-7 Hypercube-Stacked Zero-Acc Role-2 Key-Switch!
+        final_stage::gkr::verify_hypercube_ks_zero_acc::<F, EF, H, P>(
+            &mut trans,
+            &pp.final_stage,
+            &setup.ks,
+            &out_as,
+            &out_bs,
+            &proof.final_acc_b0s,
+            &q_fin_poly,
+            &q_fin_gate,
+            &q_fin_half,
+            &a_final_at_q,
+            &proof.key_switches,
+            false,
+        )
+        .map_err(convert)?;
+        Ok(())
+    }
 }
 
 #[cfg(test)]

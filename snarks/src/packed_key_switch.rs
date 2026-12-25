@@ -136,7 +136,7 @@ where
         states,
     })
 }
-fn key_tables<F: NTTField>(num_vars: usize, width: usize, config: &Config, key: &[NTTGadgetRLWE<F>]) -> Result<Vec<PackedTable<F>>, Error> {
+pub(crate) fn key_tables<F: NTTField>(num_vars: usize, width: usize, config: &Config, key: &[NTTGadgetRLWE<F>]) -> Result<Vec<PackedTable<F>>, Error> {
     config.validate_geometry(num_vars, width)?;
     let d = config.digits::<F>()?;
     if key.len() != 1 || key[0].basis().bits() != config.bits || key[0].data().len() != d {
