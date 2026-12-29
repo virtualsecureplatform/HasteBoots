@@ -34,26 +34,63 @@ pub fn element<F: Field, EF: AbstractExtensionField<F>>(
     value: &[F],
 ) -> Result<EF, ShapeError> {
     dimensions::<F, EF>(width)?;
-    if value.len() != width || value[EF::D..].iter().any(|&v| v != F::zero()) {
+    if value.len() != width {
         return Err(ShapeError("extension projection/padding"));
+    }
+    let mut i = EF::D;
+    while i < width {
+        if value[i] != F::zero() {
+            return Err(ShapeError("extension projection/padding"));
+        }
+        i += 1;
     }
     Ok(EF::from_base_slice(&value[..EF::D]))
 }
+fn from_columns<F: Field, EF: AbstractExtensionField<F>>(
+    width: usize,
+    columns: &[EF],
+) -> Result<Matrix<F>, ShapeError> {
+    let mut values = Vec::with_capacity(width * width);
+    let mut pos = 0;
+    while pos < width * width {
+        let column = pos % width;
+        let row = pos / width;
+        let word = if column < columns.len() && row < EF::D {
+            columns[column].as_base_slice()[row]
+        } else {
+            F::zero()
+        };
+        values.push(word);
+        pos += 1;
+    }
+    Matrix::new(width, values)
+}
+
 /// Base matrix for multiplication by an extension element; unused lanes vanish.
 pub fn multiplication<F: Field, EF: AbstractExtensionField<F>>(
     width: usize,
     value: EF,
 ) -> Result<Matrix<F>, ShapeError> {
     dimensions::<F, EF>(width)?;
-    let mut out = vec![F::zero(); width * width];
-    for column in 0..EF::D {
-        let product = value * EF::monomial(column);
-        for (row, &c) in product.as_base_slice().iter().enumerate() {
-            out[row * width + column] = c;
-        }
+    let mut columns = Vec::with_capacity(EF::D);
+    let mut column = 0;
+    while column < EF::D {
+        columns.push(value * EF::monomial(column));
+        column += 1;
     }
-    Matrix::new(width, out)
+    from_columns::<F, EF>(width, &columns)
 }
+
+fn coefficient_pair<F: Field, EF: AbstractExtensionField<F>>(
+    width: usize,
+    x: EF,
+) -> Result<MatrixPair<F>, ShapeError> {
+    Ok(MatrixPair {
+        zero: multiplication::<F, EF>(width, EF::one() - x)?,
+        one: multiplication::<F, EF>(width, x)?,
+    })
+}
+
 /// Query a helper whose each Boolean cell stores one extension element's
 /// coefficients. Unused helper lanes are ignored rather than assumed committed
 /// zero. An empty point uses a checked projection after a constant-vector opening.
@@ -62,15 +99,10 @@ pub fn coefficients_query<F: Field, EF: AbstractExtensionField<F>>(
     point: &[EF],
 ) -> Result<Query<F>, ShapeError> {
     dimensions::<F, EF>(width)?;
-    let query = point
-        .iter()
-        .map(|&x| {
-            Ok(MatrixPair {
-                zero: multiplication::<F, EF>(width, EF::one() - x)?,
-                one: multiplication::<F, EF>(width, x)?,
-            })
-        })
-        .collect::<Result<Vec<_>, _>>()?;
+    let mut query = Vec::with_capacity(point.len());
+    for &x in point {
+        query.push(coefficient_pair::<F, EF>(width, x)?);
+    }
     let post_matrix = if point.is_empty() {
         Some(multiplication::<F, EF>(width, EF::one())?)
     } else {
@@ -78,6 +110,57 @@ pub fn coefficients_query<F: Field, EF: AbstractExtensionField<F>>(
     };
     Ok(Query { query, post_matrix })
 }
+fn lane_weight<EF: Field>(lane: usize, bits: usize, point: &[EF]) -> EF {
+    let mut weight = EF::one();
+    let mut i = 0;
+    while i < bits {
+        let x = point[i];
+        weight = weight * if lane >> i & 1 == 1 { x } else { EF::one() - x };
+        i += 1;
+    }
+    weight
+}
+
+fn lane_columns<EF: Field>(width: usize, bits: usize, point: &[EF]) -> Vec<EF> {
+    let mut lanes = Vec::with_capacity(width);
+    let mut lane = 0;
+    while lane < width {
+        lanes.push(lane_weight::<EF>(lane, bits, point));
+        lane += 1;
+    }
+    lanes
+}
+
+fn scalar_rows<F: Field, EF: AbstractExtensionField<F>>(
+    width: usize,
+    bits: usize,
+    point: &[EF],
+) -> Result<Query<F>, ShapeError> {
+    let columns = lane_columns(width, bits, point);
+    let lanes = from_columns::<F, EF>(width, &columns)?;
+    let mut query = Vec::with_capacity(point.len() - bits);
+    if point.len() == bits {
+        return Ok(Query {
+            query,
+            post_matrix: Some(lanes),
+        });
+    }
+    let first = coefficient_pair::<F, EF>(width, point[bits])?;
+    query.push(MatrixPair {
+        zero: first.zero.mul(&lanes)?,
+        one: first.one.mul(&lanes)?,
+    });
+    let mut i = bits + 1;
+    while i < point.len() {
+        query.push(coefficient_pair::<F, EF>(width, point[i])?);
+        i += 1;
+    }
+    Ok(Query {
+        query,
+        post_matrix: None,
+    })
+}
+
 /// Query the ordinary extension MLE of a canonical source's flattened scalar
 /// entries. Low point bits select lanes; remaining bits select Boolean cells.
 pub fn scalar_query<F: Field, EF: AbstractExtensionField<F>>(
@@ -93,27 +176,7 @@ pub fn scalar_query<F: Field, EF: AbstractExtensionField<F>>(
     if source_vars.checked_add(lane_bits) != Some(point.len()) {
         return Err(ShapeError("scalar source point dimension"));
     }
-    let mut values = vec![F::zero(); width * width];
-    for lane in 0..width {
-        let weight = point[..lane_bits]
-            .iter()
-            .enumerate()
-            .fold(EF::one(), |w, (i, &x)| {
-                w * if lane >> i & 1 == 1 { x } else { EF::one() - x }
-            });
-        for (row, &c) in weight.as_base_slice().iter().enumerate() {
-            values[row * width + lane] = c;
-        }
-    }
-    let lanes = Matrix::new(width, values)?;
-    let mut result = coefficients_query::<F, EF>(width, &point[lane_bits..])?;
-    if let Some(first) = result.query.first_mut() {
-        first.zero = first.zero.mul(&lanes)?;
-        first.one = first.one.mul(&lanes)?;
-    } else {
-        result.post_matrix = Some(lanes);
-    }
-    Ok(result)
+    scalar_rows::<F, EF>(width, lane_bits, point)
 }
 
 /// Fast direct extension-field MLE evaluation for `scalar_query` across multiple base-field
@@ -289,7 +352,9 @@ pub fn evaluate_many_scalar_direct_u8_half_dup<
             }
             let src = active_u8_cols[i];
             if src.len() > half_len {
-                return Err(ShapeError("compact u8 half_dup column exceeds half table length"));
+                return Err(ShapeError(
+                    "compact u8 half_dup column exceeds half table length",
+                ));
             }
             let active = src.iter().rposition(|&b| b != 0).map_or(0, |p| p + 1);
             let mut ef_val = EF::zero();
@@ -333,4 +398,83 @@ pub fn table<F: Field, EF: AbstractExtensionField<F>>(
         out[..c.len()].copy_from_slice(c);
     }
     PackedTable::new(num_vars, width, out)
+}
+
+#[cfg(test)]
+mod scalar_tests {
+    use super::*;
+    use algebra::{Goldilocks as F, GoldilocksExtension6 as E};
+    use num_traits::{One, Zero};
+
+    fn reference(width: usize, point: &[E]) -> Query<F> {
+        let low = width.ilog2() as usize;
+        let mut lanes = vec![F::zero(); width * width];
+        for j in 0..width {
+            let weight = point[..low]
+                .iter()
+                .enumerate()
+                .fold(E::one(), |a, (i, &x)| {
+                    a * if j >> i & 1 == 1 { x } else { E::one() - x }
+                });
+            for (i, &v) in weight.as_base_slice().iter().enumerate() {
+                lanes[i * width + j] = v;
+            }
+        }
+        let lanes = Matrix::new(width, lanes).unwrap();
+        let matrix = |x: E| {
+            let mut values = vec![F::zero(); width * width];
+            for j in 0..E::D {
+                for (i, &v) in (x * E::monomial(j)).as_base_slice().iter().enumerate() {
+                    values[i * width + j] = v;
+                }
+            }
+            Matrix::new(width, values).unwrap()
+        };
+        let mut query: Vec<_> = point[low..]
+            .iter()
+            .map(|&x| MatrixPair {
+                zero: matrix(E::one() - x),
+                one: matrix(x),
+            })
+            .collect();
+        let post_matrix = if let Some(first) = query.first_mut() {
+            first.zero = first.zero.mul(&lanes).unwrap();
+            first.one = first.one.mul(&lanes).unwrap();
+            None
+        } else {
+            Some(lanes)
+        };
+        Query { query, post_matrix }
+    }
+
+    #[test]
+    fn scalar_query_raw_bytes() {
+        let bytes = |q: Query<F>| {
+            bincode::serde::encode_to_vec((q.query, q.post_matrix), bincode::config::standard())
+                .unwrap()
+        };
+        let mut word = u64::MAX;
+        for width in [8usize, 16] {
+            for n in [0usize, 1, 8, 18, 28] {
+                for seed in 0..6 {
+                    let point: Vec<_> = (0..n + width.ilog2() as usize)
+                        .map(|_| {
+                            E::from_base_fn(|i| {
+                                word = word.wrapping_mul(6364136223846793005).wrapping_add(1);
+                                F::new(match seed {
+                                    0 => 0,
+                                    1 => 1,
+                                    2 => u64::MAX - i as u64,
+                                    _ => word,
+                                })
+                            })
+                        })
+                        .collect();
+                    let test = scalar_query::<F, E>(n, width, &point).unwrap();
+                    assert_eq!(bytes(test), bytes(reference(width, &point)));
+                    assert!(scalar_query::<F, E>(n + 1, width, &point).is_err());
+                }
+            }
+        }
+    }
 }

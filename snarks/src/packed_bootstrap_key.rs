@@ -21,6 +21,16 @@ pub struct PublicKey<O> {
     basis_bits: u32,
 }
 impl<O> PublicKey<O> {
+    pub(crate) fn pq128(context: O, roots: [O; 16]) -> Self {
+        Self {
+            roots: roots.into_iter().map(|root| Commitment { root }).collect(),
+            context,
+            polynomial_size: 1024,
+            rounds: 728,
+            basis_bits: 8,
+        }
+    }
+
     /// Public root count: a digits first, then b digits, in native order.
     pub fn roots(&self) -> &[Commitment<O>] {
         &self.roots

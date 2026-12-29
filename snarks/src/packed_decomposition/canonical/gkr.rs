@@ -1,5 +1,10 @@
 //! Radix reconstruction and canonicity using zero-helper-commitment LogUp-GKR
 //! (`refs/2023-1284.pdf`) across all limbs.
+mod projection;
+mod registry;
+pub(crate) use registry::digit_oracles;
+use projection::gate_eq_weights;
+
 use super::*;
 use crate::packed_extension_lookup::canonical::gkr as comparisons;
 use crate::packed_extension_lookup::canonical::mult_gkr;
@@ -71,55 +76,13 @@ fn comparison_requests_interior<F: PrimeField>(
         });
         return Ok(requests);
     }
-    for i in 0..d {
-        let bound = config.modulus_digit::<F>(i)?;
-        if i == 0 {
-            let table: Vec<Vec<F>> = (0..radix)
-                .map(|v| Ok(vec![field::<F>(v)?, field::<F>(usize::from(v > bound))?]))
-                .collect::<Result<_, Error>>()?;
-            let cfg = crate::packed_tuple_lookup::Config::new(
-                config.logical_len(),
-                table,
-                config.repetitions(),
-            )
-            .map_err(convert)?;
-            requests.push(comparisons::Request {
-                config: cfg,
-                source_slots: vec![0, d],
-            });
-        } else if i + 1 == d {
-            let mut table = Vec::with_capacity(2 * radix);
-            for v in 0..radix {
-                for b_in in 0..2 {
-                    if v + b_in <= bound {
-                        table.push(vec![field::<F>(v)?, field::<F>(b_in)?]);
-                    }
-                }
-            }
-            let cfg = crate::packed_tuple_lookup::Config::new(
-                config.logical_len(),
-                table,
-                config.repetitions(),
-            )
-            .map_err(convert)?;
-            requests.push(comparisons::Request {
-                config: cfg,
-                source_slots: vec![i, d + i - 1],
-            });
-        } else {
-            let cfg = crate::packed_tuple_lookup::Config::new(
-                config.logical_len(),
-                config.comparison_table::<F>(i)?,
-                config.repetitions(),
-            )
-            .map_err(convert)?;
-            requests.push(comparisons::Request {
-                config: cfg,
-                source_slots: vec![i, d + i - 1, d + i],
-            });
-        }
-    }
-    Ok(requests)
+    registry::interior(
+        d,
+        radix,
+        characteristic::<F>()? - 1,
+        config.logical_len(),
+        config.repetitions(),
+    )
 }
 
 /// Prove radix decomposition and canonical limb comparisons using LogUp-GKR.
@@ -510,75 +473,7 @@ where
 fn comparison_requests_goldilocks_1bit_pair<F: PrimeField>(
     config: &Config,
 ) -> Result<(Vec<comparisons::Request<F>>, Vec<Option<comparisons::VirtualLinear<F>>>), Error> {
-    let mut table_lo = Vec::with_capacity(257);
-    for v in 0..256usize {
-        table_lo.push(vec![field::<F>(v)?, F::zero()]);
-    }
-    table_lo.push(vec![F::zero(), F::one()]);
-    let cfg_lo = crate::packed_tuple_lookup::Config::new(
-        config.logical_len(),
-        table_lo,
-        config.repetitions(),
-    )
-    .map_err(convert)?;
-
-    let table_hi: Vec<Vec<F>> = (0..256usize)
-        .map(|v| Ok(vec![field::<F>(v)?]))
-        .collect::<Result<_, Error>>()?;
-    let cfg_hi = crate::packed_tuple_lookup::Config::new(
-        config.logical_len(),
-        table_hi,
-        config.repetitions(),
-    )
-    .map_err(convert)?;
-
-    let table_z: Vec<Vec<F>> = (1..=1021usize)
-        .map(|v| Ok(vec![field::<F>(v)?]))
-        .collect::<Result<_, Error>>()?;
-    let cfg_z = crate::packed_tuple_lookup::Config::new(
-        config.logical_len(),
-        table_z,
-        config.repetitions(),
-    )
-    .map_err(convert)?;
-
-    let mut reqs = Vec::with_capacity(18);
-    let mut vls = Vec::with_capacity(18);
-    let c1020 = field::<F>(1020)?;
-    let neg1 = -F::one();
-    for half in 0..2 {
-        let d_off = half * 8;
-        let b_slot = 16 + half;
-        for i in 0..4 {
-            reqs.push(comparisons::Request {
-                config: cfg_lo.clone(),
-                source_slots: vec![d_off + i, b_slot],
-            });
-            vls.push(None);
-        }
-        for i in 4..8 {
-            reqs.push(comparisons::Request {
-                config: cfg_hi.clone(),
-                source_slots: vec![d_off + i],
-            });
-            vls.push(None);
-        }
-        reqs.push(comparisons::Request {
-            config: cfg_z.clone(),
-            source_slots: vec![b_slot],
-        });
-        vls.push(Some(comparisons::VirtualLinear {
-            constant: c1020,
-            terms: vec![
-                (neg1, d_off + 4),
-                (neg1, d_off + 5),
-                (neg1, d_off + 6),
-                (neg1, d_off + 7),
-                (F::one(), b_slot),
-            ],
-        }));
-    }
-    Ok((reqs, vls))
+    registry::rotation_requests(config.logical_len(), config.repetitions())
 }
 
 /// Prove BOTH blind-rotation decomposition halves in ONE joint borrow tree,
@@ -1181,10 +1076,7 @@ where
     {
         return Err(error("virtual digit/borrow/helper dimensions"));
     }
-    let contexts = digits
-        .iter()
-        .map(|s| Ok((s.parameters.context().map_err(convert)?, s.commitment)))
-        .collect::<Result<Vec<_>, Error>>()?;
+    let contexts = crate::packed_oracle::oracle_contexts::<F, H, P>(digits).map_err(convert)?;
     trans.append_message(
         b"HasteBoots virtual-input radix decomposition v16",
         &(
@@ -1332,6 +1224,23 @@ where
     ))
 }
 
+// A paired decomposition uses two equal blocks of borrow roots. Check the
+// two lengths by subtraction so the test works for every usize.
+fn virtual_borrow_count(digits: usize, one_bit: bool, paired: bool, actual: usize) -> bool {
+    let single = if one_bit {
+        1
+    } else if digits == 0 {
+        0
+    } else {
+        digits - 1
+    };
+    if paired {
+        actual >= single && actual - single == single
+    } else {
+        actual == single
+    }
+}
+
 /// Verify paired Role-0 canonical digit decomposition with virtual `in[0..2]` (`Protocol-16`).
 pub fn verify_pair_virtual_deferred<F, EF, H, P>(
     trans: &mut Transcript<F>,
@@ -1352,53 +1261,25 @@ where
     }
     let d = config.num_digits::<F>()?;
     let goldilocks_1bit = is_goldilocks_radix8::<F>(config);
-    let expected_borrows = if goldilocks_1bit { 2 } else { 2 * d.saturating_sub(1) };
-    if proof.borrow_commitments.len() != expected_borrows {
+    if !virtual_borrow_count(d, goldilocks_1bit, true, proof.borrow_commitments.len()) {
         return Err(error("virtual decomposition pair proof counts"));
     }
     trans.append_message(
         b"packed canonical virtual decomposition pair interior borrow roots v16",
         &proof.borrow_commitments,
     );
-    let borrows: Vec<_> = proof
-        .borrow_commitments
-        .iter()
-        .map(|commitment| CanonicalVerifierOracle {
-            parameters: borrow,
-            commitment,
-        })
-        .collect();
-    let registry: Vec<_> = digits[0]
-        .iter()
-        .chain(digits[1].iter())
-        .chain(&borrows)
-        .map(|s| CanonicalVerifierOracle {
-            parameters: s.parameters,
-            commitment: s.commitment,
-        })
-        .collect();
-    if goldilocks_1bit {
-        let (reqs, vls) = comparison_requests_goldilocks_1bit_pair::<F>(config)?;
-        mult_gkr::verify_deferred_with_virtual::<F, EF, H, P>(
-            trans,
-            helper,
-            &registry,
-            &reqs,
-            &vls,
-            &proof.comparisons,
-        )
-        .map_err(convert)
-    } else {
-        mult_gkr::verify_deferred_with_virtual::<F, EF, H, P>(
-            trans,
-            helper,
-            &registry,
-            &comparison_requests_interior_pair::<F>(config)?,
-            &[],
-            &proof.comparisons,
-        )
-        .map_err(convert)
-    }
+    let registry = registry::ordered_sources(digits[0], digits[1], borrow, &proof.borrow_commitments);
+    let (reqs, vls) = registry::virtual_requests::<F>(config, true, goldilocks_1bit)?;
+    let claims = mult_gkr::verify_deferred_with_virtual::<F, EF, H, P>(
+        trans,
+        helper,
+        &registry,
+        &reqs,
+        &vls,
+        &proof.comparisons,
+    )
+    .map_err(convert)?;
+    Ok(claims)
 }
 
 /// Prove single Role-2 canonical digit decomposition with virtual `input` (`Protocol-16`),
@@ -1502,52 +1383,25 @@ where
     bind_virtual_digits::<F, EF, H, P>(trans, config, borrow, helper, digits)?;
     let d = config.num_digits::<F>()?;
     let goldilocks_1bit = is_goldilocks_radix8::<F>(config);
-    let expected_borrows = if goldilocks_1bit { 1 } else { d.saturating_sub(1) };
-    if proof.borrow_commitments.len() != expected_borrows {
+    if !virtual_borrow_count(d, goldilocks_1bit, false, proof.borrow_commitments.len()) {
         return Err(error("virtual decomposition single deferred proof counts"));
     }
     trans.append_message(
         b"packed canonical virtual decomposition single interior borrow roots v16",
         &proof.borrow_commitments,
     );
-    let borrows: Vec<_> = proof
-        .borrow_commitments
-        .iter()
-        .map(|commitment| CanonicalVerifierOracle {
-            parameters: borrow,
-            commitment,
-        })
-        .collect();
-    let registry: Vec<_> = digits
-        .iter()
-        .chain(&borrows)
-        .map(|s| CanonicalVerifierOracle {
-            parameters: s.parameters,
-            commitment: s.commitment,
-        })
-        .collect();
-    if goldilocks_1bit {
-        let (reqs, vls) = comparison_requests_goldilocks_1bit_single::<F>(config)?;
-        mult_gkr::verify_deferred_with_virtual::<F, EF, H, P>(
-            trans,
-            helper,
-            &registry,
-            &reqs,
-            &vls,
-            &proof.comparisons,
-        )
-        .map_err(convert)
-    } else {
-        mult_gkr::verify_deferred_with_virtual::<F, EF, H, P>(
-            trans,
-            helper,
-            &registry,
-            &comparison_requests_interior::<F>(config)?,
-            &[],
-            &proof.comparisons,
-        )
-        .map_err(convert)
-    }
+    let registry = registry::ordered_sources(digits, &[], borrow, &proof.borrow_commitments);
+    let (reqs, vls) = registry::virtual_requests::<F>(config, false, goldilocks_1bit)?;
+    let claims = mult_gkr::verify_deferred_with_virtual::<F, EF, H, P>(
+        trans,
+        helper,
+        &registry,
+        &reqs,
+        &vls,
+        &proof.comparisons,
+    )
+    .map_err(convert)?;
+    Ok(claims)
 }
 
 /// Cross-gate fused `K`-gate Multiplicative-GKR radix canonicity proof (`Protocol-16` Multi-PBS):
@@ -1562,22 +1416,6 @@ pub struct FusedBatchVirtualMultProof<F: Field, EF: Field, O> {
     pub comparisons: mult_gkr::Proof<F, EF, ()>,
     /// Per-gate evaluations `per_gate_evals[gate][slot]` (`[width]`) at the single shared gate query.
     pub per_gate_evals: Vec<Vec<Vec<F>>>,
-}
-
-fn gate_eq_weights<EF: Field>(num_gates: usize, gate_r: &[EF]) -> Vec<EF> {
-    (0..num_gates)
-        .map(|g| {
-            let mut w = EF::one();
-            for (bit, &r) in gate_r.iter().enumerate() {
-                if ((g >> bit) & 1) == 1 {
-                    w *= r;
-                } else {
-                    w *= EF::one() - r;
-                }
-            }
-            w
-        })
-        .collect()
 }
 
 /// Prove paired Role-0 radix canonicity across `K` gates in ONE fused `(21 + ceil(log2(K)))`-layer
@@ -2100,11 +1938,7 @@ where
     let stacked_vars = base_vars + ell;
     let stacked_cfg =
         Config::new::<F>(config.basis_bits, k_pad * (1usize << scalar_base_vars), config.repetitions)?;
-    let (reqs, vls) = if goldilocks_1bit {
-        comparison_requests_goldilocks_1bit_pair::<F>(&stacked_cfg)?
-    } else {
-        (comparison_requests_interior_pair::<F>(&stacked_cfg)?, Vec::new())
-    };
+    let (reqs, vls) = registry::virtual_requests::<F>(&stacked_cfg, true, goldilocks_1bit)?;
     let cur_r = mult_gkr::verify_stacked_virtual::<F, EF, H, P>(
         trans,
         base_pp,
@@ -2116,28 +1950,19 @@ where
     )
     .map_err(convert)?;
 
-    let mut gate_scalar_r = Vec::with_capacity(scalar_base_vars);
-    gate_scalar_r.extend_from_slice(&cur_r[..poly_bits]);
-    gate_scalar_r.extend_from_slice(&cur_r[poly_bits + ell..]);
-    let gate_idx_r = &cur_r[poly_bits..poly_bits + ell];
-    let gate_weights = gate_eq_weights(num_gates, gate_idx_r);
+    let (gate_scalar_r, gate_idx_r) = projection::split_point(&cur_r, poly_bits, ell);
     let pulled_gate = bridge::scalar_query::<F, EF>(base_vars, width, &gate_scalar_r).map_err(convert)?;
-
-    for s in 0..num_slots {
-        let mut combined = EF::zero();
-        for g in 0..num_gates {
-            let applied = pulled_gate
-                .apply(&proof.per_gate_evals[g][s], width)
-                .map_err(convert)?;
-            combined += gate_weights[g] * bridge::element::<F, EF>(width, &applied).map_err(convert)?;
-        }
-        let expected_applied = pulled_gate
-            .apply(&proof.comparisons.source_values[s], width)
-            .map_err(convert)?;
-        let expected = bridge::element::<F, EF>(width, &expected_applied).map_err(convert)?;
-        if combined != expected {
-            return Err(error("fused Role-0 round-outer GKR gate projection verification failed"));
-        }
+    let matches = projection::matches::<F, EF>(
+        &pulled_gate,
+        width,
+        num_slots,
+        &gate_idx_r,
+        &proof.per_gate_evals,
+        &proof.comparisons.source_values,
+    )
+    .map_err(convert)?;
+    if !matches {
+        return Err(error("fused Role-0 round-outer GKR gate projection verification failed"));
     }
     trans.append_message(
         b"HasteBoots fused Role-0 GKR per-gate evals v17-ro",
@@ -2358,11 +2183,7 @@ where
         num_gates * (1usize << scalar_base_vars),
         config.repetitions,
     )?;
-    let (reqs, vls) = if goldilocks_1bit {
-        comparison_requests_goldilocks_1bit_single::<F>(&stacked_cfg)?
-    } else {
-        (comparison_requests_interior::<F>(&stacked_cfg)?, Vec::new())
-    };
+    let (reqs, vls) = registry::virtual_requests::<F>(&stacked_cfg, false, goldilocks_1bit)?;
     let cur_r = mult_gkr::verify_stacked_virtual::<F, EF, H, P>(
         trans,
         base_pp,
@@ -2374,26 +2195,19 @@ where
     )
     .map_err(convert)?;
 
-    let gate_scalar_r = &cur_r[..scalar_base_vars];
-    let gate_idx_r = &cur_r[scalar_base_vars..scalar_base_vars + ell];
-    let gate_weights = gate_eq_weights(num_gates, gate_idx_r);
-    let pulled_gate = bridge::scalar_query::<F, EF>(base_vars, width, gate_scalar_r).map_err(convert)?;
-
-    for s in 0..num_slots {
-        let mut combined = EF::zero();
-        for g in 0..num_gates {
-            let applied = pulled_gate
-                .apply(&proof.per_gate_evals[g][s], width)
-                .map_err(convert)?;
-            combined += gate_weights[g] * bridge::element::<F, EF>(width, &applied).map_err(convert)?;
-        }
-        let expected_applied = pulled_gate
-            .apply(&proof.comparisons.source_values[s], width)
-            .map_err(convert)?;
-        let expected = bridge::element::<F, EF>(width, &expected_applied).map_err(convert)?;
-        if combined != expected {
-            return Err(error("fused Role-2 GKR gate projection verification failed"));
-        }
+    let (gate_scalar_r, gate_idx_r) = projection::split_point(&cur_r, scalar_base_vars, ell);
+    let pulled_gate = bridge::scalar_query::<F, EF>(base_vars, width, &gate_scalar_r).map_err(convert)?;
+    let matches = projection::matches::<F, EF>(
+        &pulled_gate,
+        width,
+        num_slots,
+        &gate_idx_r,
+        &proof.per_gate_evals,
+        &proof.comparisons.source_values,
+    )
+    .map_err(convert)?;
+    if !matches {
+        return Err(error("fused Role-2 GKR gate projection verification failed"));
     }
     trans.append_message(
         b"HasteBoots fused Role-2 GKR per-gate evals v16",
@@ -4461,4 +4275,22 @@ where
         .map_err(convert)?
     };
     Ok((linear_claims, gkr_claims))
+}
+
+#[test]
+fn virtual_borrow_counts_cover_both_roles_without_usize_wrap() {
+    for digits in [0, 1, 2, 8, 13, usize::MAX / 2 + 2, usize::MAX] {
+        for one_bit in [false, true] {
+            let n = if one_bit { 1 } else { digits.saturating_sub(1) };
+            for paired in [false, true] {
+                let count = n.checked_mul(if paired { 2 } else { 1 });
+                for actual in [0, 1, 2, n, n.wrapping_mul(2), usize::MAX] {
+                    assert_eq!(
+                        virtual_borrow_count(digits, one_bit, paired, actual),
+                        Some(actual) == count
+                    );
+                }
+            }
+        }
+    }
 }

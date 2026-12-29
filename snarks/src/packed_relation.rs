@@ -347,10 +347,10 @@ where
     if legacy_wire {
         trans.append_message(b"HasteBoots packed relation v1", &(shape, roots));
     } else {
-        let contexts: Vec<_> = sources
-            .iter()
-            .map(|s| s.parameters.context().map_err(convert))
-            .collect::<Result<_, _>>()?;
+        let mut contexts = Vec::with_capacity(sources.len());
+        for source in sources {
+            contexts.push(source.parameters.context().map_err(convert)?);
+        }
         trans.append_message(P::RELATION_DOMAIN, &(shape, contexts, roots));
     }
     Ok(())
@@ -599,6 +599,22 @@ where
 /// `(queries, values_per_root)` ready to be registered in one cross-stage PCS opening.
 pub type DeferredClaims<F> = (Vec<Vec<algebra::matrix_weighted::MatrixPair<F>>>, Vec<Vec<Vec<F>>>);
 
+// A deferred proof posts one query for every factor. Keep the source
+// order, including repeated commitments.
+pub(crate) fn single_claim<F: PrimeField>(
+    query: Vec<algebra::matrix_weighted::MatrixPair<F>>,
+    values: &[Vec<F>],
+) -> DeferredClaims<F> {
+    use crate::virtual_schedule::singleton;
+    let mut columns = Vec::with_capacity(values.len());
+    let mut i = 0;
+    while i < values.len() {
+        columns.push(singleton(values[i].clone()));
+        i += 1;
+    }
+    (singleton(query), columns)
+}
+
 /// Prove a committed polynomial relation WITHOUT executing the PCS opening yet,
 /// returning `(proof_with_unit_opening, (queries, values_per_root))`.
 pub fn prove_deferred_canonical<F, H, P>(
@@ -713,8 +729,7 @@ where
     let subclaim = packed_zero::verify(trans, &normalized, &proof.zero).map_err(convert)?;
     subclaim.check(&normalized, &proof.values).map_err(convert)?;
     trans.append_message(b"packed relation terminal values", &proof.values);
-    let values_per_root: Vec<Vec<Vec<F>>> = proof.values.iter().map(|v| vec![v.clone()]).collect();
-    Ok((vec![subclaim.query], values_per_root))
+    Ok(single_claim(subclaim.query, &proof.values))
 }
 
 /// Hiding ZK-WHIR opening authenticating a `PackedZeroMask` for any masked `PackedZeroCheck`.

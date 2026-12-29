@@ -7,6 +7,8 @@
 //! with non-negative integer multiplicities `m_{c,t}: u32` checked in `Z` (`sum_t m_{c,t} == 2^n`).
 //! Compared to LogUp-GKR projective fractions, this cuts tree memory by 50%, tree EF muls by 3x,
 //! sumcheck EF muls by ~3x, and skips the constant-padding tail (`j >= logical_len`) entirely!
+mod verifier;
+
 use super::gkr::{CubicPoly, DeferredClaims, Request, VirtualLinear, zk};
 use super::*;
 use crate::packed_extension_lookup::shared::all_challenges;
@@ -107,6 +109,59 @@ fn child_mult<F: PrimeField + Serialize, EF: AbstractExtensionField<F>>(
     super::super::child(parent, &flat)
 }
 
+fn ordinal_sources<'a, O, P>(
+    sources: &[CanonicalVerifierOracle<'a, O, P>],
+    slots: &[usize],
+) -> Vec<CanonicalVerifierOracle<'a, O, P>> {
+    let mut local = Vec::with_capacity(slots.len());
+    let mut i = 0;
+    while i < slots.len() {
+        let source = &sources[slots[i]];
+        local.push(CanonicalVerifierOracle {
+            parameters: source.parameters,
+            commitment: source.commitment,
+        });
+        i += 1;
+    }
+    local
+}
+
+fn issue_requests<F, EF, H, P>(
+    parent: &mut Transcript<F>,
+    helper: &P,
+    sources: &[CanonicalVerifierOracle<'_, H::Output, P>],
+    requests: &[Request<F>],
+) -> Result<(usize, usize, usize), Error>
+where
+    F: PrimeField + Serialize,
+    EF: AbstractExtensionField<F> + Serialize,
+    H: Hash + Send + Sync,
+    P: CanonicalPcs<F, H>,
+{
+    let mut geometry = None;
+    let mut count = 0usize;
+    let mut i = 0;
+    while i < requests.len() {
+        let request = &requests[i];
+        let local = ordinal_sources(sources, &request.source_slots);
+        let (n, k) = bind::<F, EF, H, P>(parent, &request.config, helper, &local)?;
+        if let Some((depth, width)) = geometry {
+            if depth != n || width != k {
+                return Err(error("mult-gkr lookup geometry"));
+            }
+        }
+        geometry = Some((n, k));
+        let reps = request.config.repetitions();
+        if count > usize::MAX - reps {
+            return Err(error("mult-gkr lookup repetitions overflow"));
+        }
+        count += reps;
+        i += 1;
+    }
+    let (n, k) = geometry.unwrap();
+    Ok((n, k, count))
+}
+
 fn preflight<F, EF, H, P>(
     parent: &mut Transcript<F>,
     helper: &P,
@@ -135,28 +190,7 @@ where
         return Err(error("mult-gkr lookup registry geometry"));
     }
     parent.append_message(b"canonical mult-gkr extension lookups v1", &requests);
-    let mut geometry = None;
-    let mut count = 0usize;
-    for request in requests {
-        let local: Vec<_> = request
-            .source_slots
-            .iter()
-            .map(|&i| CanonicalVerifierOracle {
-                parameters: sources[i].parameters,
-                commitment: sources[i].commitment,
-            })
-            .collect();
-        let current = bind::<F, EF, H, P>(parent, &request.config, helper, &local)?;
-        if geometry.is_some_and(|g| g != current) {
-            return Err(error("mult-gkr lookup geometry"));
-        }
-        geometry = Some(current);
-        count = count
-            .checked_add(request.config.repetitions())
-            .ok_or_else(|| error("mult-gkr lookup repetitions overflow"))?;
-    }
-    let (n, k) = geometry.unwrap();
-    Ok((n, k, count))
+    issue_requests::<F, EF, H, P>(parent, helper, sources, requests)
 }
 
 fn canonical_requests<F, H, P>(requests: &[Request<F>], pp: &P) -> Result<Vec<Request<F>>, Error>
@@ -165,15 +199,14 @@ where
     H: Hash + Send + Sync,
     P: CanonicalPcs<F, H>,
 {
-    requests
-        .iter()
-        .map(|r| {
-            Ok(Request {
-                config: canonical_config::<F, H, P>(&r.config, pp)?,
-                source_slots: r.source_slots.clone(),
-            })
-        })
-        .collect()
+    let mut result = Vec::with_capacity(requests.len());
+    for r in requests {
+        result.push(Request {
+            config: canonical_config::<F, H, P>(&r.config, pp)?,
+            source_slots: r.source_slots.clone(),
+        });
+    }
+    Ok(result)
 }
 
 fn used_slots<F: Field>(
@@ -184,16 +217,71 @@ fn used_slots<F: Field>(
     let mut used = vec![false; sources];
     for (req_idx, request) in requests.iter().enumerate() {
         if let Some(Some(vl)) = virtual_linear.get(req_idx) {
-            for &(_, slot) in &vl.terms {
+            for &(_, slot) in vl.terms.as_slice() {
                 used[slot] = true;
             }
         } else {
-            for &slot in &request.source_slots {
+            for &slot in request.source_slots.as_slice() {
                 used[slot] = true;
             }
         }
     }
     used
+}
+
+fn source_representative<O: Copy + PartialEq, P>(
+    sources: &[CanonicalVerifierOracle<'_, O, P>],
+    representatives: &[usize],
+    root: O,
+) -> Option<usize> {
+    for &j in representatives {
+        if sources[j].commitment.root == root {
+            return Some(j);
+        }
+    }
+    None
+}
+
+fn consistent_source<F: Field>(a: &[F], b: &[F]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut j = 0;
+    while j < a.len() {
+        if a[j] != b[j] {
+            return false;
+        }
+        j += 1;
+    }
+    true
+}
+
+fn selected_claims<F, H, P>(
+    pp: &P,
+    reps: Vec<usize>,
+    query: &[algebra::matrix_weighted::MatrixPair<F>],
+    values: &[Vec<F>],
+) -> Result<DeferredClaims<F>, Error>
+where
+    F: PrimeField,
+    H: Hash + Send + Sync,
+    P: CanonicalPcs<F, H>,
+{
+    let mut first = None;
+    let mut answers = Vec::with_capacity(reps.len());
+    for &idx in reps.as_slice() {
+        let (q, v) = pp
+            .normalize_claim(query.to_vec(), values[idx].clone())
+            .map_err(convert)?;
+        if first.is_none() {
+            first = Some(q);
+        }
+        answers.push(vec![v]);
+    }
+    let Some(q) = first else {
+        return Err(error("mult-gkr lookup has no used sources"));
+    };
+    Ok((reps, vec![q], answers))
 }
 
 fn unique_used_sources<F, H, P>(
@@ -206,7 +294,7 @@ where
     H: Hash + Send + Sync,
     P: CanonicalPcs<F, H>,
 {
-    let mut representatives: Vec<(usize, H::Output)> = Vec::new();
+    let mut representatives: Vec<usize> = Vec::new();
     let mut base_context: Option<H::Output> = None;
     for (i, source) in sources.iter().enumerate() {
         if !used[i] {
@@ -222,21 +310,19 @@ where
         } else {
             base_context = Some(context);
         }
-        if let Some((j, _)) = representatives
-            .iter()
-            .find(|(j, c)| *c == context && sources[*j].commitment.root == source.commitment.root)
-        {
-            if values[*j] != values[i] {
+        // The context check above makes equality of roots sufficient.
+        if let Some(j) = source_representative(sources, &representatives, source.commitment.root) {
+            if !consistent_source(&values[j], &values[i]) {
                 return Err(error("inconsistent mult-gkr source alias"));
             }
         } else {
-            representatives.push((i, context));
+            representatives.push(i);
         }
     }
-    if representatives.is_empty() {
+    if representatives.len() == 0 {
         return Err(error("mult-gkr lookup has no used sources"));
     }
-    Ok(representatives.into_iter().map(|(i, _)| i).collect())
+    Ok(representatives)
 }
 
 fn build_suffix_eq_tables<EF: Field>(r: &[EF]) -> Vec<Vec<EF>> {
@@ -3976,7 +4062,7 @@ where
             .ok_or_else(|| error("empty mult-gkr registry"))?
             .parameters,
     )?;
-    let requests = &requests[..];
+    let requests = requests.as_slice();
     if !virtual_linear.is_empty() {
         if virtual_linear.len() != requests.len() {
             return Err(error("mult-gkr virtual linear request count mismatch"));
@@ -3996,126 +4082,42 @@ where
     let used = used_slots(sources.len(), requests, virtual_linear);
     let size = 1u64 << n;
 
-    if proof.multiplicities.len() != requests.len()
-        || proof
-            .multiplicities
-            .iter()
-            .zip(requests)
-            .any(|(m, r)| m.len() != r.config.table().len())
-        || proof.top_evals.len() != count
+    if proof.top_evals.len() != count
         || proof.layers.len() != n.saturating_sub(1)
         || proof.source_values.len() != sources.len()
     {
         return Err(error("mult-gkr lookup proof shape mismatch"));
     }
     // Check exact integer sum `sum_t m_t == 2^n` in `Z` (zero mod-p wraparound!).
-    for m in &proof.multiplicities {
-        let total: u64 = m.iter().map(|&x| x as u64).sum();
-        if total != size {
-            return Err(error("mult-gkr integer multiplicity sum mismatch"));
-        }
+    if !verifier::correct_totals(requests, &proof.multiplicities, size) {
+        return Err(error("mult-gkr integer multiplicity sum mismatch"));
     }
 
     let mut child = child_mult::<F, EF>(parent, &proof.multiplicities);
-    let challenges = all_challenges(&mut child, requests);
-
-    // 1. Check layer-0 grand product `v0 * v1 == prod_t (r + T_t)^{m_t}`.
-    for (ci, (req_idx, c)) in challenges.iter().enumerate() {
-        let [v0, v1] = proof.top_evals[ci];
-        let expected_prod = table_product::<F, EF>(
-            c,
-            requests[*req_idx].config.table(),
-            &proof.multiplicities[*req_idx],
-        );
-        if v0 * v1 != expected_prod {
-            return Err(error("mult-gkr top product check failed"));
-        }
-    }
-    child.append_message(b"Mult-GKR top evals v1", &proof.top_evals);
-    let mu0: EF = child.get_challenge(b"Mult-GKR layer fold mu");
-    let one_minus_mu0 = EF::one() - mu0;
-    let mut cur_r: Vec<EF> = vec![mu0];
-    let mut cur_v_claims: Vec<EF> = proof
-        .top_evals
-        .iter()
-        .map(|&[v0, v1]| one_minus_mu0 * v0 + mu0 * v1)
-        .collect();
-
-    // 2. Verify layers k = 1 .. n - 1.
-    let mut all_rhos: Vec<Vec<EF>> = Vec::with_capacity(proof.layers.len());
-    let zk_rho: Option<EF> = if let Some((mask_root, mask_sums, mask_evals)) = zk_cfg {
+    let challenges = verifier::top_products(
+        &mut child,
+        requests,
+        &proof.multiplicities,
+        &proof.top_evals,
+    )
+    .map_err(|_| error("mult-gkr top product check failed"))?;
+    let first = verifier::begin_tree(&mut child, &proof.top_evals);
+    let verified = if let Some((mask_root, mask_sums, mask_evals)) = zk_cfg {
         if mask_sums.len() != proof.layers.len() || mask_evals.len() != proof.layers.len() {
             return Err(error("mult-gkr zk mask count mismatch"));
         }
         child.append_message(b"Mult-GKR HyperPlonk ZK mask root v1", &(mask_root, mask_sums));
-        Some(child.get_challenge(b"Mult-GKR HyperPlonk ZK mask rho"))
+        let rho = child.get_challenge(b"Mult-GKR HyperPlonk ZK mask rho");
+        verifier::verify_layers(
+            &mut child,
+            &proof.layers,
+            first,
+            Some((rho, mask_sums, mask_evals)),
+        )
     } else {
-        None
+        verifier::verify_layers(&mut child, &proof.layers, first, None)
     };
-    for (layer_idx, lp) in proof.layers.iter().enumerate() {
-        let layer = layer_idx + 1;
-        if lp.sumcheck.len() != layer || lp.child_evals.len() != count {
-            return Err(error("mult-gkr layer proof shape mismatch"));
-        }
-        let batch_alpha: EF = child.get_challenge(b"Mult-GKR layer batch alpha");
-        let mut alphas = Vec::with_capacity(count);
-        let mut cur_a = EF::one();
-        let mut claim = EF::zero();
-        for ci in 0..count {
-            alphas.push(cur_a);
-            claim += cur_a * cur_v_claims[ci];
-            cur_a *= batch_alpha;
-        }
-        if let (Some((_, mask_sums, _)), Some(zrho)) = (zk_cfg, zk_rho) {
-            claim += zrho * mask_sums[layer_idx];
-        }
-
-        let mut rhos = Vec::with_capacity(layer);
-        for (round, poly) in lp.sumcheck.iter().enumerate() {
-            if poly.boolean_sum() != claim {
-                return Err(error("mult-gkr layer sumcheck recurrence failed"));
-            }
-            child.append_message(
-                b"Mult-GKR sumcheck poly v1",
-                &(layer as u64, round as u64, poly),
-            );
-            let rho: EF = child.get_challenge(b"Mult-GKR sumcheck rho");
-            claim = poly.eval(rho);
-            rhos.push(rho);
-        }
-
-        let eq_val = cur_r
-            .iter()
-            .zip(&rhos)
-            .fold(EF::one(), |acc, (&a, &b)| acc * eq_scalar(a, b));
-        let mut inner_val = EF::zero();
-        for ci in 0..count {
-            let [v0, v1] = lp.child_evals[ci];
-            inner_val += alphas[ci] * (v0 * v1);
-        }
-        let expected_final = if let (Some((_, _, mask_evals)), Some(zrho)) = (zk_cfg, zk_rho) {
-            eq_val * inner_val + zrho * mask_evals[layer_idx]
-        } else {
-            eq_val * inner_val
-        };
-        if expected_final != claim {
-            return Err(error("mult-gkr layer terminal sumcheck check failed"));
-        }
-        all_rhos.push(rhos.clone());
-
-        child.append_message(b"Mult-GKR child evals v1", &(layer as u64, &lp.child_evals));
-        let mu: EF = child.get_challenge(b"Mult-GKR layer fold mu");
-        let one_minus_mu = EF::one() - mu;
-        let mut next_r = Vec::with_capacity(layer + 1);
-        next_r.push(mu);
-        next_r.extend_from_slice(&rhos);
-        cur_r = next_r;
-        cur_v_claims = lp
-            .child_evals
-            .iter()
-            .map(|&[v0, v1]| one_minus_mu * v0 + mu * v1)
-            .collect();
-    }
+    let (all_rhos, cur_r, cur_v_claims) = verified.map_err(|e| error(e.message()))?;
 
     // 3. Verify terminal leaf claims against `source_values`.
     for (i, (v, s)) in proof.source_values.iter().zip(sources).enumerate() {
@@ -4129,43 +4131,24 @@ where
     }
     let pulled = bridge::scalar_query::<F, EF>(sources[0].parameters.num_vars(), k, &cur_r)
         .map_err(convert)?;
-    for (ci, (req_idx, c)) in challenges.iter().enumerate() {
-        let mut g_val = EF::zero();
-        if let Some(Some(vl)) = virtual_linear.get(*req_idx) {
-            let mut lin = EF::from_base(vl.constant);
-            for &(coeff, slot) in &vl.terms {
-                let applied = pulled.apply(&proof.source_values[slot], k).map_err(convert)?;
-                lin += EF::from_base(coeff) * bridge::element::<F, EF>(k, &applied).map_err(convert)?;
-            }
-            g_val = c.powers[0] * lin;
-        } else {
-            for (&slot, &w) in requests[*req_idx].source_slots.iter().zip(&c.powers) {
-                let applied = pulled.apply(&proof.source_values[slot], k).map_err(convert)?;
-                g_val += w * bridge::element::<F, EF>(k, &applied).map_err(convert)?;
-            }
-        }
-        if cur_v_claims[ci] != c.r + g_val {
-            return Err(error("mult-gkr terminal leaf check failed"));
-        }
+    let projected: Vec<EF> =
+        verifier::project_terminal(&pulled, k, &proof.source_values).map_err(convert)?;
+    if !verifier::terminal(
+        requests,
+        virtual_linear,
+        &challenges,
+        &cur_v_claims,
+        &projected,
+    ) {
+        return Err(error("mult-gkr terminal leaf check failed"));
     }
 
     child.append_message(b"Mult-GKR terminal sources v1", &proof.source_values);
     finish_child(parent, &mut child);
     let reps = unique_used_sources::<F, H, P>(sources, &used, &proof.source_values)?;
     let pp0 = sources[reps[0]].parameters;
-    let mut norm_query_opt = None;
-    let mut values_per_root = Vec::with_capacity(reps.len());
-    for &idx in &reps {
-        let (q, v) = pp0
-            .normalize_claim(pulled.query.clone(), proof.source_values[idx].clone())
-            .map_err(convert)?;
-        if norm_query_opt.is_none() {
-            norm_query_opt = Some(q);
-        }
-        values_per_root.push(vec![v]);
-    }
-    let norm_query = norm_query_opt.unwrap();
-    Ok((all_rhos, cur_r, (reps, vec![norm_query], values_per_root)))
+    let claims = selected_claims::<F, H, P>(pp0, reps, &pulled.query, &proof.source_values)?;
+    Ok((all_rhos, cur_r, claims))
 }
 
 struct StackedVirtualPcs<'a, P> {
@@ -4294,21 +4277,37 @@ where
     }
 }
 
+fn stacked_oracles<'a, O, P>(
+    parameters: &'a P,
+    commitments: &'a [Commitment<O>],
+) -> Vec<CanonicalVerifierOracle<'a, O, P>> {
+    let mut sources = Vec::with_capacity(commitments.len());
+    let mut i = 0;
+    while i < commitments.len() {
+        sources.push(CanonicalVerifierOracle {
+            parameters,
+            commitment: &commitments[i],
+        });
+        i += 1;
+    }
+    sources
+}
+
 fn stacked_virtual_slot_commitments<H: Hash>(
     stacked_ctx: &H::Output,
     num_slots: usize,
 ) -> Vec<Commitment<H::Output>> {
-    (0..num_slots)
-        .map(|slot| {
-            let mut h = H::new();
-            h.update_hash_value(b"HasteBoots StackedVirtualPcs slot v16");
-            h.update_hash_value(stacked_ctx.as_ref());
-            h.update_hash_value(&(slot as u64).to_le_bytes());
-            Commitment {
-                root: h.output_reset(),
-            }
-        })
-        .collect()
+    let mut commitments = Vec::with_capacity(num_slots);
+    for slot in 0..num_slots {
+        let mut h = H::new();
+        h.update_hash_value(b"HasteBoots StackedVirtualPcs slot v16");
+        h.update_hash_value(stacked_ctx.as_ref());
+        h.update_hash_value(&(slot as u64).to_le_bytes());
+        commitments.push(Commitment {
+            root: h.output_reset(),
+        });
+    }
+    commitments
 }
 
 /// Prove ONE fused Multiplicative-GKR instance over `stacked_tables` (`stacked_vars = base_vars + ell`),
@@ -4407,14 +4406,7 @@ where
     };
     let ctx = <StackedVirtualPcs<'_, P> as CanonicalPcs<F, H>>::context(&src_pcs)?;
     let virtual_commits = stacked_virtual_slot_commitments::<H>(&ctx, num_slots);
-    let oracles: Vec<CanonicalVerifierOracle<'_, H::Output, StackedVirtualPcs<'_, P>>> =
-        virtual_commits
-            .iter()
-            .map(|commitment| CanonicalVerifierOracle {
-                parameters: &src_pcs,
-                commitment,
-            })
-            .collect();
+    let oracles = stacked_oracles(&src_pcs, &virtual_commits);
     let (_all_rhos, cur_r, _claims) =
         verify_inner_algebra::<F, EF, H, StackedVirtualPcs<'_, P>, _>(
             parent,

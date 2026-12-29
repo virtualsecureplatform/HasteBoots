@@ -633,43 +633,81 @@ fn finish_child<F: Field, EF: Field>(parent: &mut Transcript<F>, child: &mut Tra
     child.get_challenge_bytes(b"extension lookup algebra digest", &mut digest);
     parent.append_message(b"extension lookup algebra transcript", &digest);
 }
+fn tuple_powers<EF: Field>(columns: usize, y: EF) -> Vec<EF> {
+    let mut out = Vec::with_capacity(columns);
+    let mut power = EF::one();
+    let mut j = 0;
+    while j < columns {
+        out.push(power);
+        power = power * y;
+        j += 1;
+    }
+    out
+}
+
+fn tuple_value<F: PrimeField, EF: AbstractExtensionField<F>>(row: &[F], powers: &[EF]) -> EF {
+    let mut value = EF::zero();
+    let mut j = 0;
+    while j < row.len() && j < powers.len() {
+        value = value + powers[j] * row[j];
+        j += 1;
+    }
+    value
+}
+
+fn tuple_values<F: PrimeField, EF: AbstractExtensionField<F>>(
+    rows: &[Vec<F>],
+    powers: &[EF],
+) -> Vec<EF> {
+    let mut table = Vec::with_capacity(rows.len());
+    let mut i = 0;
+    while i < rows.len() {
+        table.push(tuple_value(&rows[i], powers));
+        i += 1;
+    }
+    table
+}
+
+fn tuple_rejected<EF: Field>(table: &[EF], r: EF) -> bool {
+    let mut rejected = r == EF::zero();
+    let mut j = 0;
+    while j < table.len() && !rejected {
+        rejected = r + table[j] == EF::zero();
+        j += 1;
+    }
+    rejected
+}
+
+// Keep the first reciprocal draw and each retry on the same child stream.
+fn tuple_draw<F: PrimeField, EF: AbstractExtensionField<F> + Serialize>(
+    child: &mut Transcript<EF>,
+    columns: usize,
+    rows: &[Vec<F>],
+) -> (Vec<EF>, Vec<EF>, EF) {
+    let y = child.get_challenge(b"extension tuple hash challenge");
+    let powers = tuple_powers(columns, y);
+    let table = tuple_values(rows, &powers);
+    let mut r = child.get_challenge(b"extension tuple reciprocal challenge");
+    while tuple_rejected(&table, r) {
+        #[cfg(feature = "transcript-audit")]
+        child.audit_resource_event(helper::classical_transcript::audit::ResourceEvent::LookupReciprocalRejected);
+        r = child.get_challenge(b"extension tuple reciprocal challenge");
+    }
+    (powers, table, r)
+}
+
 fn challenges<F: PrimeField, EF: AbstractExtensionField<F> + Serialize>(
     child: &mut Transcript<EF>,
     config: &Config<F>,
 ) -> Vec<Challenge<EF>> {
-    (0..config.repetitions())
-        .map(|_| {
-            let y = child.get_challenge(b"extension tuple hash challenge");
-            let mut power = EF::one();
-            let powers: Vec<_> = (0..config.num_columns())
-                .map(|_| {
-                    let out = power;
-                    power *= y;
-                    out
-                })
-                .collect();
-            let table: Vec<_> = config
-                .table()
-                .iter()
-                .map(|t| {
-                    t.iter()
-                        .zip(&powers)
-                        .fold(EF::zero(), |out, (&a, &b)| out + b * a)
-                })
-                .collect();
-            let r = loop {
-                let r = child.get_challenge(b"extension tuple reciprocal challenge");
-                if r != EF::zero() && !table.iter().any(|&t| r + t == EF::zero()) {
-                    break r;
-                }
-                #[cfg(feature = "transcript-audit")]
-                child.audit_resource_event(helper::classical_transcript::audit::ResourceEvent::LookupReciprocalRejected);
-            };
-            let denominators: Vec<_> = table.iter().map(|&t| r + t).collect();
-            let inverses = table_reciprocals::<F, EF>(&denominators);
-            Challenge { powers, r, inverses }
-        })
-        .collect()
+    let mut out = Vec::with_capacity(config.repetitions());
+    for _ in 0..config.repetitions() {
+        let (powers, table, r) = tuple_draw(child, config.num_columns(), config.table());
+        let denominators: Vec<_> = table.iter().map(|&t| r + t).collect();
+        let inverses = table_reciprocals::<F, EF>(&denominators);
+        out.push(Challenge { powers, r, inverses });
+    }
+    out
 }
 fn table_sum<F: Field, EF: AbstractExtensionField<F>>(
     c: &Challenge<EF>,
@@ -824,6 +862,61 @@ fn convert(e: impl std::fmt::Display) -> Error {
 mod tests {
     use super::*;
     use num_traits::Zero;
+    fn tuple_reference<F: PrimeField, EF: AbstractExtensionField<F> + Serialize>() {
+        let mut sample = Transcript::<F>::new_direct();
+        for cols in [1, 2, 3, 8] {
+            let mut src = Transcript::<EF>::new_direct_extension::<F>();
+            let mut reference = Transcript::<EF>::new_direct_extension::<F>();
+            for n in [1, 31, 64, 257, 1021] {
+                let rows: Vec<_> = (0..n)
+                    .map(|_| sample.get_vec_challenge(b"column data", cols))
+                    .collect();
+                let y = reference.get_challenge(b"extension tuple hash challenge");
+                let mut power = EF::one();
+                let powers: Vec<_> = (0..cols)
+                    .map(|_| {
+                        let old = power;
+                        power *= y;
+                        old
+                    })
+                    .collect();
+                let entries: Vec<_> = rows
+                    .iter()
+                    .map(|row| {
+                        row.iter()
+                            .zip(&powers)
+                            .fold(EF::zero(), |out, (&a, &b)| out + b * a)
+                    })
+                    .collect();
+                let r = loop {
+                    let r = reference.get_challenge(b"extension tuple reciprocal challenge");
+                    if r != EF::zero() && !entries.iter().any(|&v| r + v == EF::zero()) {
+                        break r;
+                    }
+                };
+                assert!(tuple_rejected(&entries, EF::zero()));
+                assert!(tuple_rejected(&entries, -entries[n - 1]));
+                assert!(!tuple_rejected(&entries, r));
+                let now = tuple_draw(&mut src, cols, &rows);
+                let expected = (powers, entries, r);
+                assert_eq!(
+                    bincode::serde::encode_to_vec(now, bincode::config::standard()).unwrap(),
+                    bincode::serde::encode_to_vec(expected, bincode::config::standard()).unwrap()
+                );
+                assert_eq!(
+                    src.get_challenge(b"next"),
+                    reference.get_challenge(b"next")
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn tuple_draw_matches_iterator_and_checks_denominators() {
+        tuple_reference::<algebra::Goldilocks, algebra::GoldilocksExtension6>();
+        tuple_reference::<algebra::BabyBear, algebra::BabyBearExtension5>();
+    }
+
     fn reciprocal_reference<F: PrimeField, EF: AbstractExtensionField<F> + Serialize>() {
         let mut trans = Transcript::<EF>::new_direct_extension::<F>();
         for len in [0, 1, 2, 17, 511] {

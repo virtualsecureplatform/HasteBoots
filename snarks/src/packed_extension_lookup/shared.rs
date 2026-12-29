@@ -103,16 +103,14 @@ pub(super) fn all_challenges<F: PrimeField, EF: AbstractExtensionField<F> + Seri
     child: &mut Transcript<EF>,
     requests: &[Request<F>],
 ) -> Vec<(usize, Challenge<EF>)> {
-    requests
-        .iter()
-        .enumerate()
-        .flat_map(|(i, request)| {
-            child.append_message(b"shared lookup challenge request", &i);
-            super::challenges(child, &request.config)
-                .into_iter()
-                .map(move |c| (i, c))
-        })
-        .collect()
+    let mut out = Vec::new();
+    for (i, request) in requests.iter().enumerate() {
+        child.append_message(b"shared lookup challenge request", &i);
+        for c in super::challenges(child, &request.config) {
+            out.push((i, c));
+        }
+    }
+    out
 }
 pub(super) fn equation_infos<F: PrimeField>(requests: &[Request<F>], n: usize) -> Vec<PolynomialInfo> {
     requests

@@ -38,16 +38,11 @@ where
     H: Hash + Send + Sync,
     P: CanonicalPcs<F, H>,
 {
-    Config::new(
-        config.logical_len(),
-        config
-            .table()
-            .iter()
-            .map(|v| pp.normalize_values(v.clone()))
-            .collect(),
-        config.repetitions(),
-    )
-    .map_err(convert)
+    let mut table = Vec::with_capacity(config.table().len());
+    for row in config.table() {
+        table.push(pp.normalize_values(row.clone()));
+    }
+    Config::new(config.logical_len(), table, config.repetitions()).map_err(convert)
 }
 /// Prove membership using actual retained sources and private helper randomness.
 pub fn prove<F, EF, H, P, R>(
@@ -555,10 +550,7 @@ where
     {
         return Err(error("incompatible source/helper geometry"));
     }
-    let contexts = sources
-        .iter()
-        .map(|s| Ok((s.parameters.context().map_err(convert)?, s.commitment)))
-        .collect::<Result<Vec<_>, Error>>()?;
+    let contexts = crate::packed_oracle::oracle_contexts::<F, H, P>(sources).map_err(convert)?;
     parent.append_message(
         b"packed canonical backend extension tuple lookup v1",
         &(config, EF::D, helper.context().map_err(convert)?, contexts),

@@ -57,14 +57,7 @@ where
     if pp.context().map_err(convert)? != key.context {
         return Err(Error("public key context mismatch".into()));
     }
-    Ok(key
-        .roots
-        .iter()
-        .map(|commitment| CanonicalVerifierOracle {
-            parameters: pp,
-            commitment,
-        })
-        .collect())
+    Ok(crate::packed_oracle::key_columns(pp, &key.roots))
 }
 /// Commit authenticated native evaluation-key tables once, with private RNG.
 /// No execution-trace key columns are accepted by this setup function.

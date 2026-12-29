@@ -25,6 +25,54 @@ pub struct CanonicalVerifierOracle<'a, O, P> {
     /// Expected canonical root, supplied by the caller.
     pub commitment: &'a Commitment<O>,
 }
+
+/// Keep each public commitment paired with its original parameter reference.
+pub(crate) fn key_columns<'a, D, P>(
+    parameters: &'a P,
+    roots: &'a [Commitment<D>],
+) -> Vec<CanonicalVerifierOracle<'a, D, P>> {
+    let mut columns = Vec::with_capacity(roots.len());
+    let mut i = 0;
+    while i < roots.len() {
+        columns.push(CanonicalVerifierOracle {
+            parameters,
+            commitment: &roots[i],
+        });
+        i += 1;
+    }
+    columns
+}
+
+/// Bind every supplied parameter in order, including repeated contexts.
+pub(crate) fn parameter_contexts<F, H, P>(parameters: &[&P]) -> Result<Vec<H::Output>, P::Error>
+where
+    F: algebra::PrimeField,
+    H: Hash + Send + Sync,
+    P: pcs::matrix_weighted::backend::CanonicalPcs<F, H>,
+{
+    let mut contexts = Vec::with_capacity(parameters.len());
+    for parameter in parameters {
+        contexts.push(parameter.context()?);
+    }
+    Ok(contexts)
+}
+
+/// Retain the original root reference next to each freshly computed context.
+pub(crate) fn oracle_contexts<'a, F, H, P>(
+    sources: &[CanonicalVerifierOracle<'a, H::Output, P>],
+) -> Result<Vec<(H::Output, &'a Commitment<H::Output>)>, P::Error>
+where
+    F: algebra::PrimeField,
+    H: Hash + Send + Sync,
+    P: pcs::matrix_weighted::backend::CanonicalPcs<F, H>,
+{
+    let mut contexts = Vec::with_capacity(sources.len());
+    for source in sources {
+        contexts.push((source.parameters.context()?, source.commitment));
+    }
+    Ok(contexts)
+}
+
 /// Legacy Brakedown oracle spelling, preserving existing callers.
 pub type VerifierOracle<'a, O, C> = CanonicalVerifierOracle<'a, O, Parameters<C>>;
 

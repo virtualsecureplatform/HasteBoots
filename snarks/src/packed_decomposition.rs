@@ -38,6 +38,16 @@ pub struct Config {
     logical_len: usize,
     repetitions: usize,
 }
+// Caller has validated a nonzero radix of at least two.
+fn count_digits(mut top: u128, radix: u128) -> usize {
+    let mut count = 0;
+    while top != 0 {
+        top /= radix;
+        count += 1;
+    }
+    count
+}
+
 impl Config {
     /// Configure a full canonical prime-field radix decomposition.
     pub fn new<F: PrimeField>(
@@ -80,13 +90,8 @@ impl Config {
     /// Canonical number of limbs for the prime characteristic.
     pub fn num_digits<F: PrimeField>(&self) -> Result<usize, Error> {
         self.validate::<F>()?;
-        let mut x = characteristic::<F>()? - 1;
-        let mut count = 0;
-        while x != 0 {
-            x /= self.radix()? as u128;
-            count += 1;
-        }
-        Ok(count)
+        let top = characteristic::<F>()? - 1;
+        Ok(count_digits(top, self.radix()? as u128))
     }
     /// Active scalar entries per source/digit column.
     pub fn logical_len(&self) -> usize {

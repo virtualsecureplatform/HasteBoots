@@ -35,6 +35,8 @@ pub mod packed_ntt;
 pub mod packed_oracle;
 /// Deferred authentication of caller-derived claims against canonical roots.
 pub mod packed_opening_batch;
+mod virtual_queries;
+mod virtual_schedule;
 /// Experimental complete binary NAND PBS statement, proof and verifier API.
 pub mod packed_pbs;
 /// Root declarations in decoded complete packed proofs, for resource audits.
