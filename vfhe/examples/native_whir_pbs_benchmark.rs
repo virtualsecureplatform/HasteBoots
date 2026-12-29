@@ -4,6 +4,19 @@
 //!   2. 4-Role Joint-Tree Batched WHIR (`commit_batch` / `prove_joint_batch` / `verify_joint_batch`)
 //!      at full native TFHE role dimensions (`m_0 = 21, 23, 11, 13`).
 
+//! Build with `--features transcript-audit` to inspect verifier requests on
+//! the v16 and v17 paths. For supported unmasked profiles it checks the
+//! order and size of every effective draw, including child seeds and finishes.
+//! Set HAYATE_AUDIT_PLAN to a file from FormalProof4FHE's HayatePlan.lean
+//! to check a PQ128 schedule including zero-length type declarations.
+//! For PQ128 SHAKE256, also recompute the evaluation-key columns and
+//! compare the complete trees and slot descriptors to both openings.
+//! Audit timings and peak memory include observation.
+
+#[cfg(feature = "transcript-audit")]
+#[path = "native_whir_pbs_benchmark/audit.rs"]
+mod audit;
+
 use algebra::{
     AbstractExtensionField, AsInto, Field, Goldilocks, GoldilocksExtension3, GoldilocksExtension4,
     GoldilocksExtension5, GoldilocksExtension6,
@@ -60,7 +73,7 @@ fn run_benchmark_v16_with_hash<Ext, H>(
 ) where
     Ext: AbstractExtensionField<F> + Serialize + DeserializeOwned,
     H: Hash + Send + Sync,
-    H::Output: Serialize + DeserializeOwned,
+    H::Output: Serialize + DeserializeOwned + 'static,
 {
     let cfg = pbs::Config::new::<F>(1024, 728, 8, 5, 1, 1).unwrap();
     let dims = cfg.variables(width).unwrap();
@@ -122,6 +135,18 @@ fn run_benchmark_v16_with_hash<Ext, H>(
     let evaluator =
         Evaluator::from_public_evaluation_key(Evaluator::new(&sk).public_evaluation_key());
 
+    #[cfg(feature = "transcript-audit")]
+    let track = batchfold && unit_cols && pow_bits == 0
+        && matches!(Ext::D, 4 | 6)
+        && unit_column_queries(blowup, Ext::D == 6) == Some(queries);
+    #[cfg(feature = "transcript-audit")]
+    let key_audit = (track && Ext::D == 6 && H::SUITE_ID == Shake256Hash::SUITE_ID).then(|| {
+        audit::Preprocessing::begin(
+            &bundle,
+            evaluator.binary_bootstrap_key().unwrap(),
+            evaluator.rlwe_key_switching_key().unwrap().as_slice(),
+        )
+    });
     let t_pre = Instant::now();
     let setup = classical::preprocess_gkr_with_hash::<F, Ext, H, _, _>(
         &bundle,
@@ -133,6 +158,10 @@ fn run_benchmark_v16_with_hash<Ext, H>(
     .unwrap();
     let pre_s = t_pre.elapsed().as_secs_f64();
     let expected = setup.verifier();
+    #[cfg(feature = "transcript-audit")]
+    let prepared = key_audit.map(audit::Preprocessing::finish);
+    #[cfg(feature = "transcript-audit")]
+    let (expected, checked_keys) = standalone_setup(&bundle, &evaluator, expected, prepared.is_some());
     println!(
         "[Native WHIR PBS v16] preprocess={:.2}s, peak_rss={:.1} MiB",
         pre_s,
@@ -197,6 +226,8 @@ fn run_benchmark_v16_with_hash<Ext, H>(
             usize,
         ) = bincode::serde::decode_from_slice(&bytes, bincode::config::standard()).unwrap();
         assert_eq!(used, bytes.len());
+        #[cfg(feature = "transcript-audit")]
+        let audit = audit::VerifierAudit::start(track);
         let t_verify = Instant::now();
         classical::verify_batch_v16_with_hash::<F, Ext, H, _>(
             &bundle,
@@ -206,6 +237,25 @@ fn run_benchmark_v16_with_hash<Ext, H>(
         )
         .unwrap();
         let verify_s = t_verify.elapsed().as_secs_f64();
+        #[cfg(feature = "transcript-audit")]
+        {
+            if track {
+                audit.check_schedule(false, batch_gates, Ext::D, &bundle.roles()[0].whir().queries);
+                if H::SUITE_ID == Shake256Hash::SUITE_ID {
+                    audit.check_shake(&bundle, &expected, false, &statements, prepared.as_ref());
+                }
+            }
+            audit.report();
+        }
+        #[cfg(feature = "transcript-audit")]
+        if let Some(v) = checked_keys.as_ref() {
+            let (obj, used) = bincode::serde::decode_from_slice(&bytes, bincode::config::standard()).unwrap();
+            assert_eq!(used, bytes.len());
+            v.verify_pq128_batch(&statements, &obj).unwrap();
+            assert!(v.verify_pq128_batch(&statements[..1], &obj).is_err());
+            assert!(v.verify_pq128_batch(&vec![statements[0].clone(); 1025], &obj).is_err());
+            println!("audit prepared=batch accepted=true invalid_rejected=true");
+        }
         let mode_label = match (batchfold, unit_cols) {
             (true, true) => "v16 FusedBatch+VirtualCMux+UnitCols+BatchFold",
             (true, false) => "v16 FusedBatch+VirtualCMux+BatchFold",
@@ -291,10 +341,38 @@ fn run_benchmark_v16_with_hash<Ext, H>(
         usize,
     ) = bincode::serde::decode_from_slice(&bytes, bincode::config::standard()).unwrap();
     assert_eq!(used, bytes.len());
+    #[cfg(feature = "transcript-audit")]
+    let audit = audit::VerifierAudit::start(track);
     let t_verify = Instant::now();
     classical::verify_v16_with_hash::<F, Ext, H, _>(&bundle, &expected, &statement, &decoded)
         .unwrap();
     let verify_s = t_verify.elapsed().as_secs_f64();
+    #[cfg(feature = "transcript-audit")]
+    {
+        if track {
+            audit.check_schedule(false, 1, Ext::D, &bundle.roles()[0].whir().queries);
+            if H::SUITE_ID == Shake256Hash::SUITE_ID {
+                audit.check_shake(
+                    &bundle,
+                    &expected,
+                    false,
+                    std::slice::from_ref(&statement),
+                    prepared.as_ref(),
+                );
+            }
+        }
+        audit.report();
+    }
+    #[cfg(feature = "transcript-audit")]
+    if let Some(v) = checked_keys.as_ref() {
+        let (obj, used) = bincode::serde::decode_from_slice(&bytes, bincode::config::standard()).unwrap();
+        assert_eq!(used, bytes.len());
+        v.verify_pq128_direct(&statement, &obj).unwrap();
+        let mut changed = statement.clone();
+        changed.output_a = &[];
+        assert!(v.verify_pq128_direct(&changed, &obj).is_err());
+        println!("audit prepared=direct accepted=true invalid_rejected=true");
+    }
     let mode_label = match (batchfold, unit_cols) {
         (true, true) => "v16 VirtualCMux+UnitCols+BatchFold",
         (true, false) => "v16 VirtualCMux+BatchFold",
@@ -730,7 +808,7 @@ fn run_benchmark_v17_with_hash<Ext, H>(
 ) where
     Ext: AbstractExtensionField<F> + Serialize + DeserializeOwned,
     H: Hash + Send + Sync,
-    H::Output: Serialize + DeserializeOwned,
+    H::Output: Serialize + DeserializeOwned + 'static,
 {
     let cfg = pbs::Config::new::<F>(1024, 728, 8, 5, 1, 1).unwrap();
     let dims = cfg.variables(width).unwrap();
@@ -799,6 +877,18 @@ fn run_benchmark_v17_with_hash<Ext, H>(
     let evaluator =
         Evaluator::from_public_evaluation_key(Evaluator::new(&sk).public_evaluation_key());
 
+    #[cfg(feature = "transcript-audit")]
+    let track = batchfold && unit_cols && pow_bits == 0 && !use_beep
+        && matches!(Ext::D, 4 | 6)
+        && unit_column_queries(blowup, Ext::D == 6) == Some(queries);
+    #[cfg(feature = "transcript-audit")]
+    let key_audit = (track && Ext::D == 6 && H::SUITE_ID == Shake256Hash::SUITE_ID).then(|| {
+        audit::Preprocessing::begin(
+            &bundle,
+            evaluator.binary_bootstrap_key().unwrap(),
+            evaluator.rlwe_key_switching_key().unwrap().as_slice(),
+        )
+    });
     let t_pre = Instant::now();
     let setup = classical::preprocess_gkr_with_hash::<F, Ext, H, _, _>(
         &bundle,
@@ -810,6 +900,10 @@ fn run_benchmark_v17_with_hash<Ext, H>(
     .unwrap();
     let pre_s = t_pre.elapsed().as_secs_f64();
     let expected = setup.verifier();
+    #[cfg(feature = "transcript-audit")]
+    let prepared = key_audit.map(audit::Preprocessing::finish);
+    #[cfg(feature = "transcript-audit")]
+    let (expected, checked_keys) = standalone_setup(&bundle, &evaluator, expected, prepared.is_some());
     println!(
         "[Native WHIR PBS v17] preprocess={:.2}s, peak_rss={:.1} MiB",
         pre_s,
@@ -900,12 +994,40 @@ fn run_benchmark_v17_with_hash<Ext, H>(
             usize,
         ) = bincode::serde::decode_from_slice(&bytes, bincode::config::standard()).unwrap();
         assert_eq!(used, bytes.len());
+        #[cfg(feature = "transcript-audit")]
+        let audit = audit::VerifierAudit::start(track);
         let t_verify = Instant::now();
         classical::verify_wired_v17_with_hash::<F, Ext, H, _>(
             &bundle, &expected, &program, &decoded,
         )
         .unwrap();
         let verify_s = t_verify.elapsed().as_secs_f64();
+        #[cfg(feature = "transcript-audit")]
+        {
+            if track {
+                audit.check_schedule(true, batch_gates, Ext::D, &bundle.roles()[0].whir().queries);
+                if H::SUITE_ID == Shake256Hash::SUITE_ID {
+                    let statements = audit::resolve(&program, &decoded.gate_outputs).unwrap();
+                    audit.check_shake(
+                        &bundle, &expected, true, &statements, prepared.as_ref(),
+                    );
+                    audit.export_wires(&program, &decoded.gate_outputs);
+                }
+            }
+            audit.report();
+        }
+        #[cfg(feature = "transcript-audit")]
+        if let Some(v) = checked_keys.as_ref() {
+            let (obj, used) = bincode::serde::decode_from_slice(&bytes, bincode::config::standard()).unwrap();
+            assert_eq!(used, bytes.len());
+            v.verify_pq128_wired(&program, &obj).unwrap();
+            let mut bad = program.clone();
+            bad.gates.clear();
+            assert!(v.verify_pq128_wired(&bad, &obj).is_err());
+            bad.gates.resize(1025, program.gates[0].clone());
+            assert!(v.verify_pq128_wired(&bad, &obj).is_err());
+            println!("audit prepared=wired accepted=true invalid_rejected=true");
+        }
         println!(
             "[Native WHIR Wired-{} PBS breakdown ({}, {})] prep={:.2}s, hadamard={:.2}s, decomp={:.2}s (lookup: prep={:.2}s, sumcheck={:.2}s, term={:.2}s), acc={:.2}s, mono={:.2}s, role0_open={:.2}s, ks={:.2}s",
             batch_gates,
@@ -1004,10 +1126,31 @@ fn run_benchmark_v17_with_hash<Ext, H>(
         usize,
     ) = bincode::serde::decode_from_slice(&bytes, bincode::config::standard()).unwrap();
     assert_eq!(used, bytes.len());
+    #[cfg(feature = "transcript-audit")]
+    let audit = audit::VerifierAudit::start(track);
     let t_verify = Instant::now();
     classical::verify_v17_with_hash::<F, Ext, H, _>(&bundle, &expected, &statements, &decoded)
         .unwrap();
     let verify_s = t_verify.elapsed().as_secs_f64();
+    #[cfg(feature = "transcript-audit")]
+    {
+        if track {
+            audit.check_schedule(true, batch_gates, Ext::D, &bundle.roles()[0].whir().queries);
+            if H::SUITE_ID == Shake256Hash::SUITE_ID {
+                audit.check_shake(&bundle, &expected, true, &statements, prepared.as_ref());
+            }
+        }
+        audit.report();
+    }
+    #[cfg(feature = "transcript-audit")]
+    if let Some(v) = checked_keys.as_ref() {
+        let (obj, used) = bincode::serde::decode_from_slice(&bytes, bincode::config::standard()).unwrap();
+        assert_eq!(used, bytes.len());
+        v.verify_pq128_prefix(&statements, &obj).unwrap();
+        assert!(v.verify_pq128_prefix(&[], &obj).is_err());
+        assert!(v.verify_pq128_prefix(&vec![statements[0].clone(); 1025], &obj).is_err());
+        println!("audit prepared=prefix accepted=true invalid_rejected=true");
+    }
     println!(
         "[Native WHIR Batch-{} PBS breakdown ({}, {})] prep={:.2}s, hadamard={:.2}s, decomp={:.2}s (lookup: prep={:.2}s, sumcheck={:.2}s, term={:.2}s), acc={:.2}s, mono={:.2}s, role0_open={:.2}s, ks={:.2}s",
         batch_gates,
@@ -2185,6 +2328,75 @@ fn dispatch_hash<Ext>(
     }
 }
 
+// Protocol16BlowupProfile schedules also apply to Protocol 17.
+fn unit_column_queries(blowup: usize, pq128: bool) -> Option<usize> {
+    let (classical, quantum) = match blowup {
+        2 => (278, 576),
+        4 => (122, 254),
+        8 => (82, 168),
+        _ => return None,
+    };
+    Some(if pq128 { quantum } else { classical })
+}
+
+// WHIR indexBits = roundDomainBits - factor. The domain shrinks by
+// domain_shifts, independently of the reduction in polynomial variables.
+#[cfg(any(test, feature = "transcript-audit"))]
+fn tree_heights(blowup: usize) -> [usize; 7] {
+    [18, 14, 12, 10, 11, 8, 8].map(|h| h + blowup.ilog2() as usize)
+}
+
+#[test]
+fn batchfold_matches_lean_schedules() {
+    fn check<Ext: AbstractExtensionField<F> + Serialize>(
+        blowup: usize,
+        width: usize,
+        expected: [usize; 4],
+    ) {
+        let cfg = pbs::Config::new::<F>(1024, 728, 8, 5, 1, 1).unwrap();
+        let roles = cfg.variables(width).unwrap().map(|num_vars| Role {
+            num_vars,
+            width,
+            queries: unit_column_queries(blowup, Ext::D == 6).unwrap(),
+            left_vars: None,
+            block_width: None,
+        });
+        let profile = ClassicalProfile::new_atomic_columns::<F, Ext>(Specification {
+            backend: Backend::Whir,
+            roles,
+            blowup,
+            fragment_vars: None,
+        })
+        .unwrap();
+        let bundle = profile
+            .whir_parameters::<F, Ext>()
+            .unwrap()
+            .with_batchfold()
+            .unwrap()
+            .with_unit_columns()
+            .unwrap();
+        let main = bundle.roles()[0].whir();
+        let key = bundle.roles()[2].whir();
+        assert_eq!((main.num_vars, key.num_vars), (18, 11));
+        assert_eq!(main.queries, expected);
+        assert_eq!(key.queries, expected[..3]);
+        assert_eq!(main.folding_factors, [0, 4, 4, 4]);
+        assert_eq!(key.folding_factors, [0, 3, 2]);
+        assert_eq!(main.domain_shifts, [0, 2, 2, 2]);
+        assert_eq!(key.domain_shifts, [0, 1, 1]);
+        let bits = [main, key].into_iter().flat_map(|p| {
+            (0..p.num_rounds()).map(|i| p.domain_bits(i) - p.folding_factors[i])
+        });
+        assert!(bits.eq(tree_heights(blowup)));
+    }
+    check::<E4>(2, 4, [278, 278, 102, 62]);
+    check::<E4>(4, 4, [122, 122, 68, 45]);
+    check::<E4>(8, 4, [82, 82, 55, 39]);
+    check::<E6>(2, 8, [576, 576, 212, 127]);
+    check::<E6>(4, 8, [254, 254, 140, 94]);
+    check::<E6>(8, 8, [168, 168, 111, 80]);
+}
+
 fn main() {
     let args: Vec<String> = std::env::args().collect();
     let blowup: usize = args
@@ -2224,14 +2436,29 @@ fn main() {
         .map(|w| w[1].to_ascii_lowercase())
         .unwrap_or_else(|| "shake256".to_string());
 
+    let unit_queries = unit_column_queries(blowup, use_pq128).filter(|_| {
+        (use_v16 || use_v17) && !use_v18 && !use_beep && no_pow
+            && !use_zk && !args.iter().any(|a| a == "--no-unit-cols")
+    });
+    if std::env::var_os("HAYATE_AUDIT_EXECUTION").is_some() {
+        assert!(
+            cfg!(feature = "transcript-audit")
+                && use_pq128
+                && matches!(hash_name.as_str(), "shake256" | "shake256-512")
+                && unit_queries.is_some()
+                && args.iter().any(|a| a == "--batchfold")
+                && batch_gates <= 1024,
+            "execution export requires the PQ128 SHAKE256 unit-column BatchFold audit"
+        );
+    }
     if use_pq128 {
         assert!(
             !matches!(hash_name.as_str(), "shake256-256" | "blake3-256"),
             "--pq128 QROM 128-bit security requires a 512-bit hash (SHAKE256-512 or BLAKE3-512) against quantum BHT collision search"
         );
-        // Protocol-19 Wave-7 BEEP enforces `pow_bits = 0` (zero grinding, zero MCA, pure
-        // first-order list-decoding certificates in `protocol19_beep_wave7_v18_ks_zero_acc_sound`).
-        let (pq_queries, pq_pow) = if use_beep || no_pow {
+        let (pq_queries, pq_pow) = if let Some(count) = unit_queries {
+            (count, 0usize)
+        } else if use_beep || no_pow {
             let t0 = match (use_v18, blowup) {
                 (_, 2) => 576usize,
                 (true, 4) => 248usize,
@@ -2291,6 +2518,8 @@ fn main() {
     } else {
         let (queries, pow_bits) = if use_johnson {
             (146usize, 0usize)
+        } else if let Some(count) = unit_queries {
+            (count, 0usize)
         } else if use_beep || no_pow {
             // Protocol-19 Wave-7 BEEP strictly enforces `pow_bits = 0` (zero grinding,
             // zero MCA, zero legacy `WhirCandidateLedger.extra` slack).
@@ -2355,4 +2584,47 @@ fn main() {
             );
         }
     }
+}
+
+// Optional cross-check. Keep it outside both the optimized setup timer and
+// the verifier observation window. A successful check uses the rebuilt setup
+// for all subsequent proof verification and rejection tests.
+#[cfg(feature = "transcript-audit")]
+fn standalone_setup<'a, O: Serialize + 'static>(
+    bundle: &'a dyn std::any::Any,
+    evaluator: &Evaluator<F>,
+    expected: classical::VerifierSetup<O>,
+    audited: bool,
+) -> (
+    classical::VerifierSetup<O>,
+    Option<classical::public_key::Prepared<'a>>,
+) {
+    if std::env::var_os("HAYATE_AUDIT_SETUP").is_none() {
+        return (expected, None);
+    }
+    assert!(audited, "standalone setup requires the PQ128 SHAKE256 audit");
+    type Bundle = pcs::classical_profile::ProfileParameters<
+        pcs::matrix_weighted::whir::Parameters<F, E6>,
+    >;
+    let bundle = bundle.downcast_ref::<Bundle>().expect("sextic WHIR");
+    let br = evaluator.binary_bootstrap_key().unwrap();
+    let ks = evaluator.rlwe_key_switching_key().unwrap().as_slice();
+    use classical::public_key::preprocess_pq128_verifier;
+    assert!(preprocess_pq128_verifier(bundle, &br[..727], ks).is_err());
+    assert!(preprocess_pq128_verifier(bundle, br, &[]).is_err());
+    let started = Instant::now();
+    let prepared = classical::public_key::Prepared::new(bundle, br, ks).unwrap();
+    let rebuilt = prepared.public_setup();
+    let elapsed = started.elapsed().as_secs_f64();
+    let cfg = bincode::config::standard().with_fixed_int_encoding();
+    let original = bincode::serde::encode_to_vec(&expected, cfg).unwrap();
+    let material = bincode::serde::encode_to_vec(&rebuilt.verifier, cfg).unwrap();
+    assert_eq!(original, material, "public and grouped verifier setups differ");
+    println!(
+        "audit standalone_setup=true bytes={} parameters={} elapsed={elapsed:.2}s",
+        material.len(),
+        rebuilt.parameters.len()
+    );
+    let verifier: Box<dyn std::any::Any> = Box::new(rebuilt.verifier.clone());
+    (*verifier.downcast().ok().expect("SHAKE256 digest type"), Some(prepared))
 }
