@@ -987,14 +987,8 @@ where
     }
     let root = ntt_table::<F>(plan.polynomial_size)?.root();
     let ac0_ctx = (ac0.parameters.context().map_err(convert)?, ac0.commitment);
-    let da_ctx = digits_a
-        .iter()
-        .map(|s| Ok((s.parameters.context().map_err(convert)?, s.commitment)))
-        .collect::<Result<Vec<_>, Error>>()?;
-    let db_ctx = digits_b
-        .iter()
-        .map(|s| Ok((s.parameters.context().map_err(convert)?, s.commitment)))
-        .collect::<Result<Vec<_>, Error>>()?;
+    let da_ctx = crate::packed_oracle::oracle_contexts::<F, H, P>(digits_a).map_err(convert)?;
+    let db_ctx = crate::packed_oracle::oracle_contexts::<F, H, P>(digits_b).map_err(convert)?;
     trans.append_message(
         b"HasteBoots virtual-cmux monomial product v16",
         &(
@@ -1015,18 +1009,19 @@ fn project_half_queries<F: NTTField>(
     query: &[MatrixPair<F>],
 ) -> Result<(Vec<MatrixPair<F>>, Vec<MatrixPair<F>>), Error> {
     use algebra::matrix_weighted::Matrix;
-    let last = query
-        .last()
-        .ok_or_else(|| error("missing top half variable in monomial query"))?;
-    let zero_mat = Matrix::new(width, vec![F::zero(); width * width]).map_err(convert)?;
+    if query.is_empty() {
+        return Err(error("missing top half variable in monomial query"));
+    }
+    let i = query.len() - 1;
+    let zero_mat = Matrix::diagonal(width, F::zero()).map_err(convert)?;
     let mut q_h0 = query.to_vec();
-    *q_h0.last_mut().unwrap() = MatrixPair {
-        zero: last.zero.clone(),
+    q_h0[i] = MatrixPair {
+        zero: query[i].zero.clone(),
         one: zero_mat.clone(),
     };
     let mut q_h1 = query.to_vec();
-    *q_h1.last_mut().unwrap() = MatrixPair {
-        zero: last.one.clone(),
+    q_h1[i] = MatrixPair {
+        zero: query[i].one.clone(),
         one: zero_mat,
     };
     Ok((q_h0, q_h1))
@@ -1041,11 +1036,15 @@ fn reconstruct_virtual_monomial_terminal<F: NTTField>(
 ) -> Vec<F> {
     let mut v1 = v0.to_vec();
     let mut power = F::one();
-    for (da, db) in digits_a.iter().zip(digits_b.iter()) {
-        for lane in 0..width {
-            v1[lane] += power * (da[lane] + db[lane]);
+    let mut j = 0;
+    while j < digits_a.len() && j < digits_b.len() {
+        let mut lane = 0;
+        while lane < width {
+            v1[lane] += power * (digits_a[j][lane] + digits_b[j][lane]);
+            lane += 1;
         }
         power *= radix;
+        j += 1;
     }
     v1
 }
@@ -1232,6 +1231,46 @@ where
     ))
 }
 
+// Return the three checked factors and the three deferred openings together.
+// All six use the same query and the same submitted vectors.
+fn fused_terminal<F, H, P>(
+    plan: &Plan,
+    pp: &P,
+    radix: F,
+    query: &[MatrixPair<F>],
+    proof: &VirtualCmuxDeferredProof<F>,
+) -> Result<(Vec<Vec<F>>, VirtualCmuxMonoClaims<F>), Error>
+where
+    F: NTTField + Serialize,
+    H: Hash + Send + Sync,
+    P: CanonicalPcs<F, H>,
+{
+    use crate::packed_relation::single_claim;
+    let width = pp.width();
+    let target = pp.normalize_values(reconstruct_virtual_monomial_terminal(
+        width,
+        radix,
+        &proof.input_acc_ntt_value,
+        &proof.digit_a_ntt_values,
+        &proof.digit_b_ntt_values,
+    ));
+    let public = pp.normalize_values(plan.evaluate(width, query)?);
+    let mut values = Vec::with_capacity(3);
+    values.push(proof.input_acc_ntt_value.clone());
+    values.push(public);
+    values.push(target);
+    let (left, right) = project_half_queries(width, query)?;
+    let input = crate::virtual_schedule::singleton(proof.input_acc_ntt_value.clone());
+    Ok((
+        values,
+        (
+            single_claim(query.to_vec(), &input),
+            single_claim(left, &proof.digit_a_ntt_values),
+            single_claim(right, &proof.digit_b_ntt_values),
+        ),
+    ))
+}
+
 /// Verify Virtual-CMux + Virtual-NTT monomial rotations (`Protocol-16`), returning deferred Virtual-NTT
 /// claims for `ac[0]`, `co[0..d]`, and `co[d..2d]`.
 #[allow(clippy::too_many_arguments)]
@@ -1285,23 +1324,9 @@ where
 
     let shape = product_shape(evaluation_parameters.num_vars(), width);
     let subclaim = packed_zero::verify(trans, &shape, &proof.product).map_err(convert)?;
-    let v1 = evaluation_parameters.normalize_values(reconstruct_virtual_monomial_terminal(
-        width,
-        radix,
-        &proof.input_acc_ntt_value,
-        &proof.digit_a_ntt_values,
-        &proof.digit_b_ntt_values,
-    ));
-    subclaim
-        .check(
-            &shape,
-            &[
-                proof.input_acc_ntt_value.clone(),
-                evaluation_parameters.normalize_values(plan.evaluate(width, &subclaim.query)?),
-                v1,
-            ],
-        )
-        .map_err(convert)?;
+    let (values, claims) =
+        fused_terminal::<F, H, P>(plan, evaluation_parameters, radix, &subclaim.query, proof)?;
+    subclaim.check(&shape, &values).map_err(convert)?;
     trans.append_message(
         b"virtual-cmux monomial terminal values v16",
         &(
@@ -1311,30 +1336,7 @@ where
         ),
     );
 
-    let (q_h0, q_h1) = project_half_queries(width, &subclaim.query)?;
-    let ac0_claims = (
-        vec![subclaim.query],
-        vec![vec![proof.input_acc_ntt_value.clone()]],
-    );
-    let da_claims = (
-        vec![q_h0],
-        proof
-            .digit_a_ntt_values
-            .iter()
-            .cloned()
-            .map(|v| vec![v])
-            .collect(),
-    );
-    let db_claims = (
-        vec![q_h1],
-        proof
-            .digit_b_ntt_values
-            .iter()
-            .cloned()
-            .map(|v| vec![v])
-            .collect(),
-    );
-    Ok((ac0_claims, da_claims, db_claims))
+    Ok(claims)
 }
 
 /// Precomputed query-side Virtual-NTT functional (`(I ⊗ NTT_N^T)` applied once to the low
@@ -2070,166 +2072,13 @@ pub struct FusedPrefixMonomialProof<F> {
     pub digit_b_ntt_values: Vec<Vec<Vec<F>>>,
 }
 
-/// Build the `r_vars` exact binary strict-inequality matrix-pair queries `q_gt[0..r_vars]`
-/// satisfying `sum_{b < r_vars} eval(T, q_gt[b]) == eval(prefix_sum(T), base_q)` identically
-/// for ANY (even non-commutative!) `MatrixPair<F>` query `base_q = [q_poly, q_round, q_half]`.
-pub fn prefix_gt_round_queries<F: PrimeField>(
-    poly_size: usize,
-    padded_rounds: usize,
-    width: usize,
-    base_q: &[MatrixPair<F>],
-) -> Result<Vec<Vec<MatrixPair<F>>>, Error> {
-    use algebra::matrix_weighted::Matrix;
-    let c_vars = (poly_size / width).ilog2() as usize;
-    let r_vars = padded_rounds.ilog2() as usize;
-    let expected = c_vars + r_vars + 1;
-    if base_q.len() != expected {
-        return Err(error("prefix_gt_round_queries variable count mismatch"));
-    }
-    let zero_mat = Matrix::new(width, vec![F::zero(); width * width]).map_err(convert)?;
-    let sum_pairs: Vec<MatrixPair<F>> = (0..r_vars)
-        .map(|t| {
-            let pair = &base_q[c_vars + t];
-            let summed: Vec<F> = pair
-                .zero
-                .values()
-                .iter()
-                .zip(pair.one.values())
-                .map(|(&a, &b)| a + b)
-                .collect();
-            let m = Matrix::new(width, summed).map_err(convert)?;
-            Ok(MatrixPair {
-                zero: m.clone(),
-                one: m,
-            })
-        })
-        .collect::<Result<Vec<_>, Error>>()?;
-
-    let mut out = Vec::with_capacity(r_vars);
-    for b in 0..r_vars {
-        let mut q = base_q.to_vec();
-        for t in 0..b {
-            q[c_vars + t] = sum_pairs[t].clone();
-        }
-        q[c_vars + b] = MatrixPair {
-            zero: base_q[c_vars + b].one.clone(),
-            one: zero_mat.clone(),
-        };
-        out.push(q);
-    }
-    Ok(out)
-}
-
-/// Build the single `(I, I)`-on-rounds query `q_sum` that sums a `co[2d]` table across all
-/// `2^{r_vars}` rounds at `(q_poly, q_half)` (matching `final_acc - init` since padded rounds = 0).
-pub fn sum_all_rounds_query<F: PrimeField>(
-    poly_size: usize,
-    padded_rounds: usize,
-    width: usize,
-    q_poly: &[MatrixPair<F>],
-    q_half: &MatrixPair<F>,
-) -> Result<Vec<MatrixPair<F>>, Error> {
-    use algebra::matrix_weighted::Matrix;
-    let c_vars = (poly_size / width).ilog2() as usize;
-    let r_vars = padded_rounds.ilog2() as usize;
-    if q_poly.len() != c_vars {
-        return Err(error("sum_all_rounds_query q_poly length mismatch"));
-    }
-    let mut id_vals = vec![F::zero(); width * width];
-    for i in 0..width {
-        id_vals[i * width + i] = F::one();
-    }
-    let id = Matrix::new(width, id_vals).map_err(convert)?;
-    let sum_pair = MatrixPair {
-        zero: id.clone(),
-        one: id,
-    };
-    let mut q = Vec::with_capacity(c_vars + r_vars + 1);
-    q.extend_from_slice(q_poly);
-    for _ in 0..r_vars {
-        q.push(sum_pair.clone());
-    }
-    q.push(q_half.clone());
-    Ok(q)
-}
-
-/// Evaluate the round-constant table `NTT_N(init)` (duplicated identically across all `2^{r_vars}`
-/// rounds for each half) at `base_q = [q_poly, q_round, q_half]` in O(N log N) work.
-pub fn eval_init_ntt_at_query<F: NTTField>(
-    poly_size: usize,
-    padded_rounds: usize,
-    width: usize,
-    initial: &[F],
-    base_q: &[MatrixPair<F>],
-) -> Result<Vec<F>, Error> {
-    if initial.len() != 2 * poly_size {
-        return Err(error("initial accumulator length mismatch"));
-    }
-    let c_vars = (poly_size / width).ilog2() as usize;
-    let r_vars = padded_rounds.ilog2() as usize;
-    if base_q.len() != c_vars + r_vars + 1 {
-        return Err(error("eval_init_ntt_at_query variable count mismatch"));
-    }
-    ntt_table::<F>(poly_size)?;
-    let native = F::get_ntt_table(poly_size.ilog2()).map_err(convert)?;
-    let mut h0 = initial[..poly_size].to_vec();
-    let mut h1 = initial[poly_size..2 * poly_size].to_vec();
-    if h0.iter().any(|v| !v.is_zero()) {
-        native.transform_slice(&mut h0);
-    }
-    if h1.iter().any(|v| !v.is_zero()) {
-        native.transform_slice(&mut h1);
-    }
-    let mut v0 = PackedTable::new(c_vars, width, h0)
-        .map_err(convert)?
-        .evaluate(&base_q[..c_vars])
-        .map_err(convert)?;
-    let mut v1 = PackedTable::new(c_vars, width, h1)
-        .map_err(convert)?
-        .evaluate(&base_q[..c_vars])
-        .map_err(convert)?;
-    for pair in &base_q[c_vars..c_vars + r_vars] {
-        let mut n0 = vec![F::zero(); width];
-        pair.zero.add_mul(&v0, &mut n0);
-        pair.one.add_mul(&v0, &mut n0);
-        v0 = n0;
-        let mut n1 = vec![F::zero(); width];
-        pair.zero.add_mul(&v1, &mut n1);
-        pair.one.add_mul(&v1, &mut n1);
-        v1 = n1;
-    }
-    let mut out = vec![F::zero(); width];
-    let q_half = &base_q[c_vars + r_vars];
-    q_half.zero.add_mul(&v0, &mut out);
-    q_half.one.add_mul(&v1, &mut out);
-    Ok(out)
-}
-
-/// Fold `K` gate-level length-`width` vectors (zero-padded to `K_pad = 2^ell`) through `gate_q`.
-pub fn fold_gate_vectors_with_pairs<F: PrimeField>(
-    width: usize,
-    gate_vecs: &[Vec<F>],
-    gate_q: &[MatrixPair<F>],
-) -> Result<Vec<F>, Error> {
-    let k_pad = 1usize << gate_q.len();
-    if gate_vecs.is_empty() || gate_vecs.len() > k_pad {
-        return Err(error("gate vector count exceeds gate_q dimension"));
-    }
-    if gate_q.is_empty() {
-        return Ok(gate_vecs[0].clone());
-    }
-    let mut flat = vec![F::zero(); k_pad * width];
-    for (g, v) in gate_vecs.iter().enumerate() {
-        if v.len() != width {
-            return Err(error("gate vector width mismatch"));
-        }
-        flat[g * width..(g + 1) * width].copy_from_slice(v);
-    }
-    PackedTable::new(gate_q.len(), width, flat)
-        .map_err(convert)?
-        .evaluate(gate_q)
-        .map_err(convert)
-}
+mod prefix;
+#[cfg(test)]
+mod prefix_tests;
+pub use prefix::{
+    eval_init_ntt_at_query, fold_gate_vectors_with_pairs, prefix_gt_round_queries,
+    sum_all_rounds_query,
+};
 
 /// Reconstruct `NTT(E)` from `digit_a_ntt_values` and `digit_b_ntt_values` (`E = sum B^j co_j`).
 fn reconstruct_virtual_ext_input_terminal<F: PrimeField>(
@@ -2571,8 +2420,45 @@ where
     H: Hash + Send + Sync,
     P: CanonicalPcs<F, H>,
 {
-    let num_gates = plans.len();
-    if num_gates == 0 || initials.len() != num_gates {
+    verify_counted_prefix_monomial_batch::<F, H, P, _>(
+        trans,
+        plans,
+        initials,
+        evaluation_parameters,
+        d,
+        radix,
+        proof,
+        plans.len(),
+    )
+}
+
+/// The PBS verifier supplies the size of the public statement batch. Check
+/// the derived plans and initial accumulators against that same size.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn verify_counted_prefix_monomial_batch<F, H, P, A>(
+    trans: &mut Transcript<F>,
+    plans: &[Plan],
+    initials: &[A],
+    evaluation_parameters: &P,
+    d: usize,
+    radix: F,
+    proof: &FusedPrefixMonomialProof<F>,
+    num_gates: usize,
+) -> Result<
+    (
+        Vec<Vec<MatrixPair<F>>>,
+        Vec<MatrixPair<F>>,
+        Vec<MatrixPair<F>>,
+    ),
+    Error,
+>
+where
+    F: NTTField + Serialize,
+    H: Hash + Send + Sync,
+    P: CanonicalPcs<F, H>,
+    A: AsRef<[F]>,
+{
+    if num_gates == 0 || plans.len() != num_gates || initials.len() != num_gates {
         return Err(error("prefix monomial batch gate count mismatch"));
     }
     let width = evaluation_parameters.width();
@@ -2590,24 +2476,7 @@ where
             return Err(error("incompatible monomial plan dimensions in v17 batch"));
         }
     }
-    if proof.co2d_gt_ntt_values.len() != num_gates
-        || proof.digit_a_ntt_values.len() != num_gates
-        || proof.digit_b_ntt_values.len() != num_gates
-        || proof
-            .co2d_gt_ntt_values
-            .iter()
-            .any(|gv| gv.len() != r_vars || gv.iter().any(|v| v.len() != width))
-        || proof
-            .digit_a_ntt_values
-            .iter()
-            .any(|gv| gv.len() != d || gv.iter().any(|v| v.len() != width))
-        || proof
-            .digit_b_ntt_values
-            .iter()
-            .any(|gv| gv.len() != d || gv.iter().any(|v| v.len() != width))
-    {
-        return Err(error("prefix monomial proof shape mismatch"));
-    }
+    prefix::checked_groups(proof, num_gates, d, r_vars, width)?;
     for gv in &proof.co2d_gt_ntt_values {
         for v in gv {
             evaluation_parameters.validate_values(v).map_err(convert)?;
@@ -2637,53 +2506,16 @@ where
     );
     let shape = product_shape(stacked_vars, width);
     let subclaim = packed_zero::verify(trans, &shape, &proof.product).map_err(convert)?;
-    let base_q = &subclaim.query[..exp_vars];
-    let gate_q = &subclaim.query[exp_vars..];
-    let gt_queries = prefix_gt_round_queries(poly_size, padded_rounds, width, base_q)?;
-    let (q_h0, q_h1) = project_half_queries(width, base_q)?;
-
-    let mut ac0_per_gate = Vec::with_capacity(num_gates);
-    let mut delta_per_gate = Vec::with_capacity(num_gates);
-    let mut e_per_gate = Vec::with_capacity(num_gates);
-    for g in 0..num_gates {
-        let mut v_ac0 =
-            eval_init_ntt_at_query(poly_size, padded_rounds, width, initials[g], base_q)?;
-        for gt_v in &proof.co2d_gt_ntt_values[g] {
-            for (o, &x) in v_ac0.iter_mut().zip(gt_v.iter()) {
-                *o += x;
-            }
-        }
-        ac0_per_gate.push(evaluation_parameters.normalize_values(v_ac0));
-        delta_per_gate.push(
-            evaluation_parameters.normalize_values(plans[g].evaluate_delta(width, base_q)?),
-        );
-        e_per_gate.push(
-            evaluation_parameters.normalize_values(reconstruct_virtual_ext_input_terminal(
-                width,
-                radix,
-                &proof.digit_a_ntt_values[g],
-                &proof.digit_b_ntt_values[g],
-            )),
-        );
-    }
-    let term_ac0 = evaluation_parameters.normalize_values(fold_gate_vectors_with_pairs(
-        width,
-        &ac0_per_gate,
-        gate_q,
-    )?);
-    let term_delta = evaluation_parameters.normalize_values(fold_gate_vectors_with_pairs(
-        width,
-        &delta_per_gate,
-        gate_q,
-    )?);
-    let term_e = evaluation_parameters.normalize_values(fold_gate_vectors_with_pairs(
-        width,
-        &e_per_gate,
-        gate_q,
-    )?);
-    subclaim
-        .check(&shape, &[term_ac0, term_delta, term_e])
-        .map_err(convert)?;
+    let (values, queries) = prefix::terminal::<F, H, P, A>(
+        plans,
+        initials,
+        evaluation_parameters,
+        radix,
+        &subclaim.query,
+        proof,
+        num_gates,
+    )?;
+    subclaim.check(&shape, &values).map_err(convert)?;
 
     trans.append_message(
         b"HasteBoots prefix-acc fused monomial values v17",
@@ -2693,7 +2525,7 @@ where
             &proof.digit_b_ntt_values,
         ),
     );
-    Ok((gt_queries, q_h0, q_h1))
+    Ok(queries)
 }
 
 /// Protocol-18 Hypercube-Stacked Prefix-Sum Monomial Proof (`[half | round | gate | poly]`):

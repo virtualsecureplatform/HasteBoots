@@ -5,6 +5,9 @@ use algebra::{AbstractExtensionField, Field};
 use pcs::matrix_weighted::backend::DeferredStageClaim;
 use rayon::prelude::*;
 use sumcheck::packed::challenge_pair;
+
+mod checked;
+
 /// Trusted logical geometries and lifetime budgets; never proof metadata.
 pub struct Parameters<'a, P> {
     pub coefficients: &'a P,
@@ -43,6 +46,7 @@ pub struct BackendProof<F: Field, O, S, B, D> {
 pub type Proof<F, EF, O, S, B> =
     BackendProof<F, O, S, B, packed_decomposition::canonical::Proof<F, EF, O, S, B>>;
 mod comparison;
+pub(crate) mod folded;
 fn preflight<F, EF, H, P>(
     pp: &Parameters<'_, P>,
     key: &ExpectedKey<H::Output>,
@@ -106,17 +110,15 @@ where
     if co.len() != d + 1 || ev.len() != d + 1 {
         return Err(error("private source counts"));
     }
-    let contexts = [
+    let contexts = crate::packed_oracle::parameter_contexts::<F, H, P>(&[
         pp.coefficients,
         pp.evaluations,
         pp.key,
         pp.input,
         pp.borrows,
         pp.helper,
-    ]
-    .iter()
-    .map(|p| p.context().map_err(convert))
-    .collect::<Result<Vec<_>, _>>()?;
+    ])
+    .map_err(convert)?;
     trans.append_message(
         b"packed canonical backend original key switch v1",
         &(key, EF::D, contexts, acc, a, b, co, ev, input),
@@ -826,17 +828,15 @@ where
     if co.len() != d + 1 {
         return Err(error("private source counts"));
     }
-    let contexts = [
+    let contexts = crate::packed_oracle::parameter_contexts::<F, H, P>(&[
         pp.coefficients,
         pp.evaluations,
         pp.key,
         pp.input,
         pp.borrows,
         pp.helper,
-    ]
-    .iter()
-    .map(|p| p.context().map_err(convert))
-    .collect::<Result<Vec<_>, _>>()?;
+    ])
+    .map_err(convert)?;
     trans.append_message(
         b"packed canonical backend original key switch virtual-ntt v2",
         &(key, EF::D, contexts, acc, a, b, co, input),
@@ -1352,17 +1352,15 @@ where
     if co.len() != d + 1 {
         return Err(error("virtual-input key-switch private source counts"));
     }
-    let contexts = [
+    let contexts = crate::packed_oracle::parameter_contexts::<F, H, P>(&[
         pp.coefficients,
         pp.evaluations,
         pp.key,
         pp.input,
         pp.borrows,
         pp.helper,
-    ]
-    .iter()
-    .map(|p| p.context().map_err(convert))
-    .collect::<Result<Vec<_>, _>>()?;
+    ])
+    .map_err(convert)?;
     trans.append_message(
         b"HasteBoots virtual-input key switch v16",
         &(key, EF::D, contexts, acc, a, b, co),
@@ -1387,17 +1385,49 @@ where
             pp.normalize_values(table.values().to_vec()),
         ),
     );
-    (0..pp.num_vars())
-        .map(|_| {
-            challenge_pair(
-                &trans.get_vec_challenge(
-                    b"canonical key-switch virtual input challenges v16",
-                    pp.width(),
-                ),
-            )
-            .map_err(convert)
-        })
-        .collect()
+    crate::virtual_queries::point(
+        trans,
+        pp.num_vars(),
+        pp.width(),
+        b"canonical key-switch virtual input challenges v16",
+    )
+    .map_err(convert)
+}
+
+fn key_inputs<F: NTTField>(
+    digits: usize,
+    stride: usize,
+    queries: Vec<Vec<algebra::matrix_weighted::MatrixPair<F>>>,
+    rows: &[Vec<Vec<F>>],
+) -> Vec<DeferredStageClaim<F>> {
+    use crate::virtual_schedule::{block_claim, individual, singleton};
+    let mut stages = Vec::with_capacity(queries.len());
+    for query in queries {
+        let i = stages.len();
+        let values = individual(rows[i].clone());
+        stages.push(block_claim(i * stride, digits, (singleton(query), values), None));
+    }
+    stages
+}
+
+fn key_outputs<F: NTTField, S>(
+    digits: usize,
+    stride: usize,
+    queries: Vec<Vec<algebra::matrix_weighted::MatrixPair<F>>>,
+    proofs: &[Extraction<F, S>],
+) -> Vec<DeferredStageClaim<F>> {
+    use crate::virtual_schedule::{block_claim, singleton};
+    let mut stages = Vec::with_capacity(queries.len());
+    for query in queries {
+        let i = stages.len();
+        let values = singleton(singleton(proofs[i].value.clone()));
+        stages.push(block_claim(i * stride + digits, 1, (singleton(query), values), None));
+    }
+    stages
+}
+
+fn query_values<Q, V: Clone>(query: Q, values: &V) -> (Q, V) {
+    (query, values.clone())
 }
 
 fn build_role2_virtual_stage_claims<F: NTTField>(
@@ -1409,71 +1439,30 @@ fn build_role2_virtual_stage_claims<F: NTTField>(
     gkr_claims: crate::packed_extension_lookup::canonical::gkr::DeferredClaims<F>,
     ext_claim: (Vec<algebra::matrix_weighted::MatrixPair<F>>, Vec<F>),
 ) -> Result<Vec<DeferredStageClaim<F>>, Error> {
-    let key_off = d + 1;
-    let borrow_off = 2 * d + 1;
-
-    let (prod_q, prod_v) = prod_claims;
-    if prod_v.len() != 2 * d + 1 {
-        return Err(error("virtual Role-2 product factor count mismatch"));
-    }
-    let prod_ev_idx: Vec<usize> = (0..d + 1).collect();
-    let prod_key_idx: Vec<usize> = (key_off..key_off + d).collect();
-    let mut prod_ev_v = Vec::with_capacity(d + 1);
-    let mut prod_key_v = Vec::with_capacity(d);
-    for i in 0..d {
-        prod_ev_v.push(prod_v[2 * i].clone());
-        prod_key_v.push(prod_v[2 * i + 1].clone());
-    }
-    prod_ev_v.push(prod_v[2 * d].clone());
-
-    let (gkr_reps, gkr_q, gkr_v) = gkr_claims;
-    let gkr_idx: Vec<usize> = gkr_reps
-        .into_iter()
-        .map(|reg_idx| {
-            if reg_idx < d {
-                Ok(reg_idx)
-            } else if reg_idx - d < borrow_len {
-                Ok(borrow_off + (reg_idx - d))
-            } else {
-                Err(error("virtual Role-2 GKR registry index out of range"))
-            }
-        })
-        .collect::<Result<Vec<_>, _>>()?;
-
+    use crate::virtual_schedule::{ClaimError, block_claim, direct_stages, individual, singleton};
     let (iq, iq_digit_evals) = input_claim;
+    let input = block_claim(0, d, (singleton(iq), individual(iq_digit_evals)), None);
+    let mut stages = direct_stages(
+        d,
+        d + 1,
+        poly_size,
+        borrow_len,
+        prod_claims,
+        gkr_claims,
+        singleton(input),
+    )
+    .map_err(|e| match e {
+        ClaimError::Factors => error("virtual Role-2 product factor count mismatch"),
+        ClaimError::Source => error("virtual Role-2 GKR registry index out of range"),
+    })?;
     let (ext_q, ext_v) = ext_claim;
-    Ok(vec![
-        DeferredStageClaim {
-            table_indices: (0..d).collect(),
-            queries: vec![iq],
-            values_per_table: iq_digit_evals.into_iter().map(|v| vec![v]).collect(),
-            ntt_poly_size: None,
-        },
-        DeferredStageClaim {
-            table_indices: prod_ev_idx,
-            queries: prod_q.clone(),
-            values_per_table: prod_ev_v,
-            ntt_poly_size: Some(poly_size),
-        },
-        DeferredStageClaim {
-            table_indices: prod_key_idx,
-            queries: prod_q,
-            values_per_table: prod_key_v,
-            ntt_poly_size: None,
-        },
-        DeferredStageClaim {
-            table_indices: gkr_idx,
-            queries: gkr_q,
-            values_per_table: gkr_v,
-            ntt_poly_size: None,
-        },
-        DeferredStageClaim {
-            table_indices: vec![d],
-            queries: vec![ext_q],
-            values_per_table: vec![vec![ext_v]],
-            ntt_poly_size: None,
-        },
-    ])
+    stages.push(block_claim(
+        d,
+        1,
+        (singleton(ext_q), singleton(singleton(ext_v))),
+        None,
+    ));
+    Ok(stages)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1720,12 +1709,10 @@ where
     H: Hash + Send + Sync,
     P: CanonicalPcs<F, H>,
 {
-    let acc = pp.coefficients.normalize_values(acc.to_vec());
-    let a = pp.coefficients.normalize_values(a.to_vec());
-    let b = pp.coefficients.normalize_values(vec![b])[0];
+    let cfg = &key.config;
+    let (acc, a, b, input) = checked::endpoint::<F, H, P>(pp, cfg, acc, a, b)?;
     check_uniform_role2_context::<F, H, P>(pp)?;
     bind_virtual_input_ntt::<F, EF, H, P>(trans, pp, key, &acc, &a, b, &proof.coefficients)?;
-    let cfg = &key.config;
     let d = cfg.digits::<F>()?;
     let width = pp.coefficients.width();
     if proof.input_digit_evals.len() != d
@@ -1741,30 +1728,12 @@ where
         .map_err(convert)?;
 
     let decomp_cfg = cfg.decomposition::<F>()?;
-    let radix = usize_to_field_ks::<F>(decomp_cfg.radix().map_err(convert)?);
-    let input = input_dimensions(pp.input.num_vars(), pp.input.width(), cfg, &acc)?;
     let iq = virtual_public_input_query::<F, H, P>(trans, pp.input, &input)?;
     trans.append_message(
         b"canonical key-switch virtual input digit evals v16",
         &proof.input_digit_evals,
     );
-    let iv = pp
-        .input
-        .normalize_values(input.evaluate(&iq).map_err(convert)?);
-    let mut recon = vec![F::zero(); width];
-    let mut power = F::one();
-    for dv in &proof.input_digit_evals {
-        for lane in 0..width {
-            recon[lane] += power * dv[lane];
-        }
-        power *= radix;
-    }
-    let recon = pp.input.normalize_values(recon);
-    if recon != iv {
-        return Err(error(
-            "virtual key-switch radix reconstruction mismatch against final_accumulator",
-        ));
-    }
+    checked::known::<F, H, P>(pp.input, cfg.bits, &input, &iq, &proof.input_digit_evals)?;
 
     let co = public(pp.coefficients, &proof.coefficients);
     let ko = public_oracles::<F, H, P>(pp.key, key)?;
@@ -1783,68 +1752,78 @@ where
         &proof.product,
     )
     .map_err(convert)?;
+    let (digits, _) = packed_decomposition::canonical::gkr::digit_oracles(
+        pp.coefficients,
+        &proof.coefficients,
+        d,
+        false,
+    );
     let gkr_claims =
         packed_decomposition::canonical::gkr::verify_single_virtual_deferred::<F, EF, H, P>(
             trans,
             &decomp_cfg,
             pp.borrows,
             pp.helper,
-            &co[..d]
-                .iter()
-                .map(|s| CanonicalVerifierOracle {
-                    parameters: s.parameters,
-                    commitment: s.commitment,
-                })
-                .collect::<Vec<_>>(),
+            &digits,
             &proof.decomposition,
         )
         .map_err(convert)?;
-    let (mask, target) = extraction_tables_dimensions(
-        pp.coefficients.num_vars(),
-        pp.coefficients.width(),
+    let ext_shape = extraction_shape_dimensions(pp.coefficients.num_vars(), pp.coefficients.width());
+    let subclaim = packed_zero::verify(trans, &ext_shape, &proof.extraction.zero).map_err(convert)?;
+    let factors = checked::factors(
         cfg,
+        ext_shape.width,
+        ext_shape.num_vars,
         &acc,
         &a,
         b,
+        &subclaim.query,
+        &proof.extraction.value,
     )?;
-    let ext_shape = extraction_shape_dimensions(pp.coefficients.num_vars(), pp.coefficients.width());
-    let subclaim = packed_zero::verify(trans, &ext_shape, &proof.extraction.zero).map_err(convert)?;
-    subclaim
-        .check(
-            &ext_shape,
-            &[
-                proof.extraction.value.clone(),
-                mask.evaluate(&subclaim.query).map_err(convert)?,
-                target.evaluate(&subclaim.query).map_err(convert)?,
-            ],
-        )
-        .map_err(convert)?;
+    subclaim.check(&ext_shape, &factors).map_err(convert)?;
 
     let borrow_len = proof.decomposition.borrow_commitments.len();
     let stage_claims = build_role2_virtual_stage_claims(
         d,
         cfg.n,
         borrow_len,
-        (iq, proof.input_digit_evals.clone()),
+        query_values(iq, &proof.input_digit_evals),
         prod_claims,
         gkr_claims,
-        (subclaim.query, proof.extraction.value.clone()),
+        query_values(subclaim.query, &proof.extraction.value),
     )?;
-    let mut all_roots: Vec<&Commitment<H::Output>> = Vec::with_capacity(2 * d + 1 + borrow_len);
-    all_roots.extend(proof.coefficients.iter());
-    all_roots.extend(ko.iter().map(|k| k.commitment));
-    all_roots.extend(proof.decomposition.borrow_commitments.iter());
+    if borrow_len > 0
+        && !pp.coefficients.deferred_witness_group(
+            &proof.role2_opening,
+            d + 1,
+            ko.len(),
+            borrow_len,
+        )
+    {
+        return Err(error("virtual key-switch borrow tree or slot mismatch"));
+    }
+    let all_roots = crate::virtual_schedule::direct_roots(
+        &proof.coefficients,
+        None,
+        &ko,
+        &proof.decomposition.borrow_commitments,
+    );
+    let (roots, _, _) = crate::virtual_schedule::checked(
+        cfg.n, cfg.lwe, d, EF::D, 1, false, true, false, 1,
+        &all_roots, &stage_claims, &[],
+    )
+    .map_err(|_| error("virtual key-switch opening schedule"))?;
     pp.coefficients
-        .verify_deferred_multi_root(trans, &all_roots, &stage_claims, &proof.role2_opening)
+        .verify_deferred_multi_root(trans, roots, &stage_claims, &proof.role2_opening)
         .map_err(convert)
 }
 
-/// 3-challenge Shared-Key Linearly Folded Virtual-NTT Relation Proof (`Protocol-16` Multi-PBS):
-/// Collapses `K` shared-key Hadamard / Key-Switch Product relations into `min(K, 3)` (`1` for `K=1`,
-/// `3` for `K >= 2`, soundness error `<= ((K-1)/p)^3 < 2^{-162}`) Virtual-NTT ZeroChecks!
+/// Shared-key Hadamard or key-switch product checks.
+/// A single gate uses one fold. For two or more gates, extension degrees
+/// of at least six use six fold challenges. Lower degrees use three.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct SharedKeyFoldedRelationProof<F> {
-    /// `num_folds` (`1` when `K == 1`, `3` when `K >= 2`) Packed ZeroCheck proofs.
+    /// One packed ZeroCheck proof per fold.
     pub checks: Vec<ZeroProof<F>>,
     /// Shared-key terminal evaluations `key_values[key_idx][fold_idx][lane]`.
     pub key_values: Vec<Vec<Vec<F>>>,
@@ -1854,7 +1833,7 @@ pub struct SharedKeyFoldedRelationProof<F> {
 
 /// Fused `K`-gate Virtual-Input Role-2 key-switch proof (`Protocol-16` Multi-PBS):
 /// - ONE Joint Role-2 Witness Merkle Tree (`26 * K` tables; ZERO `input` commitments!)
-/// - ONE 3-challenge Shared-Key Folded Product proof (`<= 3` ZeroChecks instead of `K`!)
+/// - One shared-key folded product proof with one ZeroCheck per fold.
 /// - ONE Cross-Gate Fused `(11 + ceil(log2(K)))`-layer Multiplicative-GKR proof
 /// - ONE `role2_opening` opening `ks_key` ONCE across the entire `K`-gate batch!
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -1993,17 +1972,15 @@ where
         gate_borrow_commits.push(chunk[d + 1..].to_vec());
     }
 
-    let contexts = [
+    let contexts = crate::packed_oracle::parameter_contexts::<F, H, P>(&[
         pp.coefficients,
         pp.evaluations,
         pp.key,
         pp.input,
         pp.borrows,
         pp.helper,
-    ]
-    .iter()
-    .map(|p| p.context().map_err(convert))
-    .collect::<Result<Vec<_>, _>>()?;
+    ])
+    .map_err(convert)?;
     trans.append_message(
         b"HasteBoots Fused Batched Virtual-Input Role-2 v16",
         &(
@@ -2253,8 +2230,8 @@ where
         });
     }
 
-    // (b) ONE shared-query Virtual-NTT product stage across ALL `K * (d + 1)` `co_g` tables (`<= 3` queries!)
-    //     + ONE shared-query `ks_key` stage (`<= 3` queries!).
+    // (b) Share the product queries across all coefficient tables and
+    // open the key once. Each stage uses one query per fold.
     let mut prod_co_indices = Vec::with_capacity(num_gates * (d + 1));
     let mut prod_co_vals = Vec::with_capacity(num_gates * (d + 1));
     for g in 0..num_gates {
@@ -2390,22 +2367,16 @@ where
     let cfg = &key.config;
     let d = cfg.digits::<F>()?;
     let decomp_cfg = cfg.decomposition::<F>()?;
-    let radix = usize_to_field_ks::<F>(decomp_cfg.radix().map_err(convert)?);
     let width = pp.coefficients.width();
     let num_vars = pp.coefficients.num_vars();
     let ko = public_oracles::<F, H, P>(pp.key, key)?;
 
-    let mut norm_accs = Vec::with_capacity(num_gates);
-    let mut norm_as = Vec::with_capacity(num_gates);
-    let mut norm_bs = Vec::with_capacity(num_gates);
-    let mut inputs = Vec::with_capacity(num_gates);
+    let endpoints = checked::batch::<F, H, P>(pp, cfg, accs, as_slice, bs_slice)?;
+    let (norm_accs, norm_as, norm_bs, inputs) = &endpoints;
     let borrow_len = proof.fused_decomposition.borrow_commitments_per_gate[0].len();
 
     for g in 0..num_gates {
-        let acc = pp.coefficients.normalize_values(accs[g].to_vec());
-        let a = pp.coefficients.normalize_values(as_slice[g].to_vec());
-        let b = pp.coefficients.normalize_values(vec![bs_slice[g]])[0];
-        preflight::<F, EF, H, P>(pp, key, &acc, &a)?;
+        preflight::<F, EF, H, P>(pp, key, &norm_accs[g], &norm_as[g])?;
         if proof.coefficients_per_gate[g].len() != d + 1
             || proof.fused_decomposition.borrow_commitments_per_gate[g].len() != borrow_len
             || proof.input_digit_evals_per_gate[g].len() != d
@@ -2421,28 +2392,17 @@ where
         pp.coefficients
             .validate_values(&proof.extractions_per_gate[g].value)
             .map_err(convert)?;
-        inputs.push(input_dimensions(
-            pp.input.num_vars(),
-            pp.input.width(),
-            cfg,
-            &acc,
-        )?);
-        norm_accs.push(acc);
-        norm_as.push(a);
-        norm_bs.push(b);
     }
 
-    let contexts = [
+    let contexts = crate::packed_oracle::parameter_contexts::<F, H, P>(&[
         pp.coefficients,
         pp.evaluations,
         pp.key,
         pp.input,
         pp.borrows,
         pp.helper,
-    ]
-    .iter()
-    .map(|p| p.context().map_err(convert))
-    .collect::<Result<Vec<_>, _>>()?;
+    ])
+    .map_err(convert)?;
     trans.append_message(
         b"HasteBoots Fused Batched Virtual-Input Role-2 v16",
         &(
@@ -2450,48 +2410,37 @@ where
             key,
             EF::D,
             contexts,
-            &norm_accs,
-            &norm_as,
-            &norm_bs,
+            norm_accs,
+            norm_as,
+            norm_bs,
             &proof.coefficients_per_gate,
             &proof.fused_decomposition.borrow_commitments_per_gate,
         ),
     );
 
     // 1. Verify Virtual-Input reconstructions against `final_accumulator` (`norm_accs[g]`)!
-    let mut iqs = Vec::with_capacity(num_gates);
-    for g in 0..num_gates {
-        iqs.push(virtual_public_input_query::<F, H, P>(
-            trans,
-            pp.input,
-            &inputs[g],
-        )?);
-    }
+    let iqs = crate::virtual_queries::visit_gates(
+        num_gates,
+        pp.input,
+        inputs,
+        &mut |g, input_pp, inputs| {
+            virtual_public_input_query::<F, H, P>(trans, input_pp, &inputs[g])
+        },
+    )?;
     trans.append_message(
         b"HasteBoots fused Role-2 virtual input digit evals v16",
         &proof.input_digit_evals_per_gate,
     );
-    for g in 0..num_gates {
-        let iv = pp
-            .input
-            .normalize_values(inputs[g].evaluate(&iqs[g]).map_err(convert)?);
-        let mut recon = vec![F::zero(); width];
-        let mut power = F::one();
-        for dv in &proof.input_digit_evals_per_gate[g] {
-            for lane in 0..width {
-                recon[lane] += power * dv[lane];
-            }
-            power *= radix;
-        }
-        if pp.input.normalize_values(recon) != iv {
-            return Err(error(
-                "fused Role-2 virtual input reconstruction mismatch against final_accumulator",
-            ));
-        }
-    }
+    checked::all_known::<F, H, P>(
+        pp.input,
+        cfg.bits,
+        inputs,
+        &iqs,
+        &proof.input_digit_evals_per_gate,
+    )?;
 
     // 2. Verify 3-Challenge (6-Challenge for PQ-128 E_6) Shared-Key Folded Product!
-    let tau_powers = build_fold_tau_powers(trans, num_gates, EF::D);
+    let tau_powers = folded::fold_weights(trans, num_gates, EF::D, false);
     let num_folds = tau_powers.len();
     let fp = &proof.fused_product;
     if fp.checks.len() != num_folds
@@ -2524,33 +2473,15 @@ where
     }
 
     let prod_shape = product_shape_dimensions(pp.evaluations.num_vars(), width, d);
-    let mut prod_queries = Vec::with_capacity(num_folds);
-    for c in 0..num_folds {
-        let subclaim = packed_zero::verify(trans, &prod_shape, &fp.checks[c]).map_err(convert)?;
-        let tp = &tau_powers[c];
-        let mut folded_ev_vals = Vec::with_capacity(d + 1);
-        for i in 0..d + 1 {
-            let mut acc_v = vec![F::zero(); width];
-            for g in 0..num_gates {
-                let scale = tp[g];
-                let gv = &fp.gate_coeff_ntt_values[g][i][c];
-                for lane in 0..width {
-                    acc_v[lane] += scale * gv[lane];
-                }
-            }
-            folded_ev_vals.push(pp.coefficients.normalize_values(acc_v));
-        }
-        let mut full_terminals = Vec::with_capacity(2 * d + 1);
-        for i in 0..d {
-            full_terminals.push(folded_ev_vals[i].clone());
-            full_terminals.push(fp.key_values[i][c].clone());
-        }
-        full_terminals.push(folded_ev_vals[d].clone());
-        subclaim
-            .check(&prod_shape, &full_terminals)
-            .map_err(convert)?;
-        prod_queries.push(subclaim.query);
-    }
+    let prod_queries = folded::verify_shared::<F, H, P>(
+        trans,
+        pp.coefficients,
+        &prod_shape,
+        fp,
+        &tau_powers,
+        d,
+    )
+    .map_err(convert)?;
     trans.append_message(
         b"HasteBoots fused Role-2 shared-key product evals v16",
         &(&fp.key_values, &fp.gate_coeff_ntt_values),
@@ -2574,113 +2505,67 @@ where
 
     // 4. Verify per-gate extraction ZeroChecks!
     let ext_shape = extraction_shape_dimensions(num_vars, width);
-    let mut ext_queries = Vec::with_capacity(num_gates);
-    for g in 0..num_gates {
-        let (mask, target) = extraction_tables_dimensions(
-            num_vars,
-            width,
-            cfg,
-            &norm_accs[g],
-            &norm_as[g],
-            norm_bs[g],
-        )?;
-        let subclaim = packed_zero::verify(trans, &ext_shape, &proof.extractions_per_gate[g].zero)
-            .map_err(convert)?;
-        subclaim
-            .check(
-                &ext_shape,
-                &[
-                    proof.extractions_per_gate[g].value.clone(),
-                    mask.evaluate(&subclaim.query).map_err(convert)?,
-                    target.evaluate(&subclaim.query).map_err(convert)?,
-                ],
-            )
-            .map_err(convert)?;
-        ext_queries.push(subclaim.query);
-    }
+    let ext_queries = crate::virtual_queries::visit_gates(
+        num_gates,
+        &(ext_shape, cfg, &endpoints),
+        &proof.extractions_per_gate,
+        &mut |g, ext_shape, extractions| {
+            let (shape, cfg, src) = ext_shape;
+            let subclaim = packed_zero::verify(trans, shape, &extractions[g].zero)
+                .map_err(convert)?;
+            let factors = checked::factors(
+                cfg,
+                shape.width,
+                shape.num_vars,
+                &src.0[g],
+                &src.1[g],
+                src.2[g],
+                &subclaim.query,
+                &extractions[g].value,
+            )?;
+            subclaim.check(shape, &factors).map_err(convert)?;
+            Ok::<_, Error>(subclaim.query)
+        },
+    )?;
 
     // 5. Verify single `role2_opening`!
     let gate_witness_len = d + 1 + borrow_len;
-    let key_base = num_gates * gate_witness_len;
-    let mut all_stage_claims: Vec<DeferredStageClaim<F>> = Vec::with_capacity(2 * num_gates + 3);
-    for g in 0..num_gates {
-        all_stage_claims.push(DeferredStageClaim {
-            table_indices: (0..d)
-                .map(|j| remap_role2_virtual_batch_co_or_borrow(g, d, borrow_len, j))
-                .collect(),
-            queries: vec![iqs[g].clone()],
-            values_per_table: proof.input_digit_evals_per_gate[g]
-                .iter()
-                .cloned()
-                .map(|v| vec![v])
-                .collect(),
-            ntt_poly_size: None,
-        });
-    }
-    let mut prod_co_indices = Vec::with_capacity(num_gates * (d + 1));
-    let mut prod_co_vals = Vec::with_capacity(num_gates * (d + 1));
-    for g in 0..num_gates {
-        for i in 0..d + 1 {
-            prod_co_indices.push(remap_role2_virtual_batch_co_or_borrow(g, d, borrow_len, i));
-            prod_co_vals.push(fp.gate_coeff_ntt_values[g][i].clone());
-        }
-    }
-    all_stage_claims.push(DeferredStageClaim {
-        table_indices: prod_co_indices,
-        queries: prod_queries.clone(),
-        values_per_table: prod_co_vals,
-        ntt_poly_size: Some(cfg.n),
-    });
-    all_stage_claims.push(DeferredStageClaim {
-        table_indices: (key_base..key_base + d).collect(),
-        queries: prod_queries,
-        values_per_table: fp.key_values.clone(),
-        ntt_poly_size: None,
-    });
-    let mut gkr_indices = Vec::with_capacity(num_gates * (d + borrow_len));
-    let mut gkr_vals = Vec::with_capacity(num_gates * (d + borrow_len));
-    for g in 0..num_gates {
-        for j in 0..d {
-            gkr_indices.push(remap_role2_virtual_batch_co_or_borrow(g, d, borrow_len, j));
-            gkr_vals.push(vec![proof.fused_decomposition.per_gate_evals[g][j].clone()]);
-        }
-        for b in 0..borrow_len {
-            gkr_indices.push(remap_role2_virtual_batch_co_or_borrow(
-                g,
-                d,
-                borrow_len,
-                d + 1 + b,
-            ));
-            gkr_vals.push(vec![
-                proof.fused_decomposition.per_gate_evals[g][d + b].clone(),
-            ]);
-        }
-    }
-    all_stage_claims.push(DeferredStageClaim {
-        table_indices: gkr_indices,
-        queries: vec![shared_gkr_query],
-        values_per_table: gkr_vals,
-        ntt_poly_size: None,
-    });
-    for g in 0..num_gates {
-        all_stage_claims.push(DeferredStageClaim {
-            table_indices: vec![remap_role2_virtual_batch_co_or_borrow(g, d, borrow_len, d)],
-            queries: vec![ext_queries[g].clone()],
-            values_per_table: vec![vec![proof.extractions_per_gate[g].value.clone()]],
-            ntt_poly_size: None,
-        });
-    }
+    let inputs = key_inputs(d, gate_witness_len, iqs, &proof.input_digit_evals_per_gate);
+    let tail = key_outputs(d, gate_witness_len, ext_queries, &proof.extractions_per_gate);
 
-    let mut all_roots: Vec<&Commitment<H::Output>> = Vec::with_capacity(key_base + d);
-    for g in 0..num_gates {
-        all_roots.extend(proof.coefficients_per_gate[g].iter());
-        all_roots.extend(
-            proof.fused_decomposition.borrow_commitments_per_gate[g].iter(),
-        );
-    }
-    all_roots.extend(ko.iter().map(|k| k.commitment));
+    let all_stage_claims = crate::virtual_schedule::assemble(
+        num_gates,
+        true,
+        d,
+        d + 1,
+        borrow_len,
+        cfg.n,
+        prod_queries,
+        &fp.gate_coeff_ntt_values,
+        &fp.key_values,
+        shared_gkr_query,
+        &proof.fused_decomposition.per_gate_evals,
+        inputs,
+        tail,
+    )
+    .map_err(|_| error("unexpected input stage count"))?;
+
+    let all_roots = crate::virtual_schedule::batch_roots(
+        num_gates,
+        gate_witness_len,
+        &proof.coefficients_per_gate,
+        None,
+        &proof.fused_decomposition.borrow_commitments_per_gate,
+        &ko,
+    )
+    .map_err(|_| error("unexpected per-gate commitment counts"))?;
+    let (roots, stages, _) = crate::virtual_schedule::checked(
+        cfg.n, cfg.lwe, d, EF::D, num_gates, false, false, false, 1,
+        &all_roots, &all_stage_claims, &[],
+    )
+    .map_err(|_| error("virtual key-switch opening schedule"))?;
     pp.coefficients
-        .verify_deferred_multi_root(trans, &all_roots, &all_stage_claims, &proof.role2_opening)
+        .verify_deferred_multi_root(trans, roots, stages, &proof.role2_opening)
         .map_err(convert)
 }
 
@@ -3607,17 +3492,15 @@ where
     if co.len() != d + 1 {
         return Err(error("private source counts"));
     }
-    let contexts = [
+    let contexts = crate::packed_oracle::parameter_contexts::<F, H, P>(&[
         pp.coefficients,
         pp.evaluations,
         pp.key,
         pp.input,
         pp.borrows,
         pp.helper,
-    ]
-    .iter()
-    .map(|p| p.context().map_err(convert))
-    .collect::<Result<Vec<_>, _>>()?;
+    ])
+    .map_err(convert)?;
     trans.append_message(
         b"packed canonical virtual-ntt hidden-final key switch v1",
         &(key, EF::D, contexts, final_acc_root, a, b, co, input),
@@ -5260,17 +5143,15 @@ where
     let ks_stacked_coefficients = commits[..d + 1].to_vec();
     let ks_stacked_borrows = commits[d + 1..].to_vec();
 
-    let contexts = [
+    let contexts = crate::packed_oracle::parameter_contexts::<F, H, P>(&[
         pp.coefficients,
         pp.evaluations,
         pp.key,
         pp.input,
         pp.borrows,
         pp.helper,
-    ]
-    .iter()
-    .map(|p| p.context().map_err(convert))
-    .collect::<Result<Vec<_>, _>>()?;
+    ])
+    .map_err(convert)?;
     if zero_wire_mode {
         trans.append_message(
             b"HasteBoots Hypercube Stacked Zero-Acc Role-2 KS zero-wire v18",
@@ -5662,17 +5543,15 @@ where
         (None, None)
     };
 
-    let contexts = [
+    let contexts = crate::packed_oracle::parameter_contexts::<F, H, P>(&[
         pp.coefficients,
         pp.evaluations,
         pp.key,
         pp.input,
         pp.borrows,
         pp.helper,
-    ]
-    .iter()
-    .map(|p| p.context().map_err(convert))
-    .collect::<Result<Vec<_>, _>>()?;
+    ])
+    .map_err(convert)?;
     if zero_wire_mode {
         trans.append_message(
             b"HasteBoots Hypercube Stacked Zero-Acc Role-2 KS zero-wire v18",

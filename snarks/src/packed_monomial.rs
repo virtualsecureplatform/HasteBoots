@@ -6,7 +6,7 @@ use crate::{
     packed_oracle::{ProverOracle, VerifierOracle},
 };
 use algebra::{
-    NTTField, PrimeField,
+    AsInto, NTTField, PrimeField,
     matrix_weighted::{MatrixPair, PackedTable},
     modulus_switching::round_modulus_u128,
     transformation::AbstractNTT,
@@ -45,9 +45,7 @@ impl Plan {
         {
             return Err(error("invalid polynomial size or public exponent"));
         }
-        let padded_rounds = rotations
-            .len()
-            .checked_next_power_of_two()
+        let padded_rounds = crate::virtual_queries::padded_rows(rotations.len())
             .ok_or_else(|| error("round padding overflow"))?;
         polynomial_size
             .checked_mul(padded_rounds)
@@ -67,12 +65,13 @@ impl Plan {
         let modulus = polynomial_size
             .checked_mul(2)
             .ok_or_else(|| error("rotation modulus overflow"))?;
-        Self::new(
-            polynomial_size,
-            mask.iter()
-                .map(|&a| switch_public_scalar(a, modulus))
-                .collect::<Result<Vec<_>, _>>()?,
-        )
+        let mut rotations = Vec::with_capacity(mask.len());
+        let mut i = 0;
+        while i < mask.len() {
+            rotations.push(switch_public_scalar(mask[i], modulus)?);
+            i += 1;
+        }
+        Self::new(polynomial_size, rotations)
     }
     /// Coefficients per polynomial.
     pub fn polynomial_size(&self) -> usize {
@@ -124,56 +123,7 @@ impl Plan {
         width: usize,
         query: &[MatrixPair<F>],
     ) -> Result<Vec<F>, Error> {
-        let vars = self.variables(width)?;
-        if query.len() != vars {
-            return Err(error("public monomial query variable count"));
-        }
-        for pair in query {
-            pair.validate(width).map_err(convert)?;
-        }
-        let root = ntt_table::<F>(self.polynomial_size)?.root();
-        let nbits = self.polynomial_size.ilog2();
-        let lane_bits = width.ilog2();
-        let coefficient = (nbits - lane_bits) as usize;
-        let mut rows = vec![F::zero(); self.padded_rounds * width];
-        rows.par_chunks_exact_mut(width)
-            .enumerate()
-            .for_each(|(row, out)| {
-                let Some(&rotation) = self.rotations.get(row) else {
-                    return;
-                };
-                let phase = power(root, rotation);
-                let mut value: Vec<_> = (0..width)
-                    .map(|lane| {
-                        let reversed = if nbits == 0 {
-                            0
-                        } else {
-                            lane.reverse_bits() >> (usize::BITS - nbits)
-                        };
-                        power(phase, 2 * reversed + 1)
-                    })
-                    .collect();
-                for (bit, pair) in query[..coefficient].iter().enumerate() {
-                    let multiplier = power(phase, 1usize << (nbits - lane_bits - bit as u32));
-                    let mut zero = vec![F::zero(); width];
-                    let mut one = zero.clone();
-                    pair.zero.add_mul(&value, &mut zero);
-                    pair.one.add_mul(&value, &mut one);
-                    for (a, b) in zero.iter_mut().zip(one) {
-                        *a += multiplier * b;
-                    }
-                    value = zero;
-                }
-                out.copy_from_slice(&value);
-            });
-        let value = PackedTable::new(self.padded_rounds.ilog2() as usize, width, rows)
-            .map_err(convert)?
-            .evaluate(&query[coefficient..vars - 1])
-            .map_err(convert)?;
-        let mut result = vec![F::zero(); width];
-        query[vars - 1].zero.add_mul(&value, &mut result);
-        query[vars - 1].one.add_mul(&value, &mut result);
-        Ok(result)
+        evaluation::public_value(self, width, query, false)
     }
     /// Materialize the shifted public monomial delta table `NTT_N(X^{rot} - 1)` on active rounds
     /// and `0` on padded rounds (`Protocol-17` prefix-sum virtual accumulator).
@@ -335,40 +285,40 @@ impl Plan {
         width: usize,
         query: &[MatrixPair<F>],
     ) -> Result<Vec<F>, Error> {
-        let vars = self.variables(width)?;
-        if query.len() != vars {
-            return Err(error("public monomial delta query variable count"));
-        }
-        for pair in query {
-            pair.validate(width).map_err(convert)?;
-        }
-        let nbits = self.polynomial_size.ilog2();
-        let lane_bits = width.ilog2();
-        let coefficient = (nbits - lane_bits) as usize;
-        let rows = self.evaluate_delta_rows(width, &query[..coefficient])?;
-        let value = PackedTable::new(self.padded_rounds.ilog2() as usize, width, rows)
-            .map_err(convert)?
-            .evaluate(&query[coefficient..vars - 1])
-            .map_err(convert)?;
-        let mut result = vec![F::zero(); width];
-        query[vars - 1].zero.add_mul(&value, &mut result);
-        query[vars - 1].one.add_mul(&value, &mut result);
-        Ok(result)
+        evaluation::public_value(self, width, query, true)
     }
 }
 /// Exact public scalar preprocessing. Invalid residues/moduli return an error.
 pub fn switch_public_scalar<F: PrimeField>(value: F, after: usize) -> Result<usize, Error> {
-    let p: u128 = F::MODULUS_VALUE.to_string().parse().map_err(convert)?;
-    let a: u128 = value.value().to_string().parse().map_err(convert)?;
+    let p: u128 = F::MODULUS_VALUE.as_into();
+    let a: u128 = value.value().as_into();
     if after == 0 || after as u128 >= p || a >= p {
         return Err(error("invalid public modulus-switch input"));
     }
-    usize::try_from(round_modulus_u128(a, p, after as u128)).map_err(convert)
+    // The result is reduced modulo "after", which fits in usize.
+    Ok(round_modulus_u128(a, p, after as u128) as usize)
 }
+
+fn dense_nand_lut<F: PrimeField>(size: usize) -> Vec<F> {
+    let low = F::new(F::MODULUS_VALUE >> 3u32);
+    let mid = (size >> 1) + (size >> 2);
+    let high = -low;
+    let mut lut = Vec::with_capacity(size);
+    let mut i = 0;
+    while i < size {
+        lut.push(if i < mid { low } else { high });
+        i += 1;
+    }
+    lut
+}
+
 /// Public native NAND lookup polynomial, including its configured stride.
 pub fn nand_lut<F: PrimeField>(size: usize, stride: usize) -> Result<Vec<F>, Error> {
     if !size.is_power_of_two() || stride == 0 {
         return Err(error("invalid public LUT shape"));
+    }
+    if stride == 1 && std::mem::size_of::<F::Value>() <= std::mem::size_of::<usize>() {
+        return Ok(dense_nand_lut(size));
     }
     let p: u128 = F::MODULUS_VALUE.to_string().parse().map_err(convert)?;
     let low = F::new(
@@ -396,14 +346,28 @@ pub fn initial_accumulator<F: PrimeField>(lut: &[F], body: F) -> Result<Vec<F>, 
     }
     let switched = switch_public_scalar(body, twice)?;
     let rotation = (twice - switched) % twice;
-    let mut result = vec![F::zero(); twice];
-    for (j, &value) in lut.iter().enumerate() {
+    // The inverse map sends output i to (i + switched) mod n. Its
+    // original exponent in Z/(2n) determines the sign. The two halves
+    // can now be written in order, with the same zero +/- LUT operation.
+    let mut result = Vec::with_capacity(twice);
+    let mut i = 0;
+    while i < n {
+        result.push(F::zero());
+        i += 1;
+    }
+    let offset = switched % n;
+    i = 0;
+    while i < n {
+        let j = (i + offset) % n;
         let at = (j + rotation) % twice;
-        if at < n {
-            result[n + at] += value;
+        let value = lut[j];
+        let signed = if at < n {
+            F::zero() + value
         } else {
-            result[at] -= value;
-        }
+            F::zero() - value
+        };
+        result.push(signed);
+        i += 1;
     }
     Ok(result)
 }
@@ -619,12 +583,7 @@ where
     Ok(())
 }
 fn product_shape<F: PrimeField>(num_vars: usize, width: usize) -> PackedShape<F> {
-    PackedShape {
-        num_vars,
-        width,
-        num_factors: 3,
-        terms: vec![(F::one(), vec![0, 1]), (-F::one(), vec![2])],
-    }
+    sumcheck::packed::paired_products(num_vars, width, 1)
 }
 fn ntt_table<F: NTTField>(size: usize) -> Result<std::sync::Arc<F::Table>, Error> {
     F::generate_ntt_table(size.ilog2()).map_err(convert)?;
@@ -650,11 +609,31 @@ fn convert(e: impl std::fmt::Display) -> Error {
 }
 
 #[cfg(test)]
+mod evaluation_tests;
+#[cfg(test)]
+mod frontend_tests;
+
+#[cfg(test)]
 mod binding_tests {
     use super::*;
     use algebra::BabyBear as F;
     use pcs::{matrix_weighted::Parameters, utils::code::BlockReedSolomonCode};
     use sha2::Sha256;
+    #[test]
+    fn dense_nand_table_covers_both_sides_of_the_cut() {
+        use algebra::{Field, Goldilocks as G};
+        let low = G::new(G::MODULUS_VALUE / 8);
+        for n in [1, 2, 4, 8, 16, 1024] {
+            let mid = (n >> 1) + (n >> 2);
+            let table = nand_lut::<G>(n, 1).unwrap();
+            assert_eq!(table.len(), n);
+            assert!(table[..mid].iter().all(|x| *x == low));
+            assert!(table[mid..].iter().all(|x| *x == -low));
+        }
+        assert!(nand_lut::<G>(1024, 0).is_err());
+        assert!(nand_lut::<G>(1023, 1).is_err());
+    }
+
     #[test]
     fn genuine_subproofs_for_wrong_rotations_fail_requested_public_factor() {
         let actual = Plan::new(32, vec![0, 0]).unwrap();
@@ -774,3 +753,4 @@ mod binding_tests {
 
 /// Public monomial products over statically selected canonical PCS backends.
 pub mod canonical;
+mod evaluation;

@@ -1,5 +1,16 @@
 //! Test-only fresh certificates that bypass arithmetic, never source authentication.
 use super::*;
+
+/// Reproduce the prover's fold order when checking the actual response bytes.
+/// A scalar evaluation of a recovered table can yield a different lazy
+/// Goldilocks representative for the same field element.
+pub(crate) fn response_rows<F: PrimeField>(
+    table: &PackedTable<F>,
+    queries: &[Vec<MatrixPair<F>>],
+) -> Result<Vec<Vec<F>>, Error> {
+    evaluate_many(table, queries)
+}
+
 pub(crate) fn prove<F, H, P>(
     trans: &mut Transcript<F>,
     shape: &Shape,

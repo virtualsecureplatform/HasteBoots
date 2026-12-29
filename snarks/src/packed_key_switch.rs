@@ -92,6 +92,14 @@ pub struct ExpectedKey<O> {
     roots: Vec<Commitment<O>>,
 }
 impl<O> ExpectedKey<O> {
+    pub(crate) fn pq128(config: Config, context: O, roots: [O; 13]) -> Self {
+        Self {
+            config,
+            context,
+            roots: roots.into_iter().map(|root| Commitment { root }).collect(),
+        }
+    }
+
     /// Trusted configuration used by all final-stage subproofs.
     pub fn config(&self) -> &Config {
         &self.config
@@ -657,16 +665,13 @@ fn input_dimensions<F:NTTField>(num_vars:usize,width:usize,cfg:&Config,final_acc
     if final_acc.len() != 2 * cfg.n {
         return Err(error("final accumulator length"));
     }
-    PackedTable::new(
-        num_vars,
-        width,
-        final_acc[..cfg.n]
-            .iter()
-            .chain(&final_acc[..cfg.n])
-            .map(|&a| -a)
-            .collect(),
-    )
-    .map_err(convert)
+    let mut values = Vec::with_capacity(2 * cfg.n);
+    let mut i = 0;
+    while i < 2 * cfg.n {
+        values.push(-final_acc[i % cfg.n]);
+        i += 1;
+    }
+    PackedTable::new(num_vars, width, values).map_err(convert)
 }
 fn extraction_tables<F: NTTField, C>(
     pp: &Parameters<C>,
@@ -681,17 +686,24 @@ fn extraction_tables_dimensions<F:NTTField>(num_vars:usize,width:usize,cfg:&Conf
     if acc.len() != 2 * cfg.n || a.len() != cfg.lwe {
         return Err(error("extraction endpoint length"));
     }
-    let mut mask = vec![F::zero(); 2 * cfg.n];
-    let mut target = mask.clone();
-    mask[0] = F::one();
-    target[0] = a[0];
-    for i in 1..cfg.lwe {
-        mask[cfg.n - i] = F::one();
-        target[cfg.n - i] = -a[i];
-    }
-    mask[cfg.n] = F::one();
     let bias = packed_monomial::nand_lut::<F>(cfg.n, 1).map_err(convert)?[0];
-    target[cfg.n] = b - acc[cfg.n] - bias;
+    let mut mask = Vec::with_capacity(2 * cfg.n);
+    let mut target = Vec::with_capacity(2 * cfg.n);
+    let mut i = 0;
+    while i < 2 * cfg.n {
+        let (m, t) = if i == 0 {
+            (F::one(), a[0])
+        } else if i == cfg.n {
+            (F::one(), b - acc[cfg.n] - bias)
+        } else if i < cfg.n && cfg.n - i < cfg.lwe {
+            (F::one(), -a[cfg.n - i])
+        } else {
+            (F::zero(), F::zero())
+        };
+        mask.push(m);
+        target.push(t);
+        i += 1;
+    }
     Ok((
         PackedTable::new(num_vars, width, mask).map_err(convert)?,
         PackedTable::new(num_vars, width, target).map_err(convert)?,
@@ -701,12 +713,7 @@ fn extraction_shape<F: NTTField, C>(pp: &Parameters<C>) -> PackedShape<F> {
     extraction_shape_dimensions(pp.num_vars(),pp.width())
 }
 fn extraction_shape_dimensions<F:NTTField>(num_vars:usize,width:usize)->PackedShape<F>{
-    PackedShape {
-        num_vars: num_vars,
-        width: width,
-        num_factors: 3,
-        terms: vec![(F::one(), vec![0, 1]), (-F::one(), vec![2])],
-    }
+    sumcheck::packed::paired_products(num_vars, width, 1)
 }
 
 /// Full 2N-element committed `final_accumulator` table `[a_final, b_final]` for hidden-handoff
@@ -774,16 +781,7 @@ fn product_shape<F: NTTField, C>(pp: &Parameters<C>, d: usize) -> PackedShape<F>
     product_shape_dimensions(pp.num_vars(),pp.width(),d)
 }
 fn product_shape_dimensions<F:NTTField>(num_vars:usize,width:usize,d:usize)->PackedShape<F>{
-    let mut terms = (0..d)
-        .map(|i| (F::one(), vec![2 * i, 2 * i + 1]))
-        .collect::<Vec<_>>();
-    terms.push((-F::one(), vec![2 * d]));
-    PackedShape {
-        num_vars: num_vars,
-        width: width,
-        num_factors: 2 * d + 1,
-        terms,
-    }
+    sumcheck::packed::paired_products(num_vars, width, d)
 }
 fn commit<F, H, C>(
     pp: &Parameters<C>,

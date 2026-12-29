@@ -51,8 +51,7 @@ impl Shape {
         if !polynomial_size.is_power_of_two() || rounds == 0 {
             return Err(error("polynomial size or active rounds"));
         }
-        let padded_rounds = rounds
-            .checked_next_power_of_two()
+        let padded_rounds = crate::virtual_queries::padded_rows(rounds)
             .ok_or_else(|| error("round padding overflow"))?;
         polynomial_size
             .checked_mul(padded_rounds)
@@ -486,31 +485,67 @@ where
         b"HasteBoots virtual-cmux accumulator v16",
         &(P::ACCUMULATOR_DOMAIN, shape, initial, final_acc, contexts),
     );
-    (0..pp.num_vars())
-        .map(|_| {
-            challenge_pair(
-                &trans.get_vec_challenge(b"accumulator independent lane challenges", pp.width()),
-            )
-            .map_err(convert)
-        })
-        .collect::<Result<Vec<_>, _>>()
+    crate::virtual_queries::point(
+        trans,
+        pp.num_vars(),
+        pp.width(),
+        b"accumulator independent lane challenges",
+    )
+    .map_err(convert)
 }
 
 fn virtual_cmux_queries<F: PrimeField>(
     shape: &Shape,
     width: usize,
     base: &[MatrixPair<F>],
-) -> Result<(Vec<Vec<MatrixPair<F>>>, [Vec<MatrixPair<F>>; 2]), Error> {
-    let q_base = base.to_vec();
+) -> Result<(Vec<Vec<MatrixPair<F>>>, Vec<Vec<MatrixPair<F>>>), Error> {
     let q_init = select_row(shape, width, base, 0)?;
     let q_final = select_row(shape, width, base, shape.rounds - 1)?;
-    let shifts = shift_queries(shape, width, base)?;
-    let mut ac0_qs = Vec::with_capacity(3 + shifts.len());
-    ac0_qs.push(q_base.clone());
-    ac0_qs.push(q_init);
-    ac0_qs.push(q_final.clone());
-    ac0_qs.extend(shifts);
-    Ok((ac0_qs, [q_base, q_final]))
+    let mut states = Vec::with_capacity(4 + shape.row_variables());
+    states.push(base.to_vec());
+    states.push(q_init);
+    states.push(q_final.clone());
+    let states = append_shifts(shape, width, base, states)?;
+    let mut products = Vec::with_capacity(2);
+    products.push(base.to_vec());
+    products.push(q_final);
+    Ok((states, products))
+}
+
+fn endpoint_halves<F: PrimeField>(
+    shape: &Shape,
+    width: usize,
+    base: &[MatrixPair<F>],
+    endpoint: &[F],
+) -> Result<(Vec<F>, Vec<F>), Error> {
+    let c = shape.coefficient_variables(width)?;
+    let query = &base[..c];
+    let (left, right) = endpoint.split_at(shape.polynomial_size);
+    let a = PackedTable::new(c, width, left.to_vec()).map_err(convert)?;
+    let b = PackedTable::new(c, width, right.to_vec()).map_err(convert)?;
+    let u = crate::virtual_queries::evaluate(&a, query).map_err(convert)?;
+    let v = crate::virtual_queries::evaluate(&b, query).map_err(convert)?;
+    Ok((u, v))
+}
+
+fn weighted_halves<F: PrimeField>(
+    base: &[MatrixPair<F>],
+    halves: &(Vec<F>, Vec<F>),
+    weight: &Matrix<F>,
+) -> Result<Vec<F>, Error> {
+    let a = weight.mul_vector(&halves.0).map_err(convert)?;
+    let b = weight.mul_vector(&halves.1).map_err(convert)?;
+    base[base.len() - 1].combine(&a, &b).map_err(convert)
+}
+
+fn sum_shifts<F: PrimeField>(states: &[Vec<F>], lane: usize) -> F {
+    let mut shifted = F::zero();
+    let mut i = 3;
+    while i < states.len() {
+        shifted += states[i][lane];
+        i += 1;
+    }
+    shifted
 }
 
 fn check_virtual_cmux<F: PrimeField>(
@@ -522,35 +557,37 @@ fn check_virtual_cmux<F: PrimeField>(
     sp_vals: &[Vec<F>; 2],
 ) -> Result<(), Error> {
     let width = ac0_vals[0].len();
-    let init = coefficient_values(shape, width, base, initial)?;
-    let end = coefficient_values(shape, width, base, final_acc)?;
+    let init = endpoint_halves(shape, width, base, initial)?;
+    let end = endpoint_halves(shape, width, base, final_acc)?;
     let identity = Matrix::identity(width).map_err(convert)?;
-    let expected_initial = mix_halves(base, &init, &identity)?;
-    let expected_final = mix_halves(base, &end, &identity)?;
-    let correction_initial = mix_halves(
+    let expected_initial = weighted_halves(base, &init, &identity)?;
+    let expected_final = weighted_halves(base, &end, &identity)?;
+    let correction_initial = weighted_halves(
         base,
         &init,
         &row_weight(shape, width, base, shape.padded_rounds - 1)?,
     )?;
-    let correction_final = mix_halves(
+    let correction_final = weighted_halves(
         base,
         &end,
         &row_weight(shape, width, base, shape.rounds - 1)?,
     )?;
-    for lane in 0..width {
+    let mut lane = 0;
+    loop {
+        if lane == width {
+            return Ok(());
+        }
         let out_base = ac0_vals[0][lane] + sp_vals[0][lane];
         let out_final = ac0_vals[2][lane] + sp_vals[1][lane];
         if ac0_vals[1][lane] != expected_initial[lane] || out_final != expected_final[lane] {
             return Err(error("false virtual-cmux accumulator endpoint identity"));
         }
-        let shifted = ac0_vals[3..]
-            .iter()
-            .fold(F::zero(), |acc, v| acc + v[lane]);
+        let shifted = sum_shifts(ac0_vals, lane);
         if shifted - out_base != correction_initial[lane] - correction_final[lane] {
             return Err(error("false virtual-cmux accumulator round continuity"));
         }
+        lane += 1;
     }
-    Ok(())
 }
 
 /// Prove accumulator round continuity & endpoints using ONLY `[ac[0], co[2d]]` (`Protocol-16` Virtual-CMux).
@@ -625,7 +662,7 @@ where
     );
     let ac0_claims = (ac0_qs, vec![input_acc_values.clone()]);
     let sp_claims = (
-        vec![sp_qs[0].clone(), sp_qs[1].clone()],
+        sp_qs,
         vec![vec![
             sum_product_values[0].clone(),
             sum_product_values[1].clone(),
@@ -638,6 +675,80 @@ where
         },
         (ac0_claims, sp_claims, base),
     ))
+}
+
+fn cmux_public<F, H, P>(
+    sources: &[CanonicalVerifierOracle<'_, H::Output, P>; 2],
+    initial: &[F],
+    final_acc: &[F],
+) -> (usize, Vec<F>, Vec<F>)
+where
+    F: PrimeField + Serialize,
+    H: Hash + Send + Sync,
+    P: CanonicalPcs<F, H>,
+{
+    let pp = sources[0].parameters;
+    let initial = pp.normalize_values(initial.to_vec());
+    let final_acc = pp.normalize_values(final_acc.to_vec());
+    (pp.width(), initial, final_acc)
+}
+
+fn matching_width<F>(values: &[Vec<F>], width: usize) -> bool {
+    let mut i = 0;
+    while i < values.len() {
+        if values[i].len() != width {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+fn accepted_cmux<F, H, P>(
+    shape: &Shape,
+    endpoints: &(usize, Vec<F>, Vec<F>),
+    base: Vec<MatrixPair<F>>,
+    proof: &VirtualCmuxProof<F>,
+    sources: &[CanonicalVerifierOracle<'_, H::Output, P>; 2],
+) -> Result<VirtualCmuxDeferredClaims<F>, Error>
+where
+    F: PrimeField + Serialize,
+    H: Hash + Send + Sync,
+    P: CanonicalPcs<F, H>,
+{
+    let width = endpoints.0;
+    let (states, products) = virtual_cmux_queries(shape, width, &base)?;
+    if proof.input_acc_values.len() != states.len()
+        || proof.sum_product_values[0].len() != width
+        || proof.sum_product_values[1].len() != width
+    {
+        return Err(error("virtual-cmux accumulator proof counts or widths"));
+    }
+    if !matching_width(&proof.input_acc_values, width) {
+        return Err(error("virtual-cmux accumulator proof counts or widths"));
+    }
+    for v in &proof.input_acc_values {
+        sources[0].parameters.validate_values(v).map_err(convert)?;
+    }
+    for v in &proof.sum_product_values {
+        sources[1].parameters.validate_values(v).map_err(convert)?;
+    }
+    check_virtual_cmux(
+        shape,
+        &endpoints.1,
+        &endpoints.2,
+        &base,
+        &proof.input_acc_values,
+        &proof.sum_product_values,
+    )?;
+    let mut input = Vec::with_capacity(1);
+    input.push(proof.input_acc_values.clone());
+    let mut sums = Vec::with_capacity(2);
+    sums.push(proof.sum_product_values[0].clone());
+    sums.push(proof.sum_product_values[1].clone());
+    let mut output = Vec::with_capacity(1);
+    output.push(sums);
+    Ok(((states, input), (products, output), base))
 }
 
 /// Verify Virtual-CMux accumulator round continuity & endpoints (`Protocol-16`), returning deferred claims
@@ -655,48 +766,15 @@ where
     H: Hash + Send + Sync,
     P: CanonicalPcs<F, H>,
 {
-    let pp0 = sources[0].parameters;
-    let initial = pp0.normalize_values(initial.to_vec());
-    let final_acc = pp0.normalize_values(final_acc.to_vec());
-    let base = bind_virtual_cmux_backend::<F, H, P>(trans, shape, &initial, &final_acc, &sources)?;
-    let (ac0_qs, sp_qs) = virtual_cmux_queries(shape, pp0.width(), &base)?;
-    if proof.input_acc_values.len() != ac0_qs.len()
-        || proof
-            .input_acc_values
-            .iter()
-            .any(|v| v.len() != pp0.width())
-        || proof.sum_product_values[0].len() != pp0.width()
-        || proof.sum_product_values[1].len() != pp0.width()
-    {
-        return Err(error("virtual-cmux accumulator proof counts or widths"));
-    }
-    for v in &proof.input_acc_values {
-        sources[0].parameters.validate_values(v).map_err(convert)?;
-    }
-    for v in &proof.sum_product_values {
-        sources[1].parameters.validate_values(v).map_err(convert)?;
-    }
-    check_virtual_cmux(
-        shape,
-        &initial,
-        &final_acc,
-        &base,
-        &proof.input_acc_values,
-        &proof.sum_product_values,
-    )?;
+    let endpoints = cmux_public::<F, H, P>(&sources, initial, final_acc);
+    let base =
+        bind_virtual_cmux_backend::<F, H, P>(trans, shape, &endpoints.1, &endpoints.2, &sources)?;
+    let claims = accepted_cmux::<F, H, P>(shape, &endpoints, base, proof, &sources)?;
     trans.append_message(
         b"virtual-cmux accumulator terminal values v16",
         &(&proof.input_acc_values, &proof.sum_product_values),
     );
-    let ac0_claims = (ac0_qs, vec![proof.input_acc_values.clone()]);
-    let sp_claims = (
-        vec![sp_qs[0].clone(), sp_qs[1].clone()],
-        vec![vec![
-            proof.sum_product_values[0].clone(),
-            proof.sum_product_values[1].clone(),
-        ]],
-    );
-    Ok((ac0_claims, sp_claims, base))
+    Ok(claims)
 }
 
 /// Prove all 7 accumulator linkage sources WITHOUT executing the PCS opening yet.
@@ -1541,51 +1619,91 @@ fn select_row<F: PrimeField>(
     shape: &Shape,
     width: usize,
     base: &[MatrixPair<F>],
-    row: usize,
+    mut row: usize,
 ) -> Result<Vec<MatrixPair<F>>, Error> {
     let c = shape.coefficient_variables(width)?;
     let mut query = base.to_vec();
-    for bit in 0..shape.row_variables() {
-        query[c + bit] = selector(
-            width,
-            (row >> bit) & 1,
-            Matrix::identity(width).map_err(convert)?,
-        )?;
+    let mut bit = 0;
+    let r = shape.row_variables();
+    loop {
+        if bit == r {
+            return Ok(query);
+        }
+        query[c + bit] = selector(width, row & 1, Matrix::identity(width).map_err(convert)?)?;
+        row >>= 1;
+        bit += 1;
     }
-    Ok(query)
 }
-// r=t+1 mod M. For r!=0 choose its first set bit j: t has low j
-// ones and bit j zero. A disjoint branch keeps the ordered low weight in
-// matrix C_j; r=0 is the wrap branch. No matrices are commuted.
+
 fn shift_queries<F: PrimeField>(
     shape: &Shape,
     width: usize,
     base: &[MatrixPair<F>],
 ) -> Result<Vec<Vec<MatrixPair<F>>>, Error> {
+    append_shifts(
+        shape,
+        width,
+        base,
+        Vec::with_capacity(shape.row_variables() + 1),
+    )
+}
+
+// r=t+1 mod M. For r!=0 choose its first set bit j: t has low j
+// ones and bit j zero. A disjoint branch keeps the ordered low weight in
+// matrix C_j; r=0 is the wrap branch. No matrices are commuted.
+fn append_shifts<F: PrimeField>(
+    shape: &Shape,
+    width: usize,
+    base: &[MatrixPair<F>],
+    mut result: Vec<Vec<MatrixPair<F>>>,
+) -> Result<Vec<Vec<MatrixPair<F>>>, Error> {
     let c = shape.coefficient_variables(width)?;
     let r = shape.row_variables();
     if r == 0 {
-        return Ok(vec![base.to_vec()]);
+        result.push(base.to_vec());
+        return Ok(result);
     }
-    let mut result = Vec::with_capacity(r + 1);
-    let mut low = Matrix::identity(width).map_err(convert)?;
-    for j in 0..r {
-        let mut query = base.to_vec();
-        for i in 0..j {
-            query[c + i] = selector(width, 0, Matrix::identity(width).map_err(convert)?)?;
-        }
+    let identity = Matrix::identity(width).map_err(convert)?;
+    let (mut result, low) = carries(width, base, c, r, result, identity)?;
+    let mut wrap = base.to_vec();
+    wrap[c] = selector(width, 0, low)?;
+    result.push(clear_bits(width, wrap, c, 1, r)?);
+    Ok(result)
+}
+
+fn clear_bits<F: PrimeField>(
+    width: usize,
+    mut query: Vec<MatrixPair<F>>,
+    c: usize,
+    mut i: usize,
+    stop: usize,
+) -> Result<Vec<MatrixPair<F>>, Error> {
+    while i < stop {
+        query[c + i] = selector(width, 0, Matrix::identity(width).map_err(convert)?)?;
+        i += 1;
+    }
+    Ok(query)
+}
+
+fn carries<F: PrimeField>(
+    width: usize,
+    base: &[MatrixPair<F>],
+    c: usize,
+    r: usize,
+    mut result: Vec<Vec<MatrixPair<F>>>,
+    mut low: Matrix<F>,
+) -> Result<(Vec<Vec<MatrixPair<F>>>, Matrix<F>), Error> {
+    let mut j = 0;
+    while j < r {
+        let mut query = clear_bits(width, base.to_vec(), c, 0, j)?;
         query[c + j] = selector(width, 1, base[c + j].zero.mul(&low).map_err(convert)?)?;
         result.push(query);
         low = base[c + j].one.mul(&low).map_err(convert)?;
+        j += 1;
     }
-    let mut wrap = base.to_vec();
-    wrap[c] = selector(width, 0, low)?;
-    for i in 1..r {
-        wrap[c + i] = selector(width, 0, Matrix::identity(width).map_err(convert)?)?;
-    }
-    result.push(wrap);
-    Ok(result)
+    Ok((result, low))
 }
+
 fn selector<F: PrimeField>(
     width: usize,
     bit: usize,
@@ -1604,17 +1722,9 @@ fn selector<F: PrimeField>(
     })
 }
 fn zero<F: PrimeField>(width: usize) -> Result<Matrix<F>, Error> {
-    Matrix::new(
-        width,
-        vec![
-            F::zero();
-            width
-                .checked_mul(width)
-                .ok_or_else(|| error("matrix size overflow"))?
-        ],
-    )
-    .map_err(convert)
+    Matrix::diagonal(width, F::zero()).map_err(convert)
 }
+
 fn matrix_add<F: PrimeField>(a: &Matrix<F>, b: &Matrix<F>) -> Result<Matrix<F>, Error> {
     Matrix::new(
         a.width(),
@@ -1686,20 +1796,26 @@ fn row_weight<F: PrimeField>(
     shape: &Shape,
     width: usize,
     base: &[MatrixPair<F>],
-    row: usize,
+    mut row: usize,
 ) -> Result<Matrix<F>, Error> {
     let c = shape.coefficient_variables(width)?;
     let mut weight = Matrix::identity(width).map_err(convert)?;
-    for bit in 0..shape.row_variables() {
+    let mut bit = 0;
+    let r = shape.row_variables();
+    loop {
+        if bit == r {
+            return Ok(weight);
+        }
         let pair = &base[c + bit];
-        weight = if (row >> bit) & 1 == 0 {
+        weight = if row & 1 == 0 {
             pair.zero.mul(&weight)
         } else {
             pair.one.mul(&weight)
         }
         .map_err(convert)?;
+        row >>= 1;
+        bit += 1;
     }
-    Ok(weight)
 }
 fn check<F: PrimeField>(
     shape: &Shape,
@@ -2021,6 +2137,9 @@ mod binding_tests {
 
 #[cfg(test)]
 mod canonical_tests;
+
+#[cfg(test)]
+mod cyclic_tests;
 
 #[cfg(test)]
 pub(crate) mod audit;

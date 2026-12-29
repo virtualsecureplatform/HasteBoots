@@ -56,14 +56,7 @@ where
     if pp.context().map_err(convert)? != key.context {
         return Err(error("switching key context mismatch"));
     }
-    Ok(key
-        .roots
-        .iter()
-        .map(|commitment| CanonicalVerifierOracle {
-            parameters: pp,
-            commitment,
-        })
-        .collect())
+    Ok(crate::packed_oracle::key_columns(pp, &key.roots))
 }
 /// Commit only the authenticated native switching key under trusted geometry.
 pub fn preprocess<F, H, P, R>(
