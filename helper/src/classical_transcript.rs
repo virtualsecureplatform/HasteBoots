@@ -576,7 +576,11 @@ impl ClassicalTranscript {
         mut convert: impl FnMut(u128) -> T,
     ) -> Vec<T> {
         self.field_build(label, p, count, |sample| {
-            (0..count).map(|_| convert(sample())).collect()
+            let mut values = Vec::with_capacity(count);
+            for _ in 0..count {
+                values.push(convert(sample()));
+            }
+            values
         })
     }
 
@@ -673,14 +677,14 @@ impl ClassicalTranscript {
                 } else {
                     larger.as_mut_slice()
                 };
-                (0..count)
-                    .map(|_| {
-                        for coefficient in coefficients.iter_mut() {
-                            *coefficient = B::new(B::Value::as_from(sample()));
-                        }
-                        E::from_base_fn(|i| coefficients[i])
-                    })
-                    .collect()
+                let mut values = Vec::with_capacity(count);
+                for _ in 0..count {
+                    for coefficient in coefficients.iter_mut() {
+                        *coefficient = B::new(B::Value::as_from(sample()));
+                    }
+                    values.push(E::from_base_fn(|i| coefficients[i]));
+                }
+                values
             }),
         )
     }
@@ -816,6 +820,30 @@ impl ClassicalTranscript {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn prime_order_and_receipt_match_iterator() {
+        use algebra::{Field, Goldilocks as G};
+
+        let mut actual = ClassicalTranscript::new(b"prime reference", &[9; 64]);
+        let mut expected = ClassicalTranscript::new(b"prime reference", &[9; 64]);
+        let p = G::MODULUS_VALUE.as_into();
+        for count in [0, 1, 6, 17, 257] {
+            let words = actual.challenge_prime::<G>(b"words", count);
+            expected.append_bytes(b"field challenge kind", b"prime vector");
+            let raw: Vec<u128> = expected.field_build(b"words", p, count, |sample| {
+                (0..count).map(|_| sample()).collect()
+            });
+            assert_eq!(
+                words
+                    .iter()
+                    .map(|x| u128::from(x.value()))
+                    .collect::<Vec<_>>(),
+                raw
+            );
+            assert_eq!(fingerprint(&mut actual), fingerprint(&mut expected));
+        }
+    }
+
     fn extension_reference<B: PrimeField, E: AbstractExtensionField<B>>(nonresidue: u128) {
         for count in [0, 1, 17, 257] {
             let mut actual = ClassicalTranscript::new(b"extension reference", &[4; 64]);
@@ -862,6 +890,7 @@ mod tests {
         extension_reference::<algebra::Goldilocks, algebra::GoldilocksExtension3>(7);
         extension_reference::<algebra::Goldilocks, algebra::GoldilocksExtension4>(7);
         extension_reference::<algebra::Goldilocks, algebra::GoldilocksExtension5>(3);
+        extension_reference::<algebra::Goldilocks, algebra::GoldilocksExtension6>(7);
     }
     #[test]
     fn extension_basis_cache_reuses_type_specific_entries_concurrently() {

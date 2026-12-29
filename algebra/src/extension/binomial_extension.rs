@@ -836,8 +836,10 @@ impl<F: Field + BinomialExtensionParameters<D>, const D: usize> Add
     #[inline]
     fn add(self, rhs: Self) -> Self::Output {
         let mut res = self.value;
-        for (r, rhs_val) in res.iter_mut().zip(rhs.value) {
-            *r += rhs_val;
+        let mut i = 0;
+        while i < D {
+            res[i] += rhs.value[i];
+            i += 1;
         }
         Self { value: res }
     }
@@ -900,8 +902,10 @@ impl<F: Field + BinomialExtensionParameters<D>, const D: usize> Sub
     #[inline]
     fn sub(self, rhs: Self) -> Self {
         let mut res = self.value;
-        for (r, rhs_val) in res.iter_mut().zip(rhs.value) {
-            *r -= rhs_val;
+        let mut i = 0;
+        while i < D {
+            res[i] -= rhs.value[i];
+            i += 1;
         }
         Self { value: res }
     }
@@ -1502,6 +1506,36 @@ mod wire_shape_tests {
         exact_degree::<crate::Goldilocks, crate::GoldilocksExtension4>();
         exact_degree::<crate::Goldilocks, crate::GoldilocksExtension5>();
         exact_degree::<crate::Goldilocks, crate::GoldilocksExtension6>();
+    }
+
+    #[test]
+    fn goldilocks_ext6_coordinates_at_word_boundaries() {
+        use crate::{Goldilocks, GoldilocksExtension6, modulus::GOLDILOCKS_P as P};
+
+        let edges = [0, 1, P - 1, P, P + 1, u64::MAX];
+        let element = |start: usize| GoldilocksExtension6 {
+            value: std::array::from_fn(|i| Goldilocks::new(edges[(start + i) % 6])),
+        };
+        for shift in 0..6 {
+            let x = element(0);
+            let y = element(shift);
+            let plus = x + y;
+            let minus = x - y;
+            for i in 0..6 {
+                assert_eq!(plus.value[i], x.value[i] + y.value[i]);
+                assert_eq!(minus.value[i], x.value[i] - y.value[i]);
+            }
+            assert_eq!(plus - y, x);
+            assert_eq!(minus + y, x);
+            let mut product = [Goldilocks::zero(); 6];
+            for i in 0..6 {
+                for j in 0..6 {
+                    let w = Goldilocks::new(if i + j >= 6 { 7 } else { 1 });
+                    product[(i + j) % 6] += x.value[i] * y.value[j] * w;
+                }
+            }
+            assert_eq!((x * y).value, product);
+        }
     }
 
     #[test]

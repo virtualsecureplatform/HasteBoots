@@ -11,9 +11,8 @@ pub fn round_modulus_u128(value: u128, before: u128, after: u128) -> u128 {
         before > 0 && after > 0 && value < before,
         "invalid modulus-switch residue or modulus"
     );
-    if let Some(numerator) = value
-        .checked_mul(after)
-        .and_then(|n| n.checked_add(before / 2))
+    if let Some(product) = value.checked_mul(after)
+        && let Some(numerator) = product.checked_add(before / 2)
     {
         return (numerator / before) % after;
     }

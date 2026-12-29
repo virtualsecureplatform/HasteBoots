@@ -687,12 +687,22 @@ impl<F: Field> Matrix<F> {
     }
     /// Identity matrix.
     pub fn identity(width: usize) -> Result<Self, ShapeError> {
+        Self::diagonal(width, F::one())
+    }
+    /// Scalar multiple of the identity, in row-major order.
+    pub fn diagonal(width: usize, scalar: F) -> Result<Self, ShapeError> {
         let len = width
             .checked_mul(width)
             .ok_or(ShapeError("matrix overflow"))?;
-        let mut values = vec![F::zero(); len];
-        for i in 0..width {
-            values[i * width + i] = F::one();
+        let mut values = Vec::with_capacity(len);
+        let mut i = 0;
+        while i < len {
+            values.push(if i / width == i % width {
+                scalar
+            } else {
+                F::zero()
+            });
+            i += 1;
         }
         Self::new(width, values)
     }
@@ -745,18 +755,38 @@ impl<F: Field> Matrix<F> {
             }
         }
     }
+    // Accumulate one column of a matrix or vector in increasing inner
+    // index order. A nonzero initial value composes two such products.
+    #[inline]
+    fn column(&self, row: usize, right: &[F], stride: usize, col: usize, mut value: F) -> F {
+        let mut j = 0;
+        while j < self.width {
+            value += self.values[row * self.width + j] * right[j * stride + col];
+            j += 1;
+        }
+        value
+    }
+    /// Evaluate a single column vector with the same order as `add_mul`.
+    pub fn mul_vector(&self, vector: &[F]) -> Result<Vec<F>, ShapeError> {
+        self.validate(vector.len())?;
+        let mut result = Vec::with_capacity(self.width);
+        let mut i = 0;
+        while i < self.width {
+            result.push(self.column(i, vector, 1, 0, F::zero()));
+            i += 1;
+        }
+        Ok(result)
+    }
     /// Multiply two matrices, preserving their order.
     pub fn mul(&self, right: &Self) -> Result<Self, ShapeError> {
         self.validate(self.width)?;
         right.validate(self.width)?;
         let k = self.width;
-        let mut result = vec![F::zero(); k * k];
-        for a in 0..k {
-            for c in 0..k {
-                for b in 0..k {
-                    result[a * k + b] += self.values[a * k + c] * right.values[c * k + b];
-                }
-            }
+        let mut result = Vec::with_capacity(k * k);
+        let mut i = 0;
+        while i < k * k {
+            result.push(self.column(i / k, &right.values, k, i % k, F::zero()));
+            i += 1;
         }
         Self::new(k, result)
     }
@@ -772,6 +802,22 @@ pub struct MatrixPair<F> {
 }
 
 impl<F: Field> MatrixPair<F> {
+    /// Apply the zero selector first and accumulate the one selector.
+    pub fn combine(&self, left: &[F], right: &[F]) -> Result<Vec<F>, ShapeError> {
+        let width = left.len();
+        self.validate(width)?;
+        if right.len() != width {
+            return Err(ShapeError("matrix pair vector width"));
+        }
+        let mut out = Vec::with_capacity(width);
+        let mut i = 0;
+        while i < width {
+            let a = self.zero.column(i, left, 1, 0, F::zero());
+            out.push(self.one.column(i, right, 1, 0, a));
+            i += 1;
+        }
+        Ok(out)
+    }
     /// Validate both matrices against a trusted packing width.
     pub fn validate(&self, width: usize) -> Result<(), ShapeError> {
         self.zero.validate(width)?;
@@ -1295,5 +1341,52 @@ mod constant_fold_tests {
             }
             assert_eq!(got, folded.values());
         }
+    }
+}
+#[cfg(test)]
+mod column_tests {
+    use super::*;
+    use crate::goldilocks::Goldilocks;
+
+    fn raw(values: &[Goldilocks]) -> Vec<u8> {
+        bincode::serde::encode_to_vec(values, bincode::config::standard()).unwrap()
+    }
+
+    #[test]
+    fn row_products_preserve_word_order() {
+        for k in [1, 2, 3, 4, 8, 16, 31] {
+            let data = |i: usize| {
+                let vals = [0, 1, 2, 9223372036854775821, 18446744069414584321, u64::MAX];
+                Goldilocks::new(vals[i % vals.len()])
+            };
+            let mk =
+                |s: usize| Matrix::new(k, (0..k * k).map(|i| data(i * 5 + s)).collect()).unwrap();
+            let a = mk(1);
+            let b = mk(2);
+            let mut original = vec![Goldilocks::new(0); k * k];
+            for row in 0..k {
+                for j in 0..k {
+                    for col in 0..k {
+                        original[row * k + col] += a.values[row * k + j] * b.values[j * k + col];
+                    }
+                }
+            }
+            assert_eq!(raw(a.mul(&b).unwrap().values()), raw(&original));
+            let v = (0..k).map(data).collect::<Vec<_>>();
+            let w = (1..=k).map(data).collect::<Vec<_>>();
+            let mut expected = vec![Goldilocks::new(0); k];
+            a.add_mul(&v, &mut expected);
+            assert_eq!(raw(&a.mul_vector(&v).unwrap()), raw(&expected));
+            b.add_mul(&w, &mut expected);
+            let pair = MatrixPair { zero: a, one: b };
+            assert_eq!(raw(&pair.combine(&v, &w).unwrap()), raw(&expected));
+            assert!(pair.combine(&v, &w[..k - 1]).is_err());
+            let id = Matrix::<Goldilocks>::identity(k).unwrap();
+            for i in 0..k * k {
+                assert_eq!(id.values[i].value(), u64::from(i / k == i % k));
+            }
+        }
+        assert!(Matrix::<Goldilocks>::identity(0).is_err());
+        assert!(Matrix::<Goldilocks>::identity(usize::MAX).is_err());
     }
 }
