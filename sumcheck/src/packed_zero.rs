@@ -46,18 +46,25 @@ impl<F: PrimeField> ZeroSubclaim<F> {
     /// Check terminal vectors only after authenticating them with a commitment.
     pub fn check(&self, shape: &PackedShape<F>, factors: &[Vec<F>]) -> Result<(), Error> {
         let actual = shape.evaluate(factors)?;
-        if actual.len() != self.expected.len()
-            || actual.len() != self.equality.len()
-            || actual
-                .iter()
-                .zip(&self.equality)
-                .zip(&self.expected)
-                .any(|((&a, &b), &c)| a * b != c)
-        {
+        if !terminal_check(&actual, &self.equality, &self.expected) {
             return Err(reject("packed ZeroCheck terminal identity failed"));
         }
         Ok(())
     }
+}
+
+fn terminal_check<F: PrimeField>(actual: &[F], equality: &[F], expected: &[F]) -> bool {
+    if actual.len() != expected.len() || actual.len() != equality.len() {
+        return false;
+    }
+    let mut lane = 0;
+    while lane < actual.len() {
+        if !(actual[lane] * equality[lane] == expected[lane]) {
+            return false;
+        }
+        lane += 1;
+    }
+    true
 }
 
 /// Prove that the sum-of-products expression vanishes at every Boolean index
@@ -220,45 +227,43 @@ fn first_evaluations<F: PrimeField>(
                         let mut buf1_soa = [[F::zero(); 8]; 64];
                         let mut scalar_tmp = [F::zero(); 64];
 
-                        let extrap_8 = |t_idx: usize,
-                                        out: &mut [[F; 8]; 64],
-                                        tmp: &mut [F; 64]|
-                         -> bool {
-                            if let Some(ref c) = cached[t_idx] {
-                                for n in 0..tail_len {
-                                    out[start + n] = [c[start + n]; 8];
+                        let extrap_8 =
+                            |t_idx: usize, out: &mut [[F; 8]; 64], tmp: &mut [F; 64]| -> bool {
+                                if let Some(ref c) = cached[t_idx] {
+                                    for n in 0..tail_len {
+                                        out[start + n] = [c[start + n]; 8];
+                                    }
+                                    return true;
                                 }
-                                return true;
-                            }
-                            let tbl = factors[t_idx].borrow();
-                            let rows0: [&[F]; 8] =
-                                std::array::from_fn(|l| tbl.at(2 * (b0 + l)));
-                            let rows1: [&[F]; 8] =
-                                std::array::from_fn(|l| tbl.at(2 * (b0 + l) + 1));
-                            let all_zero = (0..8).all(|l| {
-                                rows0[l].iter().all(|v| v.is_zero())
-                                    && rows1[l].iter().all(|v| v.is_zero())
-                            });
-                            if all_zero {
-                                return false;
-                            }
-                            if !F::extrapolate_pair_8x_soa(rows0, rows1, out, nodes) {
-                                for l in 0..8 {
-                                    if packed::extrapolate_pair_stack(
-                                        rows0[l], rows1[l], tmp, nodes,
-                                    ) {
-                                        for n in 0..tail_len {
-                                            out[start + n][l] = tmp[start + n];
-                                        }
-                                    } else {
-                                        for n in 0..tail_len {
-                                            out[start + n][l] = F::zero();
+                                let tbl = factors[t_idx].borrow();
+                                let rows0: [&[F]; 8] =
+                                    std::array::from_fn(|l| tbl.at(2 * (b0 + l)));
+                                let rows1: [&[F]; 8] =
+                                    std::array::from_fn(|l| tbl.at(2 * (b0 + l) + 1));
+                                let all_zero = (0..8).all(|l| {
+                                    rows0[l].iter().all(|v| v.is_zero())
+                                        && rows1[l].iter().all(|v| v.is_zero())
+                                });
+                                if all_zero {
+                                    return false;
+                                }
+                                if !F::extrapolate_pair_8x_soa(rows0, rows1, out, nodes) {
+                                    for l in 0..8 {
+                                        if packed::extrapolate_pair_stack(
+                                            rows0[l], rows1[l], tmp, nodes,
+                                        ) {
+                                            for n in 0..tail_len {
+                                                out[start + n][l] = tmp[start + n];
+                                            }
+                                        } else {
+                                            for n in 0..tail_len {
+                                                out[start + n][l] = F::zero();
+                                            }
                                         }
                                     }
                                 }
-                            }
-                            true
-                        };
+                                true
+                            };
 
                         for (coefficient, indices) in &shape.terms {
                             match indices.as_slice() {
@@ -330,8 +335,7 @@ fn first_evaluations<F: PrimeField>(
                                         for n in 0..tail_len {
                                             let node = start + n;
                                             for l in 0..8 {
-                                                acc_extra[n][l] +=
-                                                    *coefficient * buf0_soa[node][l];
+                                                acc_extra[n][l] += *coefficient * buf0_soa[node][l];
                                             }
                                         }
                                     }
@@ -602,21 +606,51 @@ fn bind<F: PrimeField + Serialize>(
     Ok(degree)
 }
 
+fn add_equality(indices: &[usize], factor: usize) -> Vec<usize> {
+    let mut v = Vec::with_capacity(indices.len() + 1);
+    let mut i = 0;
+    while i < indices.len() {
+        v.push(indices[i]);
+        i += 1;
+    }
+    v.push(factor);
+    v
+}
+
 fn reduced_shape<F: PrimeField>(shape: &PackedShape<F>) -> PackedShape<F> {
+    let mut terms = Vec::with_capacity(shape.terms.len());
+    let mut i = 0;
+    while i < shape.terms.len() {
+        let (coefficient, indices) = &shape.terms[i];
+        terms.push((*coefficient, add_equality(indices, shape.num_factors)));
+        i += 1;
+    }
     PackedShape {
         num_vars: shape.num_vars - 1,
         width: shape.width,
         num_factors: shape.num_factors + 1,
-        terms: shape
-            .terms
-            .iter()
-            .map(|(c, indices)| {
-                let mut factors = indices.clone();
-                factors.push(shape.num_factors);
-                (*c, factors)
-            })
-            .collect(),
+        terms,
     }
+}
+
+fn coin_row<F: PrimeField>(values: &[F], start: usize, count: usize) -> Vec<F> {
+    let mut row = Vec::with_capacity(count);
+    let mut j = 0;
+    while j < count {
+        row.push(values[start + j]);
+        j += 1;
+    }
+    row
+}
+
+fn equality_rows<F: PrimeField>(values: &[F], width: usize, variables: usize) -> Vec<Vec<F>> {
+    let mut points = Vec::with_capacity(width);
+    let mut i = 0;
+    while i < width {
+        points.push(coin_row(values, i * variables, variables));
+        i += 1;
+    }
+    points
 }
 
 fn sample_points<F: PrimeField>(trans: &mut Transcript<F>, shape: &PackedShape<F>) -> Vec<Vec<F>> {
@@ -627,17 +661,15 @@ fn sample_points<F: PrimeField>(trans: &mut Transcript<F>, shape: &PackedShape<F
             .checked_mul(variables)
             .expect("trusted equality geometry");
         let values = trans.get_vec_challenge(b"packed zero atomic equality v4", count);
-        if variables == 0 {
-            vec![vec![]; shape.width]
-        } else {
-            values.chunks_exact(variables).map(<[F]>::to_vec).collect()
-        }
+        equality_rows(&values, shape.width, variables)
     } else {
-        (0..shape.width)
-            .map(|_| {
-                trans.get_vec_challenge(b"packed zero independent equality", shape.num_vars - 1)
-            })
-            .collect()
+        let mut points = Vec::with_capacity(shape.width);
+        for _ in 0..shape.width {
+            points.push(
+                trans.get_vec_challenge(b"packed zero independent equality", shape.num_vars - 1),
+            );
+        }
+        points
     }
 }
 
@@ -680,6 +712,61 @@ fn equality_table<F: PrimeField>(point: &[F]) -> SplitEquality<F> {
 
 // Distribute the scalar equality weights into the ordered matrices. This keeps
 // verifier work O(k^3 * num_vars), rather than materializing a Boolean table.
+fn matrix_row<F: PrimeField>(values: &[F], vector: &[F], k: usize, row: usize) -> F {
+    let mut sum = F::zero();
+    let mut col = 0;
+    while col < k {
+        sum += values[row * k + col] * vector[col];
+        col += 1;
+    }
+    sum
+}
+
+fn propagate<F: PrimeField>(k: usize, pair: &MatrixPair<F>, vector: &[F], r: F) -> Vec<F> {
+    let mut next = Vec::with_capacity(k);
+    let mut a = 0;
+    while a < k {
+        let zero = matrix_row(pair.zero.values(), vector, k, a);
+        let one = matrix_row(pair.one.values(), vector, k, a);
+        next.push((F::one() - r) * zero + r * one);
+        a += 1;
+    }
+    next
+}
+
+fn mixing_column<F: PrimeField>(k: usize, mixing: &[F], c: usize) -> Vec<F> {
+    let mut vector = Vec::with_capacity(k);
+    let mut a = 0;
+    while a < k {
+        vector.push(mixing[a * k + c]);
+        a += 1;
+    }
+    vector
+}
+
+fn equality_column<F: PrimeField>(
+    k: usize,
+    mut vector: Vec<F>,
+    point: &[F],
+    query: &[MatrixPair<F>],
+) -> Vec<F> {
+    let mut j = 0;
+    while j < query.len() {
+        vector = propagate(k, &query[j], &vector, point[j]);
+        j += 1;
+    }
+    vector
+}
+
+fn accumulate_column<F: PrimeField>(mut total: Vec<F>, vector: &[F]) -> Vec<F> {
+    let mut i = 0;
+    while i < total.len() {
+        total[i] += vector[i];
+        i += 1;
+    }
+    total
+}
+
 fn evaluate_public_equality<F: PrimeField>(
     k: usize,
     points: &[Vec<F>],
@@ -687,23 +774,12 @@ fn evaluate_public_equality<F: PrimeField>(
     query: &[MatrixPair<F>],
 ) -> Vec<F> {
     let mut total = vec![F::zero(); k];
-    for c in 0..k {
-        let mut vector: Vec<_> = (0..k).map(|a| mixing[a * k + c]).collect();
-        for (j, pair) in query.iter().enumerate() {
-            let r = points[c][j];
-            let mut zero = vec![F::zero(); k];
-            let mut one = vec![F::zero(); k];
-            pair.zero.add_mul(&vector, &mut zero);
-            pair.one.add_mul(&vector, &mut one);
-            vector = zero
-                .iter()
-                .zip(one)
-                .map(|(&a, b)| (F::one() - r) * a + r * b)
-                .collect();
-        }
-        for (a, b) in total.iter_mut().zip(vector) {
-            *a += b;
-        }
+    let mut c = 0;
+    while c < k {
+        let column = mixing_column(k, mixing, c);
+        let vector = equality_column(k, column, &points[c], query);
+        total = accumulate_column(total, &vector);
+        c += 1;
     }
     total
 }
@@ -732,16 +808,48 @@ fn check_first<F: PrimeField>(
     degree: usize,
     first: &[Vec<F>],
 ) -> Result<(), Error> {
-    if first.len() != shape.width || first.iter().any(|v| v.len() != degree + 1) {
+    if !packed::proof_dimensions(shape.width, degree, first) {
         return Err(reject("incorrect packed ZeroCheck first-message shape"));
     }
-    if first
-        .iter()
-        .any(|p| p[..2 * shape.width].iter().any(|&v| v != F::zero()))
-    {
-        return Err(reject("packed ZeroCheck boundary is nonzero"));
+    let mut i = 0;
+    while i < first.len() {
+        if !boundary_zero(shape.width, &first[i]) {
+            return Err(reject("packed ZeroCheck boundary is nonzero"));
+        }
+        i += 1;
     }
     Ok(())
+}
+
+fn boundary_zero<F: PrimeField>(width: usize, p: &[F]) -> bool {
+    let mut i = 0;
+    while i < 2 * width {
+        if !(p[i] == F::zero()) {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+fn row_claim<F: PrimeField>(k: usize, first: &[Vec<F>], mixing: &[F], a: usize, point: F) -> F {
+    let mut sum = F::zero();
+    let mut b = 0;
+    while b < k {
+        sum += mixing[a * k + b] * interpolate_uni_poly(&first[b], point);
+        b += 1;
+    }
+    sum
+}
+
+fn first_claim<F: PrimeField>(k: usize, first: &[Vec<F>], mixing: &[F], r: &[F]) -> Vec<F> {
+    let mut claim = Vec::with_capacity(k);
+    let mut a = 0;
+    while a < k {
+        claim.push(row_claim(k, first, mixing, a, r[a]));
+        a += 1;
+    }
+    claim
 }
 
 // Keep both first-round reductions on the same versioned coin schedule.
@@ -768,9 +876,11 @@ fn first_challenges<F: PrimeField>(
         let count = matrix_len
             .checked_add(width)
             .expect("trusted first-round geometry");
-        let mut values = trans.get_vec_challenge(atomic_label, count);
-        let rows = values.split_off(matrix_len);
-        (values, rows)
+        let values = trans.get_vec_challenge(atomic_label, count);
+        (
+            coin_row(&values, 0, matrix_len),
+            coin_row(&values, matrix_len, width),
+        )
     } else {
         (
             trans.get_vec_challenge(mix_label, width * width),
@@ -788,13 +898,7 @@ fn reduce<F: PrimeField + Serialize>(
     trans.append_message(b"packed zero first message", &first);
     let (mixing, r) = first_challenges(trans, k, false);
     let pair = packed::challenge_pair(&r).map_err(shape_error)?;
-    let claim = (0..k)
-        .map(|a| {
-            (0..k).fold(F::zero(), |sum, b| {
-                sum + mixing[a * k + b] * interpolate_uni_poly(&first[b], r[a])
-            })
-        })
-        .collect();
+    let claim = first_claim(k, first, &mixing, &r);
     Ok((pair, mixing, claim))
 }
 
@@ -927,9 +1031,16 @@ mod atomic_zerocheck_tests {
             let point: Vec<_> = (0..n).map(|i| Goldilocks::new(i as u64)).collect();
             let table = equality_table(&point);
             for b in 0..1usize << n {
-                let expected = point.iter().enumerate().fold(Goldilocks::new(1), |v, (i, &r)| {
-                    v * if b & (1 << i) == 0 { Goldilocks::new(1) - r } else { r }
-                });
+                let expected = point
+                    .iter()
+                    .enumerate()
+                    .fold(Goldilocks::new(1), |v, (i, &r)| {
+                        v * if b & (1 << i) == 0 {
+                            Goldilocks::new(1) - r
+                        } else {
+                            r
+                        }
+                    });
                 assert_eq!(table.at(b), expected);
             }
         }
@@ -1467,13 +1578,9 @@ pub mod zk_mask {
             let (flat, m_vars) = mask.flatten_base(&shape).unwrap();
 
             let mut pt = Transcript::new_direct();
-            let (proof, p_sub, terminals, mask_final, p_chal) = prove_with_mask(
-                &mut pt,
-                &shape,
-                &tables.iter().collect::<Vec<_>>(),
-                &mask,
-            )
-            .unwrap();
+            let (proof, p_sub, terminals, mask_final, p_chal) =
+                prove_with_mask(&mut pt, &shape, &tables.iter().collect::<Vec<_>>(), &mask)
+                    .unwrap();
             let mut vt = Transcript::new_direct();
             let (v_sub, v_chal) = verify_with_mask(&mut vt, &shape, &proof).unwrap();
             let implied = implied_mask_terminal(&shape, &v_sub, &terminals).unwrap();
@@ -1495,6 +1602,127 @@ pub mod zk_mask {
                 g_pow *= gamma;
             }
             assert_eq!(lhs, rhs);
+        }
+    }
+}
+
+#[cfg(test)]
+mod verifier_steps_tests {
+    use super::*;
+    use algebra::{Field, Goldilocks as F};
+
+    fn bytes<T: Serialize>(v: &T) -> Vec<u8> {
+        bincode::serde::encode_to_vec(v, bincode::config::standard()).unwrap()
+    }
+
+    #[test]
+    fn public_equality_and_claim_order() {
+        let mut state = 0usize;
+        let mut word = || {
+            state += 1;
+            F::new(
+                [
+                    0,
+                    1,
+                    F::MODULUS_VALUE,
+                    F::MODULUS_VALUE + 1,
+                    u64::MAX,
+                    (state as u64).wrapping_mul(0xadef_0123_4567_89ab),
+                ][state % 6],
+            )
+        };
+        for k in [1, 2, 4, 8] {
+            for n in [0, 1, 7, 17] {
+                let values: Vec<_> = (0..k * n).map(|_| word()).collect();
+                let points = equality_rows(&values, k, n);
+                assert_eq!(points.len(), k);
+                assert_eq!(bytes(&values), bytes(&points.concat()));
+                let coins: Vec<_> = (0..k * k + k).map(|_| word()).collect();
+                let mixing = coin_row(&coins, 0, k * k);
+                let r = coin_row(&coins, k * k, k);
+                let first: Vec<Vec<_>> = (0..k)
+                    .map(|_| (0..4 * k - 1).map(|_| word()).collect())
+                    .collect();
+                let claim: Vec<_> = (0..k)
+                    .map(|a| {
+                        (0..k).fold(F::new(0), |sum, b| {
+                            sum + mixing[a * k + b]
+                                * interpolate_uni_poly(first[b].as_slice(), r[a])
+                        })
+                    })
+                    .collect();
+                assert_eq!(bytes(&claim), bytes(&first_claim(k, &first, &mixing, &r)));
+                let query: Vec<_> = (0..n)
+                    .map(|_| {
+                        let xs: Vec<_> = (0..k).map(|_| word()).collect();
+                        packed::challenge_pair(&xs).unwrap()
+                    })
+                    .collect();
+                let mut expected = vec![F::new(0); k];
+                for c in 0..k {
+                    let mut v: Vec<_> = (0..k).map(|a| mixing[a * k + c]).collect();
+                    for (j, pair) in query.iter().enumerate() {
+                        let x = points[c][j];
+                        let mut z = vec![F::new(0); k];
+                        let mut o = vec![F::new(0); k];
+                        pair.zero.add_mul(&v, &mut z);
+                        pair.one.add_mul(&v, &mut o);
+                        v = z
+                            .iter()
+                            .zip(o)
+                            .map(|(&a, b)| (F::new(1) - x) * a + x * b)
+                            .collect();
+                    }
+                    for (a, b) in expected.iter_mut().zip(v) {
+                        *a += b;
+                    }
+                }
+                let actual = evaluate_public_equality(k, &points, &mixing, &query);
+                assert_eq!(bytes(&actual), bytes(&expected));
+            }
+        }
+    }
+
+    #[test]
+    fn atomic_rounds_and_rejections() {
+        let fork = || Transcript::<F>::new_classical_atomic_zerocheck(&[5; 64]);
+        for num_vars in [1, 2, 4] {
+            let shape = PackedShape {
+                num_vars,
+                width: 8,
+                num_factors: 3,
+                terms: vec![(F::new(1), vec![0, 1]), (-F::new(1), vec![2])],
+            };
+            let a: Vec<_> = (0..(8 << num_vars)).map(|i| F::new(i as u64)).collect();
+            let b: Vec<_> = a.iter().map(|&x| x + x).collect();
+            let c: Vec<_> = a.iter().zip(&b).map(|(&x, &y)| x * y).collect();
+            let tables = [a, b, c].map(|v| PackedTable::new(num_vars, 8, v).unwrap());
+            let mut prover = fork();
+            let (proof, expected, terminal) =
+                prove_with_terminal_values(&mut prover, &shape, &tables).unwrap();
+            let mut reader = fork();
+            let out = verify(&mut reader, &shape, &proof).unwrap();
+            out.check(&shape, &terminal).unwrap();
+            assert_eq!(bytes(&expected.query), bytes(&out.query));
+            assert_eq!(bytes(&expected.expected), bytes(&out.expected));
+            assert_eq!(expected.equality, out.equality);
+            assert_eq!(prover.get_challenge(b"next"), reader.get_challenge(b"next"));
+            let mut malformed = proof.clone();
+            malformed.first[7][15] += F::new(1);
+            assert!(verify(&mut fork(), &shape, &malformed).is_err());
+            let mut malformed = proof.clone();
+            malformed.first[0].pop();
+            assert!(verify(&mut fork(), &shape, &malformed).is_err());
+            for i in 0..num_vars - 1 {
+                let mut malformed = proof.clone();
+                malformed.rest.rounds[i][15] += F::new(1);
+                assert!(verify(&mut fork(), &shape, &malformed).is_err());
+                malformed.rest.rounds[i].pop();
+                assert!(verify(&mut fork(), &shape, &malformed).is_err());
+            }
+            let mut wrong = out;
+            wrong.expected[7] += F::new(1);
+            assert!(wrong.check(&shape, &terminal).is_err());
         }
     }
 }

@@ -1,8 +1,6 @@
 //! Verifier for the multilinear sumcheck protocol
 // It is derived from https://github.com/arkworks-rs/sumcheck/blob/master/src/ml_sumcheck/protocol/verifier.rs.
 
-use std::vec;
-
 use algebra::{Field, PolynomialInfo};
 use helper::{FiatShamirTranscript, Transcript};
 
@@ -135,92 +133,63 @@ impl<F: Field> IPForMLSumcheck<F> {
 /// \sum_{i=0}^{len p_i - 1} p_i\[i\] * (\prod_{j!=i}(eval_at - j)/(i - j))
 pub(crate) fn interpolate_uni_poly<F: Field>(p_i: &[F], eval_at: F) -> F {
     let len = p_i.len();
-
-    let mut evals = vec![];
-
-    //`prod = \prod_{j} (eval - j)` for j = 0...len
+    assert!(len != 0);
+    let mut evals = Vec::with_capacity(len);
     let mut prod = eval_at;
     evals.push(eval_at);
 
+    // Scan the consecutive nodes, stopping before a zero denominator.
     let mut check = F::zero();
-    // We return early if 0 <= eval_at <  len, i.e. if the desired value has been passed
-    for i in 1..len {
+    let mut i = 1;
+    while i < len {
         if eval_at == check {
             return p_i[i - 1];
         }
         check += F::one();
-
         let tmp = eval_at - check;
         evals.push(tmp);
         prod *= tmp;
+        i += 1;
     }
     if eval_at == check {
         return p_i[len - 1];
     }
-    // Now check = len - 1
+    interpolate_off_nodes(p_i, &evals, prod, check)
+}
 
+// The last Lagrange denominator is (len-1)!. Going backwards,
+// denom[i-1] = -denom[i] * (len-i) / i. Track the ratio as two field
+// elements so each term needs one division and the same operation order
+// is used for raw field representatives in the transcript.
+fn interpolate_off_nodes<F: Field>(p_i: &[F], evals: &[F], prod: F, check: F) -> F {
     let mut res = F::zero();
-    // We want to compute the denominator \prod (j!=i) (i-j) for a given i in 0..len
-    //
-    // we start from the last step for i = len - 1, which is
-    // denom[len-1] = (len-1) * (len-2) * ... * 2 * 1
-    // the step before that is
-    // denom[len-2] = (len-2) * (len-3) * ... * 2 * 1 * (-1)
-    // and the step before that is
-    // denom[len-3] = (len-3) * (len-4) * ... * 2 * 1 * (-1) * (-2)
-    //
-    // i.e., for any i, the one before this will be derived from
-    // denom[i-1] = - denom[i] * (len-i) / i
-    //
-    // that is, we only need to store
-    // - the last denom for i = len-1, and
-    // - the ratio between the current step and the last step, which is the
-    //   product of -(len-i) / i from all previous steps and we store
-    //   this product as a fraction number to reduce field divisions.
-
-    // We know
-    // - 2^61 < factorial(20) < 2^62
-    // - 2^122 < factorial(33) < 2^123
-    // so we will be able to compute the ratio
-    // - for len <= 20 with i64
-    // - for len <=33 with i128
-    // - for len > 33 with BigInt
-
-    // TODO: We cannot implement the above optimization for now since we don't have the `from` trait, enabling us to directly convert a u64/u128 value to a field element.
-    // TODO Optimize it with 64-bit prime
-    // Below is the plain implementation to compute
-    // \sum_{i=0}^{len p_i - 1} p_i[i] * (\prod_{j!=i} (eval_at - j)/(i-j))
-    // = \sum_{i=0}^{len p_i - 1} * (prod / evals[i]) / denom[i]
-    // = \sum_{i=0}^{len p_i - 1} * prod / (evals[i] * denom[i]) where denom[i-1] = - denom[i] * (len-i) / i.
-    // So we use denom_up / denom_down to update denom[i] in reverse.
-    let mut denom_up = field_factorial::<F>(len - 1);
+    let mut denom_up = field_factorial::<F>(p_i.len() - 1);
     let mut denom_down = F::one();
-
-    let mut i_as_field = check; // len-1
-    let mut len_minust_i_as_field = F::one();
-    for i in (0..len).rev() {
+    let mut i_as_field = check;
+    let mut remaining = F::one();
+    let mut i = p_i.len();
+    while i != 0 {
+        i -= 1;
         res += p_i[i] * prod * denom_down / (denom_up * evals[i]);
-
-        // Update denom for the next step
-        // denom[i-1] = - denom[i] * (len-i) / i.
         if i != 0 {
-            denom_up *= -len_minust_i_as_field;
+            denom_up *= -remaining;
             denom_down *= i_as_field;
             i_as_field -= F::one();
-            len_minust_i_as_field += F::one();
+            remaining += F::one();
         }
     }
     res
 }
 
-/// Compute the factorial(a) = 1 * 2 * ... * a
 #[inline]
 fn field_factorial<F: Field>(a: usize) -> F {
     let mut res = F::one();
     let mut acc = F::one();
-    for _i in 1..=a {
+    let mut i = 0;
+    while i < a {
         res *= acc;
         acc += F::one();
+        i += 1;
     }
     res
 }

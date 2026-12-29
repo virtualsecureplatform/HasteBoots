@@ -26,6 +26,43 @@ pub struct PackedShape<F> {
     pub terms: Vec<(F, Vec<usize>)>,
 }
 
+/// Sum of consecutive factor pairs minus the final output factor.
+/// For each i the input slots are 2*i and 2*i+1. The output occupies 2*count.
+pub fn paired_products<F: PrimeField>(
+    num_vars: usize,
+    width: usize,
+    count: usize,
+) -> PackedShape<F> {
+    let mut terms = Vec::with_capacity(count + 1);
+    let mut i = 0;
+    while i < count {
+        let mut indices = Vec::with_capacity(2);
+        indices.push(2 * i);
+        indices.push(2 * i + 1);
+        terms.push((F::one(), indices));
+        i += 1;
+    }
+    let mut output = Vec::with_capacity(1);
+    output.push(2 * count);
+    terms.push((-F::one(), output));
+    PackedShape {
+        num_vars,
+        width,
+        num_factors: 2 * count + 1,
+        terms,
+    }
+}
+
+fn round_degree<F>(width: usize, terms: &[(F, Vec<usize>)]) -> Option<usize> {
+    let Some(doubled) = width.checked_mul(2) else {
+        return None;
+    };
+    let Some(per_factor) = doubled.checked_sub(1) else {
+        return None;
+    };
+    per_factor.checked_mul(max_degree(terms))
+}
+
 impl<F: PrimeField> PackedShape<F> {
     /// Validate dimensions and the interpolation degree against the field.
     pub fn validate(&self) -> Result<usize, Error> {
@@ -41,18 +78,8 @@ impl<F: PrimeField> PackedShape<F> {
         }) {
             return Err(reject("invalid packed product indices"));
         }
-        let degree = self
-            .terms
-            .iter()
-            .map(|(_, factors)| factors.len())
-            .max()
-            .unwrap();
-        let round_degree = self
-            .width
-            .checked_mul(2)
-            .and_then(|n| n.checked_sub(1))
-            .and_then(|n| n.checked_mul(degree))
-            .ok_or_else(|| reject("degree overflow"))?;
+        let round_degree =
+            round_degree(self.width, &self.terms).ok_or_else(|| reject("degree overflow"))?;
         // Avoid converting field moduli through floating point, or narrowing them.
         let characteristic = F::MODULUS_VALUE
             .to_string()
@@ -70,16 +97,52 @@ impl<F: PrimeField> PackedShape<F> {
         if factors.len() != self.num_factors || factors.iter().any(|v| v.len() != self.width) {
             return Err(reject("incorrect terminal factor dimensions"));
         }
-        let mut output = vec![F::zero(); self.width];
-        for (coefficient, indices) in &self.terms {
-            for lane in 0..self.width {
-                output[lane] += indices
-                    .iter()
-                    .fold(*coefficient, |acc, &i| acc * factors[i][lane]);
-            }
-        }
-        Ok(output)
+        Ok(evaluate_terms(self.width, &self.terms, factors))
     }
+}
+
+fn term_value<F: Field>(coefficient: F, indices: &[usize], factors: &[Vec<F>], lane: usize) -> F {
+    let mut acc = coefficient;
+    let mut i = 0;
+    while i < indices.len() {
+        acc *= factors[indices[i]][lane];
+        i += 1;
+    }
+    acc
+}
+
+fn lane_value<F: Field>(terms: &[(F, Vec<usize>)], factors: &[Vec<F>], lane: usize) -> F {
+    let mut sum = F::zero();
+    let mut i = 0;
+    while i < terms.len() {
+        sum += term_value(terms[i].0, &terms[i].1, factors, lane);
+        i += 1;
+    }
+    sum
+}
+
+fn evaluate_terms<F: Field>(width: usize, terms: &[(F, Vec<usize>)], factors: &[Vec<F>]) -> Vec<F> {
+    let mut output = Vec::with_capacity(width);
+    let mut lane = 0;
+    while lane < width {
+        output.push(lane_value(terms, factors, lane));
+        lane += 1;
+    }
+    output
+}
+
+fn larger_arity(degree: usize, arity: usize) -> usize {
+    if degree < arity { arity } else { degree }
+}
+
+fn max_degree<F>(terms: &[(F, Vec<usize>)]) -> usize {
+    let mut degree = 0;
+    let mut i = 0;
+    while i < terms.len() {
+        degree = larger_arity(degree, terms[i].1.len());
+        i += 1;
+    }
+    degree
 }
 
 /// Round polynomials represented by evaluations at consecutive field elements.
@@ -102,7 +165,8 @@ pub struct PackedSubclaim<F> {
 pub fn lagrange_weights<F: PrimeField>(count: usize, point: F) -> Vec<F> {
     let mut nodes = Vec::with_capacity(count);
     let mut node = F::zero();
-    for i in 0..count {
+    let mut i = 0;
+    while i < count {
         if point == node {
             let mut result = vec![F::zero(); count];
             result[i] = F::one();
@@ -110,20 +174,29 @@ pub fn lagrange_weights<F: PrimeField>(count: usize, point: F) -> Vec<F> {
         }
         nodes.push(node);
         node += F::one();
+        i += 1;
     }
-    (0..count)
-        .map(|i| {
-            let mut numerator = F::one();
-            let mut denominator = F::one();
-            for j in 0..count {
-                if i != j {
-                    numerator *= point - nodes[j];
-                    denominator *= nodes[i] - nodes[j];
-                }
-            }
-            numerator / denominator
-        })
-        .collect()
+    let mut weights = Vec::with_capacity(count);
+    let mut i = 0;
+    while i < count {
+        weights.push(lagrange_coefficient(&nodes, point, i));
+        i += 1;
+    }
+    weights
+}
+
+fn lagrange_coefficient<F: PrimeField>(nodes: &[F], point: F, i: usize) -> F {
+    let mut numerator = F::one();
+    let mut denominator = F::one();
+    let mut j = 0;
+    while j < nodes.len() {
+        if i != j {
+            numerator *= point - nodes[j];
+            denominator *= nodes[i] - nodes[j];
+        }
+        j += 1;
+    }
+    numerator / denominator
 }
 
 /// Matrix pair induced by one independent challenge for each packed lane.
@@ -131,12 +204,16 @@ pub fn challenge_pair<F: PrimeField>(challenges: &[F]) -> Result<MatrixPair<F>, 
     let k = challenges.len();
     let mut zero = Vec::with_capacity(k * k);
     let mut one = Vec::with_capacity(k * k);
-    for &r in challenges {
-        let weights = lagrange_weights(2 * k, r);
-        for lane in 0..k {
+    let mut i = 0;
+    while i < k {
+        let weights = lagrange_weights(2 * k, challenges[i]);
+        let mut lane = 0;
+        while lane < k {
             zero.push(weights[2 * lane]);
             one.push(weights[2 * lane + 1]);
+            lane += 1;
         }
+        i += 1;
     }
     Ok(MatrixPair {
         zero: Matrix::new(k, zero)?,
@@ -247,30 +324,73 @@ pub fn verify_with_rounds<F, T>(
     shape: &PackedShape<F>,
     claimed_sum: &[F],
     proof: &PackedProof<F>,
-    mut after_challenge: T,
+    after_challenge: T,
 ) -> Result<PackedSubclaim<F>, Error>
 where
     F: PrimeField + Serialize,
     T: FnMut(&mut Transcript<F>, usize, &MatrixPair<F>) -> Result<(), Error>,
 {
     let degree = shape.validate()?;
-    if proof.rounds.len() != shape.num_vars || proof.rounds.iter().any(|p| p.len() != degree + 1) {
+    if !proof_dimensions(shape.num_vars, degree, &proof.rounds) {
         return Err(reject("incorrect packed proof length"));
     }
     bind(trans, shape, claimed_sum)?;
-    let mut expected = claimed_sum.to_vec();
-    let mut query = Vec::with_capacity(shape.num_vars);
-    for (round, evaluations) in proof.rounds.iter().enumerate() {
-        check_round(shape.width, evaluations, &expected)?;
+    verify_rounds(
+        trans,
+        shape.width,
+        claimed_sum.to_vec(),
+        &proof.rounds,
+        after_challenge,
+    )
+}
+
+pub(crate) fn proof_dimensions<F>(variables: usize, degree: usize, rounds: &[Vec<F>]) -> bool {
+    if rounds.len() != variables {
+        return false;
+    }
+    let mut i = 0;
+    while i < variables {
+        if rounds[i].len() != degree + 1 {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+fn round_values<F: PrimeField>(evaluations: &[F], points: &[F]) -> Vec<F> {
+    let mut values = Vec::with_capacity(points.len());
+    let mut i = 0;
+    while i < points.len() {
+        values.push(interpolate_uni_poly(evaluations, points[i]));
+        i += 1;
+    }
+    values
+}
+
+fn verify_rounds<F, T>(
+    trans: &mut Transcript<F>,
+    width: usize,
+    mut expected: Vec<F>,
+    rounds: &[Vec<F>],
+    mut after_challenge: T,
+) -> Result<PackedSubclaim<F>, Error>
+where
+    F: PrimeField + Serialize,
+    T: FnMut(&mut Transcript<F>, usize, &MatrixPair<F>) -> Result<(), Error>,
+{
+    let mut query = Vec::with_capacity(rounds.len());
+    let mut round = 0;
+    while round < rounds.len() {
+        let evaluations = &rounds[round];
+        check_round(width, evaluations, &expected)?;
         trans.append_message(b"packed round", evaluations);
-        let r = trans.get_vec_challenge(b"packed independent challenges", shape.width);
-        expected = r
-            .iter()
-            .map(|&r| interpolate_uni_poly(evaluations, r))
-            .collect();
+        let r = trans.get_vec_challenge(b"packed independent challenges", width);
+        expected = round_values(evaluations, &r);
         let pair = challenge_pair(&r).map_err(shape_error)?;
         after_challenge(trans, round, &pair)?;
         query.push(pair);
+        round += 1;
     }
     Ok(PackedSubclaim { query, expected })
 }
@@ -330,10 +450,12 @@ pub(crate) fn check_round<F: Field>(
     evaluations: &[F],
     expected: &[F],
 ) -> Result<(), Error> {
-    for lane in 0..width {
-        if evaluations[2 * lane] + evaluations[2 * lane + 1] != expected[lane] {
+    let mut lane = 0;
+    while lane < width {
+        if !(evaluations[2 * lane] + evaluations[2 * lane + 1] == expected[lane]) {
             return Err(reject("packed round inconsistent with claim"));
         }
+        lane += 1;
     }
     Ok(())
 }
@@ -507,8 +629,8 @@ pub(crate) fn extrapolate_pair_stack<F: Field>(
     }
     if k == 8 {
         let mut d = [
-            row0[0], row1[0], row0[1], row1[1], row0[2], row1[2], row0[3], row1[3],
-            row0[4], row1[4], row0[5], row1[5], row0[6], row1[6], row0[7], row1[7],
+            row0[0], row1[0], row0[1], row1[1], row0[2], row1[2], row0[3], row1[3], row0[4],
+            row1[4], row0[5], row1[5], row0[6], row1[6], row0[7], row1[7],
         ];
         out[..16].copy_from_slice(&d);
         if output_len <= 16 {
@@ -546,7 +668,11 @@ pub(crate) fn round_evaluations<F: PrimeField>(
     // ONCE per node instead of once per term.
     let shared_last = shape.terms.first().and_then(|(_, idx)| {
         let last = *idx.last()?;
-        if shape.terms.iter().all(|(_, t)| t.len() >= 2 && t.last() == Some(&last)) {
+        if shape
+            .terms
+            .iter()
+            .all(|(_, t)| t.len() >= 2 && t.last() == Some(&last))
+        {
             Some(last)
         } else {
             None
@@ -1049,5 +1175,101 @@ mod constant_tests {
     fn cached_rounds_match_direct_interpolation() {
         check::<BabyBear>();
         check::<Goldilocks>();
+    }
+}
+
+#[cfg(test)]
+mod interpolation_tests {
+    use super::{challenge_pair, interpolate_uni_poly};
+    use algebra::{Field, Goldilocks as F};
+
+    // Compare serialized representatives to the original iterator evaluation.
+    fn original(p: &[F], x: F) -> F {
+        let zero = F::new(0);
+        let one = F::new(1);
+        let mut differences = vec![x];
+        let mut product = x;
+        let mut node = zero;
+        for i in 1..p.len() {
+            if x == node {
+                return p[i - 1];
+            }
+            node += one;
+            differences.push(x - node);
+            product *= x - node;
+        }
+        if x == node {
+            return p[p.len() - 1];
+        }
+        let mut up = (1..p.len()).fold(one, |acc, i| acc * F::new(i as u64));
+        let mut down = one;
+        let mut remaining = one;
+        let mut sum = zero;
+        for i in (0..p.len()).rev() {
+            sum += p[i] * product * down / (up * differences[i]);
+            if i != 0 {
+                up *= -remaining;
+                down *= node;
+                node -= one;
+                remaining += one;
+            }
+        }
+        sum
+    }
+
+    fn weights(x: F, n: usize) -> Vec<F> {
+        let nodes: Vec<_> = (0..n).map(|i| F::new(i as u64)).collect();
+        if let Some(i) = nodes.iter().position(|&node| x == node) {
+            let mut v = vec![F::new(0); n];
+            v[i] = F::new(1);
+            return v;
+        }
+        (0..n)
+            .map(|i| {
+                let (mut top, mut bottom) = (F::new(1), F::new(1));
+                for j in 0..n {
+                    if i != j {
+                        top *= x - nodes[j];
+                        bottom *= nodes[i] - nodes[j];
+                    }
+                }
+                top / bottom
+            })
+            .collect()
+    }
+
+    #[test]
+    fn consecutive_nodes_and_raw_field_words() {
+        let p = F::MODULUS_VALUE;
+        for n in [1, 2, 4, 8, 16, 31, 46, 128] {
+            let xs: Vec<_> = (0..n)
+                .map(|i| F::new([p, u64::MAX, 1, p - 1, i as u64][i % 5]))
+                .collect();
+            for x in (0..n as u64).chain([n as u64, p - 1, p, p + 1, u64::MAX, 1 << 63]) {
+                let r = F::new(x);
+                assert_eq!(
+                    bincode::serde::encode_to_vec(
+                        &interpolate_uni_poly(&xs, r),
+                        bincode::config::standard()
+                    )
+                    .unwrap(),
+                    bincode::serde::encode_to_vec(&original(&xs, r), bincode::config::standard())
+                        .unwrap()
+                );
+            }
+            let rows: Vec<_> = xs.iter().map(|&x| weights(x, 2 * n)).collect();
+            let pair = challenge_pair(&xs).unwrap();
+            for (bit, matrix) in [pair.zero, pair.one].iter().enumerate() {
+                let expected: Vec<_> = rows
+                    .iter()
+                    .flat_map(|r| r.iter().skip(bit).step_by(2))
+                    .collect();
+                assert_eq!(
+                    bincode::serde::encode_to_vec(matrix.values(), bincode::config::standard())
+                        .unwrap(),
+                    bincode::serde::encode_to_vec(&expected, bincode::config::standard()).unwrap()
+                );
+            }
+        }
     }
 }
