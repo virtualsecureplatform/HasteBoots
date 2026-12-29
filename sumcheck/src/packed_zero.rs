@@ -858,33 +858,29 @@ fn first_challenges<F: PrimeField>(
     width: usize,
     batch: bool,
 ) -> (Vec<F>, Vec<F>) {
-    let (mix_label, row_label, atomic_label): (&[u8], &[u8], &[u8]) = if batch {
-        (
-            b"packed batch zero mixing matrix",
-            b"packed batch zero first challenge",
-            b"packed batch zero atomic first coins v4",
-        )
-    } else {
-        (
-            b"packed zero mixing matrix",
-            b"packed zero first challenge",
-            b"packed zero atomic first coins v4",
-        )
-    };
     if trans.uses_atomic_zerocheck() {
         let matrix_len = width.checked_mul(width).expect("trusted mixing geometry");
         let count = matrix_len
             .checked_add(width)
             .expect("trusted first-round geometry");
-        let values = trans.get_vec_challenge(atomic_label, count);
+        let values = if batch {
+            trans.get_vec_challenge(b"packed batch zero atomic first coins v4", count)
+        } else {
+            trans.get_vec_challenge(b"packed zero atomic first coins v4", count)
+        };
         (
             coin_row(&values, 0, matrix_len),
             coin_row(&values, matrix_len, width),
         )
+    } else if batch {
+        (
+            trans.get_vec_challenge(b"packed batch zero mixing matrix", width * width),
+            trans.get_vec_challenge(b"packed batch zero first challenge", width),
+        )
     } else {
         (
-            trans.get_vec_challenge(mix_label, width * width),
-            trans.get_vec_challenge(row_label, width),
+            trans.get_vec_challenge(b"packed zero mixing matrix", width * width),
+            trans.get_vec_challenge(b"packed zero first challenge", width),
         )
     }
 }
