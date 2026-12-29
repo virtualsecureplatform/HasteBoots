@@ -298,6 +298,19 @@ pub trait CanonicalPcs<F: PrimeField, H: Hash + Send + Sync> {
     ) -> Result<Self::MultiRootProof, Self::Error> {
         self.open_deferred_multi_root(t, roots, states, stages)
     }
+    /// Check that the first `early` tables and the last `late` tables occupy
+    /// one joint witness tree in that order. The intervening `keys` tables
+    /// are committed by the setup. This check supplements authentication
+    /// when later messages reveal the borrow commitments in direct v16.
+    fn deferred_witness_group(
+        &self,
+        _proof: &Self::MultiRootProof,
+        _early: usize,
+        _keys: usize,
+        _late: usize,
+    ) -> bool {
+        false
+    }
     /// Verify multiple deferred query stages across a deduplicated list of commitments
     /// sharing `self` in ONE single opening proof.
     fn verify_deferred_multi_root(

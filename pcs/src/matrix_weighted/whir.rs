@@ -2,6 +2,7 @@
 //! (`refs/2024-1586.pdf`, Construction 5.1 + Construction 5.5 batching).
 
 mod batchfold;
+mod deferred;
 pub use batchfold::{BatchFoldProof, PlainBatchFoldProof, ZkBatchFoldProof};
 
 use crate::{
@@ -130,6 +131,40 @@ pub enum MultiRootProof<F, E, O> {
     ZkBatchFold(ZkBatchFoldProof<F, E, O>),
     /// Sparse degree-2 sumcheck common-point reduction for `Plain` WHIR (e.g., Role-2 key-switch).
     PlainBatchFold(PlainBatchFoldProof<F, E, O>),
+}
+
+// Direct v16 announces the coefficient roots before the borrow roots.
+// Their descriptors must name the same tree with fixed slot assignments.
+// The ordinary opening verifier authenticates every descriptor separately.
+fn witness_group<O: PartialEq>(
+    trees: &[O],
+    slots: &[u32],
+    counts: &[u32],
+    early: usize,
+    keys: usize,
+    late: usize,
+) -> bool {
+    let total = trees.len();
+    if early == 0
+        || early > total
+        || keys > total - early
+        || late != total - early - keys
+        || slots.len() != total
+        || counts.len() != total
+    {
+        return false;
+    }
+
+    let size = early + late;
+    let mut slot = 0;
+    while slot < size {
+        let i = if slot < early { slot } else { slot + keys };
+        if !(trees[i] == trees[0]) || slots[i] as usize != slot || counts[i] as usize != size {
+            break;
+        }
+        slot += 1;
+    }
+    slot == size
 }
 
 /// Serialized WHIR or LiftWHIR opening proof (used for both single and batched openings).
@@ -504,6 +539,16 @@ where
         match &self.inner {
             InnerParams::Plain(p) => p,
             InnerParams::Lifted(lp) => &lp.inner,
+        }
+    }
+
+    /// The outer LiftWHIR parameters, when the selected geometry lifts rows.
+    /// A verifier rebuilding a grouped public commitment hashes these outer
+    /// parameters, while the row transform uses the inner WHIR schedule.
+    pub fn lift_parameters(&self) -> Option<&whir::LiftParameters<F, E>> {
+        match &self.inner {
+            InnerParams::Lifted(p) => Some(p),
+            InnerParams::Plain(_) => None,
         }
     }
 
@@ -2073,6 +2118,7 @@ where
                         &canon_stage_values,
                         stage_weights,
                         gamma,
+                        self.width,
                     )?;
                     if parent.is_classical() {
                         parent
@@ -2622,37 +2668,15 @@ where
             return Err(Error("deferred multi-root empty input"));
         }
         let context = self.context_digest::<H>();
-        let root_digests: Vec<H::Output> = roots.iter().map(|r| r.root).collect();
-        let whir_comms: Vec<whir::Commitment<H::Output>> = roots
-            .iter()
-            .map(|r| whir::Commitment { root: r.root })
-            .collect();
-
+        let (root_digests, whir_comms) = deferred::commitments(roots);
         let canon_stage_queries = self.canonical_stage_queries(stages)?;
         let queried_pos = map_queries(stages, |stage| {
             stage_positions(&stage.table_indices, num_tables)
                 .ok_or(Error("deferred stage invalid or duplicate table index"))
         })?;
-        let mut canon_stage_values: Vec<Vec<Vec<Vec<F>>>> = Vec::with_capacity(num_stages);
-        let mut stage_idx_refs: Vec<&[usize]> = Vec::with_capacity(num_stages);
-
-        for (s, stage) in stages.iter().enumerate() {
-            if stage.table_indices.is_empty()
-                || stage.queries.is_empty()
-                || stage.values_per_table.len() != stage.table_indices.len()
-            {
-                return Err(Error("deferred stage shape mismatch"));
-            }
-            let mut cv_stage = Vec::with_capacity(stage.table_indices.len());
-            for pos in 0..stage.table_indices.len() {
-                cv_stage.push(self.canonical_values(
-                    canon_stage_queries[s].len(),
-                    &stage.values_per_table[pos],
-                )?);
-            }
-            canon_stage_values.push(cv_stage);
-            stage_idx_refs.push(&stage.table_indices);
-        }
+        let canon_stage_values =
+            deferred::registered_values(stages, &canon_stage_queries, self.width)?;
+        let stage_idx_refs = deferred::index_sets(stages);
 
         let w = self.width;
         match (&self.inner, proof) {
@@ -2668,14 +2692,7 @@ where
                     &canon_stage_values,
                     context,
                 );
-                if stages.iter().any(|s| s.ntt_poly_size.is_some()) {
-                    let stage_ntt: Vec<Option<u64>> = stages
-                        .iter()
-                        .map(|s| s.ntt_poly_size.map(|n| n as u64))
-                        .collect();
-                    child.append_message(b"WHIR deferred stage virtual NTT v1", &stage_ntt);
-                }
-                let gamma: E = child.get_challenge(b"WHIR deferred batch gamma v1");
+                let gamma: E = deferred::plain_gamma(&mut child, stages);
                 batchfold::verify_plain::<F, E, H>(
                     self,
                     p,
@@ -2826,52 +2843,16 @@ where
                     w,
                 )?;
 
-                if rows.len() != num_stages {
-                    return Err(Error("deferred lift row_evals stage count mismatch"));
-                }
-                let mut canon_row_evals: Vec<Vec<Vec<Vec<F>>>> = Vec::with_capacity(num_stages);
-                for s in 0..num_stages {
-                    let s_tables = stages[s].table_indices.len();
-                    let q_count = canon_stage_queries[s].len();
-                    if rows[s].len() != s_tables {
-                        return Err(Error("deferred lift row_evals table count mismatch"));
-                    }
-                    let mut stage_rows = Vec::with_capacity(s_tables);
-                    for pos in 0..s_tables {
-                        let u = stages[s].table_indices[pos];
-                        let pr_count = eff_layouts[u].phys_rows;
-                        if rows[s][pos].len() != q_count {
-                            return Err(Error("deferred lift row_evals query count mismatch"));
-                        }
-                        let mut per_q = Vec::with_capacity(q_count);
-                        for q_idx in 0..q_count {
-                            let raw_flat = &rows[s][pos][q_idx];
-                            if raw_flat.len() != pr_count * w {
-                                return Err(Error("deferred lift row_evals shape mismatch"));
-                            }
-                            let phys_flat: Vec<F> =
-                                raw_flat.iter().map(|x| x.canonicalized()).collect();
-                            let full_flat = eff_layouts[u].expand_row_evals(&phys_flat, w)?;
-                            let got = PackedTable::evaluate_slice(
-                                lift_vars,
-                                w,
-                                &full_flat,
-                                &canon_stage_queries[s][q_idx][row_logical_vars..],
-                            )
-                            .map_err(|_| Error("deferred lift top evaluation"))?;
-                            let got_canon: Vec<F> =
-                                got.into_iter().map(|x| x.canonicalized()).collect();
-                            if got_canon != canon_stage_values[s][pos][q_idx] {
-                                return Err(Error(
-                                    "deferred LiftWHIR top-level matrix evaluation check failed",
-                                ));
-                            }
-                            per_q.push(phys_flat);
-                        }
-                        stage_rows.push(per_q);
-                    }
-                    canon_row_evals.push(stage_rows);
-                }
+                let canon_row_evals = deferred::physical_rows(
+                    stages,
+                    &eff_layouts,
+                    rows,
+                    w,
+                    row_logical_vars,
+                    lift_vars,
+                    &canon_stage_queries,
+                    &canon_stage_values,
+                )?;
 
                 let mut child = self.begin_deferred_transcript::<H>(
                     parent,
@@ -2881,18 +2862,13 @@ where
                     &canon_stage_values,
                     context,
                 );
-                if layouts_opt.is_some() {
-                    child.append_message(b"LiftWHIR deferred row layouts v1", &eff_layouts);
-                }
-                if stages.iter().any(|s| s.ntt_poly_size.is_some()) {
-                    let stage_ntt: Vec<Option<u64>> = stages
-                        .iter()
-                        .map(|s| s.ntt_poly_size.map(|n| n as u64))
-                        .collect();
-                    child.append_message(b"WHIR deferred stage virtual NTT v1", &stage_ntt);
-                }
-                child.append_message(b"LiftWHIR deferred row evals v1", &canon_row_evals);
-                let gamma: E = child.get_challenge(b"WHIR deferred batch gamma v1");
+                let gamma: E = deferred::lift_gamma(
+                    &mut child,
+                    stages,
+                    layouts_opt.is_some(),
+                    &eff_layouts,
+                    &canon_row_evals,
+                );
 
                 if let MultiRootProof::BatchFold(b) = proof {
                     batchfold::verify::<F, E, H>(
@@ -5915,6 +5891,42 @@ where
         )
     }
 
+    fn deferred_witness_group(
+        &self,
+        proof: &Self::MultiRootProof,
+        early: usize,
+        keys: usize,
+        late: usize,
+    ) -> bool {
+        let parts = |lift: &whir::LiftMultiRootProof<F, E, H::Output>| {
+            witness_group(
+                &lift.tree_roots,
+                &lift.group_indices,
+                &lift.group_sizes,
+                early,
+                keys,
+                late,
+            )
+        };
+        let plain = |p: &whir::SharedMultiRootProof<F, E, H::Output>| {
+            witness_group(
+                &p.tree_roots,
+                &p.group_indices,
+                &p.group_sizes,
+                early,
+                keys,
+                late,
+            )
+        };
+        match proof {
+            MultiRootProof::BatchFold(p) => parts(&p.lift_proof),
+            MultiRootProof::DeferredLifted(p) => parts(&p.lift_proof),
+            MultiRootProof::PlainBatchFold(p) => plain(&p.shared_proof),
+            MultiRootProof::DeferredPlain(p) => plain(&p.shared_proof),
+            _ => false,
+        }
+    }
+
     fn verify_deferred_multi_root(
         &self,
         t: &mut Transcript<F>,
@@ -5987,6 +5999,8 @@ where
     }
 }
 
+pub(crate) mod pq128;
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -6008,6 +6022,21 @@ mod tests {
             zero: Matrix::new(width, vals0).unwrap(),
             one: Matrix::new(width, vals1).unwrap(),
         }
+    }
+
+    #[test]
+    fn direct_witness_group_keeps_borrows_in_order_across_the_key_gap() {
+        let trees = [1, 1, 2, 3, 1, 1];
+        let slots = [0, 1, 0, 0, 2, 3];
+        let counts = [4, 4, 1, 1, 4, 4];
+        let check = |t: &[u8], s: &[u32], c: &[u32]| witness_group(t, s, c, 2, 2, 2);
+        assert!(check(&trees, &slots, &counts));
+        assert!(!check(&[1, 1, 2, 3, 4, 4], &slots, &counts));
+        assert!(!check(&trees, &[0, 1, 0, 0, 3, 2], &counts));
+        assert!(!check(&trees, &slots, &[4, 4, 1, 1, 3, 4]));
+        assert!(!check(&trees, &slots[..5], &counts));
+        assert!(!check(&trees[..5], &slots, &counts));
+        assert!(!witness_group(&trees, &slots, &counts, 2, usize::MAX, 2));
     }
 
     #[test]

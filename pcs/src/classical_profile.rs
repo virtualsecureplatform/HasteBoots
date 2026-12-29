@@ -793,6 +793,8 @@ impl ClassicalProfile {
     }
 }
 
+pub(crate) mod pq128;
+
 #[cfg(test)]
 mod tests {
     use super::*;

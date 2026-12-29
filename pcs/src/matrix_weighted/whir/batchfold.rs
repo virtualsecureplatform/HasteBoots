@@ -61,6 +61,64 @@ struct Term<E> {
     scale: E,
 }
 
+// The low lane selector varies fastest inside each physical query vector.
+fn row_claim<F: NTTField, E: AbstractExtensionField<F>>(
+    queries: &[Vec<F>],
+    row: usize,
+    width: usize,
+    gamma: E,
+) -> E {
+    let mut value = E::zero();
+    let mut q = queries.len();
+    while q > 0 {
+        q -= 1;
+        let mut lane = width;
+        while lane > 0 {
+            lane -= 1;
+            value = value * gamma + E::from_base(queries[q][row * width + lane]);
+        }
+    }
+    value
+}
+
+// The layout only changes the number of rows of a selected table.
+// In both modes the row challenge runs continuously across all stages.
+fn sparse_support<F: NTTField, E: AbstractExtensionField<F>>(
+    stages: &[DeferredStageClaim<F>],
+    layouts: &[LiftRowLayout],
+    claims: &[Vec<Vec<Vec<F>>>],
+    width: usize,
+    gamma: E,
+    rho: E,
+    lifted: bool,
+) -> (Vec<Vec<Term<E>>>, E) {
+    let mut scale = E::one();
+    let mut sum = E::zero();
+    let mut support = Vec::with_capacity(stages.len());
+    let mut s = 0;
+    while s < stages.len() {
+        let indices = &stages[s].table_indices;
+        let mut terms = Vec::with_capacity(indices.len());
+        let mut j = 0;
+        while j < indices.len() {
+            let table = indices[j];
+            let count = if lifted { layouts[table].phys_rows } else { 1 };
+            let mut row = 0;
+            while row < count {
+                let value = row_claim(&claims[s][j], row, width, gamma);
+                sum += scale * value;
+                terms.push(Term { table, row, scale });
+                scale *= rho;
+                row += 1;
+            }
+            j += 1;
+        }
+        support.push(terms);
+        s += 1;
+    }
+    (support, sum)
+}
+
 fn statement<F: NTTField, E: AbstractExtensionField<F>>(
     stages: &[DeferredStageClaim<F>],
     layouts: &[LiftRowLayout],
@@ -69,29 +127,17 @@ fn statement<F: NTTField, E: AbstractExtensionField<F>>(
     gamma: E,
     rho: E,
 ) -> (Vec<Vec<Term<E>>>, E) {
-    let mut scale = E::one();
-    let mut sum = E::zero();
-    let mut support = Vec::with_capacity(stages.len());
-    for (stage, values) in stages.iter().zip(claims) {
-        let mut terms = Vec::new();
-        for (&table, queries) in stage.table_indices.iter().zip(values) {
-            for row in 0..layouts[table].phys_rows {
-                // The lane selector is the low address. Read the packed
-                // coefficients directly, without a separate unpacked oracle.
-                let mut value = E::zero();
-                for v in queries.iter().rev() {
-                    for &lane in v[row * width..(row + 1) * width].iter().rev() {
-                        value = value * gamma + E::from_base(lane);
-                    }
-                }
-                sum += scale * value;
-                terms.push(Term { table, row, scale });
-                scale *= rho;
-            }
-        }
-        support.push(terms);
-    }
-    (support, sum)
+    sparse_support(stages, layouts, claims, width, gamma, rho, true)
+}
+
+fn plain_statement<F: NTTField, E: AbstractExtensionField<F>>(
+    stages: &[DeferredStageClaim<F>],
+    canon_stage_values: &[Vec<Vec<Vec<F>>>],
+    gamma: E,
+    rho: E,
+    width: usize,
+) -> (Vec<Vec<Term<E>>>, E) {
+    sparse_support(stages, &[], canon_stage_values, width, gamma, rho, false)
 }
 
 fn mix<F, E, H>(terms: &[Term<E>], states: &[&whir::LiftState<F, E, H>], len: usize) -> Vec<E>
@@ -377,17 +423,47 @@ fn challenge<E: Field + Serialize>(
     x
 }
 
+fn verify_point<E: Field + Serialize>(
+    child: &mut Transcript<E>,
+    mut sum: E,
+    rounds: &[[E; 2]],
+) -> (Vec<E>, E) {
+    let mut point = Vec::with_capacity(rounds.len());
+    for (step, &coeff) in rounds.iter().enumerate() {
+        point.push(challenge(child, &mut sum, step, coeff));
+    }
+    (point, sum)
+}
+
 fn final_cube<E: Field>(point: &[E], prefix: &[E], remaining: usize) -> Result<Vec<E>, Error> {
     if prefix.len() + remaining != point.len() {
         return Err(Error("BatchFold final cube dimension"));
     }
     let mut scale = E::one();
-    for (&r, &x) in point.iter().zip(prefix) {
-        scale *= r * x + (E::one() - r) * (E::one() - x);
+    let mut i = 0;
+    while i < prefix.len() {
+        let r = point[i];
+        let x = prefix[i];
+        scale = scale * (r * x + (E::one() - r) * (E::one() - x));
+        i += 1;
     }
-    let mut cube = whir::build_eq_table(&point[prefix.len()..]);
-    for v in &mut cube {
-        *v *= scale;
+    // Build high bits first. Each pair differs in its new low bit.
+    let mut cube = Vec::new();
+    cube.push(scale);
+    let mut end = point.len();
+    while end > prefix.len() {
+        end -= 1;
+        let r = point[end];
+        let left = E::one() - r;
+        let mut next = Vec::with_capacity(2 * cube.len());
+        let mut j = 0;
+        while j < cube.len() {
+            let v = cube[j];
+            next.push(v * left);
+            next.push(v * r);
+            j += 1;
+        }
+        cube = next;
     }
     Ok(cube)
 }
@@ -511,6 +587,243 @@ where
     })
 }
 
+fn packed_transform(size: Option<usize>) -> (bool, bool) {
+    match size {
+        Some(n) => (true, n == 1024),
+        None => (false, true),
+    }
+}
+
+fn packed_mode<F: NTTField>(stages: &[DeferredStageClaim<F>]) -> Option<bool> {
+    let mut allowed = true;
+    let mut use_ntt = false;
+    let mut i = 0;
+    while i < stages.len() {
+        let (present, valid) = packed_transform(stages[i].ntt_poly_size);
+        allowed = allowed && valid;
+        use_ntt = use_ntt || present;
+        i += 1;
+    }
+    if allowed { Some(use_ntt) } else { None }
+}
+
+// Fold the low cells of a transformed block first. Once a single cell
+// remains, the suffix equality weights separate into one factor per pair.
+fn packed_component<F: NTTField, E: AbstractExtensionField<F>>(
+    pair: &MatrixPair<F>,
+    src: &[E],
+    cell: usize,
+    lane: usize,
+    alpha: E,
+) -> E {
+    let left = pair.zero.values();
+    let right = pair.one.values();
+    let mut u = E::zero();
+    let mut v = E::zero();
+    let mut j = 0;
+    while j < 8 {
+        let (a, b) = if src.len() > 8 {
+            (src[16 * cell + j], src[16 * cell + 8 + j])
+        } else {
+            (src[j], src[j])
+        };
+        u += a * left[8 * lane + j];
+        v += b * right[8 * lane + j];
+        j += 1;
+    }
+    if src.len() > 8 {
+        u + v
+    } else {
+        (E::one() - alpha) * u + alpha * v
+    }
+}
+
+fn packed_layer<F: NTTField, E: AbstractExtensionField<F>>(
+    pair: &MatrixPair<F>,
+    src: &[E],
+    alpha: E,
+) -> Vec<E> {
+    let cells = if src.len() > 8 { src.len() / 16 } else { 1 };
+    let mut dst = Vec::with_capacity(cells * 8);
+    let mut i = 0;
+    while i < cells {
+        let mut lane = 0;
+        while lane < 8 {
+            dst.push(packed_component(pair, src, i, lane, alpha));
+            lane += 1;
+        }
+        i += 1;
+    }
+    dst
+}
+
+fn packed_query<F: NTTField, E: AbstractExtensionField<F>>(
+    query: &[MatrixPair<F>],
+    block: &[E],
+    point: &[E],
+    low: usize,
+) -> Vec<E> {
+    let mut cur = block.to_vec();
+    let mut i = 0;
+    while i < low {
+        cur = packed_layer(&query[i], &cur, point[3 + i]);
+        i += 1;
+    }
+    cur
+}
+
+fn packed_accumulate<E: Field>(v: &[E], gamma: E, mut sum: E, mut power: E) -> (E, E) {
+    let mut j = 0;
+    while j < 8 {
+        sum += power * v[j];
+        power *= gamma;
+        j += 1;
+    }
+    (sum, power)
+}
+
+fn packed_weight<F: NTTField, E: AbstractExtensionField<F>>(
+    queries: &[Vec<MatrixPair<F>>],
+    block: &[E],
+    gamma: E,
+    point: &[E],
+    low: usize,
+) -> E {
+    let mut sum = E::zero();
+    let mut power = E::one();
+    let mut q = 0;
+    while q < queries.len() {
+        let v = packed_query(&queries[q], block, point, low);
+        (sum, power) = packed_accumulate(&v, gamma, sum, power);
+        q += 1;
+    }
+    sum
+}
+
+fn packed_weights<F: NTTField, E: AbstractExtensionField<F>>(
+    stages: &[DeferredStageClaim<F>],
+    queries: &[Vec<Vec<MatrixPair<F>>>],
+    direct: &[E],
+    transformed: &[E],
+    gamma: E,
+    point: &[E],
+    low: usize,
+) -> Vec<E> {
+    let mut result = Vec::with_capacity(stages.len());
+    let mut s = 0;
+    while s < stages.len() {
+        let weight = if packed_transform(stages[s].ntt_poly_size).0 {
+            packed_weight(&queries[s], transformed, gamma, point, low)
+        } else {
+            packed_weight(&queries[s], direct, gamma, point, low)
+        };
+        result.push(weight);
+        s += 1;
+    }
+    result
+}
+
+fn sparse_weights<F, E>(
+    params: &Parameters<F, E>,
+    stages: &[DeferredStageClaim<F>],
+    queries: &[Vec<Vec<MatrixPair<F>>>],
+    gamma: E,
+    point: &[E],
+    low: usize,
+    vars: usize,
+) -> Result<Vec<E>, Error>
+where
+    F: NTTField + Serialize,
+    E: AbstractExtensionField<F> + Serialize,
+{
+    // The final point and its optional 1024-entry transform are common
+    // to every eight-lane stage. Compute both at most once per opening.
+    if params.width == 8
+        && params.lane_vars == 3
+        && !params.zk_blinding
+        && point.len() == vars
+        && vars == low + 3
+        && vars >= 10
+    {
+        if let Some(use_ntt) = packed_mode(stages) {
+            let direct = final_cube(&point[..3], &[], 3)?;
+            let mut transformed = Vec::new();
+            if use_ntt {
+                transformed = final_cube(&point[..10], &[], 10)?;
+                ntt_forward_ext::<F, E>(1024, &mut transformed)?;
+            }
+            return Ok(packed_weights(
+                stages,
+                queries,
+                &direct,
+                &transformed,
+                gamma,
+                point,
+                low,
+            ));
+        }
+    }
+    let mut weights = Vec::with_capacity(stages.len());
+    let mut s = 0;
+    while s < stages.len() {
+        let refs: Vec<_> = queries[s].iter().map(|q| &q[..low]).collect();
+        let weight = params.eval_batched_weights_on_final_cube_with_ntt(
+            low,
+            vars,
+            0,
+            &refs,
+            gamma,
+            point,
+            stages[s].ntt_poly_size,
+        )?[0];
+        weights.push(weight);
+        s += 1;
+    }
+    Ok(weights)
+}
+
+fn sparse_terminal<E: Field>(
+    support: &[Vec<Term<E>>],
+    weights: &[E],
+    lifted: bool,
+    rows: &[Vec<E>],
+    plain: &[E],
+) -> E {
+    let mut terminal = E::zero();
+    let mut s = 0;
+    while s < support.len() {
+        let terms = &support[s];
+        let mut row = E::zero();
+        let mut j = 0;
+        while j < terms.len() {
+            let t = &terms[j];
+            let opened = if lifted {
+                rows[t.table][t.row]
+            } else {
+                plain[t.table]
+            };
+            row += t.scale * opened;
+            j += 1;
+        }
+        terminal += weights[s] * row;
+        s += 1;
+    }
+    terminal
+}
+
+// Each per-table vector must describe precisely the physical rows bound
+// to that same commitment. The caller has checked both slice lengths.
+fn verify_opening_sizes<E>(openings: &[Vec<E>], layouts: &[LiftRowLayout]) -> Result<(), Error> {
+    let mut i = 0;
+    while i < openings.len() {
+        if openings[i].len() != layouts[i].phys_rows {
+            return Err(Error("BatchFold proof dimensions"));
+        }
+        i += 1;
+    }
+    Ok(())
+}
+
 pub(super) fn verify<F, E, H>(
     params: &Parameters<F, E>,
     lp: &whir::LiftParameters<F, E>,
@@ -528,42 +841,24 @@ where
     E: AbstractExtensionField<F> + Serialize,
     H: Hash + Send + Sync,
 {
-    if proof.rounds.len() != lp.inner.num_vars
-        || proof.openings.len() != layouts.len()
-        || proof
-            .openings
-            .iter()
-            .zip(layouts)
-            .any(|(o, l)| o.len() != l.phys_rows)
-    {
+    if proof.rounds.len() != lp.inner.num_vars || proof.openings.len() != layouts.len() {
         return Err(Error("BatchFold proof dimensions"));
     }
+    verify_opening_sizes(&proof.openings, layouts)?;
     let rho = child.get_challenge(b"LiftWHIR sparse BatchFold row v1");
-    let (support, mut sum) = statement(stages, layouts, claims, params.width, gamma, rho);
-    let point: Vec<_> = proof
-        .rounds
-        .iter()
-        .enumerate()
-        .map(|(step, &coeff)| challenge(child, &mut sum, step, coeff))
-        .collect();
+    let (support, sum) = statement(stages, layouts, claims, params.width, gamma, rho);
+    let (point, sum) = verify_point(child, sum, &proof.rounds);
     let low = params.logical_vars - lp.lift_vars;
-    let mut terminal = E::zero();
-    for (s, terms) in support.iter().enumerate() {
-        let refs: Vec<_> = queries[s].iter().map(|q| &q[..low]).collect();
-        let weight = params.eval_batched_weights_on_final_cube_with_ntt(
-            low,
-            lp.inner.num_vars,
-            0,
-            &refs,
-            gamma,
-            &point,
-            stages[s].ntt_poly_size,
-        )?[0];
-        let row = terms.iter().fold(E::zero(), |v, t| {
-            v + t.scale * proof.openings[t.table][t.row]
-        });
-        terminal += weight * row;
-    }
+    let weights = sparse_weights(
+        params,
+        stages,
+        queries,
+        gamma,
+        &point,
+        low,
+        lp.inner.num_vars,
+    )?;
+    let terminal = sparse_terminal(&support, &weights, true, &proof.openings, &[]);
     if terminal != sum {
         return Err(Error("BatchFold terminal equation"));
     }
@@ -876,13 +1171,8 @@ where
         &(proof.mask_commitment, proof.mask_sum, m_vars as u64),
     );
     let alpha: E = child.get_challenge(b"LiftWHIR ZK BatchFold mask alpha v1");
-    let mut sum_masked = sum + alpha * proof.mask_sum;
-    let point: Vec<_> = proof
-        .rounds
-        .iter()
-        .enumerate()
-        .map(|(step, &coeff)| challenge(child, &mut sum_masked, step, coeff))
-        .collect();
+    let sum_masked = sum + alpha * proof.mask_sum;
+    let (point, sum_masked) = verify_point(child, sum_masked, &proof.rounds);
     let low = params.logical_vars - lp.lift_vars;
     let mut terminal = E::zero();
     for (s, terms) in support.iter().enumerate() {
@@ -939,35 +1229,6 @@ where
     )
 }
 
-fn plain_statement<F: NTTField, E: AbstractExtensionField<F>>(
-    stages: &[DeferredStageClaim<F>],
-    canon_stage_values: &[Vec<Vec<Vec<F>>>],
-    gamma: E,
-    rho: E,
-) -> (Vec<Vec<(usize, E)>>, E) {
-    let mut scale = E::one();
-    let mut sum = E::zero();
-    let mut support = Vec::with_capacity(stages.len());
-    for (stage, stage_vals) in stages.iter().zip(canon_stage_values) {
-        let mut terms = Vec::with_capacity(stage.table_indices.len());
-        for (pos, &u) in stage.table_indices.iter().enumerate() {
-            let mut claim = E::zero();
-            let mut gp = E::one();
-            for value in &stage_vals[pos] {
-                for &v in value {
-                    claim += gp * E::from_base(v);
-                    gp *= gamma;
-                }
-            }
-            sum += scale * claim;
-            terms.push((u, scale));
-            scale *= rho;
-        }
-        support.push(terms);
-    }
-    (support, sum)
-}
-
 pub(super) fn prove_plain<F, E, H>(
     p: &whir::Parameters<F, E>,
     child: &mut Transcript<E>,
@@ -976,6 +1237,7 @@ pub(super) fn prove_plain<F, E, H>(
     canon_stage_values: &[Vec<Vec<Vec<F>>>],
     weights: Vec<Vec<E>>,
     gamma: E,
+    width: usize,
 ) -> Result<PlainBatchFoldProof<F, E, H::Output>, Error>
 where
     F: NTTField + Serialize,
@@ -983,17 +1245,17 @@ where
     H: Hash + Send + Sync,
 {
     let rho = child.get_challenge(b"WHIR plain sparse BatchFold table v1");
-    let (support, mut sum) = plain_statement::<F, E>(stages, canon_stage_values, gamma, rho);
+    let (support, mut sum) = plain_statement::<F, E>(stages, canon_stage_values, gamma, rho, width);
     let vars = p.num_vars;
     let len = 1usize << vars;
     let mut pairs: Vec<(Vec<E>, Vec<E>)> = weights
         .into_par_iter()
         .zip(support.par_iter())
         .map(|(w, terms)| {
-            let scales: Vec<E> = terms.iter().map(|&(_, sc)| sc).collect();
+            let scales: Vec<E> = terms.iter().map(|t| t.scale).collect();
             let rows: Vec<&[F]> = terms
                 .iter()
-                .map(|&(u, _)| states[u].evals.as_slice())
+                .map(|t| states[t.table].evals.as_slice())
                 .collect();
             let mut mixed = vec![E::zero(); len];
             E::combine_base_rows(&mut mixed, &scales, &rows);
@@ -1027,8 +1289,7 @@ where
         .par_iter()
         .map(|st| E::dot_base(&eq, &st.evals))
         .collect();
-    let shared_proof =
-        whir::prove_shared_multi_root::<F, E, H>(p, child, states, eq, &openings)?;
+    let shared_proof = whir::prove_shared_multi_root::<F, E, H>(p, child, states, eq, &openings)?;
     Ok(PlainBatchFoldProof {
         rounds,
         openings,
@@ -1057,30 +1318,19 @@ where
         return Err(Error("PlainBatchFold proof dimensions"));
     }
     let rho = child.get_challenge(b"WHIR plain sparse BatchFold table v1");
-    let (support, mut sum) = plain_statement::<F, E>(stages, canon_stage_values, gamma, rho);
-    let point: Vec<_> = proof
-        .rounds
-        .iter()
-        .enumerate()
-        .map(|(step, &coeff)| challenge(child, &mut sum, step, coeff))
-        .collect();
-    let mut terminal = E::zero();
-    for (s, terms) in support.iter().enumerate() {
-        let refs: Vec<&[MatrixPair<F>]> = queries[s].iter().map(Vec::as_slice).collect();
-        let weight = params.eval_batched_weights_on_final_cube_with_ntt(
-            params.logical_vars,
-            p.num_vars,
-            0,
-            &refs,
-            gamma,
-            &point,
-            stages[s].ntt_poly_size,
-        )?[0];
-        let tbl = terms
-            .iter()
-            .fold(E::zero(), |v, &(u, sc)| v + sc * proof.openings[u]);
-        terminal += weight * tbl;
-    }
+    let (support, sum) =
+        plain_statement::<F, E>(stages, canon_stage_values, gamma, rho, params.width);
+    let (point, sum) = verify_point(child, sum, &proof.rounds);
+    let weights = sparse_weights(
+        params,
+        stages,
+        queries,
+        gamma,
+        &point,
+        params.logical_vars,
+        p.num_vars,
+    )?;
+    let terminal = sparse_terminal(&support, &weights, false, &[], &proof.openings);
     if terminal != sum {
         return Err(Error("PlainBatchFold terminal equation"));
     }
@@ -1100,6 +1350,198 @@ mod tests {
     use algebra::{Goldilocks as F, GoldilocksExtension4 as E};
     use num_traits::One;
     use rand::{SeedableRng, rngs::StdRng};
+
+    #[test]
+    fn opening_sizes_follow_the_submitted_layout_order() {
+        let layouts = [1, 8, 1, 3].map(LiftRowLayout::dense);
+        let mut rows = [1, 8, 1, 3].map(|n| vec![0u8; n]);
+        verify_opening_sizes(&rows, &layouts).unwrap();
+        for i in 0..rows.len() {
+            rows[i].push(0);
+            assert!(verify_opening_sizes(&rows, &layouts).is_err());
+            rows[i].pop();
+        }
+        rows.swap(1, 3);
+        assert!(verify_opening_sizes(&rows, &layouts).is_err());
+    }
+
+    #[test]
+    fn packed_stage_weights_match_full_point_evaluation() {
+        use algebra::GoldilocksExtension6 as Six;
+        use num_traits::Zero;
+        let elem = |s: usize| Six::from_base_fn(|i| F::from(17 + 19 * i + s * 53));
+        for (logical, low) in [(8, 8), (18, 15)] {
+            let params = Parameters::<F, Six>::new(logical, 8, 2, 128).unwrap();
+            let stages: Vec<_> = [Some(1024), None, Some(1024), None]
+                .into_iter()
+                .map(|ntt_poly_size| DeferredStageClaim {
+                    table_indices: vec![0],
+                    queries: vec![],
+                    values_per_table: vec![],
+                    ntt_poly_size,
+                })
+                .collect();
+            assert_eq!(packed_mode(&stages), Some(true));
+            let queries: Vec<Vec<Vec<MatrixPair<F>>>> = (0..stages.len())
+                .map(|s| {
+                    (0..s + 1)
+                        .map(|q| {
+                            (0..logical)
+                                .map(|i| {
+                                    let matrix = |b: usize| {
+                                        Matrix::new(
+                                            8,
+                                            (0..64)
+                                                .map(|j: usize| {
+                                                    F::from(7 + s * 11 + q * 37 + 5 * i + j * j + b)
+                                                })
+                                                .collect(),
+                                        )
+                                        .unwrap()
+                                    };
+                                    MatrixPair {
+                                        zero: matrix(0),
+                                        one: matrix(113),
+                                    }
+                                })
+                                .collect()
+                        })
+                        .collect()
+                })
+                .collect();
+            let n = low + 3;
+            for (point, gamma) in [
+                ((0..n).map(elem).collect::<Vec<_>>(), elem(7)),
+                (vec![Six::zero(); n], Six::one()),
+                (vec![Six::one(); n], Six::zero()),
+            ] {
+                let actual =
+                    sparse_weights(&params, &stages, &queries, gamma, &point, low, n).unwrap();
+                assert_eq!(actual.len(), stages.len());
+                for (s, stage) in stages.iter().enumerate() {
+                    let refs: Vec<_> = queries[s].iter().map(|q| &q[..low]).collect();
+                    let expected = params
+                        .eval_batched_weights_on_final_cube_with_ntt(
+                            low,
+                            n,
+                            0,
+                            &refs,
+                            gamma,
+                            &point,
+                            stage.ntt_poly_size,
+                        )
+                        .unwrap();
+                    assert_eq!(actual[s], expected[0]);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn sparse_order_and_terminal_match_per_occurrence_powers() {
+        use algebra::GoldilocksExtension6 as Six;
+        use num_traits::Zero;
+        let stages: Vec<_> = [vec![2, 0], vec![0], vec![1, 2, 0]]
+            .into_iter()
+            .map(|table_indices| DeferredStageClaim {
+                table_indices,
+                queries: vec![],
+                values_per_table: vec![],
+                ntt_poly_size: None,
+            })
+            .collect();
+        let layouts: Vec<_> = [3, 1, 5]
+            .into_iter()
+            .map(|phys_rows| LiftRowLayout {
+                phys_rows,
+                row_map: (0..phys_rows).map(Some).collect(),
+            })
+            .collect();
+        let ext = |k: usize| Six::from_base_fn(|i| F::new((k * 97 + 19 * i + 5) as u64));
+        let weights: Vec<_> = (0..stages.len()).map(ext).collect();
+        for (rho, gamma) in [
+            (ext(5), ext(8)),
+            (Six::zero(), ext(9)),
+            (ext(7), Six::zero()),
+        ] {
+            for lifted in [true, false] {
+                let height = |t: usize| if lifted { layouts[t].phys_rows } else { 1 };
+                let mut claims = vec![];
+                let mut sum = Six::zero();
+                let mut terminal = Six::zero();
+                let mut power = Six::one();
+                let opening = |t: usize, r: usize| ext(9 * t + r);
+                for (s, stage) in stages.iter().enumerate() {
+                    let mut values = vec![];
+                    for (j, &t) in stage.table_indices.iter().enumerate() {
+                        let mut qs = vec![];
+                        let mut gp = Six::one();
+                        for q in 0..s + 1 {
+                            let mut v = vec![];
+                            let start = gp;
+                            let mut rp = power;
+                            for r in 0..height(t) {
+                                gp = start;
+                                for i in 0..8 {
+                                    let a = F::from(4096 * s + 256 * j + 64 * q + 8 * r + i);
+                                    v.push(a);
+                                    sum += gp * rp * Six::from_base(a);
+                                    gp *= gamma;
+                                }
+                                rp *= rho;
+                            }
+                            qs.push(v);
+                        }
+                        for r in 0..height(t) {
+                            terminal += weights[s] * power * opening(t, r);
+                            power *= rho;
+                        }
+                        values.push(qs);
+                    }
+                    claims.push(values);
+                }
+                let (terms, actual) = if lifted {
+                    statement(&stages, &layouts, &claims, 8, gamma, rho)
+                } else {
+                    plain_statement(&stages, &claims, gamma, rho, 8)
+                };
+                let rows: Vec<Vec<_>> = (0..3)
+                    .map(|t| (0..height(t)).map(|r| opening(t, r)).collect())
+                    .collect();
+                let plain: Vec<_> = (0..3).map(|t| opening(t, 0)).collect();
+                assert_eq!(actual, sum);
+                assert_eq!(
+                    sparse_terminal(&terms, &weights, lifted, &rows, &plain),
+                    terminal
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn final_cube_matches_scaled_table_including_empty_suffix() {
+        use algebra::GoldilocksExtension6 as Six;
+        for n in [0, 1, 6, 11, 18] {
+            let point: Vec<_> = (0..n)
+                .map(|i| Six::from_base_fn(|j| F::new((17 * i + j * 73 + 31) as u64)))
+                .collect();
+            for remaining in 0..=n.min(8) {
+                let prefix: Vec<_> = (0..n - remaining)
+                    .map(|i| Six::from_base_fn(|j| F::new((83 * i + j * 29 + 13) as u64)))
+                    .collect();
+                let mut scale = Six::one();
+                for (&r, &x) in point.iter().zip(&prefix) {
+                    scale *= r * x + (Six::one() - r) * (Six::one() - x);
+                }
+                let mut expected = whir::build_eq_table(&point[prefix.len()..]);
+                for x in &mut expected {
+                    *x *= scale;
+                }
+                assert_eq!(final_cube(&point, &prefix, remaining).unwrap(), expected);
+                assert!(final_cube(&point, &prefix, remaining + 1).is_err());
+            }
+        }
+    }
 
     fn query(seed: usize) -> Vec<MatrixPair<F>> {
         (0..12)
@@ -1166,16 +1608,15 @@ mod tests {
         );
         let mut p = original.clone();
         p.enable_batchfold().unwrap();
-        assert!(p.clone().with_zk_blinding(true).is_err());
+        // Lifted ZkBatchFold is supported in either configuration order.
+        // Its context and proof variant must stay distinct from BatchFold.
+        let blinded = p.clone().with_zk_blinding(true).unwrap();
+        let mut blinded_first = original.clone().with_zk_blinding(true).unwrap();
+        blinded_first.enable_batchfold().unwrap();
+        assert!(blinded.zk_blinding && blinded.batchfold.is_some());
+        assert_eq!(blinded.context_digest::<H>(), blinded_first.context_digest::<H>());
+        assert_ne!(p.context_digest::<H>(), blinded.context_digest::<H>());
         assert_ne!(p.context_digest::<H>(), original.context_digest::<H>());
-        assert!(
-            original
-                .clone()
-                .with_zk_blinding(true)
-                .unwrap()
-                .enable_batchfold()
-                .is_err()
-        );
         let layouts = [
             LiftRowLayout::new(
                 2,
@@ -1245,6 +1686,17 @@ mod tests {
             )
         };
         check(&proof).unwrap();
+        assert!(
+            blinded
+                .verify_deferred_multi_root_with_layouts::<H>(
+                    &mut fresh(),
+                    &roots,
+                    &stages,
+                    &layouts,
+                    &proof
+                )
+                .is_err()
+        );
         assert!(
             original
                 .verify_deferred_multi_root_with_layouts::<H>(
