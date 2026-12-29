@@ -777,18 +777,10 @@ fn public_inputs<F: NTTField>(
     cfg: &Config,
     s: &Statement<'_, F>,
 ) -> Result<(mono::Plan, Vec<F>), Error> {
-    if [s.left_a.len(), s.right_a.len(), s.output_a.len()]
-        .iter()
-        .any(|&n| n != cfg.lwe)
-    {
+    if s.left_a.len() != cfg.lwe || s.right_a.len() != cfg.lwe || s.output_a.len() != cfg.lwe {
         return Err(error("public ciphertext dimensions"));
     }
-    let mask = s
-        .left_a
-        .iter()
-        .zip(s.right_a)
-        .map(|(&a, &b)| a + b)
-        .collect::<Vec<_>>();
+    let mask = canonical::nand::add_masks(s.left_a, s.right_a);
     let plan = mono::Plan::from_field_mask(cfg.n, &mask).map_err(convert)?;
     let lut = mono::nand_lut::<F>(cfg.n, cfg.lut_step).map_err(convert)?;
     let initial = mono::initial_accumulator(&lut, s.left_b + s.right_b).map_err(convert)?;

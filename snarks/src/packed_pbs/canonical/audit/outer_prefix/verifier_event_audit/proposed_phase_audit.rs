@@ -2528,12 +2528,14 @@ fn complete_primary_source_graph<F: NTTField + Serialize>(
             digest
         })
         .collect();
+    let mut level = 0;
     while nodes.len() > 1 {
+        level += 1;
         nodes = nodes
             .chunks_exact(2)
-            .map(|pair| {
-                let mut raw = pair[0].0.to_vec();
-                raw.extend(pair[1].0);
+            .enumerate()
+            .map(|(position, pair)| {
+                let raw = classical_assignment::node_input(level, position, pair[0], pair[1]).unwrap();
                 let digest = Digest512(Sha512::digest(&raw).into());
                 actual_words.expose(digest, raw);
                 digest
@@ -4007,12 +4009,14 @@ mod tests {
                 digest
             })
             .collect();
+        let mut level = 0;
         while nodes.len() > 1 {
+            level += 1;
             nodes = nodes
                 .chunks_exact(2)
-                .map(|pair| {
-                    let mut raw = pair[0].0.to_vec();
-                    raw.extend(pair[1].0);
+                .enumerate()
+                .map(|(position, pair)| {
+                    let raw = classical_assignment::node_input(level, position, pair[0], pair[1]).unwrap();
                     let digest = Digest512(Sha512::digest(&raw).into());
                     events.push((digest, raw));
                     digest

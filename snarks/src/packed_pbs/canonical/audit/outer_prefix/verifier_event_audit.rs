@@ -206,7 +206,7 @@ where
         assert_eq!(first.as_ref(), replayed.as_ref());
     }
     let mut binding = profile.parent_transcript::<F>().unwrap();
-    let (base, _) = crate::packed_accumulator::audit::binding_queries::<F, Sha512, P>(
+    let (base, queries) = crate::packed_accumulator::audit::binding_queries::<F, Sha512, P>(
         &mut binding,
         &shape,
         &initial,
@@ -224,8 +224,31 @@ where
     let (promises, values) =
         accumulator_history_values::<F, EF, P>(profile, &pp, &task, &capture.history).unwrap();
     assert!(promises.iter().all(|&promised| promised));
-    assert_eq!(encoded(&values), encoded(&proof.values));
+    // Brakedown and the fragmented backends preserve lazy representatives.
+    // A decoded table recovers the field value, including when the producer
+    // serialized p + 3 and scalar evaluation produced 3.
+    assert_eq!(values, proof.values);
+    if matches!(
+        profile.specification().backend,
+        Backend::Polyfrim | Backend::PolyfrimDictionary
+    ) {
+        assert_eq!(encoded(&values), encoded(&proof.values));
+    }
+    // Reproduce the exact response bytes for every backend, with the
+    // producer's original tables, ordered queries and wire normalization.
+    assert_eq!(queries.len(), tables.len());
+    assert_eq!(tables.len(), proof.values.len());
+    for (slot, (table, qs)) in tables.iter().zip(&queries).enumerate() {
+        let params = accumulator_parameters(&pp, slot).unwrap();
+        let rows: Vec<_> = crate::packed_accumulator::audit::response_rows(table, qs)
+            .unwrap()
+            .into_iter()
+            .map(|row| <P as CanonicalPcs<F, Sha512>>::normalize_values(params, row))
+            .collect();
+        assert_eq!(encoded(&rows), encoded(&proof.values[slot]));
+    }
     assert!(accumulator_values_valid::<F, P>(&pp, &task, &values));
+    assert!(accumulator_values_valid::<F, P>(&pp, &task, &proof.values));
     println!(
         "HB_ACCUMULATOR_EVENT_TRACE {{\"prime\":\"{}\",\"degree\":{},\"version\":{},\"backend\":\"{:?}\",\"verifier_hash_queries\":{},\"verifier_xof_queries\":{},\"total_events\":{},\"availability_hits\":{},\"full_pbs_trace\":false,\"security_qualified\":false}}",
         F::MODULUS_VALUE,
@@ -274,6 +297,9 @@ where
             }
             .unwrap();
             match backend {
+                Backend::Whir => {
+                    exercise::<F, EF, _>(profile.whir_parameters::<F, EF>().unwrap())
+                }
                 Backend::Brakedown => {
                     exercise::<F, EF, _>(profile.brakedown_parameters::<F, EF>().unwrap())
                 }

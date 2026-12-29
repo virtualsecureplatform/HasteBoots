@@ -18285,6 +18285,17 @@ fn fragment_terminal_kernel_all_extensions() {
     exercise_fragment_terminal_kernel::<algebra::Goldilocks, algebra::GoldilocksExtension5>();
 }
 
+// A decoded word determines field values. Brakedown and the fragmented
+// backends allow the same Goldilocks value to have two wire encodings.
+// The event audit checks the raw producer bytes separately.
+fn canonical_responses<F: NTTField + Serialize>(rows: &[Vec<Vec<F>>]) -> Vec<u8> {
+    let mut result = rows.to_vec();
+    for x in result.iter_mut().flatten().flatten() {
+        *x = x.canonicalized();
+    }
+    encoded(&result)
+}
+
 fn exercise_accumulator_frozen_brakedown<F, EF>(version: u32)
 where
     F: NTTField + Serialize + DeserializeOwned,
@@ -18365,12 +18376,14 @@ where
                 digest
             })
             .collect();
+        let mut level = 0;
         while nodes.len() > 1 {
+            level += 1;
             nodes = nodes
                 .chunks_exact(2)
-                .map(|pair| {
-                    let mut input = pair[0].0.to_vec();
-                    input.extend(pair[1].0);
+                .enumerate()
+                .map(|(position, pair)| {
+                    let input = classical_assignment::node_input(level, position, pair[0], pair[1]).unwrap();
                     let digest = Digest512(Sha512::digest(&input).into());
                     known.insert(digest, input);
                     digest
@@ -18441,7 +18454,8 @@ where
     assert_eq!(seen.len(), views.len());
     assert_eq!(promises.len(), 7);
     assert!(promises.iter().all(|&p| p));
-    assert_eq!(encoded(&values), encoded(&expected));
+    assert_eq!(values, expected);
+    assert_eq!(canonical_responses(&values), canonical_responses(&expected));
     assert!(accumulator_values_valid(&pp, &task, &values));
     assert!(accumulator_brakedown_frozen_values(bundle.profile(), &pp, &task, |_| None).is_none());
     let mut corrupt = views.clone();
@@ -18591,12 +18605,14 @@ where
                 digest
             })
             .collect();
+        let mut level = 0;
         while nodes.len() > 1 {
+            level += 1;
             nodes = nodes
                 .chunks_exact(2)
-                .map(|pair| {
-                    let mut input = pair[0].0.to_vec();
-                    input.extend(pair[1].0);
+                .enumerate()
+                .map(|(position, pair)| {
+                    let input = classical_assignment::node_input(level, position, pair[0], pair[1]).unwrap();
                     let digest = Digest512(Sha512::digest(&input).into());
                     known.insert(digest, input);
                     digest
@@ -18868,7 +18884,8 @@ where
     assert_eq!(seen.len(), views.len());
     assert_eq!(promises.len(), 7);
     assert!(promises.iter().all(|&p| p));
-    assert_eq!(encoded(&values), encoded(&expected));
+    assert_eq!(values, expected);
+    assert_eq!(canonical_responses(&values), canonical_responses(&expected));
     assert!(accumulator_values_valid::<F, P>(&pp, &task, &values));
     assert!(
         accumulator_fragment_frozen_values::<F, EF, P>(profile, &pp, &task, |_| None).is_none()
@@ -18940,6 +18957,7 @@ fn replay_accumulator_word_graphs<F: NTTField>(
         known: &FrozenWordView,
         root: Digest512,
         depth: usize,
+        position: usize,
         seen: &mut std::collections::HashSet<Digest512>,
     ) {
         if !seen.insert(root) {
@@ -18947,15 +18965,9 @@ fn replay_accumulator_word_graphs<F: NTTField>(
         }
         let input = known.get(&root).unwrap();
         if depth > 0 {
-            assert_eq!(input.len(), 128);
-            for child in input.chunks_exact(64) {
-                expose(
-                    history,
-                    known,
-                    Digest512(child.try_into().unwrap()),
-                    depth - 1,
-                    seen,
-                );
+            let children = classical_assignment::node_children(input, depth, position).unwrap();
+            for (side, child) in children.into_iter().enumerate() {
+                expose(history, known, child, depth - 1, 2 * position + side, seen);
             }
         }
         history.expose(root, input.clone());
@@ -18967,6 +18979,7 @@ fn replay_accumulator_word_graphs<F: NTTField>(
             &views[&encoded(source)],
             source.1.root,
             depth,
+            0,
             &mut seen,
         );
     }

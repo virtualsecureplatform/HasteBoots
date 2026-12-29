@@ -520,6 +520,10 @@ where
             }
             .unwrap();
             match backend {
+                Backend::Whir => exercise::<F, EF, _>(
+                    profile.whir_parameters::<F, EF>().unwrap(),
+                    directory,
+                ),
                 Backend::Brakedown => exercise::<F, EF, _>(
                     profile.brakedown_parameters::<F, EF>().unwrap(),
                     directory,

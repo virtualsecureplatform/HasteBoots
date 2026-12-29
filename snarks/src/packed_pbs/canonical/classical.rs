@@ -1234,10 +1234,8 @@ where
     R: Rng + CryptoRng,
 {
     let cfg = &setup.inner.verifier().config;
-    let gen_stmts: Vec<_> = statements
-        .iter()
-        .map(|s| super::GeneralPbsStatement::from_nand(cfg, s))
-        .collect::<Result<Vec<_>, _>>()?;
+    let gen_stmts =
+        super::nand::nand_statements(cfg, statements, super::GeneralPbsStatement::from_nand)?;
     prove_v17_general_with_hash_consuming::<F, EF, H, P, R>(
         bundle, setup, &gen_stmts, traces, rng, stats,
     )
@@ -1369,10 +1367,8 @@ where
     P: CanonicalPcs<F, H>,
 {
     let cfg = &setup.inner.config;
-    let gen_stmts: Vec<_> = statements
-        .iter()
-        .map(|s| super::GeneralPbsStatement::from_nand(cfg, s))
-        .collect::<Result<Vec<_>, _>>()?;
+    let gen_stmts =
+        super::nand::nand_statements(cfg, statements, super::GeneralPbsStatement::from_nand)?;
     verify_v17_general_with_hash::<F, EF, H, P>(bundle, setup, &gen_stmts, proof)
 }
 
@@ -1406,55 +1402,19 @@ pub struct WiredPrefixVirtualGkrProof<F: Field, EF: Field, S, B, M, O = Digest51
     pub v17_proof: PrefixVirtualGkrProof<F, EF, S, B, M, O>,
 }
 
-fn validate_and_resolve_wired_statements<'a, F: Field>(
-    program: &'a WiredProgram<F>,
-    gate_outputs: &'a [(Vec<F>, F)],
-    lwe: usize,
-) -> Result<Vec<Statement<'a, F>>, Error> {
-    let k = program.gates.len();
-    if k == 0
-        || gate_outputs.len() != k
-        || program.output_gates.len() != program.outputs.len()
-        || program.inputs.iter().any(|(a, _)| a.len() != lwe)
-        || gate_outputs.iter().any(|(a, _)| a.len() != lwe)
-        || program.outputs.iter().any(|(a, _)| a.len() != lwe)
-    {
-        return Err(error("wired program or gate_outputs dimension mismatch"));
+mod wiring;
+use wiring::validate_and_resolve_wired_statements;
+
+impl From<wiring::WireError> for Error {
+    fn from(e: wiring::WireError) -> Self {
+        use wiring::WireError;
+        error(match e {
+            WireError::Dimension => "wired program or gate_outputs dimension mismatch",
+            WireError::Output => "wired program public output mismatch",
+            WireError::Input => "wired input index out of bounds",
+            WireError::Forward => "wired gate DAG cycle or forward reference",
+        })
     }
-    for (&og, expected_out) in program.output_gates.iter().zip(&program.outputs) {
-        if og >= k || gate_outputs[og] != *expected_out {
-            return Err(error("wired program public output mismatch"));
-        }
-    }
-    let resolve = |w: WireRef, cur_g: usize| -> Result<&'a (Vec<F>, F), Error> {
-        match w {
-            WireRef::ProgramInput(i) => program
-                .inputs
-                .get(i)
-                .ok_or_else(|| error("wired input index out of bounds")),
-            WireRef::GateOutput(prev) => {
-                if prev >= cur_g {
-                    return Err(error("wired gate DAG cycle or forward reference"));
-                }
-                Ok(&gate_outputs[prev])
-            }
-        }
-    };
-    let mut stmts = Vec::with_capacity(k);
-    for (g, &(wl, wr)) in program.gates.iter().enumerate() {
-        let left = resolve(wl, g)?;
-        let right = resolve(wr, g)?;
-        let out = &gate_outputs[g];
-        stmts.push(Statement {
-            left_a: &left.0,
-            left_b: left.1,
-            right_a: &right.0,
-            right_b: right.1,
-            output_a: &out.0,
-            output_b: out.1,
-        });
-    }
-    Ok(stmts)
 }
 
 /// Prove a dependent `K`-gate TFHE NAND DAG (`WiredProgram`) with ONE fused `Protocol-17` proof.
@@ -2219,3 +2179,6 @@ impl<F: Field, EF: Field, S, B, M, O> HypercubeVirtualGkrProof<F, EF, S, B, M, O
 /// Optional measured verifier oracle interfaces; excluded from default builds.
 #[cfg(feature = "transcript-audit")]
 pub mod oracle_audit;
+
+/// Standalone PQ128 verifier preprocessing from authenticated NTT keys.
+pub mod public_key;
