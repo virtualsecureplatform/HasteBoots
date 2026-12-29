@@ -348,6 +348,180 @@ impl<F, H: Hash + Send + Sync> State<F, H> {
     }
 }
 
+/// Immutable opening data shared by the round verifier and the Merkle workers.
+struct RoundTables<'a, F, O> {
+    extension_context: &'a O,
+    context: &'a O,
+    groups: &'a [(O, Vec<usize>)],
+    columns: &'a [Vec<Vec<F>>],
+    paths: &'a [MerkleMultiProof<O>],
+    heights: &'a [usize],
+    lifted: bool,
+}
+
+fn check_table_counts<F>(
+    columns: &[Vec<Vec<F>>],
+    lifted: bool,
+    members: &[usize],
+    count: usize,
+) -> Result<(), Error> {
+    let mut j = 0;
+    while j < members.len() {
+        let t = members[j];
+        let blocks = &columns[t];
+        if blocks.len() != count {
+            return Err(Error(if lifted {
+                "unexpected LiftWHIR multi-root column count"
+            } else {
+                "unexpected shared multi-root base block count"
+            }));
+        }
+        j += 1;
+    }
+    Ok(())
+}
+
+fn join_table_blocks<F: Copy>(
+    columns: &[Vec<Vec<F>>],
+    heights: &[usize],
+    lifted: bool,
+    members: &[usize],
+    position: usize,
+    width: usize,
+    mut flat: Vec<F>,
+) -> Result<Vec<F>, Error> {
+    flat.clear();
+    let mut j = 0;
+    while j < members.len() {
+        let t = members[j];
+        let blocks = &columns[t];
+        let block = &blocks[position];
+        if lifted {
+            let expected = match heights[t].checked_mul(width) {
+                Some(n) => n,
+                None => return Err(Error("LiftWHIR column block size overflow")),
+            };
+            if expected != block.len() {
+                return Err(Error("unexpected LiftWHIR multi-root column block size"));
+            }
+        } else if block.len() != width {
+            return Err(Error("unexpected shared multi-root base block size"));
+        }
+        flat.extend_from_slice(block);
+        j += 1;
+    }
+    Ok(flat)
+}
+
+fn hash_table_block<F: Serialize, H: Hash>(
+    lifted: bool,
+    context: &H::Output,
+    block_idx: usize,
+    size: usize,
+    values: &[F],
+) -> H::Output {
+    if lifted {
+        hash_lift_column_leaf::<F, H>(context, block_idx, values)
+    } else if size == 1 {
+        hash_base_block::<F, H>(context, 0, block_idx, values)
+    } else {
+        hash_value_fixed::<H, _>(&(b"WHG1", context, block_idx as u64, values))
+    }
+}
+
+fn table_hashes<F: Copy + Serialize, H: Hash>(
+    context: &H::Output,
+    columns: &[Vec<Vec<F>>],
+    heights: &[usize],
+    lifted: bool,
+    indices: &[usize],
+    width: usize,
+    members: &[usize],
+) -> Result<Vec<H::Output>, Error> {
+    check_table_counts(columns, lifted, members, indices.len())?;
+    let mut hashes = Vec::with_capacity(indices.len());
+    let mut flat = Vec::new();
+    let mut u = 0;
+    while u < indices.len() {
+        flat = join_table_blocks(columns, heights, lifted, members, u, width, flat)?;
+        hashes.push(hash_table_block::<F, H>(
+            lifted,
+            context,
+            indices[u],
+            members.len(),
+            &flat,
+        ));
+        u += 1;
+    }
+    Ok(hashes)
+}
+
+fn verify_table_group<F: Copy + Serialize, H: Hash + Send + Sync>(
+    tables: &RoundTables<'_, F, H::Output>,
+    indices: &[usize],
+    depth: usize,
+    width: usize,
+    group: usize,
+) -> Result<(), Error> {
+    let (root, members) = &tables.groups[group];
+    let hashes = table_hashes::<F, H>(
+        tables.context,
+        tables.columns,
+        tables.heights,
+        tables.lifted,
+        indices,
+        width,
+        members,
+    )?;
+    if !MerkleTree::<H>::check_multi(root, depth, indices, &hashes, &tables.paths[group]) {
+        return Err(Error(if tables.lifted {
+            "invalid LiftWHIR multi-root Merkle multiproof"
+        } else {
+            "invalid shared multi-root round-0 Merkle multiproof"
+        }));
+    }
+    Ok(())
+}
+
+fn verify_table_paths<F: NTTField + Serialize, H: Hash + Send + Sync>(
+    tables: &RoundTables<'_, F, H::Output>,
+    indices: &[usize],
+    depth: usize,
+    width: usize,
+) -> Result<(), Error> {
+    (0..tables.groups.len()).into_par_iter().try_for_each(|g| {
+        verify_table_group::<F, H>(tables, indices, depth, width, g)
+    })
+}
+
+fn verify_table_roots<H: Hash>(
+    lifted: bool,
+    context: &H::Output,
+    commitments: &[Commitment<H::Output>],
+    tree_roots: &[H::Output],
+    slots: &[u32],
+    counts: &[u32],
+    mismatch: Error,
+) -> Result<Vec<H::Output>, Error> {
+    let mut roots = Vec::with_capacity(commitments.len());
+    let mut i = 0;
+    while i < commitments.len() {
+        let tree = &tree_roots[i];
+        let expected = if lifted {
+            compute_lift_bound_root_for::<H>(context, tree, slots[i], counts[i])
+        } else {
+            compute_plain_bound_root_for::<H>(context, tree, slots[i], counts[i])
+        };
+        let root = commitments[i].root;
+        if expected != root {
+            return Err(mismatch);
+        }
+        roots.push(root);
+        i += 1;
+    }
+    Ok(roots)
+}
+
 fn compute_plain_bound_root_for<H: Hash>(
     context: &H::Output,
     tree_root: &H::Output,
@@ -956,7 +1130,7 @@ where
     let mut sigma = claim;
     let k0 = params.folding_factors[0];
     let mut prev_alphas =
-        verify_sumcheck_rounds(transcript, &proof.initial_sumcheck, &mut sigma, k0, 0)?;
+        verify_sumcheck_in_place(transcript, &proof.initial_sumcheck, &mut sigma, k0, 0)?;
     let mut all_alphas = prev_alphas.clone();
 
     let mut prev_root = commitment.root;
@@ -1056,7 +1230,7 @@ where
             gamma: gamma_i,
         });
 
-        let alphas_i = verify_sumcheck_rounds(transcript, &rp.sumcheck, &mut sigma, k_i, round)?;
+        let alphas_i = verify_sumcheck_in_place(transcript, &rp.sumcheck, &mut sigma, k_i, round)?;
         all_alphas.extend_from_slice(&alphas_i);
         prev_alphas = alphas_i;
         prev_root = rp.root;
@@ -1551,24 +1725,51 @@ fn prove_sumcheck_rounds_beep<E: Field + Serialize>(
     (polys, alphas, beep_fold_halves, cur_zs, cur_bs)
 }
 
+// Share the count check and the pairing of each intermediate proof
+// with its one-based WHIR round and folding factor in both verifiers.
+#[inline(always)]
+fn visit_whir_rounds<R, Fail, P, D, S>(
+    rounds: &[R],
+    factors: &[usize],
+    beep_samples: usize,
+    params: &P,
+    context: &D,
+    visit: &mut impl FnMut(usize, &R, usize, usize, &[R], &P, &D, S) -> Result<S, Fail>,
+    mut state: S,
+    mismatch: Fail,
+) -> Result<S, Fail> {
+    if factors.is_empty() || rounds.len() != factors.len() - 1 {
+        return Err(mismatch);
+    }
+    for (idx, rp) in rounds.iter().enumerate() {
+        let round = idx + 1;
+        state = visit(
+            round, rp, factors[round], beep_samples, rounds, params, context, state,
+        )?;
+    }
+    Ok(state)
+}
+
 #[allow(clippy::type_complexity, clippy::too_many_arguments)]
 fn verify_sumcheck_rounds_beep<E: Field + Serialize>(
     transcript: &mut Transcript<E>,
     polys: &[SumcheckPoly<E>],
     beep_fold_halves: &[Vec<E>],
-    sigma: &mut E,
+    sigma: E,
     rounds: usize,
     whir_round: usize,
+    beep_samples: usize,
     beep_zs: &[E],
     beep_evals: &[E],
-) -> Result<(Vec<E>, Vec<E>, Vec<E>), Error> {
-    if beep_zs.is_empty() {
+) -> Result<((Vec<E>, E), Vec<E>, Vec<E>), Error> {
+    if beep_samples == 0 || beep_zs.is_empty() {
         if !beep_fold_halves.is_empty() {
             return Err(Error("unexpected BEEP fold halves when BEEP disabled"));
         }
-        let alphas = verify_sumcheck_rounds(transcript, polys, sigma, rounds, whir_round)?;
-        return Ok((alphas, Vec::new(), Vec::new()));
+        let batch = verify_sumcheck_rounds(transcript, polys, sigma, rounds, whir_round)?;
+        return Ok((batch, Vec::new(), Vec::new()));
     }
+    let mut sigma = sigma;
     let m = beep_zs.len();
     if polys.len() != rounds || beep_fold_halves.len() != rounds || beep_evals.len() != m {
         return Err(Error("unexpected BEEP sumcheck round or sample count"));
@@ -1587,7 +1788,7 @@ fn verify_sumcheck_rounds_beep<E: Field + Serialize>(
             &(whir_round as u64, step as u64, b_even),
         );
         let poly = &polys[step];
-        if poly.boolean_sum() != *sigma {
+        if poly.boolean_sum() != sigma {
             return Err(Error("sumcheck round check failed"));
         }
         transcript.append_message(
@@ -1595,7 +1796,7 @@ fn verify_sumcheck_rounds_beep<E: Field + Serialize>(
             &(whir_round as u64, step as u64, poly),
         );
         let alpha = transcript.get_challenge(b"WHIR sumcheck alpha v1");
-        *sigma = poly.eval(alpha);
+        sigma = poly.eval(alpha);
         for t in 0..m {
             let z = cur_zs[t];
             let be = b_even[t];
@@ -1608,22 +1809,35 @@ fn verify_sumcheck_rounds_beep<E: Field + Serialize>(
         }
         alphas.push(alpha);
     }
-    Ok((alphas, cur_zs, cur_bs))
+    Ok(((alphas, sigma), cur_zs, cur_bs))
 }
 
-fn verify_sumcheck_rounds<E: Field + Serialize>(
+fn verify_sumcheck_in_place<E: Field + Serialize>(
     transcript: &mut Transcript<E>,
     polys: &[SumcheckPoly<E>],
     sigma: &mut E,
     rounds: usize,
     whir_round: usize,
 ) -> Result<Vec<E>, Error> {
+    let (alphas, next) =
+        verify_sumcheck_rounds(transcript, polys, *sigma, rounds, whir_round)?;
+    *sigma = next;
+    Ok(alphas)
+}
+
+fn verify_sumcheck_rounds<E: Field + Serialize>(
+    transcript: &mut Transcript<E>,
+    polys: &[SumcheckPoly<E>],
+    mut sigma: E,
+    rounds: usize,
+    whir_round: usize,
+) -> Result<(Vec<E>, E), Error> {
     if polys.len() != rounds {
         return Err(Error("unexpected sumcheck round count"));
     }
     let mut alphas = Vec::with_capacity(rounds);
     for (step, poly) in polys.iter().enumerate() {
-        if poly.boolean_sum() != *sigma {
+        if poly.boolean_sum() != sigma {
             return Err(Error("sumcheck round check failed"));
         }
         transcript.append_message(
@@ -1631,10 +1845,10 @@ fn verify_sumcheck_rounds<E: Field + Serialize>(
             &(whir_round as u64, step as u64, poly),
         );
         let alpha = transcript.get_challenge(b"WHIR sumcheck alpha v1");
-        *sigma = poly.eval(alpha);
+        sigma = poly.eval(alpha);
         alphas.push(alpha);
     }
-    Ok(alphas)
+    Ok((alphas, sigma))
 }
 
 #[inline]
@@ -1937,15 +2151,30 @@ where
     let k = alphas.len();
     debug_assert_eq!(block.len(), 1usize << k);
     let inv_two = E::from_base(F::one() / (F::one() + F::one()));
+    fold_whir_block(block, block_idx, domain_bits, omega, alphas, inv_two)
+}
+
+fn fold_whir_block<F: Field, E: AbstractExtensionField<F>>(
+    block: &[E],
+    block_idx: usize,
+    domain_bits: usize,
+    omega: F,
+    alphas: &[E],
+    inv_two: E,
+) -> E {
+    let k = alphas.len();
     let mut cur = block.to_vec();
     let mut cur_omega = omega;
     let mut cur_bits = domain_bits;
 
-    for (step, &alpha) in alphas.iter().enumerate() {
+    let mut step = 0;
+    while step < k {
+        let alpha = alphas[step];
         let rem = k - step;
         let half = 1usize << (rem - 1);
         let cur_len = 1usize << cur_bits;
-        for j in 0..half {
+        let mut j = 0;
+        while j < half {
             let global_left_idx = (block_idx << rem) | (2 * j);
             let exp = bit_reverse_index(global_left_idx, cur_bits);
             // x = cur_omega^exp, so x^{-1} = cur_omega^{(cur_len - exp) mod cur_len}.
@@ -1954,10 +2183,11 @@ where
             let a = cur[2 * j];
             let b = cur[2 * j + 1];
             cur[j] = ((a + b) + alpha * (a - b) * x_inv) * inv_two;
+            j += 1;
         }
-        cur.truncate(half);
         cur_omega *= cur_omega;
         cur_bits -= 1;
+        step += 1;
     }
     cur[0]
 }
@@ -2975,36 +3205,57 @@ where
     transcript.get_challenge(label)
 }
 
+fn scan_queries<K>(keys: &[K], unpack: impl Fn(&K) -> (usize, usize)) -> (Vec<usize>, Vec<usize>) {
+    let mut unique = Vec::with_capacity(keys.len());
+    let mut ranks = vec![0; keys.len()];
+    let mut i = 0usize;
+    while i < keys.len() {
+        let (block, draw) = unpack(&keys[i]);
+        let len = unique.len();
+        if len == 0 || unique[len - 1] != block {
+            unique.push(block);
+        }
+        let rank = unique.len() - 1;
+        ranks[draw] = rank;
+        i += 1;
+    }
+    (unique, ranks)
+}
+
+// The low byte records the draw index. Check both bounds before packing
+// so duplicates keep their distinct positions when the keys are sorted.
+fn small_draws(queries: &[usize]) -> bool {
+    if queries.len() > 256 {
+        return false;
+    }
+    for &block in queries {
+        if block >= (1 << 24) {
+            return false;
+        }
+    }
+    true
+}
+
+fn query_keys<K>(queries: &[usize], key: impl Fn(usize, usize) -> K) -> Vec<K> {
+    let mut keys = Vec::with_capacity(queries.len());
+    for (index, &block) in queries.iter().enumerate() {
+        keys.push(key(block, index));
+    }
+    keys
+}
+
 /// Sorted Merkle leaves and the position of each draw in that list.
 /// Duplicate draws share one opening but retain their separate gamma powers.
 fn ranked_queries(queries: &[usize]) -> (Vec<usize>, Vec<usize>) {
-    let mut unique = Vec::with_capacity(queries.len());
-    let mut ranks = vec![0; queries.len()];
-    let mut record = |(block, draw)| {
-        if unique.last() != Some(&block) {
-            unique.push(block);
-        }
-        ranks[draw] = unique.len() - 1;
-    };
-    // The two supported grinding profiles fit in one sortable u32 per draw.
-    if queries.len() <= 256 && queries.iter().all(|&block| block < (1 << 24)) {
-        let mut keys: Vec<u32> = queries
-            .iter()
-            .enumerate()
-            .map(|(i, &block)| ((block as u32) << 8) | i as u32)
-            .collect();
+    if small_draws(queries) {
+        let mut keys = query_keys(queries, |block, i| ((block as u32) << 8) | i as u32);
         keys.sort_unstable();
-        for key in keys {
-            record(((key >> 8) as usize, (key & 255) as usize));
-        }
+        scan_queries(&keys, |&key| ((key >> 8) as usize, (key & 255) as usize))
     } else {
-        let mut keys: Vec<_> = queries.iter().enumerate().map(|(i, &x)| (x, i)).collect();
+        let mut keys = query_keys(queries, |block, i| (block, i));
         keys.sort_unstable();
-        for key in keys {
-            record(key);
-        }
+        scan_queries(&keys, |&key| key)
     }
-    (unique, ranks)
 }
 
 fn sample_indices<E: Field>(
@@ -3016,14 +3267,24 @@ fn sample_indices<E: Field>(
     let mask = domain_blocks - 1;
     let mut bytes = vec![0u8; count * 8];
     transcript.get_challenge_bytes(b"WHIR coset queries v1", &mut bytes);
-    bytes
-        .chunks_exact(8)
-        .map(|c| {
-            let mut arr = [0u8; 8];
-            arr.copy_from_slice(c);
-            (u64::from_le_bytes(arr) as usize) & mask
-        })
-        .collect()
+    let mut indices = Vec::with_capacity(bytes.len() / 8);
+    let mut i = 0usize;
+    while i < bytes.len() / 8 {
+        let j = 8 * i;
+        let arr = [
+            bytes[j],
+            bytes[j + 1],
+            bytes[j + 2],
+            bytes[j + 3],
+            bytes[j + 4],
+            bytes[j + 5],
+            bytes[j + 6],
+            bytes[j + 7],
+        ];
+        indices.push((u64::from_le_bytes(arr) as usize) & mask);
+        i += 1;
+    }
+    indices
 }
 
 fn hash_value<H: Hash, T: Serialize>(value: &T) -> H::Output {
@@ -4394,6 +4655,342 @@ where
     )
 }
 
+// Carry the verifier's claim and its opening data together. Each step
+// receives the previous successful return, including the last fold point.
+struct WhirState<E> {
+    sigma: E,
+    previous: Vec<E>,
+    alphas: Vec<E>,
+    constraints: Vec<ShiftConstraint<E>>,
+    post: Vec<(E, E)>,
+}
+
+fn whir_start<E: Copy>(batch: (Vec<E>, E), vars: usize, rounds: usize) -> WhirState<E> {
+    let mut alphas = Vec::with_capacity(vars);
+    alphas.extend_from_slice(&batch.0);
+    WhirState {
+        sigma: batch.1,
+        previous: batch.0,
+        alphas,
+        constraints: Vec::with_capacity(rounds),
+        post: Vec::new(),
+    }
+}
+
+#[allow(clippy::type_complexity)]
+fn whir_next<E: Copy>(
+    state: WhirState<E>,
+    constraint: ShiftConstraint<E>,
+    batch: ((Vec<E>, E), Vec<E>, Vec<E>),
+) -> WhirState<E> {
+    let ((previous, sigma), zs, bs) = batch;
+    let mut alphas = state.alphas;
+    alphas.extend_from_slice(&previous);
+    let mut constraints = state.constraints;
+    constraints.push(constraint);
+    let mut post = Vec::with_capacity(zs.len());
+    let mut i = 0;
+    while i < zs.len() && i < bs.len() {
+        post.push((zs[i], bs[i]));
+        i += 1;
+    }
+    WhirState { sigma, previous, alphas, constraints, post }
+}
+
+// At the terminal cube only 64 entries remain in the ordinary PQ128 profiles.
+// Fold adjacent entries in place, consuming low-order coordinates first.
+fn whir_tail_cube<E: Field>(poly: &[E], mut z: E, vars: usize) -> E {
+    let mut values = poly.to_vec();
+    let mut size = values.len();
+    let mut layer = 0;
+    while layer < vars {
+        size /= 2;
+        let mut j = 0;
+        while j < size {
+            let a = values[2 * j];
+            values[j] = a + z * (values[2 * j + 1] - a);
+            j += 1;
+        }
+        z = z * z;
+        layer += 1;
+    }
+    values[0]
+}
+
+#[allow(clippy::too_many_arguments)]
+fn whir_final_cosets<F: Field, E: AbstractExtensionField<F>>(
+    blocks: &[Vec<E>],
+    indices: &[usize],
+    bits: usize,
+    k: usize,
+    omega: F,
+    alphas: &[E],
+    poly: &[E],
+    vars: usize,
+) -> bool {
+    let folded_bits = bits - k;
+    let folded_omega = pow_u64(omega, 1u64 << k);
+    let mut pos = 0;
+    let mut valid = true;
+    while pos < indices.len() && valid {
+        let idx = indices[pos];
+        let actual = fold_block_ext(&blocks[pos], idx, bits, omega, alphas);
+        let z = E::from_base(pow_u64(
+            folded_omega,
+            bit_reverse_index(idx, folded_bits) as u64,
+        ));
+        valid = actual == whir_tail_cube(poly, z, vars);
+        pos += 1;
+    }
+    valid
+}
+
+// Contract a power-table contribution directly against the terminal
+// polynomial. Multilinearity lets us evaluate the remaining coordinates
+// here, avoiding a second weight table for every query.
+fn whir_power_term<E: Field>(
+    alphas: &[E],
+    mut offset: usize,
+    poly: &[E],
+    vars: usize,
+    mut z: E,
+    mut factor: E,
+) -> E {
+    while offset < alphas.len() {
+        factor = factor * eq_term(z, alphas[offset]);
+        z = z * z;
+        offset += 1;
+    }
+    factor * whir_tail_cube(poly, z, vars)
+}
+
+fn whir_contraction<E: Field>(
+    state: &WhirState<E>,
+    poly: &[E],
+    vars: usize,
+    weights: &[E],
+) -> E {
+    let mut lhs = E::zero();
+    let mut j = 0;
+    while j < poly.len() {
+        lhs = lhs + poly[j] * weights[j];
+        j += 1;
+    }
+    let mut i = 0;
+    while i < state.constraints.len() {
+        let c = &state.constraints[i];
+        debug_assert_eq!(state.alphas.len() - c.var_offset, c.m_i - vars);
+        let mut power = c.gamma;
+        let mut t = 0;
+        while t < c.points.len() {
+            lhs = lhs + whir_power_term(&state.alphas, c.var_offset, poly, vars, c.points[t], power);
+            power = power * c.gamma;
+            t += 1;
+        }
+        i += 1;
+    }
+    lhs
+}
+
+fn whir_plain_total<E: Field>(
+    state: &WhirState<E>,
+    poly: &[E],
+    vars: usize,
+    weights: &[E],
+) -> bool {
+    if weights.len() != poly.len() {
+        return false;
+    }
+    whir_contraction(state, poly, vars, weights) == state.sigma
+}
+
+#[allow(clippy::too_many_arguments)]
+fn whir_lift_total<E: Field>(
+    state: &WhirState<E>,
+    poly: &[E],
+    vars: usize,
+    weights: &[E],
+    alpha: E,
+    gamma: E,
+    beta: E,
+    delta: E,
+    extra: usize,
+    extra_alphas: &[E],
+    extra_gammas: &[E],
+) -> bool {
+    if weights.len() != poly.len() {
+        return false;
+    }
+    let mut lhs = whir_contraction(state, poly, vars, weights);
+    lhs = lhs + whir_power_term(&state.alphas, 0, poly, vars, alpha, gamma);
+    lhs = lhs + whir_power_term(&state.alphas, 0, poly, vars, beta, delta);
+    let mut i = 0;
+    while i < extra {
+        lhs = lhs + whir_power_term(&state.alphas, 0, poly, vars, extra_alphas[i], extra_gammas[i]);
+        i += 1;
+    }
+    lhs == state.sigma
+}
+
+fn whir_additional<E: Copy + core::ops::Add<Output = E> + core::ops::Mul<Output = E>>(
+    state: &WhirState<E>,
+    gamma: E,
+    beep_zs: &[E],
+    beep_ys: &[E],
+    mut points: Vec<E>,
+    mut power: E,
+    mut sigma: E,
+) -> (Vec<E>, E, E) {
+    let mut i = 1;
+    while i < beep_zs.len() && i < beep_ys.len() {
+        power = power * gamma;
+        sigma = sigma + power * beep_ys[i];
+        points.push(beep_zs[i]);
+        i += 1;
+    }
+    let mut j = 0;
+    while j < state.post.len() {
+        power = power * gamma;
+        sigma = sigma + power * state.post[j].1;
+        points.push(state.post[j].0);
+        j += 1;
+    }
+    (points, power, sigma)
+}
+
+// With a zero first folding factor the authenticated blocks have one
+// base element per physical row, including in partially filled tables.
+fn unit_response<F: Field, E: AbstractExtensionField<F>>(
+    columns: &[Vec<Vec<F>>],
+    weights: &[E],
+    position: usize,
+) -> E {
+    let mut sum = E::zero();
+    let mut row = 0;
+    let mut table = 0;
+    while table < columns.len() {
+        let cells = &columns[table][position];
+        let mut i = 0;
+        while i < cells.len() {
+            sum = sum + weights[row] * cells[i];
+            row += 1;
+            i += 1;
+        }
+        table += 1;
+    }
+    sum
+}
+
+// One output per authenticated unique query. The ordered ranks are
+// applied later by whir_shift, including every repeated draw.
+#[allow(clippy::too_many_arguments)]
+fn whir_replies<F: Field, E: AbstractExtensionField<F>, O: Sync, M>(
+    round: usize,
+    tables: &RoundTables<'_, F, O>,
+    mask: &Option<M>,
+    weights: &[E],
+    indices: &[usize],
+    opening: &Option<LiftExtMultiOpening<E, O>>,
+    domain_bits: usize,
+    omega: F,
+    previous: &[E],
+    other_first: impl FnOnce() -> Vec<E>,
+) -> Vec<E> {
+    if round == 1 {
+        if mask.is_some() || !previous.is_empty() {
+            return other_first();
+        }
+        return (0..indices.len())
+            .into_par_iter()
+            .map(|i| unit_response(tables.columns, weights, i))
+            .collect();
+    }
+
+    let opening = opening.as_ref().expect("checked WHIR extension opening");
+    indices
+        .par_iter()
+        .enumerate()
+        .map(|(i, &idx)| {
+            fold_block_ext(&opening.blocks[i], idx, domain_bits, omega, previous)
+        })
+        .collect()
+}
+
+// Add the OOD term, any auxiliary BEEP terms and the coset replies in
+// the *sampled* order. Ranks may repeat even though each leaf was opened once.
+#[allow(clippy::too_many_arguments)]
+fn whir_shift<F: Field, E: AbstractExtensionField<F>>(
+    state: &WhirState<E>,
+    z: E,
+    y: E,
+    gamma: E,
+    queries: &[usize],
+    ranks: &[usize],
+    values: &[E],
+    omega: F,
+    k: usize,
+    bits: usize,
+    vars: usize,
+    remaining: usize,
+    beep_samples: usize,
+    beep_zs: &[E],
+    beep_ys: &[E],
+) -> (E, ShiftConstraint<E>) {
+    let mut points = Vec::with_capacity(
+        1 + beep_samples.saturating_sub(1) + state.post.len() + queries.len(),
+    );
+    points.push(z);
+    let mut power = gamma;
+    let mut sigma = state.sigma + power * y;
+    if beep_samples > 0 {
+        (points, power, sigma) =
+            whir_additional(state, gamma, beep_zs, beep_ys, points, power, sigma);
+    }
+    let folded_omega = pow_u64(omega, 1u64 << k);
+    let mut i = 0;
+    while i < queries.len() {
+        power = power * gamma;
+        sigma = sigma + power * values[ranks[i]];
+        let exp = bit_reverse_index(queries[i], bits);
+        points.push(E::from_base(pow_u64(folded_omega, exp as u64)));
+        i += 1;
+    }
+    let constraint = ShiftConstraint {
+        var_offset: vars - remaining,
+        m_i: remaining,
+        points,
+        gamma,
+    };
+    (sigma, constraint)
+}
+
+// Batch the shared claims in commitment order. Keep the mask coefficient
+// separate since the same power multiplies the optional opening mask.
+fn shared_claim<F, E: Field, O>(
+    claims: &[E],
+    eta: E,
+    mask: &Option<SharedZkMaskOpening<F, E, O>>,
+    otp: Option<E>,
+) -> (Vec<E>, E, E) {
+    let mut powers = Vec::with_capacity(claims.len());
+    let mut power = E::one();
+    let mut sigma = E::zero();
+    let mut i = 0;
+    while i < claims.len() {
+        powers.push(power);
+        sigma = sigma + power * claims[i];
+        power = power * eta;
+        i += 1;
+    }
+    if let Some(zm) = mask {
+        sigma = sigma + power * zm.mask_claim;
+    }
+    if let Some(s) = otp {
+        sigma = sigma - s;
+    }
+    (powers, power, sigma)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn verify_shared_multi_root_inner<F, E, H, W>(
     params: &Parameters<F, E>,
@@ -4435,19 +5032,15 @@ where
     if proof.base_multiproofs.len() != groups.len() {
         return Err(Error("unexpected shared multi-root group multiproof count"));
     }
-    for r in 0..num_roots {
-        let expected_bound = compute_plain_bound_root_for::<H>(
-            &context,
-            &proof.tree_roots[r],
-            proof.group_indices[r],
-            proof.group_sizes[r],
-        );
-        if expected_bound != commitments[r].root {
-            return Err(Error("shared multi-root commitment binding mismatch"));
-        }
-    }
-
-    let roots: Vec<H::Output> = commitments.iter().map(|c| c.root).collect();
+    let roots = verify_table_roots::<H>(
+        false,
+        &context,
+        commitments,
+        &proof.tree_roots,
+        &proof.group_indices,
+        &proof.group_sizes,
+        Error("shared multi-root commitment binding mismatch"),
+    )?;
     transcript.append_message(
         b"WHIR shared multi-root instance v2",
         &(
@@ -4478,70 +5071,19 @@ where
     };
 
     let eta: E = transcript.get_challenge(b"WHIR shared multi-root eta v1");
-    let mut eta_pows = Vec::with_capacity(num_roots + 1);
-    let mut cur_eta = E::one();
-    let mut sigma = E::zero();
-    for &c in claims {
-        eta_pows.push(cur_eta);
-        sigma += cur_eta * c;
-        cur_eta *= eta;
-    }
-    let eta_mask = cur_eta;
-    if let Some(zm) = zk_mask {
-        sigma += eta_mask * zm.mask_claim;
-    }
+    let (eta_pows, eta_mask, initial) = shared_claim(claims, eta, &proof.zk_mask, blinded_sigma_otp);
     if let Some(s_otp) = blinded_sigma_otp {
         transcript.append_message(b"WHIR shared ZK blinded sigma_otp v1", &s_otp);
-        sigma -= s_otp;
     }
 
     let k0 = params.folding_factors[0];
-    let mut all_alphas = Vec::with_capacity(params.num_vars - params.final_vars);
-    let mut prev_alphas = verify_sumcheck_rounds(
-        transcript,
-        &proof.initial_sumcheck,
-        &mut sigma,
-        k0,
-        0,
-    )?;
-    all_alphas.extend_from_slice(&prev_alphas);
+    let batch = verify_sumcheck_rounds(transcript, &proof.initial_sumcheck, initial, k0, 0)?;
+    let start = whir_start(batch, params.num_vars, num_rounds);
 
-    let mut prev_root = H::Output::default();
-    let mut constraints: Vec<ShiftConstraint<E>> = Vec::with_capacity(num_rounds.saturating_sub(1));
-
-    let verify_round0_groups = |unique_indices: &[usize],
+    let verify_round0_mask = |unique_indices: &[usize],
                                 prev_folded_bits: usize,
                                 prev_block_size: usize|
      -> Result<(), Error> {
-        for r in 0..num_roots {
-            if proof.base_blocks[r].len() != unique_indices.len() {
-                return Err(Error("unexpected shared multi-root base block count"));
-            }
-            for block in &proof.base_blocks[r] {
-                if block.len() != prev_block_size {
-                    return Err(Error("unexpected shared multi-root base block size"));
-                }
-            }
-        }
-        for (g_idx, (tree_root, members)) in groups.iter().enumerate() {
-            let mut leaf_hashes = Vec::with_capacity(unique_indices.len());
-            for (u_pos, &block_idx) in unique_indices.iter().enumerate() {
-                let blocks: Vec<&[F]> = members
-                    .iter()
-                    .map(|&r| proof.base_blocks[r][u_pos].as_slice())
-                    .collect();
-                leaf_hashes.push(hash_plain_group_leaf::<F, H>(&context, block_idx, &blocks));
-            }
-            if !MerkleTree::<H>::check_multi(
-                tree_root,
-                prev_folded_bits,
-                unique_indices,
-                &leaf_hashes,
-                &proof.base_multiproofs[g_idx],
-            ) {
-                return Err(Error("invalid shared multi-root round-0 Merkle multiproof"));
-            }
-        }
         if let Some(zm) = zk_mask {
             let ext_deg = E::D;
             let expected_flat = ext_deg * prev_block_size;
@@ -4572,26 +5114,40 @@ where
         Ok(())
     };
 
-    let mut prev_beep_post: Vec<(E, E)> = Vec::new();
-    for (idx, rp) in proof.rounds.iter().enumerate() {
-        let round = idx + 1;
+    let round_tables = RoundTables {
+        extension_context: &context,
+        context: &context,
+        groups: &groups,
+        columns: &proof.base_blocks,
+        paths: &proof.base_multiproofs,
+        heights: &[],
+        lifted: false,
+    };
+    let mut verify_round = |round: usize,
+                        rp: &LiftRoundProof<E, H::Output>,
+                        k_i: usize,
+                        beep_samples: usize,
+                        rounds: &[LiftRoundProof<E, H::Output>],
+                        params: &Parameters<F, E>,
+                        input: &(&RoundTables<'_, F, H::Output>, &Option<SharedZkMaskOpening<F, E, H::Output>>, &[E]),
+                        state: WhirState<E>| {
+        let tables = input.0;
         let m_i = params.round_vars(round);
-        let k_i = params.folding_factors[round];
 
         transcript.append_message(b"WHIR round root v1", &(round as u64, rp.root));
         let z_ood = sample_ext_challenge::<F, E>(transcript, b"WHIR ood point v1");
 
-        let expected_extra = params.beep_samples.saturating_sub(1);
+        let expected_extra = beep_samples.saturating_sub(1);
         if rp.beep_extra_ood_evals.len() != expected_extra {
             return Err(Error("unexpected BEEP extra OOD eval count"));
         }
         let mut beep_zs = Vec::new();
         let mut beep_ys = Vec::new();
-        if params.beep_samples >= 2 {
-            beep_zs.reserve(params.beep_samples);
-            beep_ys.reserve(params.beep_samples);
+        if beep_samples >= 2 {
+            beep_zs.reserve(beep_samples);
+            beep_ys.reserve(beep_samples);
             beep_zs.push(z_ood);
-            for _ in 1..params.beep_samples {
+            for _ in 1..beep_samples {
                 beep_zs.push(sample_ext_challenge::<F, E>(
                     transcript,
                     b"BEEP extra ood point v1",
@@ -4620,141 +5176,128 @@ where
         let gamma_i = sample_ext_challenge::<F, E>(transcript, b"WHIR shift gamma v1");
 
         let (unique_indices, ranks) = ranked_queries(&query_indices);
-        let folded_unique: Vec<E>;
         if round == 1 {
             if rp.ext_opening.is_some() {
                 return Err(Error("unexpected extension openings in round 1"));
             }
-            verify_round0_groups(&unique_indices, prev_folded_bits, prev_block_size)?;
-            folded_unique = unique_indices
-                .par_iter()
-                .enumerate()
-                .map(|(u_pos, &block_idx)| {
-                    let mut combined = E::zero();
-                    for r in 0..num_roots {
-                        let folded = fold_block_base(
-                            &proof.base_blocks[r][u_pos],
-                            block_idx,
-                            prev_domain_bits,
-                            prev_omega,
-                            &prev_alphas,
-                        );
-                        combined += eta_pows[r] * folded;
-                    }
-                    if let Some(zm) = zk_mask {
-                        let flat = &zm.mask_blocks[u_pos];
-                        let mut m_folded = E::zero();
-                        for d in 0..E::D {
-                            let blk = &flat[d * prev_block_size..(d + 1) * prev_block_size];
-                            let fd = fold_block_base(
-                                blk,
+            verify_table_paths::<F, H>(tables, &unique_indices, prev_folded_bits, prev_block_size)?;
+            if input.1.is_some() {
+                verify_round0_mask(&unique_indices, prev_folded_bits, prev_block_size)?;
+            }
+        } else {
+            verify_ext_opening::<E, H>(
+                tables.extension_context,
+                round - 1,
+                &rounds[round - 2].root,
+                prev_folded_bits,
+                prev_block_size,
+                &unique_indices,
+                &rp.ext_opening,
+                (
+                    Error("missing deduplicated extension opening"),
+                    Error("unexpected deduplicated extension block count"),
+                    Error("unexpected extension block size"),
+                    Error("invalid intermediate extension Merkle multiproof"),
+                ),
+            )?;
+        }
+
+        let folded_unique = whir_replies(
+            round,
+            tables,
+            input.1,
+            input.2,
+            &unique_indices,
+            &rp.ext_opening,
+            prev_domain_bits,
+            prev_omega,
+            &state.previous,
+            || {
+                unique_indices
+                    .par_iter()
+                    .enumerate()
+                    .map(|(u_pos, &block_idx)| {
+                        let mut combined = E::zero();
+                        for r in 0..num_roots {
+                            let folded = fold_block_base(
+                                &proof.base_blocks[r][u_pos],
                                 block_idx,
                                 prev_domain_bits,
                                 prev_omega,
-                                &prev_alphas,
+                                &state.previous,
                             );
-                            m_folded += E::monomial(d) * fd;
+                            combined += eta_pows[r] * folded;
                         }
-                        combined += eta_mask * m_folded;
-                    }
-                    combined
-                })
-                .collect();
-        } else {
-            let ext_op = rp
-                .ext_opening
-                .as_ref()
-                .ok_or(Error("missing deduplicated extension opening"))?;
-            if ext_op.blocks.len() != unique_indices.len() {
-                return Err(Error("unexpected deduplicated extension block count"));
-            }
-            let mut leaf_hashes = Vec::with_capacity(unique_indices.len());
-            for (&block_idx, block) in unique_indices.iter().zip(&ext_op.blocks) {
-                if block.len() != prev_block_size {
-                    return Err(Error("unexpected extension block size"));
-                }
-                leaf_hashes.push(hash_ext_block::<E, H>(&context, round - 1, block_idx, block));
-            }
-            if !MerkleTree::<H>::check_multi(
-                &prev_root,
-                prev_folded_bits,
-                &unique_indices,
-                &leaf_hashes,
-                &ext_op.multiproof,
-            ) {
-                return Err(Error("invalid intermediate extension Merkle multiproof"));
-            }
-            folded_unique = unique_indices
-                .par_iter()
-                .enumerate()
-                .map(|(u_pos, &block_idx)| {
-                    fold_block_ext(
-                        &ext_op.blocks[u_pos],
-                        block_idx,
-                        prev_domain_bits,
-                        prev_omega,
-                        &prev_alphas,
-                    )
-                })
-                .collect();
-        }
+                        if let Some(zm) = zk_mask {
+                            let flat = &zm.mask_blocks[u_pos];
+                            let mut m_folded = E::zero();
+                            for d in 0..E::D {
+                                let blk = &flat[d * prev_block_size..(d + 1) * prev_block_size];
+                                let fd = fold_block_base(
+                                    blk,
+                                    block_idx,
+                                    prev_domain_bits,
+                                    prev_omega,
+                                    &state.previous,
+                                );
+                                m_folded += E::monomial(d) * fd;
+                            }
+                            combined += eta_mask * m_folded;
+                        }
+                        combined
+                    })
+                    .collect()
+            },
+        );
 
-        let mut points = Vec::with_capacity(1 + expected_extra + prev_beep_post.len() + t_prev);
-        points.push(z_ood);
-        let mut gamma_pow = gamma_i;
-        sigma += gamma_pow * rp.ood_eval;
-        for (&zs, &ys) in beep_zs.iter().skip(1).zip(beep_ys.iter().skip(1)) {
-            gamma_pow *= gamma_i;
-            sigma += gamma_pow * ys;
-            points.push(zs);
-        }
-        for &(pz, pb) in &prev_beep_post {
-            gamma_pow *= gamma_i;
-            sigma += gamma_pow * pb;
-            points.push(pz);
-        }
-
-        let prev_folded_omega = pow_u64(prev_omega, 1u64 << prev_k);
-        for (&block_idx, rank) in query_indices.iter().zip(ranks) {
-            let folded_val = folded_unique[rank];
-            gamma_pow *= gamma_i;
-            sigma += gamma_pow * folded_val;
-            let z_j = E::from_base(pow_u64(
-                prev_folded_omega,
-                bit_reverse_index(block_idx, prev_folded_bits) as u64,
-            ));
-            points.push(z_j);
-        }
-
-        constraints.push(ShiftConstraint {
-            var_offset: params.num_vars - m_i,
+        let (shifted, constraint) = whir_shift(
+            &state,
+            z_ood,
+            rp.ood_eval,
+            gamma_i,
+            &query_indices,
+            &ranks,
+            &folded_unique,
+            prev_omega,
+            prev_k,
+            prev_folded_bits,
+            params.num_vars,
             m_i,
-            points,
-            gamma: gamma_i,
-        });
-
-        let (alphas_i, post_zs, post_bs) = verify_sumcheck_rounds_beep(
+            beep_samples,
+            &beep_zs,
+            &beep_ys,
+        );
+        let next = verify_sumcheck_rounds_beep(
             transcript,
             &rp.sumcheck,
             &rp.beep_fold_halves,
-            &mut sigma,
+            shifted,
             k_i,
             round,
+            beep_samples,
             &beep_zs,
             &beep_ys,
         )?;
-        prev_beep_post = post_zs.into_iter().zip(post_bs).collect();
-        if round + 1 == num_rounds && !prev_beep_post.is_empty() {
-            for &(fz, fb) in &prev_beep_post {
+        let state = whir_next(state, constraint, next);
+        if round + 1 == num_rounds && !state.post.is_empty() {
+            for &(fz, fb) in &state.post {
                 if eval_multilinear_at_pow(&proof.final_poly, fz, params.final_vars) != fb {
                     return Err(Error("BEEP final DEEP fold consistency check failed"));
                 }
             }
         }
-        all_alphas.extend_from_slice(&alphas_i);
-        prev_alphas = alphas_i;
-        prev_root = rp.root;
-    }
+        Ok(state)
+    };
+    let result = visit_whir_rounds(
+        &proof.rounds,
+        &params.folding_factors,
+        params.beep_samples,
+        params,
+        &(&round_tables, &proof.zk_mask, eta_pows.as_slice()),
+        &mut verify_round,
+        start,
+        Error("unexpected shared multi-root WHIR round count"),
+    )?;
 
     transcript.append_message(b"WHIR final poly v1", &proof.final_poly);
     verify_pow::<H, E>(transcript, params.pow_bits, proof.pow_nonce)?;
@@ -4769,15 +5312,19 @@ where
     let last_folded_omega = pow_u64(last_omega, 1u64 << last_k);
     let t_last = params.queries[last_round];
     let final_indices = sample_indices(transcript, last_num_blocks, t_last);
+    let (unique_indices, _) = ranked_queries(&final_indices);
 
     if num_rounds == 1 {
         if proof.final_ext_opening.is_some() {
             return Err(Error("unexpected final extension openings"));
         }
-        let mut unique_indices = final_indices.clone();
-        unique_indices.sort_unstable();
-        unique_indices.dedup();
-        verify_round0_groups(&unique_indices, last_folded_bits, last_block_size)?;
+        verify_table_paths::<F, H>(
+            &round_tables,
+            &unique_indices,
+            last_folded_bits,
+            last_block_size,
+        )?;
+        verify_round0_mask(&unique_indices, last_folded_bits, last_block_size)?;
         for (u_pos, &block_idx) in unique_indices.iter().enumerate() {
             let mut combined = E::zero();
             for r in 0..num_roots {
@@ -4786,7 +5333,7 @@ where
                     block_idx,
                     last_domain_bits,
                     last_omega,
-                    &prev_alphas,
+                    &result.previous,
                 );
                 combined += eta_pows[r] * folded;
             }
@@ -4800,7 +5347,7 @@ where
                         block_idx,
                         last_domain_bits,
                         last_omega,
-                        &prev_alphas,
+                        &result.previous,
                     );
                     m_folded += E::monomial(d) * fd;
                 }
@@ -4816,78 +5363,45 @@ where
             }
         }
     } else {
-        let ext_op = proof
-            .final_ext_opening
-            .as_ref()
-            .ok_or(Error("missing deduplicated final extension opening"))?;
-        let mut unique_indices = final_indices.clone();
-        unique_indices.sort_unstable();
-        unique_indices.dedup();
-        if ext_op.blocks.len() != unique_indices.len() {
-            return Err(Error("unexpected final extension block count"));
-        }
-        let mut leaf_hashes = Vec::with_capacity(unique_indices.len());
-        for (&block_idx, block) in unique_indices.iter().zip(&ext_op.blocks) {
-            if block.len() != last_block_size {
-                return Err(Error("unexpected final extension block size"));
-            }
-            leaf_hashes.push(hash_ext_block::<E, H>(&context, last_round, block_idx, block));
-        }
-        if !MerkleTree::<H>::check_multi(
-            &prev_root,
+        let ext_op = verify_ext_opening::<E, H>(
+            &context,
+            last_round,
+            &proof.rounds[last_round - 1].root,
             last_folded_bits,
+            last_block_size,
             &unique_indices,
-            &leaf_hashes,
-            &ext_op.multiproof,
+            &proof.final_ext_opening,
+            (
+                Error("missing deduplicated final extension opening"),
+                Error("unexpected final extension block count"),
+                Error("unexpected final extension block size"),
+                Error("invalid final extension Merkle multiproof"),
+            ),
+        )?;
+        if !whir_final_cosets(
+            &ext_op.blocks,
+            &unique_indices,
+            last_domain_bits,
+            last_k,
+            last_omega,
+            &result.previous,
+            &proof.final_poly,
+            params.final_vars,
         ) {
-            return Err(Error("invalid final extension Merkle multiproof"));
-        }
-        for (u_pos, &block_idx) in unique_indices.iter().enumerate() {
-            let folded = fold_block_ext(
-                &ext_op.blocks[u_pos],
-                block_idx,
-                last_domain_bits,
-                last_omega,
-                &prev_alphas,
-            );
-            let z_j = E::from_base(pow_u64(
-                last_folded_omega,
-                bit_reverse_index(block_idx, last_folded_bits) as u64,
-            ));
-            let expected = eval_multilinear_at_pow(&proof.final_poly, z_j, params.final_vars);
-            if folded != expected {
-                return Err(Error("shared multi-root final coset consistency check failed"));
-            }
+            return Err(Error("shared multi-root final coset consistency check failed"));
         }
     }
 
-    let mut w_final = eval_w0_on_final_cube(&all_alphas)?;
+    let w_final = eval_w0_on_final_cube(&result.alphas)?;
     if w_final.len() != proof.final_poly.len() {
         return Err(Error("final weight cube length mismatch"));
     }
-    let m_final = params.final_vars;
-    for c in &constraints {
-        let prefix_alphas = &all_alphas[c.var_offset..];
-        let mut gamma_pow = c.gamma;
-        for &z in &c.points {
-            let prefix_len = c.m_i - m_final;
-            debug_assert_eq!(prefix_alphas.len(), prefix_len);
-            let mut z_pow = z;
-            let mut prefix_factor = gamma_pow;
-            for &a in prefix_alphas {
-                prefix_factor *= eq_term(z_pow, a);
-                z_pow *= z_pow;
-            }
-            add_pow_eq_table(&mut w_final, z_pow, m_final, prefix_factor);
-            gamma_pow *= c.gamma;
-        }
-    }
-
-    let mut lhs = E::zero();
-    for (&fv, &wv) in proof.final_poly.iter().zip(&w_final) {
-        lhs += fv * wv;
-    }
-    if lhs != sigma {
+    if !whir_plain_total(
+        &result,
+        &proof.final_poly,
+        params.final_vars,
+        &w_final,
+    ) {
         return Err(Error("shared multi-root final WHIR sumcheck check failed"));
     }
     Ok(eta)
@@ -4976,7 +5490,7 @@ where
 
     let k0 = params.folding_factors[0];
     let mut prev_alphas =
-        verify_sumcheck_rounds(transcript, &proof.initial_sumcheck, &mut sigma, k0, 0)?;
+        verify_sumcheck_in_place(transcript, &proof.initial_sumcheck, &mut sigma, k0, 0)?;
     let mut all_alphas = prev_alphas.clone();
 
     let mut prev_root = roots[0];
@@ -5087,7 +5601,7 @@ where
             gamma: gamma_i,
         });
 
-        let alphas_i = verify_sumcheck_rounds(transcript, &rp.sumcheck, &mut sigma, k_i, round)?;
+        let alphas_i = verify_sumcheck_in_place(transcript, &rp.sumcheck, &mut sigma, k_i, round)?;
         all_alphas.extend_from_slice(&alphas_i);
         prev_alphas = alphas_i;
         prev_root = rp.root;
@@ -5737,7 +6251,7 @@ where
 
     let k0 = params.folding_factors[0];
     let mut prev_alphas =
-        verify_sumcheck_rounds(transcript, &proof.initial_sumcheck, &mut sigma, k0, 0)?;
+        verify_sumcheck_in_place(transcript, &proof.initial_sumcheck, &mut sigma, k0, 0)?;
     let mut all_alphas = prev_alphas.clone();
 
     let mut prev_root = commitment.root;
@@ -5844,7 +6358,7 @@ where
             gamma: gamma_i,
         });
 
-        let alphas_i = verify_sumcheck_rounds(transcript, &rp.sumcheck, &mut sigma, k_i, round)?;
+        let alphas_i = verify_sumcheck_in_place(transcript, &rp.sumcheck, &mut sigma, k_i, round)?;
         all_alphas.extend_from_slice(&alphas_i);
         prev_alphas = alphas_i;
         prev_root = rp.root;
@@ -9248,7 +9762,7 @@ where
     let inner_context = inner.context::<H>();
     let k0 = inner.folding_factors[0];
     let mut prev_alphas =
-        verify_sumcheck_rounds(transcript, &proof.initial_sumcheck, &mut sigma, k0, 0)?;
+        verify_sumcheck_in_place(transcript, &proof.initial_sumcheck, &mut sigma, k0, 0)?;
     let mut all_alphas = prev_alphas.clone();
 
     let mut prev_root = proof.tree_root;
@@ -9358,7 +9872,7 @@ where
             gamma: gamma_i,
         });
 
-        let alphas_i = verify_sumcheck_rounds(transcript, &rp.sumcheck, &mut sigma, k_i, round)?;
+        let alphas_i = verify_sumcheck_in_place(transcript, &rp.sumcheck, &mut sigma, k_i, round)?;
         all_alphas.extend_from_slice(&alphas_i);
         prev_alphas = alphas_i;
         prev_root = rp.root;
@@ -9505,6 +10019,44 @@ pub struct LiftExtMultiOpening<E, O> {
     pub multiproof: MerkleMultiProof<O>,
 }
 
+/// Each distinct query consumes one block, in the same order as the Merkle check.
+/// The returned reference is the one authenticated here and used for folding.
+#[allow(clippy::too_many_arguments)]
+fn verify_ext_opening<'a, E: Serialize, H: Hash + Send + Sync>(
+    context: &H::Output,
+    round: usize,
+    root: &H::Output,
+    depth: usize,
+    block_size: usize,
+    indices: &[usize],
+    submitted: &'a Option<LiftExtMultiOpening<E, H::Output>>,
+    errors: (Error, Error, Error, Error),
+) -> Result<&'a LiftExtMultiOpening<E, H::Output>, Error> {
+    let Some(opening) = submitted else {
+        return Err(errors.0);
+    };
+    if opening.blocks.len() != indices.len() {
+        return Err(errors.1);
+    }
+    let mut leaves = Vec::with_capacity(indices.len());
+    let mut i = 0;
+    while i < indices.len() {
+        let block = &opening.blocks[i];
+        if block.len() != block_size {
+            break;
+        }
+        leaves.push(hash_ext_block::<E, H>(context, round, indices[i], block));
+        i += 1;
+    }
+    if i != indices.len() {
+        return Err(errors.2);
+    }
+    if !MerkleTree::<H>::check_multi(root, depth, indices, &leaves, &opening.multiproof) {
+        return Err(errors.3);
+    }
+    Ok(opening)
+}
+
 /// One intermediate WHIR round inside `LiftMultiRootProof` using deduplicated Merkle multiproofs.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct LiftRoundProof<E, O> {
@@ -9589,6 +10141,53 @@ fn reserve_lift_slots(remaining_slots: usize, gsize: usize) -> Option<usize> {
     remaining_slots.checked_sub(gsize)
 }
 
+fn lift_group_index<O: PartialEq>(
+    groups: &[(O, Vec<usize>)],
+    root: &O,
+    size: usize,
+) -> usize {
+    let mut i = 0;
+    if size == 1 {
+        return groups.len();
+    }
+    while i < groups.len() {
+        if groups[i].1.len() > 1 && groups[i].0 == *root {
+            break;
+        }
+        i += 1;
+    }
+    i
+}
+
+fn insert_lift_table<O: Copy + PartialEq>(
+    groups: &mut Vec<(O, Vec<usize>)>,
+    root: &O,
+    gsize: usize,
+    gidx: usize,
+    table: usize,
+    n: usize,
+    remaining: usize,
+) -> Result<usize, Error> {
+    if gidx >= gsize {
+        return Err(Error("invalid LiftWHIR group slot"));
+    }
+    let i = lift_group_index(groups, root, gsize);
+    let mut left = remaining;
+    if i == groups.len() {
+        left = match reserve_lift_slots(remaining, gsize) {
+            Some(value) => value,
+            None => return Err(Error("LiftWHIR group slots exceed table count")),
+        };
+        groups.push((*root, vec![n; gsize]));
+    }
+    let slots = &mut groups[i].1;
+    if slots.len() != gsize || slots[gidx] != n {
+        return Err(Error("inconsistent or duplicate LiftWHIR group slot"));
+    }
+    slots[gidx] = table;
+    Ok(left)
+}
+
 /// Group tables by shared `(tree_root, group_size)` in deterministic first-seen order,
 /// verifying every group of size `G` contains all slots `0..G` exactly once.
 fn resolve_lift_groups<O: Copy + PartialEq>(
@@ -9600,45 +10199,27 @@ fn resolve_lift_groups<O: Copy + PartialEq>(
     if group_indices.len() != n || group_sizes.len() != n {
         return Err(Error("LiftWHIR group metadata length mismatch"));
     }
-    let mut groups: Vec<(O, usize, Vec<Option<usize>>)> = Vec::new();
-    // A complete layout partitions n tables into n slots. Charge each
-    // group once, before allocating its slot vector (WhirTableSlots).
+    let mut groups: Vec<(O, Vec<usize>)> = Vec::new();
+    // Every slot holds a table index in 0..n. Use n as the unoccupied
+    // value, and charge the whole vector before allocating it.
     let mut remaining_slots = n;
-    for t in 0..n {
+    let mut t = 0;
+    while t < n {
         let gsize = group_sizes[t] as usize;
         let gidx = group_indices[t] as usize;
-        if gsize == 0 || gidx >= gsize {
-            return Err(Error("invalid LiftWHIR group slot"));
-        }
-        let existing = if gsize == 1 {
-            None
-        } else {
-            groups
-                .iter_mut()
-                .find(|(r, sz, _)| *r == tree_roots[t] && *sz > 1)
-        };
-        if let Some((_, sz, slots)) = existing {
-            if *sz != gsize || slots[gidx].is_some() {
-                return Err(Error("inconsistent or duplicate LiftWHIR group slot"));
-            }
-            slots[gidx] = Some(t);
-        } else {
-            remaining_slots = reserve_lift_slots(remaining_slots, gsize)
-                .ok_or(Error("LiftWHIR group slots exceed table count"))?;
-            let mut slots = vec![None; gsize];
-            slots[gidx] = Some(t);
-            groups.push((tree_roots[t], gsize, slots));
-        }
+        remaining_slots = insert_lift_table(
+            &mut groups,
+            &tree_roots[t],
+            gsize,
+            gidx,
+            t,
+            n,
+            remaining_slots,
+        )?;
+        t += 1;
     }
-    let mut out = Vec::with_capacity(groups.len());
-    for (root, _, slots) in groups {
-        let members: Vec<usize> = slots
-            .into_iter()
-            .map(|s| s.ok_or(Error("incomplete LiftWHIR joint-tree group in multi-root opening")))
-            .collect::<Result<_, _>>()?;
-        out.push((root, members));
-    }
-    Ok(out)
+    // There are n distinct assignments into at most n allocated slots.
+    Ok(groups)
 }
 
 /// Prove per-row weighted linear constraints `<U_{t,i}, row_weights> = row_eval_claims[t][i]`
@@ -10663,6 +11244,97 @@ where
     )
 }
 
+fn lift_row_layout<E>(
+    claims: &[Vec<E>],
+    deep: &[Vec<E>],
+    second: &[Vec<E>],
+    cap: usize,
+) -> Result<(Vec<usize>, Vec<usize>, usize), Error> {
+    let mut heights = Vec::with_capacity(claims.len());
+    let mut offsets = Vec::with_capacity(claims.len());
+    let mut total = 0usize;
+    let mut t = 0;
+    while t < claims.len() {
+        let h = claims[t].len();
+        if h == 0 || h > cap || deep[t].len() != h || second[t].len() != h {
+            return Err(Error("unexpected LiftWHIR multi-root physical row count"));
+        }
+        offsets.push(total);
+        heights.push(h);
+        total = match total.checked_add(h) {
+            Some(next) => next,
+            None => return Err(Error("LiftWHIR physical row count overflow")),
+        };
+        t += 1;
+    }
+    Ok((heights, offsets, total))
+}
+
+// The physical-row layout has already checked all three shapes. Walk
+// the challenges in that same table-major order, including unequal heights.
+fn lift_mix<E: Field>(
+    claims: &[Vec<E>],
+    first: &[Vec<E>],
+    second: &[Vec<E>],
+    coefficients: &[E],
+    initial: (E, E, E),
+) -> (E, E, E) {
+    let (mut y, mut u, mut v) = initial;
+    let mut pos = 0;
+    let mut t = 0;
+    while t < claims.len() {
+        let mut i = 0;
+        while i < claims[t].len() {
+            let r = coefficients[pos];
+            y = y + r * claims[t][i];
+            u = u + r * first[t][i];
+            v = v + r * second[t][i];
+            i += 1;
+            pos += 1;
+        }
+        t += 1;
+    }
+    (y, u, v)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn lift_claim<F, E: Field, O>(
+    claims: &[Vec<E>],
+    first: &[Vec<E>],
+    second: &[Vec<E>],
+    coefficients: &[E],
+    gamma: E,
+    delta: E,
+    mask: &Option<LiftZkOpening<F, E, O>>,
+    otp: Option<E>,
+    extra: &[Vec<Vec<E>>],
+    finish_masked_or_beep: impl FnOnce(E, E, E) -> E,
+) -> E {
+    let (mut y, u, v) = match mask {
+        Some(m) => (m.mask_eval_claim, m.mask_deep_eval, m.mask_deep_eval_2),
+        None => (E::zero(), E::zero(), E::zero()),
+    };
+    if let Some(h) = otp {
+        y = y - h;
+    }
+    let (y, u, v) = lift_mix(claims, first, second, coefficients, (y, u, v));
+    if mask.is_some() || !extra.is_empty() {
+        finish_masked_or_beep(y, u, v)
+    } else {
+        y + gamma * u + delta * v
+    }
+}
+
+fn draw_whir_rows<E: Field>(transcript: &mut Transcript<E>, count: usize) -> Vec<E> {
+    let mut rows = Vec::with_capacity(count);
+    let mut i = 0;
+    while i < count {
+        rows.push(transcript.get_challenge(b"LiftWHIR multi-root row fold r"));
+        i += 1;
+    }
+    rows
+}
+
 #[allow(clippy::too_many_arguments)]
 fn lift_verify_multi_root_inner<F, E, H, W>(
     params: &LiftParameters<F, E>,
@@ -10699,22 +11371,12 @@ where
     if proof.beep_extra_deep_evals.len() != extra_deep_rounds {
         return Err(Error("unexpected LiftWHIR BEEP extra DEEP round count"));
     }
-    let mut table_phys_rows = Vec::with_capacity(num_tables);
-    let mut row_offsets = Vec::with_capacity(num_tables);
-    let mut total_phys_rows = 0usize;
-    for t in 0..num_tables {
-        let pr = row_eval_claims[t].len();
-        if pr == 0
-            || pr > params.num_rows
-            || proof.batch_deep_evals[t].len() != pr
-            || proof.batch_deep_evals_2[t].len() != pr
-        {
-            return Err(Error("unexpected LiftWHIR multi-root physical row count"));
-        }
-        row_offsets.push(total_phys_rows);
-        table_phys_rows.push(pr);
-        total_phys_rows += pr;
-    }
+    let (table_phys_rows, row_offsets, total_phys_rows) = lift_row_layout(
+        row_eval_claims,
+        &proof.batch_deep_evals,
+        &proof.batch_deep_evals_2,
+        params.num_rows,
+    )?;
     for evals_k in &proof.beep_extra_deep_evals {
         if evals_k.len() != num_tables {
             return Err(Error("unexpected LiftWHIR BEEP extra DEEP table count"));
@@ -10732,18 +11394,15 @@ where
     }
 
     let context = params.context::<H>();
-    let bound_roots: Vec<H::Output> = commitments.iter().map(|c| c.root).collect();
-    for t in 0..num_tables {
-        let expected_bound_root = compute_lift_bound_root_for::<H>(
-            &context,
-            &proof.tree_roots[t],
-            proof.group_indices[t],
-            proof.group_sizes[t],
-        );
-        if expected_bound_root != commitments[t].root {
-            return Err(Error("LiftWHIR multi-root commitment binding mismatch"));
-        }
-    }
+    let bound_roots = verify_table_roots::<H>(
+        true,
+        &context,
+        commitments,
+        &proof.tree_roots,
+        &proof.group_indices,
+        &proof.group_sizes,
+        Error("LiftWHIR multi-root commitment binding mismatch"),
+    )?;
 
     transcript.append_message(
         b"HasteBoots LiftWHIR multi-root v3",
@@ -10757,38 +11416,35 @@ where
         ),
     );
     let q = params.zk_tail_len;
-    let (batch_deep_alpha, batch_deep_alpha_2, beep_extra_deep_alphas) =
-        if inner.beep_samples >= 2 {
-            let alpha_0 = sample_ext_challenge::<F, E>(transcript, b"LiftWHIR batch DEEP alpha");
-            let alpha_1 =
-                sample_ext_challenge::<F, E>(transcript, b"LiftWHIR batch DEEP alpha round 2");
-            let mut extra_alphas = Vec::with_capacity(extra_deep_rounds);
-            for _ in 0..extra_deep_rounds {
-                extra_alphas.push(sample_ext_challenge::<F, E>(
-                    transcript,
-                    b"LiftWHIR BEEP extra DEEP alpha v1",
-                ));
-            }
-            transcript.append_message(
-                b"LiftWHIR BEEP batch DEEP evals v2",
-                &(
-                    &proof.batch_deep_evals,
-                    &proof.batch_deep_evals_2,
-                    &proof.beep_extra_deep_evals,
-                ),
-            );
-            (alpha_0, alpha_1, extra_alphas)
-        } else {
-            let alpha_0 = sample_ext_challenge::<F, E>(transcript, b"LiftWHIR batch DEEP alpha");
-            transcript.append_message(b"LiftWHIR batch DEEP evals", &proof.batch_deep_evals);
-            let alpha_1 =
-                sample_ext_challenge::<F, E>(transcript, b"LiftWHIR batch DEEP alpha round 2");
-            transcript.append_message(
-                b"LiftWHIR batch DEEP evals round 2",
+    let batch_deep_alpha =
+        sample_ext_challenge::<F, E>(transcript, b"LiftWHIR batch DEEP alpha");
+    if inner.beep_samples < 2 {
+        transcript.append_message(b"LiftWHIR batch DEEP evals", &proof.batch_deep_evals);
+    }
+    let batch_deep_alpha_2 =
+        sample_ext_challenge::<F, E>(transcript, b"LiftWHIR batch DEEP alpha round 2");
+    let mut beep_extra_deep_alphas = Vec::with_capacity(extra_deep_rounds);
+    if inner.beep_samples >= 2 {
+        for _ in 0..extra_deep_rounds {
+            beep_extra_deep_alphas.push(sample_ext_challenge::<F, E>(
+                transcript,
+                b"LiftWHIR BEEP extra DEEP alpha v1",
+            ));
+        }
+        transcript.append_message(
+            b"LiftWHIR BEEP batch DEEP evals v2",
+            &(
+                &proof.batch_deep_evals,
                 &proof.batch_deep_evals_2,
-            );
-            (alpha_0, alpha_1, Vec::new())
-        };
+                &proof.beep_extra_deep_evals,
+            ),
+        );
+    } else {
+        transcript.append_message(
+            b"LiftWHIR batch DEEP evals round 2",
+            &proof.batch_deep_evals_2,
+        );
+    }
     let row_len = 1usize << inner.num_vars;
     let zk_opt = if q > 0 {
         let zko = proof
@@ -10824,95 +11480,106 @@ where
         None
     };
 
-    let row_challenges: Vec<E> = (0..total_phys_rows)
-        .map(|_| transcript.get_challenge(b"LiftWHIR multi-root row fold r"))
-        .collect();
+    let row_challenges = draw_whir_rows(transcript, total_phys_rows);
     if let Some(y_otp) = blinded_y_eval_otp {
         transcript.append_message(b"LiftWHIR VEIL ZK blinded y_eval_otp v1", &y_otp);
     }
-    if let Some(zko) = zk_opt {
+    if let Some(zko) = &proof.zk_opening {
         transcript.append_message(b"LiftWHIR VEIL ZK combined tail v1", &zko.combined_tail);
     }
     let deep_gamma: E = transcript.get_challenge(b"LiftWHIR DEEP batch gamma");
     let deep_gamma_2: E = transcript.get_challenge(b"LiftWHIR DEEP batch gamma round 2");
-    let beep_extra_deep_gammas: Vec<E> = (0..extra_deep_rounds)
-        .map(|_| transcript.get_challenge(b"LiftWHIR BEEP extra DEEP gamma v1"))
-        .collect();
+    let mut beep_extra_deep_gammas = Vec::with_capacity(extra_deep_rounds);
+    if extra_deep_rounds > 0 {
+        for _ in 0..extra_deep_rounds {
+            beep_extra_deep_gammas
+                .push(transcript.get_challenge(b"LiftWHIR BEEP extra DEEP gamma v1"));
+        }
+    }
 
-    let mut y_eval = zk_opt.map_or(E::zero(), |z| z.mask_eval_claim);
-    if let Some(y_otp) = blinded_y_eval_otp {
-        y_eval -= y_otp;
-    }
-    let mut y_deep = zk_opt.map_or(E::zero(), |z| z.mask_deep_eval);
-    let mut y_deep_2 = zk_opt.map_or(E::zero(), |z| z.mask_deep_eval_2);
-    for t in 0..num_tables {
-        let base_off = row_offsets[t];
-        for i in 0..table_phys_rows[t] {
-            let r = row_challenges[base_off + i];
-            y_eval += r * row_eval_claims[t][i];
-            y_deep += r * proof.batch_deep_evals[t][i];
-            y_deep_2 += r * proof.batch_deep_evals_2[t][i];
-        }
-    }
-    if let Some(zko) = zk_opt {
-        let alpha_row_pow = pow_ext::<F, E>(batch_deep_alpha, row_len);
-        y_deep -=
-            alpha_row_pow * eval_poly_ext_at_ext::<F, E>(&zko.combined_tail, batch_deep_alpha);
-        let alpha_row_pow_2 = pow_ext::<F, E>(batch_deep_alpha_2, row_len);
-        y_deep_2 -= alpha_row_pow_2
-            * eval_poly_ext_at_ext::<F, E>(&zko.combined_tail, batch_deep_alpha_2);
-    }
-    let mut sigma = y_eval + deep_gamma * y_deep + deep_gamma_2 * y_deep_2;
-    for (k, (evals_k, &gamma_k)) in proof
-        .beep_extra_deep_evals
-        .iter()
-        .zip(&beep_extra_deep_gammas)
-        .enumerate()
-    {
-        let mut y_k = zk_opt.map_or(E::zero(), |z| z.mask_extra_deep_evals[k]);
-        for t in 0..num_tables {
-            let base_off = row_offsets[t];
-            for i in 0..table_phys_rows[t] {
-                y_k += row_challenges[base_off + i] * evals_k[t][i];
+    let initial = lift_claim(
+        row_eval_claims,
+        &proof.batch_deep_evals,
+        &proof.batch_deep_evals_2,
+        &row_challenges,
+        deep_gamma,
+        deep_gamma_2,
+        &proof.zk_opening,
+        blinded_y_eval_otp,
+        &proof.beep_extra_deep_evals,
+        |y_eval, mut y_deep, mut y_deep_2| {
+            if let Some(zko) = zk_opt {
+                let alpha_row_pow = pow_ext::<F, E>(batch_deep_alpha, row_len);
+                y_deep -=
+                    alpha_row_pow * eval_poly_ext_at_ext::<F, E>(&zko.combined_tail, batch_deep_alpha);
+                let alpha_row_pow_2 = pow_ext::<F, E>(batch_deep_alpha_2, row_len);
+                y_deep_2 -= alpha_row_pow_2
+                    * eval_poly_ext_at_ext::<F, E>(&zko.combined_tail, batch_deep_alpha_2);
             }
-        }
-        if let Some(zko) = zk_opt {
-            let alpha_row_pow_k = pow_ext::<F, E>(beep_extra_deep_alphas[k], row_len);
-            y_k -= alpha_row_pow_k
-                * eval_poly_ext_at_ext::<F, E>(&zko.combined_tail, beep_extra_deep_alphas[k]);
-        }
-        sigma += gamma_k * y_k;
-    }
+            let mut sigma = y_eval + deep_gamma * y_deep + deep_gamma_2 * y_deep_2;
+            for (k, (evals_k, &gamma_k)) in proof
+                .beep_extra_deep_evals
+                .iter()
+                .zip(&beep_extra_deep_gammas)
+                .enumerate()
+            {
+                let mut y_k = zk_opt.map_or(E::zero(), |z| z.mask_extra_deep_evals[k]);
+                for t in 0..num_tables {
+                    let base_off = row_offsets[t];
+                    for i in 0..table_phys_rows[t] {
+                        y_k += row_challenges[base_off + i] * evals_k[t][i];
+                    }
+                }
+                if let Some(zko) = zk_opt {
+                    let alpha_row_pow_k = pow_ext::<F, E>(beep_extra_deep_alphas[k], row_len);
+                    y_k -= alpha_row_pow_k
+                        * eval_poly_ext_at_ext::<F, E>(&zko.combined_tail, beep_extra_deep_alphas[k]);
+                }
+                sigma += gamma_k * y_k;
+            }
+            sigma
+        },
+    );
 
     let inner_context = inner.context::<H>();
     let k0 = inner.folding_factors[0];
-    let mut prev_alphas =
-        verify_sumcheck_rounds(transcript, &proof.initial_sumcheck, &mut sigma, k0, 0)?;
-    let mut all_alphas = prev_alphas.clone();
+    let batch = verify_sumcheck_rounds(transcript, &proof.initial_sumcheck, initial, k0, 0)?;
+    let start = whir_start(batch, inner.num_vars, num_rounds);
 
-    let mut prev_root = H::Output::default();
-    let mut constraints: Vec<ShiftConstraint<E>> = Vec::with_capacity(num_rounds.saturating_sub(1));
-    let mut prev_beep_post: Vec<(E, E)> = Vec::new();
-
-    for round in 1..num_rounds {
-        let rp = &proof.rounds[round - 1];
+    let round_tables = RoundTables {
+        extension_context: &inner_context,
+        context: &context,
+        groups: &groups,
+        columns: &proof.column_values,
+        paths: &proof.column_multiproofs,
+        heights: &table_phys_rows,
+        lifted: true,
+    };
+    let mut verify_round = |round: usize,
+                        rp: &LiftRoundProof<E, H::Output>,
+                        k_i: usize,
+                        beep_samples: usize,
+                        rounds: &[LiftRoundProof<E, H::Output>],
+                        inner: &Parameters<F, E>,
+                        input: &(&RoundTables<'_, F, H::Output>, &Option<LiftZkOpening<F, E, H::Output>>, &[E]),
+                        state: WhirState<E>| {
+        let tables = input.0;
         let m_i = inner.round_vars(round);
-        let k_i = inner.folding_factors[round];
 
         transcript.append_message(b"WHIR round root v1", &(round as u64, rp.root));
         let z_ood = sample_ext_challenge::<F, E>(transcript, b"WHIR ood point v1");
 
-        let expected_extra = inner.beep_samples.saturating_sub(1);
+        let expected_extra = beep_samples.saturating_sub(1);
         if rp.beep_extra_ood_evals.len() != expected_extra {
             return Err(Error("unexpected LiftWHIR BEEP extra OOD eval count"));
         }
         let mut beep_zs = Vec::new();
         let mut beep_ys = Vec::new();
-        if inner.beep_samples >= 2 {
-            beep_zs.reserve(inner.beep_samples);
-            beep_ys.reserve(inner.beep_samples);
+        if beep_samples >= 2 {
+            beep_zs.reserve(beep_samples);
+            beep_ys.reserve(beep_samples);
             beep_zs.push(z_ood);
-            for _ in 1..inner.beep_samples {
+            for _ in 1..beep_samples {
                 beep_zs.push(sample_ext_challenge::<F, E>(
                     transcript,
                     b"BEEP extra ood point v1",
@@ -10941,73 +11608,14 @@ where
         let gamma_i = sample_ext_challenge::<F, E>(transcript, b"WHIR shift gamma v1");
 
         let (unique_indices, ranks) = ranked_queries(&query_indices);
-        let folded_unique: Vec<E>;
         if round == 1 {
             if rp.ext_opening.is_some() {
                 return Err(Error("unexpected LiftWHIR multi-root ext openings at round 1"));
             }
 
-            groups
-                .par_iter()
-                .enumerate()
-                .try_for_each(|(g_idx, (tree_root, members))| {
-                    for &t in members {
-                        if proof.column_values[t].len() != unique_indices.len() {
-                            return Err(Error("unexpected LiftWHIR multi-root column count"));
-                        }
-                    }
-                    let mut leaf_hashes = Vec::with_capacity(unique_indices.len());
-                    if members.len() == 1 {
-                        let t = members[0];
-                        let expected_flat_len = table_phys_rows[t] * prev_block_size;
-                        for (&block_idx, flat_vals) in
-                            unique_indices.iter().zip(&proof.column_values[t])
-                        {
-                            if flat_vals.len() != expected_flat_len {
-                                return Err(Error(
-                                    "unexpected LiftWHIR multi-root column block size",
-                                ));
-                            }
-                            leaf_hashes.push(hash_lift_column_leaf::<F, H>(
-                                &context, block_idx, flat_vals,
-                            ));
-                        }
-                    } else {
-                        let group_flat_len: usize = members
-                            .iter()
-                            .map(|&t| table_phys_rows[t] * prev_block_size)
-                            .sum();
-                        let mut concat = Vec::with_capacity(group_flat_len);
-                        for (u_pos, &block_idx) in unique_indices.iter().enumerate() {
-                            concat.clear();
-                            for &t in members {
-                                let flat_vals = &proof.column_values[t][u_pos];
-                                if flat_vals.len() != table_phys_rows[t] * prev_block_size {
-                                    return Err(Error(
-                                        "unexpected LiftWHIR multi-root column block size",
-                                    ));
-                                }
-                                concat.extend_from_slice(flat_vals);
-                            }
-                            leaf_hashes.push(hash_lift_column_leaf::<F, H>(
-                                &context, block_idx, &concat,
-                            ));
-                        }
-                    }
-                    if !MerkleTree::<H>::check_multi(
-                        tree_root,
-                        prev_folded_bits,
-                        &unique_indices,
-                        &leaf_hashes,
-                        &proof.column_multiproofs[g_idx],
-                    ) {
-                        return Err(Error("invalid LiftWHIR multi-root Merkle multiproof"));
-                    }
-                    Ok(())
-                })?;
+            verify_table_paths::<F, H>(tables, &unique_indices, prev_folded_bits, prev_block_size)?;
 
-            let ext_basis: Vec<E> = (0..E::D).map(E::monomial).collect();
-            if let Some(zko) = zk_opt {
+            if let Some(zko) = input.1 {
                 if zko.mask_column_values.len() != unique_indices.len() {
                     return Err(Error("unexpected LiftWHIR VEIL ZK mask column count"));
                 }
@@ -11052,149 +11660,135 @@ where
                     z_tail,
                 )?;
             }
-
-            let prev_domain_mask = (1usize << prev_domain_bits) - 1;
-            folded_unique = unique_indices
-                .par_iter()
-                .enumerate()
-                .map(|(u_pos, &block_idx)| {
-                    let mut combined = vec![E::zero(); prev_block_size];
-                    if let Some(zko) = zk_opt {
-                        let flat_mask = &zko.mask_column_values[u_pos];
-                        for d in 0..E::D {
-                            let b = ext_basis[d];
-                            let slice = &flat_mask[d * prev_block_size..(d + 1) * prev_block_size];
-                            for (dst, &mv) in combined.iter_mut().zip(slice) {
-                                *dst += b * mv;
-                            }
-                        }
-                    }
-                    for t in 0..num_tables {
-                        let flat = &proof.column_values[t][u_pos];
-                        let base_off = row_offsets[t];
-                        for i in 0..table_phys_rows[t] {
-                            let r = row_challenges[base_off + i];
-                            let slice = &flat[i * prev_block_size..(i + 1) * prev_block_size];
-                            for (dst, &val) in combined.iter_mut().zip(slice) {
-                                *dst += r * val;
-                            }
-                        }
-                    }
-                    if let Some(zko) = zk_opt {
-                        let base_off = u_pos * prev_block_size;
-                        for j in 0..prev_block_size {
-                            let global_idx = (block_idx << prev_k) | j;
-                            let exp = bit_reverse_index(global_idx, prev_domain_bits);
-                            let x_pow = pow_u64(
-                                prev_omega,
-                                ((exp * row_len) & prev_domain_mask) as u64,
-                            );
-                            combined[j] -= zko.tail_evals[base_off + j] * x_pow;
-                        }
-                    }
-                    fold_block_ext(
-                        &combined,
-                        block_idx,
-                        prev_domain_bits,
-                        prev_omega,
-                        &prev_alphas,
-                    )
-                })
-                .collect();
         } else {
-            let opening = rp
-                .ext_opening
-                .as_ref()
-                .ok_or(Error("missing intermediate extension multiproof"))?;
-            if opening.blocks.len() != unique_indices.len() {
-                return Err(Error("unexpected intermediate extension block count"));
-            }
-            let mut leaf_hashes = Vec::with_capacity(unique_indices.len());
-            for (&block_idx, block) in unique_indices.iter().zip(&opening.blocks) {
-                if block.len() != prev_block_size {
-                    return Err(Error("unexpected extension block size"));
-                }
-                leaf_hashes.push(hash_ext_block::<E, H>(
-                    &inner_context,
-                    round - 1,
-                    block_idx,
-                    block,
-                ));
-            }
-            if !MerkleTree::<H>::check_multi(
-                &prev_root,
+            verify_ext_opening::<E, H>(
+                tables.extension_context,
+                round - 1,
+                &rounds[round - 2].root,
                 prev_folded_bits,
+                prev_block_size,
                 &unique_indices,
-                &leaf_hashes,
-                &opening.multiproof,
-            ) {
-                return Err(Error("invalid intermediate extension Merkle multiproof"));
-            }
-            folded_unique = unique_indices
-                .par_iter()
-                .zip(opening.blocks.par_iter())
-                .map(|(&block_idx, block)| {
-                    fold_block_ext(block, block_idx, prev_domain_bits, prev_omega, &prev_alphas)
-                })
-                .collect();
+                &rp.ext_opening,
+                (
+                    Error("missing intermediate extension multiproof"),
+                    Error("unexpected intermediate extension block count"),
+                    Error("unexpected extension block size"),
+                    Error("invalid intermediate extension Merkle multiproof"),
+                ),
+            )?;
         }
 
-        let mut points = Vec::with_capacity(1 + expected_extra + prev_beep_post.len() + t_prev);
-        points.push(z_ood);
-        let mut gamma_pow = gamma_i;
-        sigma += gamma_pow * rp.ood_eval;
-        for (&zs, &ys) in beep_zs.iter().skip(1).zip(beep_ys.iter().skip(1)) {
-            gamma_pow *= gamma_i;
-            sigma += gamma_pow * ys;
-            points.push(zs);
-        }
-        for &(pz, pb) in &prev_beep_post {
-            gamma_pow *= gamma_i;
-            sigma += gamma_pow * pb;
-            points.push(pz);
-        }
+        let folded_unique = whir_replies(
+            round,
+            tables,
+            input.1,
+            input.2,
+            &unique_indices,
+            &rp.ext_opening,
+            prev_domain_bits,
+            prev_omega,
+            &state.previous,
+            || {
+                let ext_basis: Vec<E> = (0..E::D).map(E::monomial).collect();
+                let prev_domain_mask = (1usize << prev_domain_bits) - 1;
+                unique_indices
+                    .par_iter()
+                    .enumerate()
+                    .map(|(u_pos, &block_idx)| {
+                        let mut combined = vec![E::zero(); prev_block_size];
+                        if let Some(zko) = input.1 {
+                            let flat_mask = &zko.mask_column_values[u_pos];
+                            for d in 0..E::D {
+                                let b = ext_basis[d];
+                                let slice = &flat_mask[d * prev_block_size..(d + 1) * prev_block_size];
+                                for (dst, &mv) in combined.iter_mut().zip(slice) {
+                                    *dst += b * mv;
+                                }
+                            }
+                        }
+                        for t in 0..num_tables {
+                            let flat = &proof.column_values[t][u_pos];
+                            let base_off = row_offsets[t];
+                            for i in 0..table_phys_rows[t] {
+                                let r = row_challenges[base_off + i];
+                                let slice = &flat[i * prev_block_size..(i + 1) * prev_block_size];
+                                for (dst, &val) in combined.iter_mut().zip(slice) {
+                                    *dst += r * val;
+                                }
+                            }
+                        }
+                        if let Some(zko) = input.1 {
+                            let base_off = u_pos * prev_block_size;
+                            for j in 0..prev_block_size {
+                                let global_idx = (block_idx << prev_k) | j;
+                                let exp = bit_reverse_index(global_idx, prev_domain_bits);
+                                let x_pow = pow_u64(
+                                    prev_omega,
+                                    ((exp * row_len) & prev_domain_mask) as u64,
+                                );
+                                combined[j] -= zko.tail_evals[base_off + j] * x_pow;
+                            }
+                        }
+                        fold_block_ext(
+                            &combined,
+                            block_idx,
+                            prev_domain_bits,
+                            prev_omega,
+                            &state.previous,
+                        )
+                    })
+                    .collect()
+            },
+        );
 
-        let prev_folded_omega = pow_u64(prev_omega, 1u64 << prev_k);
-        for (&block_idx, rank) in query_indices.iter().zip(ranks) {
-            let folded_val = folded_unique[rank];
-            gamma_pow *= gamma_i;
-            sigma += gamma_pow * folded_val;
-            let z_j = E::from_base(pow_u64(
-                prev_folded_omega,
-                bit_reverse_index(block_idx, prev_folded_bits) as u64,
-            ));
-            points.push(z_j);
-        }
-
-        constraints.push(ShiftConstraint {
-            var_offset: inner.num_vars - m_i,
+        let (shifted, constraint) = whir_shift(
+            &state,
+            z_ood,
+            rp.ood_eval,
+            gamma_i,
+            &query_indices,
+            &ranks,
+            &folded_unique,
+            prev_omega,
+            prev_k,
+            prev_folded_bits,
+            inner.num_vars,
             m_i,
-            points,
-            gamma: gamma_i,
-        });
-
-        let (alphas_i, post_zs, post_bs) = verify_sumcheck_rounds_beep(
+            beep_samples,
+            &beep_zs,
+            &beep_ys,
+        );
+        let next = verify_sumcheck_rounds_beep(
             transcript,
             &rp.sumcheck,
             &rp.beep_fold_halves,
-            &mut sigma,
+            shifted,
             k_i,
             round,
+            beep_samples,
             &beep_zs,
             &beep_ys,
         )?;
-        prev_beep_post = post_zs.into_iter().zip(post_bs).collect();
-        if round + 1 == num_rounds && !prev_beep_post.is_empty() {
-            for &(fz, fb) in &prev_beep_post {
+        let state = whir_next(state, constraint, next);
+        if round + 1 == num_rounds && !state.post.is_empty() {
+            for &(fz, fb) in &state.post {
                 if eval_multilinear_at_pow(&proof.final_poly, fz, inner.final_vars) != fb {
                     return Err(Error("LiftWHIR BEEP final DEEP fold consistency check failed"));
                 }
             }
         }
-        all_alphas.extend_from_slice(&alphas_i);
-        prev_alphas = alphas_i;
-        prev_root = rp.root;
-    }
+        Ok(state)
+    };
+    let result = visit_whir_rounds(
+        &proof.rounds,
+        &inner.folding_factors,
+        inner.beep_samples,
+        inner,
+        &(&round_tables, &proof.zk_opening, row_challenges.as_slice()),
+        &mut verify_round,
+        start,
+        Error("unexpected LiftWHIR multi-root proof shape"),
+    )?;
 
     transcript.append_message(b"WHIR final poly v1", &proof.final_poly);
     verify_pow::<H, E>(transcript, inner.pow_bits, proof.pow_nonce)?;
@@ -11209,15 +11803,12 @@ where
     let last_folded_omega = pow_u64(last_omega, 1u64 << last_k);
     let t_last = inner.queries[last_round];
     let final_indices = sample_indices(transcript, last_num_blocks, t_last);
+    let (unique_indices, _) = ranked_queries(&final_indices);
 
     if num_rounds == 1 {
         if proof.final_ext_opening.is_some() {
             return Err(Error("unexpected final LiftWHIR multi-root ext openings"));
         }
-        let mut unique_indices = final_indices.clone();
-        unique_indices.sort_unstable();
-        unique_indices.dedup();
-
         groups
             .par_iter()
             .enumerate()
@@ -11363,7 +11954,7 @@ where
                 block_idx,
                 last_domain_bits,
                 last_omega,
-                &prev_alphas,
+                &result.previous,
             );
             let z_j = E::from_base(pow_u64(
                 last_folded_omega,
@@ -11377,92 +11968,52 @@ where
             }
         }
     } else {
-        let opening = proof
-            .final_ext_opening
-            .as_ref()
-            .ok_or(Error("missing final extension multiproof"))?;
-        let mut unique_indices = final_indices.clone();
-        unique_indices.sort_unstable();
-        unique_indices.dedup();
-        if opening.blocks.len() != unique_indices.len() {
-            return Err(Error("unexpected final extension block count"));
-        }
-        let mut leaf_hashes = Vec::with_capacity(unique_indices.len());
-        for (&block_idx, block) in unique_indices.iter().zip(&opening.blocks) {
-            if block.len() != last_block_size {
-                return Err(Error("unexpected final extension block size"));
-            }
-            leaf_hashes.push(hash_ext_block::<E, H>(
-                &inner_context,
-                last_round,
-                block_idx,
-                block,
-            ));
-        }
-        if !MerkleTree::<H>::check_multi(
-            &prev_root,
+        let opening = verify_ext_opening::<E, H>(
+            &inner_context,
+            last_round,
+            &proof.rounds[last_round - 1].root,
             last_folded_bits,
+            last_block_size,
             &unique_indices,
-            &leaf_hashes,
-            &opening.multiproof,
+            &proof.final_ext_opening,
+            (
+                Error("missing final extension multiproof"),
+                Error("unexpected final extension block count"),
+                Error("unexpected final extension block size"),
+                Error("invalid final extension Merkle multiproof"),
+            ),
+        )?;
+        if !whir_final_cosets(
+            &opening.blocks,
+            &unique_indices,
+            last_domain_bits,
+            last_k,
+            last_omega,
+            &result.previous,
+            &proof.final_poly,
+            inner.final_vars,
         ) {
-            return Err(Error("invalid final extension Merkle multiproof"));
-        }
-        for (&block_idx, block) in unique_indices.iter().zip(&opening.blocks) {
-            let folded = fold_block_ext(block, block_idx, last_domain_bits, last_omega, &prev_alphas);
-            let z_j = E::from_base(pow_u64(
-                last_folded_omega,
-                bit_reverse_index(block_idx, last_folded_bits) as u64,
-            ));
-            let expected = eval_multilinear_at_pow(&proof.final_poly, z_j, inner.final_vars);
-            if folded != expected {
-                return Err(Error(
-                    "final LiftWHIR multi-root polynomial coset consistency check failed",
-                ));
-            }
+            return Err(Error("final LiftWHIR multi-root polynomial coset consistency check failed"));
         }
     }
 
-    let mut w_final = eval_row_w0_on_final_cube(&all_alphas)?;
+    let w_final = eval_row_w0_on_final_cube(&result.alphas)?;
     if w_final.len() != proof.final_poly.len() {
         return Err(Error("final LiftWHIR multi-root weight cube length mismatch"));
     }
-    let m_final = inner.final_vars;
-    let mut deep_pts = Vec::with_capacity(2 + extra_deep_rounds);
-    deep_pts.push((batch_deep_alpha, deep_gamma));
-    deep_pts.push((batch_deep_alpha_2, deep_gamma_2));
-    for (&alpha_k, &gamma_k) in beep_extra_deep_alphas.iter().zip(&beep_extra_deep_gammas) {
-        deep_pts.push((alpha_k, gamma_k));
-    }
-    for &(alpha_pt, gamma_pt) in &deep_pts {
-        let mut z_pow = alpha_pt;
-        let mut prefix_factor = gamma_pt;
-        for &a in &all_alphas {
-            prefix_factor *= eq_term(z_pow, a);
-            z_pow *= z_pow;
-        }
-        add_pow_eq_table(&mut w_final, z_pow, m_final, prefix_factor);
-    }
-    for c in &constraints {
-        let prefix_alphas = &all_alphas[c.var_offset..];
-        let mut gamma_pow = c.gamma;
-        for &z in &c.points {
-            let mut z_pow = z;
-            let mut prefix_factor = gamma_pow;
-            for &a in prefix_alphas {
-                prefix_factor *= eq_term(z_pow, a);
-                z_pow *= z_pow;
-            }
-            add_pow_eq_table(&mut w_final, z_pow, m_final, prefix_factor);
-            gamma_pow *= c.gamma;
-        }
-    }
-
-    let mut lhs = E::zero();
-    for (&f_val, &w_val) in proof.final_poly.iter().zip(&w_final) {
-        lhs += f_val * w_val;
-    }
-    if lhs != sigma {
+    if !whir_lift_total(
+        &result,
+        &proof.final_poly,
+        inner.final_vars,
+        &w_final,
+        batch_deep_alpha,
+        deep_gamma,
+        batch_deep_alpha_2,
+        deep_gamma_2,
+        extra_deep_rounds,
+        &beep_extra_deep_alphas,
+        &beep_extra_deep_gammas,
+    ) {
         return Err(Error("final LiftWHIR multi-root sumcheck evaluation failed"));
     }
     Ok(row_challenges)
@@ -11633,6 +12184,115 @@ mod tests {
     type F = Goldilocks;
     type E = GoldilocksExtension3;
     type E4 = GoldilocksExtension4;
+
+    #[test]
+    fn terminal_checks_match_explicit_weight_tables() {
+        use algebra::GoldilocksExtension6 as Six;
+        let value = |i: usize| {
+            Six::from_base_fn(|j| F::new(((i * 11 + j + 1) as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15)))
+        };
+        for (vars, prefix) in [(0, 0), (0, 12), (1, 5), (6, 5), (6, 12), (9, 7)] {
+            let poly: Vec<_> = (0..1 << vars).map(value).collect();
+            let weights: Vec<_> = (0..poly.len()).map(|i| value(i + 1200)).collect();
+            let mut state = WhirState {
+                sigma: Six::zero(),
+                alphas: (0..prefix).map(|i| value(i + 2000)).collect(),
+                previous: vec![],
+                constraints: vec![],
+                post: vec![],
+            };
+            let mut table = weights.clone();
+            let dot = |t: &[Six]| {
+                poly.iter().zip(t).fold(Six::zero(), |s, (&x, &w)| s + x * w)
+            };
+            let add = |t: &mut [Six], offset: usize, mut z: Six, mut scale: Six| {
+                for &x in &state.alphas[offset..] {
+                    scale *= eq_term(z, x);
+                    z *= z;
+                }
+                add_pow_eq_table(t, z, vars, scale);
+            };
+            for offset in [0, prefix / 2, prefix] {
+                let gamma = value(offset + 3100);
+                let points = vec![value(71), Six::zero(), value(71), Six::one(), value(37)];
+                let mut power = gamma;
+                for &z in &points {
+                    assert_eq!(whir_tail_cube(&poly, z, vars), eval_multilinear_at_pow(&poly, z, vars));
+                    add(&mut table, offset, z, power);
+                    power *= gamma;
+                }
+                state.constraints.push(ShiftConstraint {
+                    var_offset: offset,
+                    m_i: prefix - offset + vars,
+                    points,
+                    gamma,
+                });
+            }
+            state.sigma = dot(&table);
+            assert!(whir_plain_total(&state, &poly, vars, &weights));
+            state.sigma += Six::one();
+            assert!(!whir_plain_total(&state, &poly, vars, &weights));
+            assert!(!whir_plain_total(&state, &poly, vars, &weights[1..]));
+            let (a, b, c, d) = (value(43), value(11), value(57), value(98));
+            add(&mut table, 0, a, b);
+            add(&mut table, 0, c, d);
+            let zs = [value(83), value(16)];
+            let gs = [value(53), value(38)];
+            for i in 0..=zs.len() {
+                state.sigma = dot(&table);
+                assert!(whir_lift_total(&state, &poly, vars, &weights, a, b, c, d, i, &zs, &gs));
+                state.sigma += Six::one();
+                assert!(!whir_lift_total(&state, &poly, vars, &weights, a, b, c, d, i, &zs, &gs));
+                if i < zs.len() {
+                    add(&mut table, 0, zs[i], gs[i]);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn whir_round_visitor_binds_each_factor_and_stops_on_error() {
+        for factors in [&[0, 4, 4, 4][..], &[0, 3, 2], &[1], &[0, 1, 3]] {
+            for n in 0..=4 {
+                let proofs: Vec<_> = (10..10 + n).collect();
+                for fail in 1..=n + 1 {
+                    let mut seen = Vec::new();
+                    let result = visit_whir_rounds(
+                        &proofs,
+                        factors,
+                        5,
+                        &17usize,
+                        &43u8,
+                        &mut |i, &proof, k, beep, all, p, d, state| {
+                            assert_eq!(state, i - 1);
+                            assert_eq!(all, &proofs);
+                            assert_eq!((*p, *d), (17, 43));
+                            seen.push((i, proof, k, beep));
+                            if i == fail { Err("stop") } else { Ok(i) }
+                        },
+                        0,
+                        "shape",
+                    );
+                    if n + 1 != factors.len() {
+                        assert_eq!(result, Err("shape"));
+                        assert!(seen.is_empty());
+                    } else {
+                        assert_eq!(result, if fail <= n { Err("stop") } else { Ok(n) });
+                        let expected: Vec<_> = (1..=n.min(fail))
+                            .map(|i| (i, proofs[i - 1], factors[i], 5))
+                            .collect();
+                        assert_eq!(seen, expected);
+                    }
+                }
+            }
+        }
+        assert_eq!(
+            visit_whir_rounds::<u8, _, _, _, _>(
+                &[], &[], 0, &(), &(), &mut |_, _, _, _, _, _, _, _| panic!(), (), "shape",
+            ),
+            Err("shape")
+        );
+    }
 
     #[test]
     fn zk_padded_length_checks_rounding() {
@@ -12238,6 +12898,234 @@ mod tests {
     }
 
     #[test]
+    fn pq128_leaf_encodings_match_raw_word_layouts() {
+        use crate::utils::hash::{Digest512, Shake256Hash};
+        use algebra::GoldilocksExtension6 as E6;
+
+        fn digest(bytes: &[u8]) -> Digest512 {
+            let mut hash = Shake256Hash::new();
+            hash.update_hash_value(bytes);
+            hash.output_reset()
+        }
+
+        // Include noncanonical residues. The Merkle preimage contains the
+        // original u64 bytes, even when field comparison identifies two words.
+        let raw = |i: usize| match i % 8 {
+            0 => F::MODULUS_VALUE,
+            1 => F::MODULUS_VALUE + 3,
+            2 => u64::MAX,
+            3 => 3,
+            _ => 0x0102_0304_0506_0708 + i as u64,
+        };
+        let context = Digest512([0x5a; 64]);
+        for width in [4usize, 8, 16] {
+            let word: Vec<_> = (0..8 * width)
+                .map(|i| E6::from_base_fn(|j| F::new(raw(6 * i + j))))
+                .collect();
+            let hashes = hash_ext_blocks_8x::<E6, Shake256Hash>(&context, 2, &word, width);
+            assert_eq!(hashes.len(), 8);
+            for (i, block) in word.chunks_exact(width).enumerate() {
+                let mut bytes = b"WHE1".to_vec();
+                bytes.extend_from_slice(&context.0);
+                bytes.extend_from_slice(&2u32.to_le_bytes());
+                bytes.extend_from_slice(&(i as u64).to_le_bytes());
+                bytes.extend_from_slice(&(width as u64).to_le_bytes());
+                for j in 0..width {
+                    bytes.extend_from_slice(&6u64.to_le_bytes());
+                    for c in 0..6 {
+                        bytes.extend_from_slice(&raw(6 * (i * width + j) + c).to_le_bytes());
+                    }
+                }
+                assert_eq!(bytes.len(), 88 + 56 * width);
+                let expected = digest(&bytes);
+                assert_eq!(hashes[i], expected);
+                assert_eq!(hash_ext_block::<E6, Shake256Hash>(&context, 2, i, block), expected);
+            }
+        }
+        for count in [1usize, 2, 13] {
+            let rows: Vec<Vec<F>> = (0..count)
+                .map(|r| (0..8).map(|i| F::new(raw(count * i + r))).collect())
+                .collect();
+            let hashes = hash_plain_group_leaves_8x::<F, Shake256Hash>(&context, &rows, 1, 8);
+            assert_eq!(hashes.len(), 8);
+            for (i, hash) in hashes.iter().enumerate() {
+                let flat: Vec<_> = rows.iter().map(|row| row[i]).collect();
+                let mut tail = (i as u64).to_le_bytes().to_vec();
+                tail.extend_from_slice(&(count as u64).to_le_bytes());
+                for r in 0..count {
+                    tail.extend_from_slice(&raw(count * i + r).to_le_bytes());
+                }
+                let mut lift = b"LWH1".to_vec();
+                lift.extend_from_slice(&context.0);
+                lift.extend_from_slice(&tail);
+                assert_eq!(lift.len(), 84 + 8 * count);
+                assert_eq!(hash_lift_column_leaf::<F, Shake256Hash>(&context, i, &flat), digest(&lift));
+
+                let mut plain = if count == 1 { b"WHB1" } else { b"WHG1" }.to_vec();
+                plain.extend_from_slice(&context.0);
+                if count == 1 {
+                    plain.extend_from_slice(&0u32.to_le_bytes());
+                }
+                plain.extend_from_slice(&tail);
+                assert_eq!(*hash, digest(&plain));
+            }
+        }
+    }
+
+    #[test]
+    fn table_workers_bind_slot_order_raw_words_and_paths() {
+        use crate::utils::hash::{Digest512, Shake256Hash};
+
+        let ctx = Digest512([0x39; 64]);
+        let ids = [0, 2, 3, 6];
+        for lifted in [false, true] {
+            for width in [1, 2, 16, 128] {
+                let heights = if lifted { [3, 1, 4, 2] } else { [1; 4] };
+                let data = [0usize, 1, 2, 3].map(|t| {
+                    let h = heights[t];
+                    (0..8)
+                        .map(|i| {
+                            (0..h * width)
+                                .map(|j| F::new(match (i + j + h + t) % 6 {
+                                    0 => F::MODULUS_VALUE,
+                                    1 => u64::MAX,
+                                    2 => F::MODULUS_VALUE + 1,
+                                    _ => (t * 100000 + h * 10000 + i * 1000 + j) as u64,
+                                }))
+                                .collect::<Vec<_>>()
+                        })
+                        .collect::<Vec<_>>()
+                });
+                let columns = data.each_ref().map(|blocks| {
+                    ids.iter().map(|&i| blocks[i].clone()).collect::<Vec<_>>()
+                });
+                let mut groups = Vec::new();
+                let mut paths = Vec::new();
+                for members in [vec![2usize, 0, 3], vec![1]] {
+                    let leaves: Vec<_> = (0..8)
+                        .map(|i| {
+                            let blocks: Vec<_> =
+                                members.iter().map(|&t| data[t][i].as_slice()).collect();
+                            if lifted {
+                                hash_lift_column_leaf::<F, Shake256Hash>(&ctx, i, &blocks.concat())
+                            } else {
+                                hash_plain_group_leaf::<F, Shake256Hash>(&ctx, i, &blocks)
+                            }
+                        })
+                        .collect();
+                    let mut tree = MerkleTree::<Shake256Hash>::new();
+                    tree.generate(&leaves);
+                    groups.push((tree.root, members));
+                    paths.push(tree.query_multi(&ids));
+                }
+                let check = |groups: &[_], cols: &[_], paths: &[_], ids: &[_]| {
+                    let tables = RoundTables {
+                        extension_context: &ctx,
+                        context: &ctx,
+                        groups,
+                        columns: cols,
+                        paths,
+                        heights: if lifted { &heights } else { &[] },
+                        lifted,
+                    };
+                    verify_table_paths::<F, Shake256Hash>(&tables, ids, 3, width)
+                };
+                check(&groups, &columns, &paths, &ids).unwrap();
+                assert!(check(&groups, &columns, &paths, &[0, 1, 3, 6]).is_err());
+                for t in 0..4 {
+                    let mut wrong = columns.clone();
+                    let x = &mut wrong[t][0][0];
+                    *x = if *x == F::zero() { F::one() } else { F::zero() };
+                    assert!(check(&groups, &wrong, &paths, &ids).is_err());
+                    wrong[t][0].pop();
+                    assert!(check(&groups, &wrong, &paths, &ids).is_err());
+                    wrong[t].pop();
+                    assert!(check(&groups, &wrong, &paths, &ids).is_err());
+                }
+                let mut reordered = groups.clone();
+                reordered[0].1.swap(0, 1);
+                assert!(check(&reordered, &columns, &paths, &ids).is_err());
+                paths.swap(0, 1);
+                assert!(check(&groups, &columns, &paths, &ids).is_err());
+            }
+        }
+    }
+
+    #[test]
+    fn coset_indices_match_one_little_endian_byte_request() {
+        type Ext = algebra::GoldilocksExtension6;
+        let profile = [37u8; 64];
+        let mut actual = Transcript::<Ext>::new_classical_extension::<F>(&profile);
+        let mut reference = Transcript::<Ext>::new_classical_extension::<F>(&profile);
+        for bits in [0, 1, 7, 8, 12, 17, 24, 31, usize::BITS - 1] {
+            let blocks = 1usize << bits;
+            for n in [0, 1, 2, 34, 128, 255, 256, 257, 576] {
+                let mut bytes = vec![0u8; n * 8];
+                reference.get_challenge_bytes(b"WHIR coset queries v1", &mut bytes);
+                let expected = bytes
+                    .chunks_exact(8)
+                    .map(|chunk| u64::from_le_bytes(chunk.try_into().unwrap()) as usize % blocks)
+                    .collect::<Vec<_>>();
+                assert_eq!(sample_indices(&mut actual, blocks, n), expected);
+            }
+        }
+        assert_eq!(
+            actual.get_challenge(b"after"),
+            reference.get_challenge(b"after")
+        );
+    }
+
+    #[test]
+    fn extension_opening_binds_round_blocks_and_path() {
+        use crate::utils::hash::{Digest512, Shake256Hash};
+        use algebra::GoldilocksExtension6 as Six;
+
+        let ctx = Digest512([42; 64]);
+        let blocks: Vec<Vec<_>> = (0..8)
+            .map(|i| (0..4).map(|j| Six::from_base(F::new(4 * i + j))).collect())
+            .collect();
+        let mut tree = MerkleTree::<Shake256Hash>::new();
+        tree.generate(
+            &blocks
+                .iter()
+                .enumerate()
+                .map(|(i, block)| hash_ext_block::<Six, Shake256Hash>(&ctx, 2, i, block))
+                .collect::<Vec<_>>(),
+        );
+        let (indices, ranks) = ranked_queries(&[7, 5, 1, 5, 7, 7, 3]);
+        assert_eq!(ranks, [3, 2, 0, 2, 3, 3, 1]);
+        let submitted = LiftExtMultiOpening {
+            blocks: indices.iter().map(|&i| blocks[i].clone()).collect(),
+            multiproof: tree.query_multi(&indices),
+        };
+        let check = |round, opening| {
+            verify_ext_opening::<Six, Shake256Hash>(
+                &ctx, round, &tree.root, 3, 4, &indices, &opening,
+                (Error("missing"), Error("count"), Error("size"), Error("path")),
+            )
+            .map(|op| assert!(std::ptr::eq(op, opening.as_ref().unwrap())))
+            .map_err(|err| err.0)
+        };
+        assert_eq!(check(2, Some(submitted.clone())), Ok(()));
+        assert_eq!(check(2, None), Err("missing"));
+        assert_eq!(check(1, Some(submitted.clone())), Err("path"));
+        let mut short = submitted.clone();
+        short.blocks.pop();
+        assert_eq!(check(2, Some(short)), Err("count"));
+        for i in 0..indices.len() {
+            let mut bad = submitted.clone();
+            bad.blocks[i].pop();
+            assert_eq!(check(2, Some(bad)), Err("size"));
+            let mut bad = submitted.clone();
+            bad.blocks.swap(i, (i + 1) % indices.len());
+            assert_eq!(check(2, Some(bad)), Err("path"));
+        }
+        let mut bad = submitted;
+        bad.multiproof.aux_hashes.pop();
+        assert_eq!(check(2, Some(bad)), Err("path"));
+    }
+
+    #[test]
     fn ranked_queries_preserve_all_draws() {
         let check = |q: &[usize]| {
             let mut expected = q.to_vec();
@@ -12257,12 +13145,20 @@ mod tests {
                 check(&q);
             }
         }
-        for count in [34, 47, 78, 106, 135, 255, 256, 257, 513] {
+        for count in [34, 47, 78, 106, 135, 168, 254, 255, 256, 257, 513, 576] {
             check(&vec![0; count]);
             check(&(0..count).rev().collect::<Vec<_>>());
             check(&(0..count).map(|i| i * 137 % 43).collect::<Vec<_>>());
             check(&vec![(1 << 24) - 1; count]);
         }
+        assert!(small_draws(&[(1 << 24) - 1; 256]));
+        assert!(!small_draws(&[0; 257]));
+        assert!(!small_draws(&[0, 1 << 24]));
+        let mut last = vec![0; 256];
+        last[255] = (1 << 24) - 1;
+        check(&last);
+        last[255] += 1;
+        check(&last);
         check(&[usize::MAX, 1 << 24, 0, usize::MAX, (1 << 24) - 1]);
     }
 
