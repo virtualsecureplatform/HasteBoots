@@ -29,7 +29,7 @@ fn lazy_history_views_match_eager_declaration_snapshots() {
     use std::collections::HashMap;
     let leaf = vec![29; 80];
     let leaf_hash = Digest512(Sha512::digest(&leaf).into());
-    let node = [leaf_hash.0, leaf_hash.0].concat();
+    let node = classical_assignment::node_input(1, 0, leaf_hash, leaf_hash).unwrap();
     let root = Digest512(Sha512::digest(&node).into());
     let late = vec![47; 80];
     let late_hash = Digest512(Sha512::digest(&late).into());
@@ -943,7 +943,7 @@ fn projected_roots_keep_first_declarations_and_reachable_preimages() {
     use std::sync::Arc;
     let leaf = vec![13; 80];
     let leaf_hash = Digest512(Sha512::digest(&leaf).into());
-    let node = [leaf_hash.0, leaf_hash.0].concat();
+    let node = classical_assignment::node_input(1, 0, leaf_hash, leaf_hash).unwrap();
     let root = Digest512(Sha512::digest(&node).into());
     let premature = Digest512([19; 64]);
     let mut projected = classical_projection::Projection::new([root, premature]);
@@ -1069,13 +1069,64 @@ fn projected_stream_replay_checks_frames_hashes_and_fingerprint() {
 }
 
 #[test]
+fn frozen_paths_check_node_tags_heights_and_positions() {
+    use classical_assignment::{node_children, node_input};
+    use classical_history::FrozenPathStatus;
+
+    let mut history = History::default();
+    let leaves: [Digest512; 4] = std::array::from_fn(|i| {
+        let input = vec![i as u8; 8];
+        let digest = Digest512(Sha512::digest(&input).into());
+        history.expose(digest, input);
+        digest
+    });
+    let mut parent = |height, position, left, right| {
+        let digest = <Sha512 as Hash>::hash_internal_node(height, position, &left, &right);
+        let input = node_input(height as usize, position as usize, left, right).unwrap();
+        history.expose(digest, input);
+        digest
+    };
+    let a = parent(1, 0, leaves[0], leaves[1]);
+    let b = parent(1, 1, leaves[2], leaves[3]);
+    let root = parent(2, 0, a, b);
+    history.declare_input(&root.0);
+    for i in 0..4 {
+        let path = [leaves[i], leaves[i ^ 1], [b, a][i >> 1]];
+        let leaf = [i as u8; 8];
+        assert_eq!(history.leaf(root, 2, i), Some(leaf.as_slice()));
+        assert_eq!(
+            history.frozen_path_status(root, i, &path, &leaf),
+            Some(FrozenPathStatus::Known)
+        );
+    }
+
+    let mut input = node_input(1, 1, leaves[2], leaves[3]).unwrap();
+    assert!(node_children(&input, 1, 0).is_none());
+    assert!(node_children(&input, 2, 1).is_none());
+    assert!(node_children(&input[6..], 1, 1).is_none());
+    assert!(node_children(&input[..133], 1, 1).is_none());
+    input[0] = 0;
+    assert!(node_children(&input, 1, 1).is_none());
+
+    // A hash-consistent graph still has to use the expected positions.
+    let moved = node_input(2, 1, a, b).unwrap();
+    let moved_root = Digest512(Sha512::digest(&moved).into());
+    history.expose(moved_root, moved);
+    history.declare_input(&moved_root.0);
+    assert!(history.leaf(moved_root, 2, 0).is_none());
+    assert!(history
+        .frozen_path_status(moved_root, 0, &[leaves[0], leaves[1], b], &[0; 8])
+        .is_none());
+}
+
+#[test]
 fn authenticated_paths_preserve_first_missing_preimages() {
     use classical_history::FrozenPathStatus;
     let leaf = b"canonical leaf input for the left branch".to_vec();
     let other = b"canonical leaf input for the right branch".to_vec();
     let left = Digest512(Sha512::digest(&leaf).into());
     let right = Digest512(Sha512::digest(&other).into());
-    let parent_input = [left.0, right.0].concat();
+    let parent_input = classical_assignment::node_input(1, 0, left, right).unwrap();
     let root = Digest512(Sha512::digest(&parent_input).into());
     let path = [left, right];
     let mut history = History::default();
@@ -1114,7 +1165,7 @@ fn authenticated_paths_preserve_first_missing_preimages() {
     filtered.expose(root, parent_input.clone());
     filtered.declare_input(&root.0);
     assert_eq!(filtered.frozen_path_status(root, 0, &path, &leaf), Some(FrozenPathStatus::Ineligible {
-        digest: root, input_bytes: 128,
+        digest: root, input_bytes: 134,
     }));
 }
 

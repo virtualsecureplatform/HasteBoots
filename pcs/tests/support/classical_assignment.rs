@@ -4,6 +4,7 @@ use algebra::{
     AbstractExtensionField, NTTField, matrix_weighted::PackedTable, transformation::AbstractNTT,
 };
 use pcs::utils::code::{BlockReedSolomonCode, RowCode};
+use pcs::utils::hash::Digest512;
 
 pub(crate) fn brakedown_assignment<F: NTTField>(
     word: &[Vec<F>],
@@ -150,17 +151,53 @@ where
     (true, PackedTable::new(vars, width, values).unwrap())
 }
 
+/// Mirror Hash::hash_internal_node for the SHA-512 history audit. Heights
+/// start at one above the leaves. Positions are relative to that height.
+pub(crate) fn node_input(
+    height: usize,
+    position: usize,
+    left: Digest512,
+    right: Digest512,
+) -> Option<Vec<u8>> {
+    if height == 0 {
+        return None;
+    }
+    let mut input = Vec::with_capacity(134);
+    input.extend([0x01, u8::try_from(height).ok()?]);
+    input.extend(u32::try_from(position).ok()?.to_le_bytes());
+    input.extend(left.0);
+    input.extend(right.0);
+    Some(input)
+}
+
+pub(crate) fn node_children(
+    input: &[u8],
+    height: usize,
+    position: usize,
+) -> Option<[Digest512; 2]> {
+    if height == 0
+        || input.len() != 134
+        || input[..2] != [0x01, u8::try_from(height).ok()?]
+        || input[2..6] != u32::try_from(position).ok()?.to_le_bytes()
+    {
+        return None;
+    }
+    Some([
+        Digest512(input[6..70].try_into().ok()?),
+        Digest512(input[70..].try_into().ok()?),
+    ])
+}
+
 /// Canonical whole-column completion from an already frozen preimage view.
 /// Missing, malformed or hash-inconsistent paths have the fixed zero column.
 /// The caller owns first-declaration timing; this never uses a later view.
 
 fn frozen_leaf<'a>(
-    known: &'a std::collections::HashMap<pcs::utils::hash::Digest512, Vec<u8>>,
-    root: pcs::utils::hash::Digest512,
+    known: &'a std::collections::HashMap<Digest512, Vec<u8>>,
+    root: Digest512,
     depth: usize,
     index: usize,
 ) -> Option<&'a [u8]> {
-    use pcs::utils::hash::Digest512;
     use sha2::{Digest, Sha512};
     if index >= 1usize.checked_shl(u32::try_from(depth).ok()?)? {
         return None;
@@ -168,11 +205,10 @@ fn frozen_leaf<'a>(
     let mut node = root;
     for level in (0..depth).rev() {
         let input = known.get(&node)?;
-        if input.len() != 128 || Digest512(Sha512::digest(input).into()) != node {
+        if Digest512(Sha512::digest(input).into()) != node {
             return None;
         }
-        let at = ((index >> level) & 1) * 64;
-        node = Digest512(input.get(at..at + 64)?.try_into().ok()?);
+        node = node_children(input, level + 1, index >> (level + 1))?[(index >> level) & 1];
     }
     let input = known.get(&node)?;
     (Digest512(Sha512::digest(input).into()) == node).then_some(input.as_slice())

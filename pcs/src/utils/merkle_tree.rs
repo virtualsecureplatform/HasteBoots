@@ -264,54 +264,63 @@ impl<H: Hash + Send + Sync> MerkleTree<H> {
             return false;
         }
         let max_leaves = 1usize << depth;
-        for w in sorted_unique_indices.windows(2) {
-            if w[0] >= w[1] {
-                return false;
+        let mut n = 0usize;
+        while n < sorted_unique_indices.len() {
+            let idx = sorted_unique_indices[n];
+            if idx >= max_leaves || (n > 0 && sorted_unique_indices[n - 1] >= idx) {
+                break;
             }
+            n += 1;
         }
-        if *sorted_unique_indices.last().unwrap() >= max_leaves {
+        if n != sorted_unique_indices.len() {
             return false;
         }
 
-        let mut cur: Vec<(usize, H::Output)> = sorted_unique_indices
-            .iter()
-            .copied()
-            .zip(leaf_hashes.iter().copied())
-            .collect();
+        let mut cur = Vec::with_capacity(n);
+        let mut j = 0usize;
+        while j < n {
+            cur.push((sorted_unique_indices[j], leaf_hashes[j]));
+            j += 1;
+        }
         let mut aux_pos = 0usize;
-
-        for layer_idx in 0..depth {
-            let level = (layer_idx + 1) as u8;
+        let mut layer = 0usize;
+        while layer < depth {
+            let level = (layer + 1) as u8;
             let mut next = Vec::with_capacity(cur.len());
             let mut i = 0usize;
             while i < cur.len() {
                 let (idx, hash) = cur[i];
-                let (left, right) =
-                    if (idx & 1 == 0) && i + 1 < cur.len() && cur[i + 1].0 == (idx ^ 1) {
-                        let right = cur[i + 1].1;
-                        i += 2;
-                        (hash, right)
+                let (left, right) = if idx % 2 == 0 && i + 1 < cur.len() && cur[i + 1].0 == idx + 1
+                {
+                    let right = cur[i + 1].1;
+                    i += 2;
+                    (hash, right)
+                } else {
+                    if aux_pos >= proof.aux_hashes.len() {
+                        break;
+                    }
+                    let sib = proof.aux_hashes[aux_pos];
+                    aux_pos += 1;
+                    i += 1;
+                    if idx % 2 == 0 {
+                        (hash, sib)
                     } else {
-                        if aux_pos >= proof.aux_hashes.len() {
-                            return false;
-                        }
-                        let sib = proof.aux_hashes[aux_pos];
-                        aux_pos += 1;
-                        i += 1;
-                        if idx & 1 == 0 {
-                            (hash, sib)
-                        } else {
-                            (sib, hash)
-                        }
-                    };
-                let parent_idx = idx >> 1;
+                        (sib, hash)
+                    }
+                };
+                let parent_idx = idx / 2;
                 let parent = H::hash_internal_node(level, parent_idx as u32, &left, &right);
                 next.push((parent_idx, parent));
             }
+            if i != cur.len() {
+                break;
+            }
             cur = next;
+            layer += 1;
         }
 
-        aux_pos == proof.aux_hashes.len()
+        layer == depth
+            && aux_pos == proof.aux_hashes.len()
             && cur.len() == 1
             && cur[0].0 == 0
             && cur[0].1 == *committed_root
@@ -387,6 +396,82 @@ mod tests {
         compare_scalar_tree::<crate::utils::hash::Shake256Hash>();
         compare_scalar_tree::<crate::utils::hash::Blake3Hash>();
         compare_scalar_tree::<sha2::Sha256>();
+    }
+
+    #[test]
+    fn shake_multiproof_all_small_subsets() {
+        use crate::utils::hash::Shake256Hash as H;
+        type Tree = MerkleTree<H>;
+        let leaves: Vec<_> = (0u8..8)
+            .map(|i| {
+                let mut h = H::new();
+                h.update_hash_value(&[i]);
+                h.output_reset()
+            })
+            .collect();
+        let mut tree = Tree::new();
+        tree.generate(&leaves);
+        for mask in 1..256 {
+            let indices: Vec<usize> = (0..8).filter(|i| mask & (1 << i) != 0).collect();
+            let opened: Vec<_> = indices.iter().map(|&i| leaves[i]).collect();
+            let mut proof = tree.query_multi(&indices);
+            let check =
+                |p: &MerkleMultiProof<_>| Tree::check_multi(&tree.root, 3, &indices, &opened, p);
+            assert!(check(&proof));
+            proof.aux_hashes.push(leaves[0]);
+            assert!(!check(&proof));
+            proof.aux_hashes.pop();
+            if proof.aux_hashes.pop().is_some() {
+                assert!(!check(&proof));
+            }
+        }
+
+        let empty = MerkleMultiProof { aux_hashes: vec![] };
+        assert!(Tree::check_multi(&leaves[0], 0, &[0], &leaves[..1], &empty));
+        assert!(!Tree::check_multi(&leaves[0], 0, &[], &[], &empty));
+        assert!(!Tree::check_multi(
+            &tree.root,
+            33,
+            &[0],
+            &leaves[..1],
+            &empty
+        ));
+        let pair = tree.query_multi(&[0, 1]);
+        for indices in [[1, 0], [0, 0], [0, 8], [usize::MAX, 0]] {
+            assert!(!Tree::check_multi(
+                &tree.root,
+                3,
+                &indices,
+                &leaves[..2],
+                &pair
+            ));
+        }
+        assert!(!Tree::check_multi(
+            &tree.root,
+            3,
+            &[0, 1],
+            &leaves[..1],
+            &pair
+        ));
+    }
+
+    #[cfg(target_pointer_width = "64")]
+    #[test]
+    fn shake_multiproof_highest_index() {
+        use crate::utils::hash::Shake256Hash as H;
+        let leaf = <H as Hash>::Output::default();
+        let mut root = leaf;
+        let mut index = u32::MAX;
+        for level in 1..=32 {
+            index >>= 1;
+            root = H::hash_internal_node(level, index, &leaf, &root);
+        }
+        let proof = MerkleMultiProof {
+            aux_hashes: vec![leaf; 32],
+        };
+        let check = |i| MerkleTree::<H>::check_multi(&root, 32, &[i], &[leaf], &proof);
+        assert!(check(u32::MAX as usize));
+        assert!(!check(1usize << 32));
     }
 
     #[test]

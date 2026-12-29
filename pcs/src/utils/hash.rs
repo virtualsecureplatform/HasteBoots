@@ -1,6 +1,6 @@
 use std::fmt::Debug;
 
-/// Optional scoped standard-SHA512 output observer, excluded from default builds.
+/// Optional scoped 64-byte hash observer, excluded from default builds.
 #[cfg(feature = "hash-audit")]
 pub mod audit;
 
@@ -251,6 +251,8 @@ impl Hash for Sha512 {
 #[derive(Debug, Clone, Default)]
 pub struct Shake256Hash {
     inner: Shake256,
+    #[cfg(feature = "hash-audit")]
+    input: audit::ShakeInput,
 }
 
 #[cfg(any(test, all(target_arch = "x86_64", not(feature = "hash-audit"))))]
@@ -277,6 +279,8 @@ impl Hash for Shake256Hash {
 
     #[inline]
     fn update_hash_value(&mut self, input: &[u8]) {
+        #[cfg(feature = "hash-audit")]
+        self.input.update(input);
         sha3::digest::Update::update(&mut self.inner, input);
     }
 
@@ -287,7 +291,7 @@ impl Hash for Shake256Hash {
         reader.read(&mut out);
         let output = Digest512(out);
         #[cfg(feature = "hash-audit")]
-        audit::record(output);
+        self.input.finish(output);
         output
     }
 

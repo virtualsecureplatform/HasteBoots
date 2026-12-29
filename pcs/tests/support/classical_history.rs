@@ -119,7 +119,8 @@ impl History {
     pub(crate) fn expose(&mut self, digest: Digest512, input: Vec<u8>) {
         assert_eq!(digest.0, <[u8; 64]>::from(Sha512::digest(&input)));
         self.hash_queries += 1;
-        // Eligible input windows are declared before this hash is answered.
+        // Declare every eligible window before answering, including both
+        // children at offsets 6 and 70 of a tagged SHA-512 node.
         if input.len() <= self.hash_limit {
             self.register(&input);
         }
@@ -146,14 +147,6 @@ impl History {
         };
         if !self.known.contains_key(&digest) && self.targets.contains(&digest) {
             self.availability_hits += 1;
-        }
-        // Register both possible child targets for every 128-byte preimage.
-        // Treating a same-length leaf this way is conservative (at most 2H).
-        if input.len() == 128 && input.len() <= self.hash_limit {
-            self.targets
-                .insert(Digest512(input[..64].try_into().unwrap()));
-            self.targets
-                .insert(Digest512(input[64..].try_into().unwrap()));
         }
         if let Some(old) = self.known.insert(digest, input.clone()) {
             assert_eq!(old, input, "global output collision is an excluded event");
@@ -187,11 +180,9 @@ impl History {
         let mut node = root;
         for level in (0..depth).rev() {
             let input = get(node)?;
-            if input.len() != 128 {
-                return None;
-            }
-            let offset = ((index >> level) & 1) * 64;
-            node = Digest512(input[offset..offset + 64].try_into().ok()?);
+            let children =
+                classical_assignment::node_children(input, level + 1, index >> (level + 1))?;
+            node = children[(index >> level) & 1];
         }
         get(node).map(Vec::as_slice)
     }
@@ -216,11 +207,13 @@ impl History {
         }
         let mut entries = vec![(node, leaf_input.to_vec())];
         for (level, sibling) in path[1..].iter().enumerate() {
-            let input = if (index >> level) & 1 == 0 {
-                [node.0, sibling.0].concat()
+            let (left, right) = if (index >> level) & 1 == 0 {
+                (node, *sibling)
             } else {
-                [sibling.0, node.0].concat()
+                (*sibling, node)
             };
+            let input =
+                classical_assignment::node_input(level + 1, index >> (level + 1), left, right)?;
             node = Digest512(Sha512::digest(&input).into());
             entries.push((node, input));
         }
