@@ -183,7 +183,13 @@ fn authenticate(word: &[F]) {
     ));
 }
 
+#[path = "hayate_codes/opening.rs"]
+mod opening;
+
 fn main() {
+    if std::env::args().nth(1).as_deref() == Some("open") {
+        return opening::run(std::env::args().nth(2).map_or(11, |x| x.parse().unwrap()));
+    }
     let args: Vec<_> = std::env::args().collect();
     let bits = args.get(1).map_or(11, |x| x.parse::<usize>().unwrap());
     let trials = args.get(2).map_or(5, |x| x.parse::<usize>().unwrap());
