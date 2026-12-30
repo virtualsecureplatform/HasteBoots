@@ -197,9 +197,17 @@ pub(super) fn run(bits: usize) {
     let interaction = start.elapsed();
     let start = Instant::now();
     assert!(verify(&plan, &claim, &coins, &msg));
+    let Variant::Projected { width } = plan.kind else {
+        unreachable!()
+    };
     println!(
-        "interactive PRS8 k={} draws={} distinct={} siblings={} final_elements={} interaction_ms={} verification_ms={}",
+        "interactive k={} n={} width={} degree={} folds={} ood={} draws={} distinct={} siblings={} final_elements={} interaction_ms={} verification_ms={}",
         plan.k,
+        plan.n,
+        width,
+        E::D,
+        coins.rows.len(),
+        msg.samples.len(),
         DRAWS,
         coins.query.len(),
         msg.path.aux_hashes.len(),

@@ -43,6 +43,9 @@ fn compare<E: AbstractExtensionField<F> + Serialize>(
     plain.queries = vec![t, t, u];
     lift.inner.queries = vec![t, t, u, v];
     for (mode, p, l) in [("base", &old_plain, &old_lift), ("refined", &plain, &lift)] {
+        assert_eq!(p.queries, l.inner.queries[..3]);
+        assert_eq!(p.queries[..2], [t, t]);
+        assert_eq!(p.blowup, l.inner.blowup);
         let mut rng = StdRng::seed_from_u64(470);
         let key: Vec<F> = (0..1 << 11).map(|_| F::random(&mut rng)).collect();
         let weights: Vec<E> = (0..key.len()).map(|_| E::random(&mut rng)).collect();
