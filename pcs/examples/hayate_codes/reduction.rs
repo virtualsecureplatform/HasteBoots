@@ -11,6 +11,8 @@ use sha3::{
     digest::{ExtendableOutput, Update, XofReader},
 };
 
+#[path = "reduction/bench.rs"]
+pub(super) mod bench;
 #[path = "reduction/linear.rs"]
 mod linear;
 use linear::*;

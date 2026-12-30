@@ -189,6 +189,9 @@ mod opening;
 mod reduction;
 
 fn main() {
+    if std::env::args().nth(1).as_deref() == Some("compare") {
+        return reduction::bench::run(std::env::args().nth(2).map_or(5, |n| n.parse().unwrap()));
+    }
     if std::env::args().nth(1).as_deref() == Some("recursive") {
         return reduction::run(match std::env::args().nth(2).as_deref() {
             Some("rotation") => true,
