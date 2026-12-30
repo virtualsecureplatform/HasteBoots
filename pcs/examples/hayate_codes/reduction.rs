@@ -176,18 +176,26 @@ struct Oracle {
 impl Oracle {
     fn commit(lanes: Vec<Vec<F>>) -> Self {
         let n = lanes[0].len();
-        let leaves: Vec<_> = (0..n)
-            .into_par_iter()
-            .map_init(
-                || vec![F::zero(); lanes.len()],
-                |tmp, i| {
-                    for (x, row) in tmp.iter_mut().zip(&lanes) {
-                        *x = row[i];
+        // Use the same eight-way SHAKE backend as the WHIR tree. The
+        // scalar verifier independently reconstructs each leaf preimage.
+        assert_eq!(n % 8, 0);
+        let mut leaves = vec![Digest512::default(); n];
+        leaves.par_chunks_exact_mut(8).enumerate().for_each_init(
+            || std::array::from_fn::<_, 8, _>(|_| Vec::with_capacity(24 + 8 * lanes.len())),
+            |buffers, (group, out)| {
+                for (j, buf) in buffers.iter_mut().enumerate() {
+                    let i = group * 8 + j;
+                    buf.clear();
+                    buf.extend_from_slice(b"PRS-col1");
+                    buf.extend_from_slice(&(i as u64).to_le_bytes());
+                    buf.extend_from_slice(&(lanes.len() as u64).to_le_bytes());
+                    for lane in &lanes {
+                        buf.extend_from_slice(&lane[i].value().to_le_bytes());
                     }
-                    leaf_hash(i, tmp)
-                },
-            )
-            .collect();
+                }
+                out.copy_from_slice(&H::hash_8x(buffers.each_ref().map(Vec::as_slice)));
+            },
+        );
         let mut tree = MerkleTree::<H>::new();
         tree.generate(&leaves);
         Self { tree, lanes }

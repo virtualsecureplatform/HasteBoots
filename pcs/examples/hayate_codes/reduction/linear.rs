@@ -127,12 +127,15 @@ struct Tensor {
 pub(super) struct Residual {
     explicit: Vec<E>,
     terms: Vec<Tensor>,
+    // Base-field generator (1, x, x², ...) and extension-field scale.
+    powers: Vec<(F, E)>,
 }
 impl Residual {
     pub fn new(weights: &[E]) -> Self {
         Self {
             explicit: weights.to_vec(),
             terms: vec![],
+            powers: vec![],
         }
     }
     pub fn add(&mut self, c: &Claims, plan: &Plan, coeff: &[E]) {
@@ -148,21 +151,23 @@ impl Residual {
                 factors: p.iter().map(|&x| [E::one() - x, x]).collect(),
             });
         }
+        for (_, scale) in &mut self.powers {
+            *scale *= coeff[0];
+        }
         c.powers(plan, coeff, |j, scale| {
-            let mut x = power(plan.root, j);
-            let factors = (0..plan.k.ilog2())
-                .map(|_| {
-                    let f = [E::one(), E::from(x)];
-                    x *= x;
-                    f
-                })
-                .collect();
-            self.terms.push(Tensor { scale, factors })
-        })
+            self.powers.push((power(plan.root, j), scale))
+        });
     }
     pub fn fold(&mut self, k: usize, point: &[E]) {
         for &z in point {
             fold_rows(&mut self.explicit, k, z);
+        }
+        for &mut (x, ref mut scale) in &mut self.powers {
+            let mut y = power(x, k);
+            for &z in point {
+                *scale *= E::one() + z * (y - F::one());
+                y *= y;
+            }
         }
         let keep = k.ilog2() as usize;
         for term in &mut self.terms {
@@ -184,6 +189,13 @@ impl Residual {
             }
             for (x, &y) in self.explicit.iter_mut().zip(&tmp) {
                 *x += y;
+            }
+        }
+        // Avoid multiplying extension elements by embedded base elements.
+        for (x, mut scale) in self.powers {
+            for v in &mut self.explicit {
+                *v += scale;
+                scale *= x;
             }
         }
         self.explicit
