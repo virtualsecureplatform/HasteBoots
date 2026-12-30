@@ -20,7 +20,10 @@ use linear::*;
 mod protocol;
 #[path = "reduction/sparse.rs"]
 mod sparse;
+#[path = "reduction/weights.rs"]
+mod weights;
 use protocol::*;
+use weights::{Binding, Prepared};
 
 type E = GoldilocksExtension6;
 
@@ -109,10 +112,10 @@ impl Tape {
         }
         self.bind(label, &buf)
     }
-    fn start(setup: &Setup, root: &Digest512, weights: &[E], targets: &[E]) -> Self {
+    fn start(setup: &Setup, root: &Digest512, weights: &Prepared<'_>, targets: &[E]) -> Self {
         let mut tape = Tape(setup.tag);
         tape.bind(0, root.as_ref());
-        tape.fields(1, weights);
+        weights.absorb(&mut tape);
         tape.fields(2, targets);
         tape
     }
@@ -307,6 +310,11 @@ mod tests {
     }
     #[test]
     fn recursive_opening_rejects_edits() {
+        rejection_suite(Binding::Direct, Binding::Chunked);
+        rejection_suite(Binding::Chunked, Binding::Direct);
+    }
+
+    fn rejection_suite(mode: Binding, other: Binding) {
         let mut setup = Setup::new(false);
         // Also exercise chaining independently of the benchmark geometry.
         let mut rng = StdRng::seed_from_u64(551);
@@ -321,11 +329,18 @@ mod tests {
         let mut targets = vec![E::dot_base(&weights, &m)];
         let oracle = Oracle::base(&setup.stages[0], &m);
         let mut root = oracle.tree.root;
-        let mut proof = prove(&setup, oracle, &m, &weights, &targets);
+        let mut proof = prove(&setup, oracle, &m, &mode.prepare(&weights), &targets);
+        assert!(!verify(
+            &setup,
+            &root,
+            &other.prepare(&weights),
+            &targets,
+            &proof
+        ));
         m.clear();
         macro_rules! valid {
             () => {
-                verify(&setup, &root, &weights, &targets, &proof)
+                verify(&setup, &root, &mode.prepare(&weights), &targets, &proof)
             };
         }
         macro_rules! edit {
@@ -358,7 +373,13 @@ mod tests {
         assert!(valid!());
         let mut broken = proof.clone();
         broken.rounds[0].answers.pop();
-        assert!(!verify(&setup, &root, &weights, &targets, &broken));
+        assert!(!verify(
+            &setup,
+            &root,
+            &mode.prepare(&weights),
+            &targets,
+            &broken
+        ));
         proof.rounds.pop();
         assert!(!valid!());
     }
@@ -378,6 +399,7 @@ pub(super) fn run(lift: bool) {
         .collect::<Vec<_>>();
     let oracle = Oracle::base(first, &m);
     let root = oracle.tree.root;
+    let w = Binding::Direct.prepare(&w);
     let mut proof = prove(&setup, oracle, &m, &w, &targets);
     assert!(verify(&setup, &root, &w, &targets, &proof));
     let bytes = bincode::serde::encode_to_vec(&proof, bincode::config::standard())

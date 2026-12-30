@@ -119,29 +119,61 @@ fn lifted(data: &Data, p: &LiftParameters<F, E>) -> Stats {
     }
 }
 
-fn projected(data: &Data, setup: &Setup) -> Stats {
+fn projected(data: &Data, setup: &Setup, mode: Binding) -> (Stats, u128, u128) {
     let now = Instant::now();
     let oracle = Oracle::base(&setup.stages[0], &data.m);
     let commit = now.elapsed().as_micros();
     let root = oracle.tree.root;
     let now = Instant::now();
-    let proof = prove(setup, oracle, &data.m, &data.weights, &data.claims);
+    let proof = prove(
+        setup,
+        oracle,
+        &data.m,
+        &mode.prepare(&data.weights),
+        &data.claims,
+    );
     let prove = now.elapsed().as_micros();
     let (decoded, bytes) = decode(&proof);
     let now = Instant::now();
-    assert!(verify(setup, &root, &data.weights, &data.claims, &decoded));
-    Stats {
-        commit,
-        prove,
-        verify: now.elapsed().as_micros(),
-        bytes,
-    }
+    // Charge fresh preparation independently on both sides. Time a
+    // second verification with the same locally prepared weights.
+    let prepared = mode.prepare(&data.weights);
+    let prep = now.elapsed().as_micros();
+    assert!(verify(setup, &root, &prepared, &data.claims, &decoded));
+    let verify_us = now.elapsed().as_micros();
+    let reuse = if matches!(mode, Binding::Chunked) {
+        let now = Instant::now();
+        assert!(verify(setup, &root, &prepared, &data.claims, &decoded));
+        now.elapsed().as_micros()
+    } else {
+        0
+    };
+    (
+        Stats {
+            commit,
+            prove,
+            verify: verify_us,
+            bytes,
+        },
+        prep,
+        reuse,
+    )
 }
 
-pub(crate) fn run(trials: usize) {
+pub(crate) fn run(trials: usize, chunked: bool) {
     assert!(trials > 0);
+    let extra = if chunked {
+        ",prepare_us,reuse_verify_us"
+    } else {
+        ""
+    };
+    let mode = if chunked {
+        Binding::Chunked
+    } else {
+        Binding::Direct
+    };
     println!(
-        "role,seed,method,threads,setup_us,weight_bytes,commit_us,prove_us,verify_us,proof_bytes"
+        "role,seed,method,threads,setup_us,weight_bytes,commit_us,prove_us,verify_us,proof_bytes{extra}"
     );
     for lift in [false, true] {
         let role = if lift { "rotation" } else { "switching" };
@@ -165,16 +197,25 @@ pub(crate) fn run(trials: usize) {
             let data = Data::new(lift, seed);
             // Trial zero warms both paths. Alternate order on measured trials.
             for prs in [trial % 2 == 0, trial % 2 != 0] {
+                let mut times = None;
                 let (name, setup_time, weight_bytes, s) = if prs {
-                    ("projected", setup_us, memory, projected(&data, &setup))
+                    let (stats, prep, reuse) = projected(&data, &setup, mode);
+                    let name = if chunked { "projected-v2" } else { "projected" };
+                    times = Some((prep, reuse));
+                    (name, setup_us, memory, stats)
                 } else if lift {
                     ("liftwhir", lift_setup, 0, lifted(&data, &lift_p))
                 } else {
                     ("whir", plain_setup, 0, plain(&data, &plain_p))
                 };
                 if trial != 0 {
+                    let costs = match (chunked, times) {
+                        (false, _) => String::new(),
+                        (true, None) => ",,".to_string(),
+                        (true, Some((prep, reuse))) => format!(",{prep},{reuse}"),
+                    };
                     println!(
-                        "{role},{seed},{name},{},{setup_time},{weight_bytes},{},{},{},{}",
+                        "{role},{seed},{name},{},{setup_time},{weight_bytes},{},{},{},{}{costs}",
                         rayon::current_num_threads(),
                         s.commit,
                         s.prove,

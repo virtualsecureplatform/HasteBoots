@@ -23,7 +23,7 @@ pub(super) fn prove(
     setup: &Setup,
     first: Oracle,
     message: &[F],
-    weights: &[E],
+    weights: &Prepared<'_>,
     targets: &[E],
 ) -> Proof {
     let mut tape = Tape::start(setup, &first.tree.root, weights, targets);
@@ -35,7 +35,7 @@ pub(super) fn prove(
     let mut rows = eq(&tape.draw(7, head.rows.ilog2() as usize));
     let mut a = fold_base(message, head.plan.k, &rows);
     let mut value = E::dot_ext(&rows, targets);
-    let mut w = weights.to_vec();
+    let mut w = weights.values().to_vec();
     let mut polys = Vec::new();
     let mut proof = Proof {
         roots: vec![],
@@ -99,14 +99,14 @@ pub(super) fn prove(
 pub(super) fn verify(
     setup: &Setup,
     root: &Digest512,
-    weights: &[E],
+    weights: &Prepared<'_>,
     targets: &[E],
     proof: &Proof,
 ) -> bool {
     let head = &setup.stages[0];
     let last = setup.stages.last().unwrap();
     if targets.len() != head.rows
-        || weights.len() != head.plan.k
+        || weights.values().len() != head.plan.k
         || proof.rounds.len() != setup.stages.len()
         || proof.roots.len() != setup.stages.len() - 1
         || proof.final_table.len() != last.plan.k
@@ -125,7 +125,7 @@ pub(super) fn verify(
     tape.fields(6, &proof.rounds[0].answers);
     let mut rows = eq(&tape.draw(7, head.rows.ilog2() as usize));
     let mut value = E::dot_ext(&rows, targets);
-    let mut residual = Residual::new(weights);
+    let mut residual = Residual::new(weights.values());
     let mut current = root;
     for (i, (s, r)) in setup.stages.iter().zip(&proof.rounds).enumerate() {
         let child = setup.stages.get(i + 1);
