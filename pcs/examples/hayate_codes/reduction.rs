@@ -21,6 +21,8 @@ mod protocol;
 #[cfg(feature = "hash-audit")]
 #[path = "reduction/receipt.rs"]
 pub(super) mod receipt;
+#[path = "reduction/setup.rs"]
+pub(super) mod setup;
 #[path = "reduction/sparse.rs"]
 mod sparse;
 #[path = "reduction/weights.rs"]
@@ -44,25 +46,17 @@ struct Setup {
 
 impl Setup {
     fn new(lift: bool) -> Self {
-        // (row length, row count, inverse rate, width, OOD points, draws)
-        let geometry: &[(usize, usize, usize, usize, usize, usize)] = if lift {
-            &[
-                (262144, 8, 4, 8, 6, 210),
-                (16384, 16, 8, 8, 7, 154),
-                (1024, 16, 16, 9, 7, 131),
-                (128, 8, 32, 9, 6, 121),
-            ]
-        } else {
-            // The first round is a code switch with no fold. Use the conservative
-            // one-fold sampling budget for this round.
-            &[(2048, 1, 4, 8, 4, 210), (256, 8, 8, 9, 6, 155)]
-        };
         let mut rng = StdRng::seed_from_u64(470);
+        Self::build(lift, &mut || F::random(&mut rng))
+    }
+
+    fn build(lift: bool, next: &mut impl FnMut() -> F) -> Self {
+        let geometry = setup::geometry(lift);
         let mut h = H::new();
         h.update_hash_value(b"hayate/prs/setup/v1");
         let mut stages = Vec::new();
         for &(k, rows, b, width, samples, draws) in geometry {
-            let plan = Plan::new(k, b, Variant::Projected { width }, &mut rng);
+            let plan = Plan::with_weights(k, b, Variant::Projected { width }, next);
             for count in [k, rows, b, width, samples, draws] {
                 h.update_hash_value(&(count as u64).to_le_bytes());
             }
@@ -409,8 +403,8 @@ fn fixture(setup: &Setup, mode: Binding) -> (Digest512, Vec<E>, Vec<E>, Proof) {
     (root, w, targets, proof)
 }
 
-pub(super) fn run(lift: bool) {
-    let setup = Setup::new(lift);
+pub(super) fn run(lift: bool, weights: Option<&std::path::Path>) {
+    let setup = setup::load(lift, weights).expect("invalid projected setup");
     let first = &setup.stages[0];
     let (root, weights, targets, mut proof) = fixture(&setup, Binding::Direct);
     let w = Binding::Direct.prepare(&weights);

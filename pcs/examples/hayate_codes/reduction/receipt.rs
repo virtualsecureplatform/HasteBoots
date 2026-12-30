@@ -63,6 +63,7 @@ pub(crate) fn run() {
         _ => panic!("expected direct or chunked"),
     };
     let path = args.next().expect("missing output path");
+    let material = args.next();
     assert!(args.next().is_none());
     let mut log = BufWriter::new(File::create_new(path).unwrap());
     log.write_all(b"PRSLOG01").unwrap();
@@ -71,7 +72,8 @@ pub(crate) fn run() {
     let sink = Arc::new(Mutex::new(log));
     let setup = {
         let _guard = observe(&sink);
-        Setup::new(lift)
+        setup::load(lift, material.as_deref().map(std::path::Path::new))
+            .expect("invalid projected setup")
     };
     let (root, weights, targets, proof) = fixture(&setup, mode);
     let cfg = bincode::config::standard();

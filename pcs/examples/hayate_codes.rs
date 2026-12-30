@@ -1,5 +1,6 @@
 //! Experimental multiplicative-orbit codes from Guruswami & Zheng, §§3.3 and 4.3.
-//! The deterministic setup below is for reproducible measurements only.
+//! The default seed is for reproducible measurements only. The setup command
+//! samples fresh projected weights for both recursive profiles.
 //! Run with cargo run --release -p pcs --example hayate_codes -- 18 5.
 use algebra::{Field, Goldilocks as F, GoldilocksExtension6};
 use num_traits::{One, Zero};
@@ -52,6 +53,10 @@ struct Plan {
 
 impl Plan {
     fn new(k: usize, blowup: usize, kind: Variant, rng: &mut StdRng) -> Self {
+        Self::with_weights(k, blowup, kind, &mut || F::random(rng))
+    }
+
+    fn with_weights(k: usize, blowup: usize, kind: Variant, next: &mut impl FnMut() -> F) -> Self {
         assert!(k.is_power_of_two() && k >= 32);
         let params =
             Parameters::<F, GoldilocksExtension6>::new(k.ilog2() as usize, blowup, 1).unwrap();
@@ -72,7 +77,7 @@ impl Plan {
             n,
             root: params.domain_root,
             kind,
-            weights: (0..count).map(|_| F::random(rng)).collect(),
+            weights: std::iter::repeat_with(next).take(count).collect(),
         }
     }
 
@@ -190,6 +195,12 @@ mod reduction;
 
 fn main() {
     let command = std::env::args().nth(1);
+    if command.as_deref() == Some("setup") {
+        let mut args = std::env::args_os().skip(2);
+        let out = args.next().expect("expected a new setup path");
+        assert!(args.next().is_none());
+        return reduction::setup::create(out.as_ref()).expect("failed to create public weights");
+    }
     #[cfg(feature = "hash-audit")]
     if command.as_deref() == Some("receipt") {
         return reduction::receipt::run();
@@ -200,12 +211,16 @@ fn main() {
             command.as_deref() == Some("compare-chunked"),
         );
     }
-    if std::env::args().nth(1).as_deref() == Some("recursive") {
-        return reduction::run(match std::env::args().nth(2).as_deref() {
+    if command.as_deref() == Some("recursive") {
+        let mut args = std::env::args_os().skip(2);
+        let lift = match args.next().as_deref().and_then(|s| s.to_str()) {
             Some("rotation") => true,
             Some("switching") => false,
             _ => panic!("expected rotation or switching"),
-        });
+        };
+        let weights = args.next();
+        assert!(args.next().is_none());
+        return reduction::run(lift, weights.as_deref().map(std::path::Path::new));
     }
     if std::env::args().nth(1).as_deref() == Some("open") {
         return opening::run(std::env::args().nth(2).map_or(11, |x| x.parse().unwrap()));
