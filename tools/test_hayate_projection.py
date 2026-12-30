@@ -1,6 +1,8 @@
 """Regression tests for the two HayateProjectionProfile geometries."""
 
+import re
 import unittest
+from pathlib import Path
 from math import comb
 
 from hayate_projection import GOLD, setup_ok, stage, upper_log
@@ -29,6 +31,18 @@ class Projection(unittest.TestCase):
             left = r**(r * (k - r)) * (r + 1)**n
             self.assertLessEqual(left << ((w + 1) * n + 1 + 271),
                                  GOLD**(r * (t - k - w + r)))
+
+    def test_recursive_stages(self):
+        rust = Path(__file__).resolve().parents[1] / "pcs/examples/hayate_codes/reduction.rs"
+        geometry = rust.read_text().split("let geometry:", 1)[1].split("let mut rng", 1)[0]
+        stages = [tuple(map(int, values)) for values in re.findall(
+            r"\((\d+),\s*(\d+),\s*(\d+),\s*(\d+),\s*(\d+),\s*(\d+)\)", geometry)]
+        self.assertEqual(len(stages), 6)
+        self.assertEqual([stages[i][:2] for i in (0, 4)], [(262144, 8), (2048, 1)])
+        for k, rows, rate, width, samples, draws in stages:
+            with self.subTest(k=k):
+                folds = max(1, rows.bit_length() - 1)
+                self.assertEqual(stage(k, rate, width, folds, 6, 268)[2:], (draws, samples))
 
     def test_invalid_and_unattainable(self):
         for k, b, w in [(7, 4, 2), (64, 3, 2), (64, 4, 64)]:
