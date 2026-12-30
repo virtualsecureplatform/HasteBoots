@@ -1,0 +1,191 @@
+//! Two representations of the same linear functional. The prover uses
+//! a transposed FFT to obtain all coefficients for partial sumcheck.
+//! The verifier evaluates only the residual weights at the terminal table.
+use super::*;
+use pcs::whir::{bit_reverse_index, fft_bit_reversed_ext};
+
+pub(super) fn eq(point: &[E]) -> Vec<E> {
+    let mut a = vec![E::one()];
+    for &z in point {
+        let half = a.len();
+        a.resize(half * 2, E::zero());
+        for j in 0..half {
+            let t = a[j] * z;
+            a[j + half] = t;
+            a[j] -= t;
+        }
+    }
+    a
+}
+
+// Row index bits occupy the high end of the flattened table.
+// Within the row index, consume bits least significant first.
+pub(super) fn fold_rows(values: &mut Vec<E>, k: usize, z: E) {
+    let half = values.len() / 2;
+    for j in 0..half {
+        let a = j + j / k * k;
+        values[j] = values[a] + z * (values[a + k] - values[a]);
+    }
+    values.truncate(half);
+}
+
+pub(super) fn polynomial(a: &[E], w: &[E], k: usize) -> [E; 2] {
+    let mut c = E::zero();
+    let mut quad = E::zero();
+    for (x, y) in a.chunks_exact(2 * k).zip(w.chunks_exact(2 * k)) {
+        c += E::dot_ext(&x[..k], &y[..k]);
+        for j in 0..k {
+            quad += (x[j + k] - x[j]) * (y[j + k] - y[j]);
+        }
+    }
+    [c, quad]
+}
+
+pub(super) fn next(sum: E, [c, quad]: [E; 2], z: E) -> E {
+    // g(0)+g(1)=sum determines the omitted linear coefficient.
+    c + z * ((sum - c - c - quad) + z * quad)
+}
+
+pub(super) fn fold_base(a: &[F], k: usize, weights: &[E]) -> Vec<E> {
+    let mut result = vec![E::zero(); k];
+    for (&x, row) in weights.iter().zip(a.chunks_exact(k)) {
+        for (v, &m) in result.iter_mut().zip(row) {
+            *v += x * m;
+        }
+    }
+    result
+}
+
+pub(super) struct Claims {
+    pub value: E,
+    pub points: Vec<Vec<E>>,
+    pub ids: Vec<usize>,
+    pub values: Vec<E>,
+}
+impl Claims {
+    pub fn new(
+        value: E,
+        points: Vec<Vec<E>>,
+        answers: &[E],
+        fold: &[E],
+        ids: Vec<usize>,
+        queried: Vec<E>,
+    ) -> Self {
+        let mut values = answers
+            .chunks_exact(fold.len())
+            .map(|v| E::dot_ext(v, fold))
+            .collect::<Vec<_>>();
+        values.extend(queried);
+        Self {
+            value,
+            points,
+            ids,
+            values,
+        }
+    }
+    pub fn batch(&self, tape: &mut Tape) -> (E, Vec<E>) {
+        let coeff = tape.draw(5, 1 + self.values.len());
+        (
+            coeff[0] * self.value + E::dot_ext(&coeff[1..], &self.values),
+            coeff,
+        )
+    }
+
+    // An orbit row is (1,x,...,x^(k-1)). Accumulate its scale at
+    // exponent j before computing all k coordinates via one forward FFT.
+    fn powers(&self, plan: &Plan, coeff: &[E], mut add: impl FnMut(usize, E)) {
+        for (&j, &c) in self.ids.iter().zip(&coeff[1 + self.points.len()..]) {
+            let (i, w, unit) = plan.window(j);
+            assert!(unit);
+            add(i, c);
+            for (u, &x) in w.iter().enumerate() {
+                add((i + u + 1) % plan.n, c * x);
+            }
+        }
+    }
+    pub fn materialize(&self, plan: &Plan, w: &mut [E], coeff: &[E]) {
+        let mut a = vec![E::zero(); plan.n];
+        self.powers(plan, coeff, |i, c| a[i] += c);
+        let b = fft_bit_reversed_ext::<F, E>(&a, plan.n, plan.root);
+        for (j, x) in w.iter_mut().enumerate() {
+            *x = *x * coeff[0] + b[bit_reverse_index(j, plan.n.ilog2() as usize)];
+        }
+        for (p, &scale) in self.points.iter().zip(&coeff[1..]) {
+            for (x, y) in w.iter_mut().zip(eq(p)) {
+                *x += scale * y;
+            }
+        }
+    }
+}
+
+struct Tensor {
+    scale: E,
+    // Factors for Boolean coordinates, low bit first.
+    factors: Vec<[E; 2]>,
+}
+
+pub(super) struct Residual {
+    explicit: Vec<E>,
+    terms: Vec<Tensor>,
+}
+impl Residual {
+    pub fn new(weights: &[E]) -> Self {
+        Self {
+            explicit: weights.to_vec(),
+            terms: vec![],
+        }
+    }
+    pub fn add(&mut self, c: &Claims, plan: &Plan, coeff: &[E]) {
+        for x in &mut self.explicit {
+            *x *= coeff[0];
+        }
+        for t in &mut self.terms {
+            t.scale *= coeff[0];
+        }
+        for (p, &scale) in c.points.iter().zip(&coeff[1..]) {
+            self.terms.push(Tensor {
+                scale,
+                factors: p.iter().map(|&x| [E::one() - x, x]).collect(),
+            });
+        }
+        c.powers(plan, coeff, |j, scale| {
+            let mut x = power(plan.root, j);
+            let factors = (0..plan.k.ilog2())
+                .map(|_| {
+                    let f = [E::one(), E::from(x)];
+                    x *= x;
+                    f
+                })
+                .collect();
+            self.terms.push(Tensor { scale, factors })
+        })
+    }
+    pub fn fold(&mut self, k: usize, point: &[E]) {
+        for &z in point {
+            fold_rows(&mut self.explicit, k, z);
+        }
+        let keep = k.ilog2() as usize;
+        for term in &mut self.terms {
+            for (&z, [lo, hi]) in point.iter().zip(term.factors.drain(keep..)) {
+                term.scale *= lo + z * (hi - lo);
+            }
+        }
+    }
+    pub fn finish(mut self) -> Vec<E> {
+        let mut tmp = vec![E::zero(); self.explicit.len()];
+        for term in self.terms {
+            tmp[0] = term.scale;
+            for (j, [lo, hi]) in term.factors.into_iter().enumerate() {
+                let half = 1 << j;
+                for i in 0..half {
+                    tmp[i + half] = tmp[i] * hi;
+                    tmp[i] *= lo;
+                }
+            }
+            for (x, &y) in self.explicit.iter_mut().zip(&tmp) {
+                *x += y;
+            }
+        }
+        self.explicit
+    }
+}

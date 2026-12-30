@@ -185,8 +185,17 @@ fn authenticate(word: &[F]) {
 
 #[path = "hayate_codes/opening.rs"]
 mod opening;
+#[path = "hayate_codes/reduction.rs"]
+mod reduction;
 
 fn main() {
+    if std::env::args().nth(1).as_deref() == Some("recursive") {
+        return reduction::run(match std::env::args().nth(2).as_deref() {
+            Some("rotation") => true,
+            Some("switching") => false,
+            _ => panic!("expected rotation or switching"),
+        });
+    }
     if std::env::args().nth(1).as_deref() == Some("open") {
         return opening::run(std::env::args().nth(2).map_or(11, |x| x.parse().unwrap()));
     }
