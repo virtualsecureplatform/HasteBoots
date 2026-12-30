@@ -396,6 +396,15 @@ pub(super) fn run(lift: bool) {
         proof.final_table.len(),
         bytes
     );
+    for stage in &setup.stages {
+        let Variant::Projected { width } = stage.plan.kind else {
+            unreachable!()
+        };
+        println!(
+            "stage k={} n={} rows={} width={} samples={} draws={}",
+            stage.plan.k, stage.plan.n, stage.rows, width, stage.samples, stage.draws
+        );
+    }
     proof.final_table[0] += E::one();
     assert!(!verify(&setup, &root, &w, &targets, &proof));
 }
