@@ -438,3 +438,6 @@ pub(super) fn run(lift: bool, weights: Option<&std::path::Path>) {
     proof.final_table[0] += E::one();
     assert!(!verify(&setup, &root, &w, &targets, &proof));
 }
+
+#[path = "reduction/reader.rs"]
+mod reader;

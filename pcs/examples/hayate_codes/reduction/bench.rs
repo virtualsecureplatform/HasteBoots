@@ -133,7 +133,11 @@ fn projected(data: &Data, setup: &Setup, mode: Binding) -> (Stats, u128, u128) {
         &data.claims,
     );
     let prove = now.elapsed().as_micros();
-    let (decoded, bytes) = decode(&proof);
+    let (decoded, bytes) = {
+        let buf = bincode::serde::encode_to_vec(&proof, bincode::config::standard()).unwrap();
+        let decoded = reader::decode(&buf).expect("invalid projected proof");
+        (decoded, buf.len())
+    };
     let now = Instant::now();
     // Charge fresh preparation independently on both sides. Time a
     // second verification with the same locally prepared weights.

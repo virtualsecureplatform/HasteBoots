@@ -78,8 +78,8 @@ pub(crate) fn run() {
     let (root, weights, targets, proof) = fixture(&setup, mode);
     let cfg = bincode::config::standard();
     let bytes = bincode::serde::encode_to_vec(&proof, cfg).unwrap();
-    let (decoded, used): (Proof, usize) = bincode::serde::decode_from_slice(&bytes, cfg).unwrap();
-    assert_eq!(used, bytes.len());
+    let decoded = reader::decode(&bytes).expect("invalid projected proof");
+    let used = bytes.len();
     {
         let mut log = sink.lock().unwrap();
         log.write_all(b"P").unwrap();
