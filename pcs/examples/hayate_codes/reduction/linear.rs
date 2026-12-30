@@ -3,6 +3,7 @@
 //! The verifier evaluates only the residual weights at the terminal table.
 use super::*;
 use pcs::whir::{bit_reverse_index, fft_bit_reversed_ext};
+use std::borrow::Cow;
 
 pub(super) fn eq(point: &[E]) -> Vec<E> {
     let mut a = vec![E::one()];
@@ -124,24 +125,25 @@ struct Tensor {
     factors: Vec<[E; 2]>,
 }
 
-pub(super) struct Residual {
-    explicit: Vec<E>,
+pub(super) struct Residual<'a> {
+    explicit: Cow<'a, [E]>,
+    scale: E,
     terms: Vec<Tensor>,
     // Base-field generator (1, x, x², ...) and extension-field scale.
     powers: Vec<(F, E)>,
 }
-impl Residual {
-    pub fn new(weights: &[E]) -> Self {
+impl<'a> Residual<'a> {
+    pub fn new(weights: &'a [E]) -> Self {
         Self {
-            explicit: weights.to_vec(),
+            explicit: Cow::Borrowed(weights),
+            scale: E::one(),
             terms: vec![],
             powers: vec![],
         }
     }
     pub fn add(&mut self, c: &Claims, plan: &Plan, coeff: &[E]) {
-        for x in &mut self.explicit {
-            *x *= coeff[0];
-        }
+        // A common scalar commutes with every subsequent linear fold.
+        self.scale *= coeff[0];
         for t in &mut self.terms {
             t.scale *= coeff[0];
         }
@@ -159,9 +161,23 @@ impl Residual {
         });
     }
     pub fn fold(&mut self, k: usize, point: &[E]) {
-        for &z in point {
-            fold_rows(&mut self.explicit, k, z);
-        }
+        // Combine the row folds once, without copying the large input.
+        // Column blocks are disjoint and read each source row contiguously.
+        let rows = eq(point);
+        assert_eq!(self.explicit.len(), k * rows.len());
+        let mut out = vec![E::zero(); k];
+        let block = 256;
+        out.par_chunks_mut(block)
+            .enumerate()
+            .for_each(|(index, dst)| {
+                let start = index * block;
+                for (&weight, row) in rows.iter().zip(self.explicit.chunks_exact(k)) {
+                    for (v, &x) in dst.iter_mut().zip(&row[start..]) {
+                        *v += weight * x;
+                    }
+                }
+            });
+        self.explicit = Cow::Owned(out);
         for &mut (x, ref mut scale) in &mut self.powers {
             let mut y = power(x, k);
             for &z in point {
@@ -176,8 +192,12 @@ impl Residual {
             }
         }
     }
-    pub fn finish(mut self) -> Vec<E> {
-        let mut tmp = vec![E::zero(); self.explicit.len()];
+    pub fn finish(self) -> Vec<E> {
+        let mut out = self.explicit.into_owned();
+        for v in &mut out {
+            *v *= self.scale;
+        }
+        let mut tmp = vec![E::zero(); out.len()];
         for term in self.terms {
             tmp[0] = term.scale;
             for (j, [lo, hi]) in term.factors.into_iter().enumerate() {
@@ -187,17 +207,32 @@ impl Residual {
                     tmp[i] *= lo;
                 }
             }
-            for (x, &y) in self.explicit.iter_mut().zip(&tmp) {
+            for (x, &y) in out.iter_mut().zip(&tmp) {
                 *x += y;
             }
         }
-        // Avoid multiplying extension elements by embedded base elements.
-        for (x, mut scale) in self.powers {
-            for v in &mut self.explicit {
-                *v += scale;
-                scale *= x;
+        // Group geometric progressions by worker, then add the partial
+        // vectors. Each recurrence uses a base-field multiplier.
+        let k = out.len();
+        let partials = self
+            .powers
+            .par_chunks(256)
+            .map(|chunk| {
+                let mut sums = vec![E::zero(); k];
+                for &(x, mut scale) in chunk {
+                    for v in &mut sums {
+                        *v += scale;
+                        scale *= x;
+                    }
+                }
+                sums
+            })
+            .collect::<Vec<_>>();
+        for sums in partials {
+            for (x, y) in out.iter_mut().zip(sums) {
+                *x += y;
             }
         }
-        self.explicit
+        out
     }
 }

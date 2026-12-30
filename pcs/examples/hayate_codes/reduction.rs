@@ -300,7 +300,8 @@ mod tests {
             values: vec![],
         };
         let coeff = draw(6);
-        let mut residual = Residual::new(&w);
+        let original = w.clone();
+        let mut residual = Residual::new(&original);
         residual.add(&claims, plan, &coeff);
         claims.materialize(plan, &mut w, &coeff);
         let gamma = draw(3);
