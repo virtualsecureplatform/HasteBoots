@@ -18,6 +18,8 @@ mod linear;
 use linear::*;
 #[path = "reduction/protocol.rs"]
 mod protocol;
+#[path = "reduction/sparse.rs"]
+mod sparse;
 use protocol::*;
 
 type E = GoldilocksExtension6;
@@ -177,7 +179,7 @@ impl Oracle {
     fn commit(lanes: Vec<Vec<F>>) -> Self {
         let n = lanes[0].len();
         // Use the same eight-way SHAKE backend as the WHIR tree. The
-        // scalar verifier independently reconstructs each leaf preimage.
+        // verifier independently reconstructs each leaf preimage.
         assert_eq!(n % 8, 0);
         let mut leaves = vec![Digest512::default(); n];
         leaves.par_chunks_exact_mut(8).enumerate().for_each_init(
@@ -255,15 +257,7 @@ impl Opening {
     }
     fn authenticate(&self, s: &Stage, root: &Digest512, ids: &[usize], base: bool) -> bool {
         let width = s.rows * if base { 1 } else { E::D };
-        if self.symbols.len() != width * ids.len() {
-            return false;
-        }
-        let hashes: Vec<_> = ids
-            .iter()
-            .zip(self.symbols.chunks_exact(width))
-            .map(|(&i, c)| leaf_hash(i, c))
-            .collect();
-        MerkleTree::<H>::check_multi(root, s.plan.n.ilog2() as usize, ids, &hashes, &self.path)
+        sparse::authenticate(self, root, s.plan.n.ilog2() as usize, ids, width)
     }
 }
 
