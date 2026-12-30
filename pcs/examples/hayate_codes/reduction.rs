@@ -418,8 +418,14 @@ pub(super) fn run(lift: bool) {
             unreachable!()
         };
         println!(
-            "stage k={} n={} rows={} width={} samples={} draws={}",
-            stage.plan.k, stage.plan.n, stage.rows, width, stage.samples, stage.draws
+            "stage k={} n={} rows={} width={} samples={} draws={} root={}",
+            stage.plan.k,
+            stage.plan.n,
+            stage.rows,
+            width,
+            stage.samples,
+            stage.draws,
+            stage.plan.root.value()
         );
     }
     proof.final_table[0] += E::one();
