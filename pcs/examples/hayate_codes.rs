@@ -190,6 +190,10 @@ mod reduction;
 
 fn main() {
     let command = std::env::args().nth(1);
+    #[cfg(feature = "hash-audit")]
+    if command.as_deref() == Some("receipt") {
+        return reduction::receipt::run();
+    }
     if matches!(command.as_deref(), Some("compare" | "compare-chunked")) {
         return reduction::bench::run(
             std::env::args().nth(2).map_or(5, |n| n.parse().unwrap()),

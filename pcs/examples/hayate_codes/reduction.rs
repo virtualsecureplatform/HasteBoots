@@ -18,6 +18,9 @@ mod linear;
 use linear::*;
 #[path = "reduction/protocol.rs"]
 mod protocol;
+#[cfg(feature = "hash-audit")]
+#[path = "reduction/receipt.rs"]
+pub(super) mod receipt;
 #[path = "reduction/sparse.rs"]
 mod sparse;
 #[path = "reduction/weights.rs"]
@@ -125,9 +128,13 @@ impl Tape {
         xof.update(b"hayate/prs/draw/v1");
         xof.update(self.0.as_ref());
         let mut reader = xof.finalize_xof();
+        #[cfg(feature = "hash-audit")]
+        let name = self.0;
         std::iter::repeat_with(move || {
             let mut buf = [0; 8];
             reader.read(&mut buf);
+            #[cfg(feature = "hash-audit")]
+            receipt::word(name, buf);
             u64::from_le_bytes(buf)
         })
     }
@@ -385,8 +392,7 @@ mod tests {
     }
 }
 
-pub(super) fn run(lift: bool) {
-    let setup = Setup::new(lift);
+fn fixture(setup: &Setup, mode: Binding) -> (Digest512, Vec<E>, Vec<E>, Proof) {
     let first = &setup.stages[0];
     let mut rng = StdRng::seed_from_u64(470);
     let m: Vec<_> = (0..first.plan.k * first.rows)
@@ -399,8 +405,15 @@ pub(super) fn run(lift: bool) {
         .collect::<Vec<_>>();
     let oracle = Oracle::base(first, &m);
     let root = oracle.tree.root;
-    let w = Binding::Direct.prepare(&w);
-    let mut proof = prove(&setup, oracle, &m, &w, &targets);
+    let proof = prove(setup, oracle, &m, &mode.prepare(&w), &targets);
+    (root, w, targets, proof)
+}
+
+pub(super) fn run(lift: bool) {
+    let setup = Setup::new(lift);
+    let first = &setup.stages[0];
+    let (root, weights, targets, mut proof) = fixture(&setup, Binding::Direct);
+    let w = Binding::Direct.prepare(&weights);
     assert!(verify(&setup, &root, &w, &targets, &proof));
     let bytes = bincode::serde::encode_to_vec(&proof, bincode::config::standard())
         .unwrap()
