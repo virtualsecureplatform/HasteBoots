@@ -483,6 +483,8 @@ fn unpack<F: NTTField, E: AbstractExtensionField<F>>(row: &[F], lo: &[E], hi: &[
 // BatchFold has fixed one evaluation point for every participating row.
 struct Reduced<E, T> {
     rounds: Vec<[E; 2]>,
+    #[cfg(feature = "projected-pbs")]
+    point: Vec<E>,
     eq: Vec<E>,
     openings: Vec<T>,
 }
@@ -587,6 +589,8 @@ where
         .collect();
     Ok(Reduced {
         rounds,
+        #[cfg(feature = "projected-pbs")]
+        point,
         eq,
         openings,
     })
@@ -1325,6 +1329,8 @@ where
         .collect();
     Ok(Reduced {
         rounds,
+        #[cfg(feature = "projected-pbs")]
+        point,
         eq,
         openings,
     })
@@ -1932,3 +1938,7 @@ mod tests {
         .unwrap();
     }
 }
+
+#[cfg(feature = "projected-pbs")]
+#[path = "projected.rs"]
+pub mod projected;

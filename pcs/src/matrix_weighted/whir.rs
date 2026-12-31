@@ -7568,3 +7568,6 @@ mod tests {
         }
     }
 }
+
+#[cfg(feature = "projected-pbs")]
+pub use batchfold::projected;

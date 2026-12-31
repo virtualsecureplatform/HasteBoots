@@ -90,6 +90,11 @@ pub struct ClassicalProfile {
     transcript_suite: &'static str,
     pow_bits: usize,
     zk_blinding: bool,
+    // The base specification selects the matrix geometry. This extension
+    // replaces both WHIR openings and binds the new key and witness codes.
+    #[cfg(feature = "projected-pbs")]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    projection: Option<[Digest512; 2]>,
 }
 
 /// Backend parameters constructed from—and kept with—their trusted descriptor.
@@ -446,6 +451,10 @@ impl ClassicalProfile {
         E: AbstractExtensionField<F> + Serialize,
     {
         self.validate_field::<F, E>()?;
+        #[cfg(feature = "projected-pbs")]
+        if self.projection.is_some() {
+            return Err("projected authentication requires its public setup");
+        }
         if self.specification.backend != Backend::Whir {
             return Err("profile backend mismatch");
         }
@@ -491,6 +500,10 @@ impl ClassicalProfile {
         E: AbstractExtensionField<F> + Serialize,
     {
         self.validate_field::<F, E>()?;
+        #[cfg(feature = "projected-pbs")]
+        if self.projection.is_some() {
+            return Err("projected authentication requires its public setup");
+        }
         if self.specification.backend != Backend::Whir {
             return Err("profile backend mismatch");
         }
@@ -542,6 +555,10 @@ impl ClassicalProfile {
         E: AbstractExtensionField<F> + Serialize,
     {
         self.validate_field::<F, E>()?;
+        #[cfg(feature = "projected-pbs")]
+        if self.projection.is_some() {
+            return Err("projected authentication requires its public setup");
+        }
         if self.specification.backend != Backend::Whir {
             return Err("profile backend mismatch");
         }
@@ -655,6 +672,8 @@ impl ClassicalProfile {
             transcript_suite: helper::transcript::CLASSICAL_TRANSCRIPT_ID,
             pow_bits: 0,
             zk_blinding: false,
+            #[cfg(feature = "projected-pbs")]
+            projection: None,
         })
     }
 
@@ -708,6 +727,13 @@ impl ClassicalProfile {
     /// Borrow validated inputs without permitting mutation of the descriptor.
     pub fn specification(&self) -> &Specification {
         &self.specification
+    }
+
+    /// Public projected-code setup digests in rotation and switching order.
+    /// The underlying specification still identifies the matrix geometry.
+    #[cfg(feature = "projected-pbs")]
+    pub fn projection_digests(&self) -> Option<[Digest512; 2]> {
+        self.projection
     }
 
     /// Immutable descriptor/schedule version, for trusted setup inventories.
@@ -790,6 +816,135 @@ impl ClassicalProfile {
             return Err("profile field mismatch");
         }
         Ok(())
+    }
+}
+
+#[cfg(feature = "projected-pbs")]
+impl
+    ProfileParameters<
+        crate::matrix_weighted::whir::Parameters<
+            algebra::Goldilocks,
+            algebra::GoldilocksExtension6,
+        >,
+    >
+{
+    /// Retain the PBS and BatchFold geometry and replace both opening roles.
+    /// The input file is independent public setup for both code schedules.
+    /// Only the two-gate paper profile's field and matrix geometry are supported.
+    pub fn into_projected(
+        self,
+        path: &std::path::Path,
+    ) -> Result<ProfileParameters<crate::matrix_weighted::whir::projected::Parameters>, &'static str>
+    {
+        use crate::{matrix_weighted::whir::projected::Parameters, projected::joint::Code};
+        use std::sync::Arc;
+        // Check the incoming geometry and both schedules with the existing
+        // inventory validator. The new descriptor carries no PQ128 claim.
+        if self.profile.specification.blowup != 4 || !self.is_pq128_whir() {
+            return Err("unsupported projected PBS geometry");
+        }
+        let Self { mut profile, roles } = self;
+        let [switching, rotation] = Code::load_pair(path)
+            .map_err(|_| "invalid projected PBS weights")?
+            .map(Arc::new);
+        profile.projection = Some([rotation.tag(), switching.tag()]);
+        profile.transcript_suite = "hayate-prs-batchfold-v1";
+        // Only the source roles open. The helper dimensions are still bound.
+        let draws = [rotation.base_draws(), 0, switching.base_draws(), 0];
+        for (role, count) in profile.specification.roles.iter_mut().zip(draws) {
+            role.queries = count;
+        }
+        let profile_id = profile.id();
+        let [main, helper, key, last] = roles;
+        Ok(ProfileParameters {
+            profile,
+            roles: [
+                Parameters::new(main, rotation.clone(), profile_id, 0)?,
+                Parameters::new(helper, rotation, profile_id, 1)?,
+                Parameters::new(key, switching.clone(), profile_id, 2)?,
+                Parameters::new(last, switching, profile_id, 3)?,
+            ],
+        })
+    }
+}
+
+#[cfg(all(test, feature = "projected-pbs"))]
+mod projected_profile_tests {
+    use super::*;
+    use algebra::{Goldilocks as F, GoldilocksExtension6 as E};
+    use std::{
+        fs::File,
+        io::{Seek, SeekFrom, Write},
+    };
+
+    #[test]
+    fn both_public_arrays_bind_the_descriptor_and_block_whir_reconstruction() {
+        let make = || {
+            let profile = ClassicalProfile::new_atomic_columns::<F, E>(Specification {
+                backend: Backend::Whir,
+                roles: [18, 21, 8, 11].map(|num_vars| Role {
+                    num_vars,
+                    width: 8,
+                    queries: 254,
+                    left_vars: None,
+                    block_width: None,
+                }),
+                blowup: 4,
+                fragment_vars: None,
+            })
+            .unwrap()
+            .with_hash_suite(HashSuite::Shake256);
+            profile
+                .whir_parameters::<F, E>()
+                .unwrap()
+                .with_batchfold()
+                .unwrap()
+                .with_unit_columns()
+                .unwrap()
+        };
+
+        // Deliberately nonrandom fixtures for binding and parsing only.
+        let path = std::env::temp_dir().join(format!(
+            "projected-pbs-{}-{}.bin",
+            std::process::id(),
+            rand::random::<u64>()
+        ));
+        let mut file = File::create_new(&path).unwrap();
+        let original = make();
+        let baseline = original.profile().id();
+        assert!(original.profile().projection_digests().is_none());
+        assert!(original.into_projected(&path).is_err());
+        file.set_len(67_960_832).unwrap();
+        let load = || {
+            let params = make().into_projected(&path).unwrap();
+            let p = params.profile();
+            assert_ne!(p.id(), baseline);
+            assert_eq!(
+                p.specification().roles.each_ref().map(|r| r.queries),
+                [210, 0, 210, 0]
+            );
+            assert!(p.whir_parameters::<F, E>().is_err());
+            assert!(p.whir_parameters_with_pow_bits::<F, E>(1).is_err());
+            assert!(p.whir_parameters_zk::<F, E>(1).is_err());
+            (p.id(), p.projection_digests().unwrap())
+        };
+        let (a, [r, k]) = load();
+        file.write_all(&1u64.to_le_bytes()).unwrap();
+        let (b, [r1, k1]) = load();
+        assert_eq!(r, r1);
+        assert_ne!(k, k1);
+        assert_ne!(a, b);
+        file.seek(SeekFrom::End(-8)).unwrap();
+        file.write_all(&2u64.to_le_bytes()).unwrap();
+        let (c, [r2, k2]) = load();
+        assert_ne!(r1, r2);
+        assert_eq!(k1, k2);
+        assert_ne!(b, c);
+        file.seek(SeekFrom::End(-8)).unwrap();
+        file.write_all(&u64::MAX.to_le_bytes()).unwrap();
+        assert!(make().into_projected(&path).is_err());
+        drop(file);
+        std::fs::remove_file(path).unwrap();
     }
 }
 
