@@ -31,6 +31,7 @@ sha2 = { version = "0.10", features = ["asm"] }
 sha2 = { version = "0.10" }
 
 [features]
+projected-pbs = ["pcs/projected-pbs"]
 transcript-audit = ["snarks/transcript-audit"]
 default = ["concrete-ntt"]
 concrete-ntt = [
@@ -193,3 +194,7 @@ path = "examples/performance/classical_native_validation.rs"
 [[example]]
 name = "classical_profile_grid"
 path = "examples/performance/classical_profile_grid.rs"
+
+[[example]]
+name = "projected_pbs"
+required-features = ["projected-pbs"]
