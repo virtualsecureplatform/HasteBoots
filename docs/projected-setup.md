@@ -81,6 +81,35 @@ Both paths discard the rotation codewords and reconstruct the sampled
 windows from the retained rows at opening. The cache changes the work
 and peak memory, while leaving the wire format unchanged.
 
+### Reuse a prepared key
+
+To measure a verifier handling many different proofs, keep the same
+binary and weight file as the first command above. For instance, this
+runs four key pairs with 32 distinct two-gate batches per backend and key.
+
+```bash
+python3 tools/bench_projected_pbs.py "$exe" "$out/weights.bin" "$out/reuse.csv" \
+  --cpus 0-7 --threads 8 --pairs 4 --gates 2 --layouts 17 --repeats 5 --proofs-per-key 32
+```
+
+Each process preprocesses one key, advances the encryption stream
+across batches and cycles through all four NAND inputs. It saves
+the ciphertexts and encoded proofs in memory. It releases the
+encryption keys and prover state before verifying the entire sequence
+in order. Repeat passes and rejection controls follow the first pass.
+The driver checks that both backends saw the same inputs at each
+position and that all proofs within a sequence are distinct.
+
+When `--proofs-per-key` exceeds one, the CSV adds `proof_index`
+(starting at one), `proofs_per_key` and `through_ns`. The last is
+elapsed time from the start of the first verification pass through
+that proof, including building public statement views, decoding,
+verifying, dropping the decoded proof and recording timings.
+To include setup, add `profile_ns` and `preprocess_ns` **once**
+to the last `through_ns` of interest. The driver repeats these
+two shared costs in the rows for the key. The high-water RSS also
+belongs to the process and includes all retained proof bytes.
+
 ### What each row measures
 
 * `profile_ns` covers parameter construction. For the projected run this

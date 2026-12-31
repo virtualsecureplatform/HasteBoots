@@ -5,7 +5,7 @@ use algebra::{
     AsInto, Field, Goldilocks as F, GoldilocksExtension6 as E,
     utils::{Block, Prg},
 };
-use fhe_core::SecretKeyPack;
+use fhe_core::{LWECiphertext, SecretKeyPack};
 use pcs::{
     classical_profile::{
         Backend, ClassicalProfile, HashSuite, ProfileParameters, Role, Specification,
@@ -22,6 +22,7 @@ use std::{
     path::Path,
     time::{Duration, Instant},
 };
+use trace::pbs_trace::PBSTrace;
 use vfhe::{
     Decryptor, Encryptor,
     bfhe::{Evaluator, GOLDILOCKS_BINARY_128_BITS_PARAMETERS},
@@ -33,6 +34,7 @@ struct Case {
     gates: usize,
     seed: u8,
     repeats: usize,
+    proofs_per_key: usize,
 }
 
 fn peak_kib() -> usize {
@@ -83,15 +85,72 @@ fn instance(evaluator: &Evaluator<F>, statements: &[pbs::Statement<'_, F>]) -> S
     format!("{:x}", hash.finalize())
 }
 
-struct Timings {
-    profile: Duration,
-    preprocess: Duration,
+struct Fixture {
+    encryptor: Encryptor<F>,
+    decryptor: Decryptor<F>,
+    evaluator: Evaluator<F>,
+}
+
+type Gate = (LWECiphertext<F>, LWECiphertext<F>, LWECiphertext<F>);
+struct Batch(Vec<Gate>);
+
+impl Fixture {
+    fn evaluate(&self, gates: usize, index: usize) -> (Batch, Vec<PBSTrace<F>>) {
+        let mut ciphertexts = Vec::new();
+        let mut traces = Vec::new();
+        for i in 0..gates {
+            // Walk the full truth table without resetting the encryption stream.
+            let n = (index % 4 * gates + i) % 4;
+            let (x, y) = (n & 1, n >> 1);
+            let left = self.encryptor.encrypt(x.as_into());
+            let right = self.encryptor.encrypt(y.as_into());
+            let (out, trace) = self.evaluator.nand(&left, &right);
+            let answer: <F as Field>::Value = (1usize - x * y).as_into();
+            assert_eq!(self.decryptor.decrypt_with_noise(&out).0, answer);
+            ciphertexts.push((left, right, out));
+            traces.push(trace);
+        }
+        (Batch(ciphertexts), traces)
+    }
+}
+
+impl Batch {
+    fn statements(&self) -> Vec<pbs::Statement<'_, F>> {
+        self.0
+            .iter()
+            .map(|(x, y, out)| pbs::Statement {
+                left_a: x.a(),
+                left_b: x.b(),
+                right_a: y.a(),
+                right_b: y.b(),
+                output_a: out.a(),
+                output_b: out.b(),
+            })
+            .collect()
+    }
+}
+
+struct Record {
+    batch: Batch,
+    bytes: Vec<u8>,
     evaluate: Duration,
     prove: Duration,
+    encode: Duration,
     stats: pbs::ProverStatistics,
     instance: String,
-    setup_bytes: usize,
-    verifier_sha256: String,
+    decoded: Vec<u128>,
+    verified: Vec<u128>,
+    wire: Vec<u128>,
+    through: Duration,
+}
+
+struct Experiment<S> {
+    case: Case,
+    fixture: Fixture,
+    setup: S,
+    profile: Duration,
+    preprocess: Duration,
+    verifier_bytes: Vec<u8>,
 }
 
 fn decode<T: DeserializeOwned>(bytes: &[u8]) -> Option<T> {
@@ -100,42 +159,18 @@ fn decode<T: DeserializeOwned>(bytes: &[u8]) -> Option<T> {
     (used == bytes.len()).then_some(proof)
 }
 
-fn report<T: Serialize + DeserializeOwned>(
-    case: &Case,
-    timings: Timings,
+fn controls<T: DeserializeOwned>(
+    bytes: &mut Vec<u8>,
     statements: &[pbs::Statement<'_, F>],
-    proof: T,
-    verify: impl Fn(&[pbs::Statement<'_, F>], &T) -> bool,
-) {
-    let started = Instant::now();
-    let mut bytes = bincode::serde::encode_to_vec(&proof, bincode::config::standard()).unwrap();
-    let encode = started.elapsed();
-    drop(proof);
-    let mut wire = Vec::new();
-    let mut verified = Vec::new();
-    let mut decoded = Vec::new();
-    for _ in 0..=case.repeats {
-        let start = Instant::now();
-        let proof: T = decode(black_box(&bytes)).expect("full canonical proof input");
-        let middle = Instant::now();
-        assert!(
-            verify(black_box(statements), black_box(&proof)),
-            "honest proof rejected"
-        );
-        let end = Instant::now();
-        wire.push((end - start).as_nanos());
-        decoded.push((middle - start).as_nanos());
-        verified.push((end - middle).as_nanos());
-    }
-    let rss = peak_kib();
-
+    verify: &impl Fn(&[pbs::Statement<'_, F>], &T) -> bool,
+) -> String {
     // Negative controls run after timing. Require an altered proof that still
     // decodes, so parsing errors alone cannot satisfy the proof check.
-    let proof: T = decode(&bytes).unwrap();
-    let proof_sha256 = format!("{:x}", Sha256::digest(&bytes));
+    let proof: T = decode(bytes).unwrap();
+    let proof_sha256 = format!("{:x}", Sha256::digest(bytes.as_slice()));
     // The first field is the expected profile digest in all three formats.
     bytes[0] ^= 1;
-    let other_profile: T = decode(&bytes).expect("profile field");
+    let other_profile: T = decode(bytes).expect("profile field");
     assert!(
         !verify(statements, &other_profile),
         "accepted a different profile"
@@ -148,12 +183,12 @@ fn report<T: Serialize + DeserializeOwned>(
         "accepted modified output ciphertext"
     );
     bytes.push(0);
-    assert!(decode::<T>(&bytes).is_none(), "ignored trailing byte");
+    assert!(decode::<T>(bytes).is_none(), "ignored trailing byte");
     bytes.pop();
     let mut changed = false;
     for i in (bytes.len().saturating_sub(64)..bytes.len()).rev() {
         bytes[i] ^= 1;
-        if let Some(bad) = decode::<T>(&bytes) {
+        if let Some(bad) = decode::<T>(bytes) {
             assert!(!verify(statements, &bad), "accepted modified proof");
             changed = true;
         }
@@ -164,32 +199,143 @@ fn report<T: Serialize + DeserializeOwned>(
     }
     assert!(changed, "could not exercise a decodable proof edit");
 
-    let s = timings.stats;
-    println!(
-        "PBS backend={} layout={} gates={} seed={} threads={} instance={} profile_ns={} preprocess_ns={} setup_bytes={} evaluate_ns={} prove_ns={} rotation_ns={} ks_ns={} encode_ns={} bytes={} peak_kib={} decode_ns={} verify_ns={} wire_ns={} cache={} verifier_sha256={} proof_sha256={} checks=passed",
-        case.backend,
-        case.layout,
-        case.gates,
-        case.seed,
-        rayon::current_num_threads(),
-        timings.instance,
-        timings.profile.as_nanos(),
-        timings.preprocess.as_nanos(),
-        timings.setup_bytes,
-        timings.evaluate.as_nanos(),
-        timings.prove.as_nanos(),
-        s.role0_opening.as_nanos(),
-        s.key_switch.as_nanos(),
-        encode.as_nanos(),
-        bytes.len(),
-        rss,
-        sample_list(&decoded),
-        sample_list(&verified),
-        sample_list(&wire),
-        pcs::matrix_weighted::whir::projected::CACHE_LIFTED_ROWS,
-        timings.verifier_sha256,
-        proof_sha256,
-    );
+    proof_sha256
+}
+
+impl<S> Experiment<S> {
+    fn measure<T: Serialize + DeserializeOwned>(
+        self,
+        prove_batch: impl Fn(
+            &S,
+            &[pbs::Statement<'_, F>],
+            Vec<PBSTrace<F>>,
+            &mut StdRng,
+            &mut pbs::ProverStatistics,
+        ) -> T,
+        verify: impl Fn(&[pbs::Statement<'_, F>], &T) -> bool,
+    ) {
+        let Self {
+            case,
+            fixture,
+            setup,
+            profile,
+            preprocess,
+            verifier_bytes,
+        } = self;
+        let verifier_sha256 = format!("{:x}", Sha256::digest(&verifier_bytes));
+        let mut fixture = Some(fixture);
+        let mut setup = Some(setup);
+        let mut rng = StdRng::seed_from_u64(951);
+        let mut records = Vec::new();
+        // Release the fixture and prover state as soon as their last use
+        // completes, including in the default single-proof measurement.
+        for index in 0..case.proofs_per_key {
+            let last = index + 1 == case.proofs_per_key;
+            let start = Instant::now();
+            let (batch, traces) = fixture.as_ref().unwrap().evaluate(case.gates, index);
+            let evaluate = start.elapsed();
+            let statements = batch.statements();
+            let instance = instance(&fixture.as_ref().unwrap().evaluator, &statements);
+            eprintln!("statement {} and public keys {instance}", index + 1);
+            if last {
+                drop(fixture.take());
+            }
+
+            let mut stats = pbs::ProverStatistics::default();
+            let start = Instant::now();
+            let proof = prove_batch(
+                setup.as_ref().unwrap(),
+                &statements,
+                traces,
+                &mut rng,
+                &mut stats,
+            );
+            let prove = start.elapsed();
+            if last {
+                drop(setup.take());
+            }
+            let start = Instant::now();
+            let bytes = bincode::serde::encode_to_vec(&proof, bincode::config::standard()).unwrap();
+            let encode = start.elapsed();
+            records.push(Record {
+                batch,
+                bytes,
+                evaluate,
+                prove,
+                encode,
+                stats,
+                instance,
+                decoded: Vec::new(),
+                verified: Vec::new(),
+                wire: Vec::new(),
+                through: Duration::ZERO,
+            });
+        }
+        // The verifier sees all fresh proofs in order before any repeat checks.
+        // Retain only the public batches, encoded proofs and measurement data.
+        let start_pass = Instant::now();
+        for pass in 0..=case.repeats {
+            for r in &mut records {
+                let statements = r.batch.statements();
+                let start = Instant::now();
+                let proof: T = decode(black_box(&r.bytes)).expect("full canonical proof input");
+                let middle = Instant::now();
+                assert!(
+                    verify(black_box(&statements), black_box(&proof)),
+                    "honest proof rejected"
+                );
+                let end = Instant::now();
+                drop((proof, statements));
+                r.wire.push((end - start).as_nanos());
+                r.decoded.push((middle - start).as_nanos());
+                r.verified.push((end - middle).as_nanos());
+                if pass == 0 {
+                    r.through = start_pass.elapsed();
+                }
+            }
+        }
+
+        let rss = peak_kib();
+        for (index, mut r) in records.into_iter().enumerate() {
+            let proof_sha256 = controls(&mut r.bytes, &r.batch.statements(), &verify);
+            let extra = if case.proofs_per_key > 1 {
+                format!(
+                    " proof_index={} proofs_per_key={} through_ns={}",
+                    index + 1,
+                    case.proofs_per_key,
+                    r.through.as_nanos()
+                )
+            } else {
+                String::new()
+            };
+            println!(
+                "PBS backend={} layout={} gates={} seed={} threads={} instance={} profile_ns={} preprocess_ns={} setup_bytes={} evaluate_ns={} prove_ns={} rotation_ns={} ks_ns={} encode_ns={} bytes={} peak_kib={} decode_ns={} verify_ns={} wire_ns={} cache={} verifier_sha256={} proof_sha256={} checks=passed{}",
+                case.backend,
+                case.layout,
+                case.gates,
+                case.seed,
+                rayon::current_num_threads(),
+                r.instance,
+                profile.as_nanos(),
+                preprocess.as_nanos(),
+                verifier_bytes.len(),
+                r.evaluate.as_nanos(),
+                r.prove.as_nanos(),
+                r.stats.role0_opening.as_nanos(),
+                r.stats.key_switch.as_nanos(),
+                r.encode.as_nanos(),
+                r.bytes.len(),
+                rss,
+                sample_list(&r.decoded),
+                sample_list(&r.verified),
+                sample_list(&r.wire),
+                pcs::matrix_weighted::whir::projected::CACHE_LIFTED_ROWS,
+                verifier_sha256,
+                proof_sha256,
+                extra,
+            );
+        }
+    }
 }
 
 fn run<P: CanonicalPcs<F, H>>(
@@ -225,104 +371,73 @@ fn run<P: CanonicalPcs<F, H>>(
         bincode::serde::encode_to_vec(&expected, bincode::config::standard()).unwrap();
     eprintln!("preprocessing finished in {preprocess:?}");
 
-    let start = Instant::now();
-    let mut cases = Vec::new();
-    let mut traces = Vec::new();
-    for i in 0..case.gates {
-        let (x, y) = (i & 1, (i >> 1) & 1);
-        let left = encryptor.encrypt(x.as_into());
-        let right = encryptor.encrypt(y.as_into());
-        let (out, trace) = evaluator.nand(&left, &right);
-        let answer: <F as Field>::Value = (1usize - x * y).as_into();
-        assert_eq!(decryptor.decrypt_with_noise(&out).0, answer);
-        cases.push((left, right, out));
-        traces.push(trace);
-    }
-    let evaluate = start.elapsed();
-    let statements: Vec<_> = cases
-        .iter()
-        .map(|(x, y, out)| pbs::Statement {
-            left_a: x.a(),
-            left_b: x.b(),
-            right_a: y.a(),
-            right_b: y.b(),
-            output_a: out.a(),
-            output_b: out.b(),
-        })
-        .collect();
-    let mut timing = Timings {
-        instance: instance(&evaluator, &statements),
+    drop(sk);
+    let experiment = Experiment {
+        case,
+        fixture: Fixture {
+            evaluator,
+            encryptor,
+            decryptor,
+        },
+        setup,
         profile,
         preprocess,
-        evaluate,
-        setup_bytes: verifier_bytes.len(),
-        verifier_sha256: format!("{:x}", Sha256::digest(&verifier_bytes)),
-        prove: Duration::ZERO,
-        stats: pbs::ProverStatistics::default(),
+        verifier_bytes,
     };
-    eprintln!("statement and public keys {}", timing.instance);
-    drop((evaluator, encryptor, decryptor, sk));
-    let start = Instant::now();
-    let mut rng = StdRng::seed_from_u64(951);
-    match (case.layout, case.gates) {
-        (16, 1) => {
-            let proof = classical::prove_v16_with_hash_consuming::<F, E, H, _, _>(
-                &bundle,
-                &setup,
-                &statements[0],
-                traces.pop().unwrap(),
-                &mut rng,
-                &mut timing.stats,
-            )
-            .unwrap();
-            timing.prove = start.elapsed();
-            drop(setup);
-            report(&case, timing, &statements, proof, |s, p| {
+    match (experiment.case.layout, experiment.case.gates) {
+        (16, 1) => experiment.measure(
+            |s, statements, mut traces, rng, stats| {
+                classical::prove_v16_with_hash_consuming::<F, E, H, _, _>(
+                    &bundle,
+                    s,
+                    &statements[0],
+                    traces.pop().unwrap(),
+                    rng,
+                    stats,
+                )
+                .unwrap()
+            },
+            |s, p| {
                 classical::verify_v16_with_hash::<F, E, H, _>(&bundle, &expected, &s[0], p).is_ok()
-            });
-        }
-        (16, _) => {
-            let proof = classical::prove_batch_v16_with_hash_consuming::<F, E, H, _, _>(
-                &bundle,
-                &setup,
-                &statements,
-                traces,
-                &mut rng,
-                &mut timing.stats,
-            )
-            .unwrap();
-            timing.prove = start.elapsed();
-            drop(setup);
-            report(&case, timing, &statements, proof, |s, p| {
+            },
+        ),
+        (16, _) => experiment.measure(
+            |s, statements, traces, rng, stats| {
+                classical::prove_batch_v16_with_hash_consuming::<F, E, H, _, _>(
+                    &bundle, s, statements, traces, rng, stats,
+                )
+                .unwrap()
+            },
+            |s, p| {
                 classical::verify_batch_v16_with_hash::<F, E, H, _>(&bundle, &expected, s, p)
                     .is_ok()
-            });
-        }
-        (17, _) => {
-            let proof = classical::prove_v17_with_hash_consuming::<F, E, H, _, _>(
-                &bundle,
-                &setup,
-                &statements,
-                traces,
-                &mut rng,
-                &mut timing.stats,
-            )
-            .unwrap();
-            timing.prove = start.elapsed();
-            drop(setup);
-            report(&case, timing, &statements, proof, |s, p| {
-                classical::verify_v17_with_hash::<F, E, H, _>(&bundle, &expected, s, p).is_ok()
-            });
-        }
+            },
+        ),
+        (17, _) => experiment.measure(
+            |s, statements, traces, rng, stats| {
+                classical::prove_v17_with_hash_consuming::<F, E, H, _, _>(
+                    &bundle, s, statements, traces, rng, stats,
+                )
+                .unwrap()
+            },
+            |s, p| classical::verify_v17_with_hash::<F, E, H, _>(&bundle, &expected, s, p).is_ok(),
+        ),
         _ => unreachable!(),
     }
 }
 
 fn main() {
     let args: Vec<_> = std::env::args().skip(1).collect();
+    let (args, proofs_per_key) = match args.as_slice() {
+        [args @ .., flag, count] if flag == "--proofs-per-key" => {
+            (args, count.parse::<usize>().unwrap())
+        }
+        args => (args, 1),
+    };
+    assert!(proofs_per_key > 0);
     assert!(
         args.len() == 5 || args.len() == 6,
-        "usage: projected_pbs whir|projected 16|17 GATES SEED REPEATS [PUBLIC_WEIGHTS]"
+        "usage: projected_pbs whir|projected 16|17 GATES SEED REPEATS [PUBLIC_WEIGHTS] [--proofs-per-key N]"
     );
     let case = Case {
         backend: args[0].clone(),
@@ -330,6 +445,7 @@ fn main() {
         gates: args[2].parse().unwrap(),
         seed: args[3].parse().unwrap(),
         repeats: args[4].parse().unwrap(),
+        proofs_per_key,
     };
     assert!(matches!(case.layout, 16 | 17) && (1..=1024).contains(&case.gates));
     assert!(matches!(case.backend.as_str(), "whir" | "projected"));
