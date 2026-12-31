@@ -33,8 +33,8 @@ class Projection(unittest.TestCase):
                                  GOLD**(r * (t - k - w + r)))
 
     def test_recursive_stages(self):
-        rust = Path(__file__).resolve().parents[1] / "pcs/examples/hayate_codes/reduction.rs"
-        geometry = rust.read_text().split("let geometry:", 1)[1].split("let mut rng", 1)[0]
+        rust = Path(__file__).resolve().parents[1] / "pcs/src/projected/setup.rs"
+        geometry = rust.read_text().split("fn geometry(", 1)[1].split("fn count(", 1)[0]
         stages = [tuple(map(int, values)) for values in re.findall(
             r"\((\d+),\s*(\d+),\s*(\d+),\s*(\d+),\s*(\d+),\s*(\d+)\)", geometry)]
         self.assertEqual(len(stages), 6)
