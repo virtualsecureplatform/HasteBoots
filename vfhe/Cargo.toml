@@ -198,3 +198,7 @@ path = "examples/performance/classical_profile_grid.rs"
 [[example]]
 name = "projected_pbs"
 required-features = ["projected-pbs"]
+
+[[example]]
+name = "hayate_projected_verifiers"
+required-features = ["projected-pbs"]
