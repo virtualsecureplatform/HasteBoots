@@ -479,24 +479,32 @@ fn unpack<F: NTTField, E: AbstractExtensionField<F>>(row: &[F], lo: &[E], hi: &[
         })
 }
 
-pub(super) fn prove<F, E, H>(
+// Common point reduction. No codeword or Merkle opening is used until
+// BatchFold has fixed one evaluation point for every participating row.
+struct Reduced<E, T> {
+    rounds: Vec<[E; 2]>,
+    eq: Vec<E>,
+    openings: Vec<T>,
+}
+
+fn reduce_lift<F, E, H>(
     lp: &whir::LiftParameters<F, E>,
     child: &mut Transcript<E>,
     states: &[&whir::LiftState<F, E, H>],
     stages: &[DeferredStageClaim<F>],
     layouts: &[LiftRowLayout],
-    row_evals: Vec<Vec<Vec<Vec<F>>>>,
+    row_evals: &[Vec<Vec<Vec<F>>>],
     weights: Vec<Vec<E>>,
     width: usize,
     gamma: E,
-) -> Result<BatchFoldProof<F, E, H::Output>, Error>
+) -> Result<Reduced<E, Vec<E>>, Error>
 where
     F: NTTField + Serialize,
     E: AbstractExtensionField<F> + Serialize,
     H: Hash + Send + Sync,
 {
     let rho = child.get_challenge(b"LiftWHIR sparse BatchFold row v1");
-    let (terms, mut sum) = statement(stages, layouts, &row_evals, width, gamma, rho);
+    let (terms, mut sum) = statement(stages, layouts, row_evals, width, gamma, rho);
     let vars = lp.inner.num_vars;
     let len = 1usize << vars;
     let mut rounds = Vec::with_capacity(vars);
@@ -577,6 +585,32 @@ where
             flat_openings[row_offsets[t]..row_offsets[t] + pr].to_vec()
         })
         .collect();
+    Ok(Reduced {
+        rounds,
+        eq,
+        openings,
+    })
+}
+
+pub(super) fn prove<F, E, H>(
+    lp: &whir::LiftParameters<F, E>,
+    child: &mut Transcript<E>,
+    states: &[&whir::LiftState<F, E, H>],
+    stages: &[DeferredStageClaim<F>],
+    layouts: &[LiftRowLayout],
+    row_evals: Vec<Vec<Vec<Vec<F>>>>,
+    weights: Vec<Vec<E>>,
+    width: usize,
+    gamma: E,
+) -> Result<BatchFoldProof<F, E, H::Output>, Error>
+where
+    F: NTTField + Serialize,
+    E: AbstractExtensionField<F> + Serialize,
+    H: Hash + Send + Sync,
+{
+    let Reduced { rounds, eq, openings, .. } = reduce_lift(
+        lp, child, states, stages, layouts, &row_evals, weights, width, gamma,
+    )?;
     // LiftWHIR still needs a single common weight vector for authentication.
     let lift_proof = whir::lift_prove_multi_root::<F, E, H>(lp, child, states, eq, &openings)?;
     Ok(BatchFoldProof {
@@ -1229,7 +1263,7 @@ where
     )
 }
 
-pub(super) fn prove_plain<F, E, H>(
+fn reduce_plain<F, E, H>(
     p: &whir::Parameters<F, E>,
     child: &mut Transcript<E>,
     states: &[&whir::State<F, H>],
@@ -1238,7 +1272,7 @@ pub(super) fn prove_plain<F, E, H>(
     weights: Vec<Vec<E>>,
     gamma: E,
     width: usize,
-) -> Result<PlainBatchFoldProof<F, E, H::Output>, Error>
+) -> Result<Reduced<E, E>, Error>
 where
     F: NTTField + Serialize,
     E: AbstractExtensionField<F> + Serialize,
@@ -1289,6 +1323,31 @@ where
         .par_iter()
         .map(|st| E::dot_base(&eq, &st.evals))
         .collect();
+    Ok(Reduced {
+        rounds,
+        eq,
+        openings,
+    })
+}
+
+pub(super) fn prove_plain<F, E, H>(
+    p: &whir::Parameters<F, E>,
+    child: &mut Transcript<E>,
+    states: &[&whir::State<F, H>],
+    stages: &[DeferredStageClaim<F>],
+    canon_stage_values: &[Vec<Vec<Vec<F>>>],
+    weights: Vec<Vec<E>>,
+    gamma: E,
+    width: usize,
+) -> Result<PlainBatchFoldProof<F, E, H::Output>, Error>
+where
+    F: NTTField + Serialize,
+    E: AbstractExtensionField<F> + Serialize,
+    H: Hash + Send + Sync,
+{
+    let Reduced { rounds, eq, openings, .. } = reduce_plain(
+        p, child, states, stages, canon_stage_values, weights, gamma, width,
+    )?;
     let shared_proof = whir::prove_shared_multi_root::<F, E, H>(p, child, states, eq, &openings)?;
     Ok(PlainBatchFoldProof {
         rounds,

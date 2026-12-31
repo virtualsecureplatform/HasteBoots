@@ -2005,6 +2005,243 @@ where
         self.open_deferred_multi_root_inner::<H>(parent, roots, states, stages, Some(layouts))
     }
 
+    // Shared by both BatchFold authentication backends. In particular, the
+    // projected experiment must include all virtual NTTs and physical claims.
+    fn physical_evaluations<H: Hash + Send + Sync>(
+        &self,
+        lp: &whir::LiftParameters<F, E>,
+        states: &[&State<F, E, H>],
+        lift_states: &[&whir::LiftState<F, E, H>],
+        stages: &[DeferredStageClaim<F>],
+        eff_layouts: &[whir::LiftRowLayout],
+        canon_stage_queries: &[Vec<Vec<MatrixPair<F>>>],
+        canon_stage_values: &[Vec<Vec<Vec<F>>>],
+    ) -> Result<Vec<Vec<Vec<Vec<F>>>>, Error> {
+        use rayon::prelude::*;
+        let w = self.width;
+        let num_stages = stages.len();
+        let lift_vars = lp.lift_vars;
+        let row_logical_vars = self.logical_vars - lift_vars;
+        let row_cells = 1usize << row_logical_vars;
+        let first_logical_rows: Vec<Vec<usize>> =
+            eff_layouts.iter().map(first_lift_rows).collect();
+        // Evaluate per-stage physical row evaluations `row_evals[s][pos][q_idx]` (len `phys_rows * w`).
+        let mut row_evals: Vec<Vec<Vec<Vec<F>>>> = Vec::with_capacity(num_stages);
+        for s in 0..num_stages {
+            let q_count = canon_stage_queries[s].len();
+            let t_indices = &stages[s].table_indices;
+            let s_tables = t_indices.len();
+            let low_q_refs: Vec<&[MatrixPair<F>]> = canon_stage_queries[s]
+                .iter()
+                .map(|q| &q[..row_logical_vars])
+                .collect();
+            let mut common_low = if q_count > 1 { row_logical_vars } else { 0 };
+            for q in low_q_refs.iter().skip(1) {
+                common_low = common_low.min(
+                    low_q_refs[0]
+                        .iter()
+                        .zip(q.iter())
+                        .take_while(|(a, b)| a == b)
+                        .count(),
+                );
+            }
+            let mut stage_phys_offsets = Vec::with_capacity(s_tables);
+            let mut stage_phys_tasks: Vec<(usize, usize, usize)> = Vec::new();
+            for (pos, &u) in t_indices.iter().enumerate() {
+                stage_phys_offsets.push(stage_phys_tasks.len());
+                for pr in 0..eff_layouts[u].phys_rows {
+                    stage_phys_tasks.push((pos, u, pr));
+                }
+            }
+            let stage_ntt_poly = stages[s].ntt_poly_size;
+            if let Some(poly_size) = stage_ntt_poly {
+                if !poly_size.is_power_of_two()
+                    || poly_size < w
+                    || (row_cells * w) % poly_size != 0
+                {
+                    return Err(Error("invalid LiftWHIR Virtual-NTT polynomial size"));
+                }
+                F::init_ntt_table(poly_size.ilog2())
+                    .map_err(|_| Error("Virtual-NTT table init failed"))?;
+            }
+            let padded_lanes = 1usize << self.lane_vars;
+            let row_eval_len = 1usize << lp.inner.num_vars;
+            let all_per_task: Vec<Vec<Vec<F>>> = if use_block_dots(
+                w, q_count, row_logical_vars, stage_ntt_poly,
+            ) {
+                block_stage_rows(lift_states, &stage_phys_tasks, row_eval_len,
+                    low_q_refs[0], stage_ntt_poly)?
+            } else if let Some(poly_size) = stage_ntt_poly {
+                if padded_lanes == w {
+                    // Adjoint Virtual-NTT: compute `NTT^T(W_{q, l})` ONCE per query lane
+                    // (~4–8 inverse NTT passes) instead of running `~16,896` forward NTTs
+                    // over every physical row! Also reads `lift_states[u].evals` directly.
+                    let mut q_lane_weights: Vec<Vec<Vec<F>>> = Vec::with_capacity(q_count);
+                    for q in &low_q_refs {
+                        let mut lw = build_base_query_lane_weights(row_logical_vars, w, q);
+                        for lane_w in &mut lw {
+                            apply_ntt_transpose_to_base_weights(poly_size, lane_w)?;
+                        }
+                        q_lane_weights.push(lw);
+                    }
+                    let u8_lut = whir::make_u8_lut::<F>();
+                    stage_phys_tasks
+                        .par_iter()
+                        .map(|&(_pos, u, pr)| {
+                            let mut per_q = Vec::with_capacity(q_count);
+                            for lw in &q_lane_weights {
+                                let mut vals = Vec::with_capacity(w);
+                                for w_vec in lw {
+                                    vals.push(lift_states[u].dot_base_f_row(
+                                        pr,
+                                        row_eval_len,
+                                        w_vec,
+                                        &u8_lut,
+                                    ));
+                                }
+                                per_q.push(vals);
+                            }
+                            Ok(per_q)
+                        })
+                        .collect::<Result<Vec<_>, Error>>()?
+                } else {
+                    let log_poly = poly_size.ilog2();
+                    stage_phys_tasks
+                        .par_iter()
+                        .map(|&(_pos, u, pr)| {
+                            let mut row_buf = lift_source_row(
+                                states[u].table.values(),
+                                &first_logical_rows[u],
+                                pr,
+                                row_cells,
+                                w,
+                            )
+                            .to_vec();
+                            let native = F::get_ntt_table(log_poly)
+                                .map_err(|_| Error("Virtual-NTT table missing"))?;
+                            for poly in row_buf.chunks_exact_mut(poly_size) {
+                                native.transform_slice(poly);
+                            }
+                            if q_count > 1 && common_low > 0 {
+                                PackedTable::evaluate_many_slices(
+                                    row_logical_vars,
+                                    w,
+                                    &row_buf,
+                                    &low_q_refs,
+                                )
+                                .map_err(|_| Error("deferred lift virtual-NTT row evaluation"))
+                            } else {
+                                low_q_refs
+                                    .iter()
+                                    .map(|q| {
+                                        PackedTable::evaluate_slice(
+                                            row_logical_vars,
+                                            w,
+                                            &row_buf,
+                                            q,
+                                        )
+                                        .map_err(|_| {
+                                            Error("deferred lift virtual-NTT row evaluation")
+                                        })
+                                    })
+                                    .collect()
+                            }
+                        })
+                        .collect::<Result<Vec<_>, _>>()?
+                }
+            } else if q_count > 1 && common_low > 0 {
+                let u8_lut = whir::make_u8_lut::<F>();
+                stage_phys_tasks
+                    .par_iter()
+                    .map(|&(_pos, u, pr)| {
+                        let row_cow = if padded_lanes == w {
+                            lift_states[u].row_as_cow(pr, row_eval_len, &u8_lut)
+                        } else {
+                            std::borrow::Cow::Borrowed(lift_source_row(
+                                states[u].table.values(),
+                                &first_logical_rows[u],
+                                pr,
+                                row_cells,
+                                w,
+                            ))
+                        };
+                        PackedTable::evaluate_many_slices(
+                            row_logical_vars,
+                            w,
+                            &row_cow,
+                            &low_q_refs,
+                        )
+                        .map_err(|_| Error("deferred lift row evaluation"))
+                    })
+                    .collect::<Result<Vec<_>, _>>()?
+            } else {
+                let u8_lut = whir::make_u8_lut::<F>();
+                let total_tq = stage_phys_tasks.len() * q_count;
+                let flat_q: Vec<Vec<F>> = (0..total_tq)
+                    .into_par_iter()
+                    .map(|idx| {
+                        let t_idx = idx / q_count;
+                        let q_idx = idx % q_count;
+                        let (_pos, u, pr) = stage_phys_tasks[t_idx];
+                        let row_cow = if padded_lanes == w {
+                            lift_states[u].row_as_cow(pr, row_eval_len, &u8_lut)
+                        } else {
+                            std::borrow::Cow::Borrowed(lift_source_row(
+                                states[u].table.values(),
+                                &first_logical_rows[u],
+                                pr,
+                                row_cells,
+                                w,
+                            ))
+                        };
+                        PackedTable::evaluate_slice(
+                            row_logical_vars,
+                            w,
+                            &row_cow,
+                            low_q_refs[q_idx],
+                        )
+                        .map_err(|_| Error("deferred lift row evaluation"))
+                    })
+                    .collect::<Result<Vec<_>, _>>()?;
+                flat_q.chunks_exact(q_count).map(|c| c.to_vec()).collect()
+            };
+            let mut stage_rows = Vec::with_capacity(s_tables);
+            for pos in 0..s_tables {
+                let u = t_indices[pos];
+                let pr_count = eff_layouts[u].phys_rows;
+                let task_base = stage_phys_offsets[pos];
+                let mut per_q = Vec::with_capacity(q_count);
+                for q_idx in 0..q_count {
+                    let mut phys_flat = Vec::with_capacity(pr_count * w);
+                    for pr in 0..pr_count {
+                        phys_flat.extend(
+                            all_per_task[task_base + pr][q_idx]
+                                .iter()
+                                .map(|x| x.canonicalized()),
+                        );
+                    }
+                    let full_flat = eff_layouts[u].expand_row_evals(&phys_flat, w)?;
+                    let got = PackedTable::evaluate_slice(
+                        lift_vars,
+                        w,
+                        &full_flat,
+                        &canon_stage_queries[s][q_idx][row_logical_vars..],
+                    )
+                    .map_err(|_| Error("deferred lift top evaluation"))?;
+                    let got_canon: Vec<F> =
+                        got.into_iter().map(|x| x.canonicalized()).collect();
+                    if got_canon != canon_stage_values[s][pos][q_idx] {
+                        return Err(Error("false deferred ordered source claim"));
+                    }
+                    per_q.push(phys_flat);
+                }
+                stage_rows.push(per_q);
+            }
+            row_evals.push(stage_rows);
+        }
+        Ok(row_evals)
+    }
+
     fn open_deferred_multi_root_inner<H: Hash + Send + Sync>(
         &self,
         parent: &mut Transcript<F>,
@@ -2235,7 +2472,6 @@ where
                 let lift_vars = lp.lift_vars;
                 let num_rows = lp.num_rows;
                 let row_logical_vars = self.logical_vars - lift_vars;
-                let row_cells = 1usize << row_logical_vars;
                 let row_len = 1usize << lp.inner.num_vars;
                 let eff_layouts = deferred_lift_layouts(
                     layouts_opt,
@@ -2244,8 +2480,6 @@ where
                     &canon_stage_queries,
                     w,
                 )?;
-                let first_logical_rows: Vec<Vec<usize>> =
-                    eff_layouts.iter().map(first_lift_rows).collect();
 
                 let mut lift_states = Vec::with_capacity(num_tables);
                 for t in 0..num_tables {
@@ -2261,220 +2495,10 @@ where
                     lift_states.push(st);
                 }
 
-                // Evaluate per-stage physical row evaluations `row_evals[s][pos][q_idx]` (len `phys_rows * w`).
-                let mut row_evals: Vec<Vec<Vec<Vec<F>>>> = Vec::with_capacity(num_stages);
-                for s in 0..num_stages {
-                    let q_count = canon_stage_queries[s].len();
-                    let t_indices = &stages[s].table_indices;
-                    let s_tables = t_indices.len();
-                    let low_q_refs: Vec<&[MatrixPair<F>]> = canon_stage_queries[s]
-                        .iter()
-                        .map(|q| &q[..row_logical_vars])
-                        .collect();
-                    let mut common_low = if q_count > 1 { row_logical_vars } else { 0 };
-                    for q in low_q_refs.iter().skip(1) {
-                        common_low = common_low.min(
-                            low_q_refs[0]
-                                .iter()
-                                .zip(q.iter())
-                                .take_while(|(a, b)| a == b)
-                                .count(),
-                        );
-                    }
-                    let mut stage_phys_offsets = Vec::with_capacity(s_tables);
-                    let mut stage_phys_tasks: Vec<(usize, usize, usize)> = Vec::new();
-                    for (pos, &u) in t_indices.iter().enumerate() {
-                        stage_phys_offsets.push(stage_phys_tasks.len());
-                        for pr in 0..eff_layouts[u].phys_rows {
-                            stage_phys_tasks.push((pos, u, pr));
-                        }
-                    }
-                    let stage_ntt_poly = stages[s].ntt_poly_size;
-                    if let Some(poly_size) = stage_ntt_poly {
-                        if !poly_size.is_power_of_two()
-                            || poly_size < w
-                            || (row_cells * w) % poly_size != 0
-                        {
-                            return Err(Error("invalid LiftWHIR Virtual-NTT polynomial size"));
-                        }
-                        F::init_ntt_table(poly_size.ilog2())
-                            .map_err(|_| Error("Virtual-NTT table init failed"))?;
-                    }
-                    let padded_lanes = 1usize << self.lane_vars;
-                    let row_eval_len = 1usize << lp.inner.num_vars;
-                    let all_per_task: Vec<Vec<Vec<F>>> = if use_block_dots(
-                        w, q_count, row_logical_vars, stage_ntt_poly,
-                    ) {
-                        block_stage_rows(&lift_states, &stage_phys_tasks, row_eval_len,
-                            low_q_refs[0], stage_ntt_poly)?
-                    } else if let Some(poly_size) = stage_ntt_poly {
-                        if padded_lanes == w {
-                            // Adjoint Virtual-NTT: compute `NTT^T(W_{q, l})` ONCE per query lane
-                            // (~4–8 inverse NTT passes) instead of running `~16,896` forward NTTs
-                            // over every physical row! Also reads `lift_states[u].evals` directly.
-                            let mut q_lane_weights: Vec<Vec<Vec<F>>> = Vec::with_capacity(q_count);
-                            for q in &low_q_refs {
-                                let mut lw = build_base_query_lane_weights(row_logical_vars, w, q);
-                                for lane_w in &mut lw {
-                                    apply_ntt_transpose_to_base_weights(poly_size, lane_w)?;
-                                }
-                                q_lane_weights.push(lw);
-                            }
-                            let u8_lut = whir::make_u8_lut::<F>();
-                            stage_phys_tasks
-                                .par_iter()
-                                .map(|&(_pos, u, pr)| {
-                                    let mut per_q = Vec::with_capacity(q_count);
-                                    for lw in &q_lane_weights {
-                                        let mut vals = Vec::with_capacity(w);
-                                        for w_vec in lw {
-                                            vals.push(lift_states[u].dot_base_f_row(
-                                                pr,
-                                                row_eval_len,
-                                                w_vec,
-                                                &u8_lut,
-                                            ));
-                                        }
-                                        per_q.push(vals);
-                                    }
-                                    Ok(per_q)
-                                })
-                                .collect::<Result<Vec<_>, Error>>()?
-                        } else {
-                            let log_poly = poly_size.ilog2();
-                            stage_phys_tasks
-                                .par_iter()
-                                .map(|&(_pos, u, pr)| {
-                                    let mut row_buf = lift_source_row(
-                                        states[u].table.values(),
-                                        &first_logical_rows[u],
-                                        pr,
-                                        row_cells,
-                                        w,
-                                    )
-                                    .to_vec();
-                                    let native = F::get_ntt_table(log_poly)
-                                        .map_err(|_| Error("Virtual-NTT table missing"))?;
-                                    for poly in row_buf.chunks_exact_mut(poly_size) {
-                                        native.transform_slice(poly);
-                                    }
-                                    if q_count > 1 && common_low > 0 {
-                                        PackedTable::evaluate_many_slices(
-                                            row_logical_vars,
-                                            w,
-                                            &row_buf,
-                                            &low_q_refs,
-                                        )
-                                        .map_err(|_| Error("deferred lift virtual-NTT row evaluation"))
-                                    } else {
-                                        low_q_refs
-                                            .iter()
-                                            .map(|q| {
-                                                PackedTable::evaluate_slice(
-                                                    row_logical_vars,
-                                                    w,
-                                                    &row_buf,
-                                                    q,
-                                                )
-                                                .map_err(|_| {
-                                                    Error("deferred lift virtual-NTT row evaluation")
-                                                })
-                                            })
-                                            .collect()
-                                    }
-                                })
-                                .collect::<Result<Vec<_>, _>>()?
-                        }
-                    } else if q_count > 1 && common_low > 0 {
-                        let u8_lut = whir::make_u8_lut::<F>();
-                        stage_phys_tasks
-                            .par_iter()
-                            .map(|&(_pos, u, pr)| {
-                                let row_cow = if padded_lanes == w {
-                                    lift_states[u].row_as_cow(pr, row_eval_len, &u8_lut)
-                                } else {
-                                    std::borrow::Cow::Borrowed(lift_source_row(
-                                        states[u].table.values(),
-                                        &first_logical_rows[u],
-                                        pr,
-                                        row_cells,
-                                        w,
-                                    ))
-                                };
-                                PackedTable::evaluate_many_slices(
-                                    row_logical_vars,
-                                    w,
-                                    &row_cow,
-                                    &low_q_refs,
-                                )
-                                .map_err(|_| Error("deferred lift row evaluation"))
-                            })
-                            .collect::<Result<Vec<_>, _>>()?
-                    } else {
-                        let u8_lut = whir::make_u8_lut::<F>();
-                        let total_tq = stage_phys_tasks.len() * q_count;
-                        let flat_q: Vec<Vec<F>> = (0..total_tq)
-                            .into_par_iter()
-                            .map(|idx| {
-                                let t_idx = idx / q_count;
-                                let q_idx = idx % q_count;
-                                let (_pos, u, pr) = stage_phys_tasks[t_idx];
-                                let row_cow = if padded_lanes == w {
-                                    lift_states[u].row_as_cow(pr, row_eval_len, &u8_lut)
-                                } else {
-                                    std::borrow::Cow::Borrowed(lift_source_row(
-                                        states[u].table.values(),
-                                        &first_logical_rows[u],
-                                        pr,
-                                        row_cells,
-                                        w,
-                                    ))
-                                };
-                                PackedTable::evaluate_slice(
-                                    row_logical_vars,
-                                    w,
-                                    &row_cow,
-                                    low_q_refs[q_idx],
-                                )
-                                .map_err(|_| Error("deferred lift row evaluation"))
-                            })
-                            .collect::<Result<Vec<_>, _>>()?;
-                        flat_q.chunks_exact(q_count).map(|c| c.to_vec()).collect()
-                    };
-                    let mut stage_rows = Vec::with_capacity(s_tables);
-                    for pos in 0..s_tables {
-                        let u = t_indices[pos];
-                        let pr_count = eff_layouts[u].phys_rows;
-                        let task_base = stage_phys_offsets[pos];
-                        let mut per_q = Vec::with_capacity(q_count);
-                        for q_idx in 0..q_count {
-                            let mut phys_flat = Vec::with_capacity(pr_count * w);
-                            for pr in 0..pr_count {
-                                phys_flat.extend(
-                                    all_per_task[task_base + pr][q_idx]
-                                        .iter()
-                                        .map(|x| x.canonicalized()),
-                                );
-                            }
-                            let full_flat = eff_layouts[u].expand_row_evals(&phys_flat, w)?;
-                            let got = PackedTable::evaluate_slice(
-                                lift_vars,
-                                w,
-                                &full_flat,
-                                &canon_stage_queries[s][q_idx][row_logical_vars..],
-                            )
-                            .map_err(|_| Error("deferred lift top evaluation"))?;
-                            let got_canon: Vec<F> =
-                                got.into_iter().map(|x| x.canonicalized()).collect();
-                            if got_canon != canon_stage_values[s][pos][q_idx] {
-                                return Err(Error("false deferred ordered source claim"));
-                            }
-                            per_q.push(phys_flat);
-                        }
-                        stage_rows.push(per_q);
-                    }
-                    row_evals.push(stage_rows);
-                }
+                let row_evals = self.physical_evaluations(
+                    lp, states, &lift_states, stages, &eff_layouts, &canon_stage_queries,
+                    &canon_stage_values,
+                )?;
 
                 let mut child = self.begin_deferred_transcript::<H>(
                     parent,
