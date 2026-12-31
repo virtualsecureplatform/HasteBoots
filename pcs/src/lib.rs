@@ -20,6 +20,11 @@ pub mod pipfri;
 pub mod rolling_fri;
 /// utils, mainly used to implement linear time encodable code now
 pub mod utils;
+// This shares the standalone code experiment. Its other code families,
+// single-opening prover and fixture loader are only used by that example.
+#[cfg(feature = "projected-pbs")]
+#[allow(dead_code)]
+mod projected;
 /// WHIR Reed-Solomon proximity testing and multilinear PCS (refs/2024-1586.pdf).
 pub mod whir;
 /// Relaxed Modular PCS (refs/2026-347.pdf) instantiated with joint-tree WHIR.

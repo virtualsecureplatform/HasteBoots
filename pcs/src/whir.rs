@@ -2557,7 +2557,7 @@ pub(crate) fn monomial_coeffs_to_evals_serial<F: Field>(values: &mut [F]) {
 /// from the bit-reversed RS codeword of `src[..active_len]` on `domain_len`, skipping all
 /// unqueried DIF subtrees and eliminating >75% of lower butterfly stages + 8 MiB per-row allocs!
 #[allow(clippy::too_many_arguments)]
-fn fft_bit_reversed_pruned_rec<F: Field>(
+pub(crate) fn fft_bit_reversed_pruned_rec<F: Field>(
     src: &[F],
     len: usize,
     stride: usize,
@@ -2713,7 +2713,7 @@ fn fft_bit_reversed_pruned_rec<F: Field>(
 }
 
 /// Precompute radix-2 DIF twiddles `[1, omega, omega^2, ..., omega^{domain_len/2 - 1}]`.
-fn precompute_dif_twiddles<F: Field>(domain_len: usize, omega: F) -> Vec<F> {
+pub(crate) fn precompute_dif_twiddles<F: Field>(domain_len: usize, omega: F) -> Vec<F> {
     dif_powers(domain_len >> 1, omega, F::one(), &|a, b| a * b)
 }
 
@@ -7461,7 +7461,7 @@ pub struct LiftState<F, E, H: Hash + Send + Sync> {
     /// Per-row random blinding tail coefficients `R_i[0..zk_tail_len]` (empty when non-ZK).
     pub zk_tails: Vec<Vec<F>>,
     /// Marker tying the state to the extension field `E`.
-    _ext: PhantomData<E>,
+    pub(crate) _ext: PhantomData<E>,
 }
 
 impl<F, E, H: Hash + Send + Sync> LiftState<F, E, H> {
@@ -10190,7 +10190,7 @@ fn insert_lift_table<O: Copy + PartialEq>(
 
 /// Group tables by shared `(tree_root, group_size)` in deterministic first-seen order,
 /// verifying every group of size `G` contains all slots `0..G` exactly once.
-fn resolve_lift_groups<O: Copy + PartialEq>(
+pub(crate) fn resolve_lift_groups<O: Copy + PartialEq>(
     tree_roots: &[O],
     group_indices: &[u32],
     group_sizes: &[u32],

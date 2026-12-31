@@ -106,6 +106,24 @@ pub(super) fn load(lift: bool, path: Option<&Path>) -> io::Result<Setup> {
     Ok(setup)
 }
 
+// Both projected PBS roles must be derived from the very same file image.
+// Keep the standalone single-role loader for the original receipt format.
+#[cfg(feature = "projected-pbs")]
+pub(super) fn load_pair(path: &Path) -> io::Result<[Setup; 2]> {
+    let switching = count(false);
+    let data = checked(File::open(path)?, switching + count(true))?;
+    let mut words = data.chunks_exact(8);
+    let mut next = || {
+        F::new(u64::from_le_bytes(
+            words.next().unwrap().try_into().unwrap(),
+        ))
+    };
+    let key = Setup::build(false, &mut next);
+    let main = Setup::build(true, &mut next);
+    assert!(words.next().is_none());
+    Ok([key, main])
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -13,6 +13,7 @@ use sha3::{
 
 #[path = "reduction/bench.rs"]
 pub(super) mod bench;
+#[cfg_attr(feature = "projected-pbs", allow(dead_code))]
 #[path = "../../src/projected/linear.rs"]
 mod linear;
 use linear::*;
@@ -21,6 +22,7 @@ mod protocol;
 #[cfg(feature = "hash-audit")]
 #[path = "reduction/receipt.rs"]
 pub(super) mod receipt;
+#[cfg_attr(feature = "projected-pbs", allow(dead_code))]
 #[path = "../../src/projected/setup.rs"]
 pub(super) mod setup;
 #[path = "../../src/projected/sparse.rs"]

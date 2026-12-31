@@ -236,3 +236,43 @@ impl<'a> Residual<'a> {
         out
     }
 }
+
+// In PBS, all source rows are opened at the same BatchFold point.
+// Keep the equality tensor factored throughout, including on the first
+// round. The dense verifier above remains the standalone reference.
+#[cfg(feature = "projected-pbs")]
+impl Residual<'static> {
+    pub(super) fn at_point(point: &[E]) -> Self {
+        let mut residual = Self::new(&[]);
+        residual.terms.push(Tensor {
+            scale: E::one(),
+            factors: point.iter().map(|&x| [E::one() - x, x]).collect(),
+        });
+        residual
+    }
+
+    pub(super) fn fold_point(&mut self, k: usize, point: &[E]) {
+        let keep = k.ilog2() as usize;
+        for term in &mut self.terms {
+            let high = &term.factors[keep..];
+            debug_assert_eq!(high.len(), point.len());
+            for (&z, &[lo, hi]) in point.iter().zip(high) {
+                term.scale *= lo + z * (hi - lo);
+            }
+            term.factors.truncate(keep);
+        }
+        for (x, scale) in &mut self.powers {
+            let mut high = power(*x, k);
+            for &z in point {
+                *scale *= E::one() + z * (high - F::one());
+                high *= high;
+            }
+        }
+    }
+
+    pub(super) fn finish_point(mut self) -> Vec<E> {
+        let k = 1usize << self.terms[0].factors.len();
+        self.explicit = Cow::Owned(vec![E::zero(); k]);
+        self.finish()
+    }
+}
